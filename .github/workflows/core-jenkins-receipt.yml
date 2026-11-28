@@ -1,0 +1,61 @@
+name: Verify Core Jenkins receipt
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        type: number
+        required: true
+      receipt:
+        description: Base64 of the original signed receipt bytes
+        type: string
+        required: true
+      signature:
+        description: Base64 of the detached Ed25519 signature
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - Lint + Typecheck + Boundary
+          - Type Check
+          - Lint
+          - Repo Guards
+          - Validate Environment
+          - Build
+          - Test
+          - Public Guard Regression
+          - Public Structure Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the trusted verifier from main
+        uses: actions/checkout@v5
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Test signature and candidate rejection paths
+        run: node scripts/ci/verify-jenkins-receipt.test.mjs
+      - name: Read the current merge candidate and parents
+        uses: actions/checkout@v5
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the signed build against this candidate
+        env:
+          RECEIPT: ${{ inputs.receipt }}
+          SIGNATURE: ${{ inputs.signature }}
+          RECEIPT_PUBLIC_KEY: ${{ vars.CORE_JENKINS_RECEIPT_PUBLIC_KEY }}
+          PR_NUMBER: ${{ inputs.pr }}
+          CHECK_NAME: ${{ matrix.check }}
+        run: node scripts/ci/verify-jenkins-receipt.mjs
