@@ -19,8 +19,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
+  sidebar-navigation:
+    name: Sidebar Navigation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run db:generate
+      - name: Verify sidebar placement and extension access
+        run: npx vitest run --config vitest.public.config.ts features/dashboard/sidebar-extension-placement.test.tsx lib/extensions/permission-access.test.ts scripts/required-pr-workflows.test.ts
+
+  # Apply the label before the next PR push (or reopen the PR) to run protected
+  # checks and their database prerequisites on the reviewed candidate.
   type-check:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Type Check
     runs-on: ubuntu-latest
     steps:
@@ -45,7 +62,7 @@ jobs:
         run: npm run typecheck
 
   lint:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Lint
     runs-on: ubuntu-latest
     steps:
@@ -68,7 +85,7 @@ jobs:
         run: npm run lint:strict
 
   repo-guards:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Repo Guards
     runs-on: ubuntu-latest
     steps:
@@ -135,7 +152,7 @@ jobs:
         run: npm run check:secret-history
 
   validate-env:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Validate Environment
     runs-on: ubuntu-latest
     steps:
@@ -156,10 +173,9 @@ jobs:
 
       - name: Validate environment
         run: npm run validate:env
-        continue-on-error: true
 
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Build
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
@@ -194,7 +210,7 @@ jobs:
           retention-days: 7
 
   test:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Test
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
@@ -440,7 +456,7 @@ jobs:
         run: npm run test:caio-pro-v1:mysql
 
   model-egress-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Model Egress MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -693,7 +709,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/helm-c4-root-password"
 
   caio-access-gateway-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Access Gateway Token Store MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -794,7 +810,7 @@ jobs:
         run: npm run test:auth-verification-code:mysql
 
   caio-inference-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -887,7 +903,7 @@ jobs:
         run: npm run test:caio-inference:mysql
 
   caio-context-memory-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Context Broker and Enterprise Memory MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -981,7 +997,7 @@ jobs:
         run: npm run test:caio-context-memory:mysql
 
   caio-audit-state-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Audit State MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -1080,7 +1096,7 @@ jobs:
   # the tests then connect only as the fixture identities (plus the migration
   # identity for fixture setup) and assert every unlisted privilege is 1142.
   caio-attention-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Attention MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -1230,7 +1246,7 @@ jobs:
   # as the fixture identities (plus the migration identity for fixture setup and
   # storage corruptions). Afterwards the rollback must refuse the used ledger.
   caio-goal-ledger-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Goal Ledger MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -1509,7 +1525,7 @@ jobs:
           grep -q 'rollback refused: seat device authorization tables are not empty' <<<"${output}"
 
   quality-regression:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Public Guard Regression
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
@@ -1533,7 +1549,7 @@ jobs:
         run: npm run quality:regression
 
   e2e:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Public Structure Smoke
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
