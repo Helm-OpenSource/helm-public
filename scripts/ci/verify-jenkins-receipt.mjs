@@ -10,7 +10,7 @@ export const checks = [
   'Validate Environment', 'Build', 'Test', 'Public Guard Regression', 'Public Structure Smoke',
 ];
 export const prerequisites = [
-  'model-egress-mysql', 'caio-access-gateway-mysql', 'caio-inference-mysql',
+  'sidebar-navigation', 'model-egress-mysql', 'caio-access-gateway-mysql', 'caio-inference-mysql',
   'caio-context-memory-mysql', 'caio-audit-state-mysql', 'caio-attention-mysql', 'caio-goal-ledger-mysql',
 ];
 
