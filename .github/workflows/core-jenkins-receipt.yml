@@ -15,32 +15,20 @@ on:
         type: string
         required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   verify:
-    name: ${{ matrix.check }}
-    strategy:
-      fail-fast: false
-      matrix:
-        check:
-          - Lint + Typecheck + Boundary
-          - Type Check
-          - Lint
-          - Repo Guards
-          - Validate Environment
-          - Build
-          - Test
-          - Public Guard Regression
-          - Public Structure Smoke
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
     steps:
-      - name: Check out the trusted verifier from main
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          ref: refs/heads/main
           persist-credentials: false
       - name: Test signature and candidate rejection paths
         run: node scripts/ci/verify-jenkins-receipt.test.mjs
@@ -52,10 +40,31 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Verify the signed build against this candidate
+        id: verify
         env:
           RECEIPT: ${{ inputs.receipt }}
           SIGNATURE: ${{ inputs.signature }}
           RECEIPT_PUBLIC_KEY: ${{ vars.CORE_JENKINS_RECEIPT_PUBLIC_KEY }}
           PR_NUMBER: ${{ inputs.pr }}
-          CHECK_NAME: ${{ matrix.check }}
         run: node scripts/ci/verify-jenkins-receipt.mjs
+      - name: Publish verified checks on the reviewed head
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          VERIFIED: ${{ steps.verify.outputs.verified }}
+        with:
+          script: |
+            const result = JSON.parse(process.env.VERIFIED);
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({owner, repo, pull_number: result.pr});
+            if (pr.state !== 'open' || pr.base.ref !== 'main' || pr.base.sha !== result.base ||
+                pr.head.sha !== result.head || pr.merge_commit_sha !== result.merge) {
+              throw new Error('The tested candidate has changed');
+            }
+            const details = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            for (const name of result.checks) {
+              await github.rest.checks.create({
+                owner, repo, name, head_sha: result.head, status: 'completed', conclusion: 'success',
+                details_url: details, external_id: `core-jenkins/${result.build}/${result.pr}/${result.merge}/${context.runId}`,
+                output: { title: 'Signed Jenkins gate passed', summary: `Build ${result.build}, tested commit ${result.tested}.` },
+              });
+            }

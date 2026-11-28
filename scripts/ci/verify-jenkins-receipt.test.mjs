@@ -17,7 +17,7 @@ function dispatch(receipt = good) {
   return {
     RECEIPT: bytes.toString('base64'), SIGNATURE: sign(null, bytes, privateKey).toString('base64'),
     RECEIPT_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'pem' }), GITHUB_REPOSITORY: good.repository,
-    PR_NUMBER: '42', GITHUB_SHA: candidate.head, CHECK_NAME: 'Build',
+    PR_NUMBER: '42', GITHUB_SHA: candidate.main, GITHUB_REF: 'refs/heads/main',
   };
 }
 
@@ -42,11 +42,11 @@ test('rejects incorrect or incomplete signed evidence', () => {
   ]) assert.throws(() => verifyReceipt(dispatch({ ...good, ...update }), candidate));
 });
 
-test('rejects moved PR head, merge base, dispatch ref, or an unknown check', () => {
+test('rejects moved PR head, merge base, dispatch ref, or verifier revision', () => {
   for (const update of [{ main: candidate.head }, { head: candidate.base }, { merge: candidate.base }]) {
     assert.throws(() => verifyReceipt(dispatch(), { ...candidate, ...update }));
   }
-  for (const update of [{ GITHUB_SHA: candidate.base }, { CHECK_NAME: 'Unspecified' }]) {
+  for (const update of [{ GITHUB_SHA: candidate.head }, { GITHUB_REF: 'refs/heads/feature' }]) {
     assert.throws(() => verifyReceipt({ ...dispatch(), ...update }, candidate));
   }
 });

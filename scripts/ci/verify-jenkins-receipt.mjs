@@ -1,5 +1,6 @@
 // Only the verifier from main executes. Candidate data is read through git.
 import { createPublicKey, verify } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
@@ -41,7 +42,8 @@ export function verifyReceipt(env, candidate) {
   assert.ok(Number.isSafeInteger(receipt.pr) && receipt.pr > 0);
   assert.equal(String(receipt.pr), env.PR_NUMBER);
   assert.match(candidate.head, /^[a-f0-9]{40}$/);
-  assert.equal(receipt.head, env.GITHUB_SHA, 'Dispatch the workflow on the reviewed branch');
+  assert.equal(env.GITHUB_REF, 'refs/heads/main', 'Dispatch from protected main');
+  assert.equal(candidate.main, env.GITHUB_SHA, 'Unexpected verifier revision');
   assert.equal(receipt.head, candidate.head, 'PR head moved');
   assert.equal(receipt.base, candidate.base, 'PR base moved');
   assert.equal(candidate.base, candidate.main, 'Expected a candidate against current main');
@@ -49,7 +51,6 @@ export function verifyReceipt(env, candidate) {
     (receipt.tested === candidate.head && candidate.sameTree), 'Tested commit does not cover the merge result');
   requirePass(receipt.checks, checks);
   requirePass(receipt.prerequisites, prerequisites);
-  assert.ok(checks.includes(env.CHECK_NAME), 'Unknown required check');
   return receipt;
 }
 
@@ -58,12 +59,15 @@ function revision(directory, ref) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const receipt = verifyReceipt(process.env, {
+  const candidate = {
     merge: revision('candidate', 'HEAD'),
     base: revision('candidate', 'HEAD^1'),
     head: revision('candidate', 'HEAD^2'),
     main: revision('.', 'HEAD'),
     sameTree: revision('candidate', 'HEAD^{tree}') === revision('candidate', 'HEAD^2^{tree}'),
-  });
-  console.log('Verified %s for PR %d at %s, build %d', process.env.CHECK_NAME, receipt.pr, receipt.head, receipt.build);
+  };
+  const { pr, build, base, head, tested } = verifyReceipt(process.env, candidate);
+  const verified = { pr, build, base, head, tested, merge: candidate.merge, checks };
+  appendFileSync(process.env.GITHUB_OUTPUT, 'verified=' + JSON.stringify(verified) + '\n');
+  console.log('Verified all required checks for PR %d at %s, build %d', pr, head, build);
 }

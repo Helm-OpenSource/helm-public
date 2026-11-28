@@ -172,11 +172,10 @@ jobs:
 
       - name: Validate environment
         run: npm run validate:env
-        continue-on-error: true
 
   build:
     if: >-
-      github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
+      always() && github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
     name: >-
       ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
           && 'Build' || 'Native Build (inactive)' }}
@@ -185,6 +184,10 @@ jobs:
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -214,7 +217,7 @@ jobs:
 
   test:
     if: >-
-      github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
+      always() && github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
     name: >-
       ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
           && 'Test' || 'Native Test (inactive)' }}
@@ -223,6 +226,10 @@ jobs:
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -1542,13 +1549,17 @@ jobs:
 
   quality-regression:
     if: >-
-      github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
+      always() && github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
     name: >-
       ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
           && 'Public Guard Regression' || 'Native Public Guard Regression (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -1569,13 +1580,17 @@ jobs:
 
   e2e:
     if: >-
-      github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
+      always() && github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
     name: >-
       ${{ github.event.action == 'labeled' && github.event.label.name == 'ci:run-core-gates' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository
           && 'Public Structure Smoke' || 'Native Public Structure Smoke (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
