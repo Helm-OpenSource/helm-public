@@ -19,6 +19,9 @@ const preflight = workflow("preflight.yml");
 const required = ["type-check", "lint", "repo-guards", "validate-env", "build", "test", "quality-regression", "e2e"];
 const selection = "${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}";
 
+const failOnSkippedPrerequisite = new Set(["build", "test", "quality-regression", "e2e"]);
+const dependentSelection = "${{ always() && (" + selection.slice(4, -3) + ") }}";
+
 describe("maintainer-selected protected PR workflows", () => {
   it("accepts PR updates and checks the persisted opt-in label on each event", () => {
     // GitHub's default pull_request events include opened, reopened and synchronize.
@@ -36,10 +39,13 @@ describe("maintainer-selected protected PR workflows", () => {
       const id = pending.pop()!;
       if (visited.has(id)) continue;
       visited.add(id);
-      expect(ci.jobs[id].if, id).toBe(selection);
+      expect(ci.jobs[id].if, id).toBe(failOnSkippedPrerequisite.has(id) ? dependentSelection : selection);
+      if (failOnSkippedPrerequisite.has(id)) {
+        expect(ci.jobs[id].steps[0].run).toContain("UPSTREAM_RESULTS");
+      }
       pending.push(...(ci.jobs[id].needs ?? []));
     }
-    const selected = Object.keys(ci.jobs).filter((id) => ci.jobs[id].if === selection);
+    const selected = Object.keys(ci.jobs).filter((id) => ci.jobs[id].if === selection || ci.jobs[id].if === dependentSelection);
     expect(selected.sort()).toEqual([...visited].sort());
     const validation = ci.jobs["validate-env"].steps.find((step) => step.run === "npm run validate:env");
     expect(validation).toBeDefined();

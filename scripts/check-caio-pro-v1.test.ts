@@ -502,6 +502,21 @@ describe("caio-pro-v1 aggregate gate", () => {
     );
   });
 
+  it("limits the receipt publisher to one reviewed workflow and exact bytes", () => {
+    const workflow = ".github/workflows/core-jenkins-receipt.yml";
+    const original = readFileSync(workflow, "utf8");
+    for (const [filename, source] of [
+      [workflow, original.replace("github.rest.checks.create", "github.rest.issues.create")],
+      [".github/workflows/alternate.yml", original],
+    ]) {
+      withFixture({ [filename]: source }, (root) => {
+        expect(checkCaioProV1Static(root).some((violation) =>
+          violation.file === filename && violation.detail.includes("action is not allowlisted"),
+        )).toBe(true);
+      });
+    }
+  });
+
   it("rejects dynamic or unreviewed workflow actions", () => {
     withFixture(
       {
