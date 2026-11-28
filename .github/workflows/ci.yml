@@ -38,7 +38,9 @@ jobs:
   # checks and their database prerequisites on the reviewed candidate.
   type-check:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Type Check
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Type Check' || 'Native Type Check (inactive)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -63,7 +65,9 @@ jobs:
 
   lint:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Lint
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Lint' || 'Native Lint (inactive)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -86,7 +90,9 @@ jobs:
 
   repo-guards:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Repo Guards
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Repo Guards' || 'Native Repo Guards (inactive)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -102,6 +108,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Signed Jenkins receipt regression
+        run: node scripts/ci/verify-jenkins-receipt.test.mjs
 
       - name: PR concurrency safety guard
         run: node scripts/check-pr-ci-concurrency.mjs
@@ -153,7 +162,9 @@ jobs:
 
   validate-env:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Validate Environment
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Validate Environment' || 'Native Validate Environment (inactive)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -175,13 +186,19 @@ jobs:
         run: npm run validate:env
 
   build:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Build
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))) }}
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Build' || 'Native Build (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -210,13 +227,19 @@ jobs:
           retention-days: 7
 
   test:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Test
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))) }}
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Test' || 'Native Test (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -261,7 +284,8 @@ jobs:
   # generated per job at runtime, masked before first use, and injected through
   # the protected $GITHUB_ENV file. Tests never connect as root.
   caio-stage1-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: CAIO Stage1 MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -362,7 +386,8 @@ jobs:
         run: npm run test:caio-stage1:http:mysql
 
   caio-pro-v1-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: CAIO Pro V1 Synthetic Loop MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -1391,7 +1416,8 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/helm-goal-ledger-root-password"
 
   member-gateway-signal-mysql:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: Member Gateway MySQL
     runs-on: ubuntu-latest
     needs: [type-check, repo-guards]
@@ -1525,11 +1551,17 @@ jobs:
           grep -q 'rollback refused: seat device authorization tables are not empty' <<<"${output}"
 
   quality-regression:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Public Guard Regression
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))) }}
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Public Guard Regression' || 'Native Public Guard Regression (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -1549,11 +1581,17 @@ jobs:
         run: npm run quality:regression
 
   e2e:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
-    name: Public Structure Smoke
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))) }}
+    name: >-
+      ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')))
+          && 'Public Structure Smoke' || 'Native Public Structure Smoke (inactive)' }}
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards]
     steps:
+      - name: Require successful upstream checks
+        env:
+          UPSTREAM_RESULTS: ${{ toJSON(needs.*.result) }}
+        run: node -e "const r = JSON.parse(process.env.UPSTREAM_RESULTS); if (!r.length || r.some(v => v !== 'success')) process.exit(1)"
       - uses: actions/checkout@v5
 
       - name: Setup Node.js
@@ -1577,7 +1615,8 @@ jobs:
   # starts the production bundle and drives the object-first wave-1 path
   # (contacts -> opportunity -> approval) and the mobile surface.
   browser-regression:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: Browser Regression
     # Playwright 1.59.1 does not support Ubuntu 26.04 yet; keep the browser
     # runner on a supported image until the Playwright toolchain is upgraded.
