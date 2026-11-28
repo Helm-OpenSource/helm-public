@@ -290,6 +290,13 @@ const WORKFLOW_OIDC_REQUEST_ENVIRONMENT_OBFUSCATED =
   /ACTIONS_ID_TOKEN_REQUEST_(?:URL|TOKEN)/u;
 const WORKFLOW_USES =
   /(?:^|[-,{])\s*["']?uses["']?\s*:\s*["']?([^\s"'#},]+)["']?/gimu;
+// This exact workflow can only read a PR and create checks in its own repository.
+// The general allowlist does not grant other workflows access to github-script.
+const RECEIPT_PUBLISH_WORKFLOW = ".github/workflows/core-jenkins-receipt.yml";
+const RECEIPT_PUBLISH_ACTION =
+  "actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd";
+const RECEIPT_PUBLISH_WORKFLOW_SHA256 =
+  "51ab45d543e4aae6eb966bad5059e6031fed3b111105b3ec82b6de9e4595f7a2";
 const D2_DOCKER_SMOKE_WORKFLOW = ".github/workflows/d2-docker-smoke.yml";
 const D2_DOCKER_SMOKE_HELPER = "scripts/d2-docker-smoke.sh";
 const D2_DOCKER_SMOKE_INVOCATION = "bash scripts/d2-docker-smoke.sh";
@@ -3626,7 +3633,12 @@ function checkPublicWorkflowIsolation(
     ),
   ]);
   for (const action of actionsToValidate) {
-    if (!ALLOWED_WORKFLOW_ACTIONS.has(action)) {
+    const pinnedReceiptPublisher =
+      action === RECEIPT_PUBLISH_ACTION &&
+      workflowFile === RECEIPT_PUBLISH_WORKFLOW &&
+      createHash("sha256").update(source).digest("hex") ===
+        RECEIPT_PUBLISH_WORKFLOW_SHA256;
+    if (!ALLOWED_WORKFLOW_ACTIONS.has(action) && !pinnedReceiptPublisher) {
       reject(`workflow action is not allowlisted for Public CI: ${action}`);
     }
   }
