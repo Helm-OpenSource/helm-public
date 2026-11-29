@@ -300,7 +300,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_stage1_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -402,7 +402,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_pro_v1_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -496,7 +496,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_p1d_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -749,7 +749,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_gw_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -850,7 +850,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_inference_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -943,7 +943,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_ctx_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1037,7 +1037,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_audit_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1132,7 +1132,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_attention_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1282,7 +1282,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_caio_goal_ledger_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1432,7 +1432,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_member_gw_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1630,7 +1630,7 @@ jobs:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_browser_ci
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s
@@ -1728,7 +1728,7 @@ jobs:
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
           MYSQL_DATABASE: helm_password_ci
-        ports: ['3306:3306']
+        ports: ['127.0.0.1:3306:3306']
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1"
           --health-interval=5s --health-timeout=5s --health-retries=20
