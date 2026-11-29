@@ -28,6 +28,11 @@ test('accepts the tested merge or a head with an identical Git tree', () => {
   assert.deepEqual(verifyReceipt(dispatch(receipt), { ...candidate, sameTree: true }), receipt);
 });
 
+test('legacy receipts do not require a settings diff', () => {
+  const withoutDiff = { ...candidate, get settingsScope() { throw new Error('unexpected diff read'); } };
+  assert.deepEqual(verifyReceipt(dispatch(), withoutDiff), good);
+});
+
 test('rejects altered bytes and a valid receipt signed by another key', () => {
   assert.throws(() => verifyReceipt({ ...dispatch(), RECEIPT: dispatch({ ...good, build: 8 }).RECEIPT }, candidate));
   const other = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });

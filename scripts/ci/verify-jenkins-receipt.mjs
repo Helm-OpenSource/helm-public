@@ -56,12 +56,13 @@ export function verifyReceipt(env, candidate) {
   if (receipt.schema === 1) {
     requireResults(receipt.prerequisites, pass(prerequisites));
   } else {
-    assert.ok(candidate.settingsScope?.length, 'Candidate is outside the settings scope');
-    assert.deepEqual(receipt.scope, candidate.settingsScope, 'Receipt scope differs from the merge diff');
+    const scope = candidate.settingsScope;
+    assert.ok(scope?.length, 'Candidate is outside the settings scope');
+    assert.deepEqual(receipt.scope, scope, 'Receipt scope differs from the merge diff');
     requireResults(receipt.prerequisites, {
       ...Object.fromEntries(prerequisites.map((name) => [name, name === 'sidebar-navigation' ? 'PASS' : 'N/A'])),
-      ...pass(candidate.settingsScope.map((name) => `settings-${name}`)),
-      ...(candidate.settingsScope.includes('members') ? { 'settings-member-browser': 'PASS' } : {}),
+      ...pass(scope.map((name) => `settings-${name}`)),
+      ...(scope.includes('members') ? { 'settings-member-browser': 'PASS' } : {}),
     });
   }
   return receipt;
@@ -78,8 +79,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     head: revision('candidate', 'HEAD^2'),
     main: revision('.', 'HEAD'),
     sameTree: revision('candidate', 'HEAD^{tree}') === revision('candidate', 'HEAD^2^{tree}'),
+    get settingsScope() {
+      return readSettingsGateScope('candidate', this.base, this.merge);
+    },
   };
-  candidate.settingsScope = readSettingsGateScope('candidate', candidate.base, candidate.merge);
   const { pr, build, base, head, tested } = verifyReceipt(process.env, candidate);
   const verified = { pr, build, base, head, tested, merge: candidate.merge, checks };
   appendFileSync(process.env.GITHUB_OUTPUT, 'verified=' + JSON.stringify(verified) + '\n');
