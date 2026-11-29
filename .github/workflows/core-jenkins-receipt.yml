@@ -63,7 +63,7 @@ jobs:
             const details = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             for (const name of result.checks) {
               await github.rest.checks.create({
-                owner, repo, name, head_sha: result.head, status: 'completed', conclusion: 'success',
+                owner, repo, name: `Jenkins / ${name}`, head_sha: result.head, status: 'completed', conclusion: 'success',
                 details_url: details, external_id: `core-jenkins/${result.build}/${result.pr}/${result.merge}/${context.runId}`,
                 output: { title: 'Signed Jenkins gate passed', summary: `Build ${result.build}, tested commit ${result.tested}.` },
               });

@@ -296,7 +296,7 @@ const RECEIPT_PUBLISH_WORKFLOW = ".github/workflows/core-jenkins-receipt.yml";
 const RECEIPT_PUBLISH_ACTION =
   "actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd";
 const RECEIPT_PUBLISH_WORKFLOW_SHA256 =
-  "51ab45d543e4aae6eb966bad5059e6031fed3b111105b3ec82b6de9e4595f7a2";
+  "f45517b8237b60270a53c1212d38b10fcce6e62cd42018cc0727f98ba9e102f9";
 const D2_DOCKER_SMOKE_WORKFLOW = ".github/workflows/d2-docker-smoke.yml";
 const D2_DOCKER_SMOKE_HELPER = "scripts/d2-docker-smoke.sh";
 const D2_DOCKER_SMOKE_INVOCATION = "bash scripts/d2-docker-smoke.sh";
