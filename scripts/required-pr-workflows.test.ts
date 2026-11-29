@@ -4,6 +4,7 @@ import { parse } from "yaml";
 
 type Job = {
   name: string;
+  services?: { mysql?: { ports: string[] } };
   if?: string;
   needs?: string[];
   steps: Array<{ run?: string; "continue-on-error"?: boolean }>;
@@ -23,6 +24,14 @@ const failOnSkippedPrerequisite = new Set(["build", "test", "quality-regression"
 const dependentSelection = "${{ always() && (" + selection.slice(4, -3) + ") }}";
 
 describe("maintainer-selected protected PR workflows", () => {
+  it("publishes each MySQL service on runner loopback only", () => {
+    const mysqlJobs = Object.entries(ci.jobs).filter(([, job]) => job.services?.mysql);
+    expect(mysqlJobs.length).toBeGreaterThan(0);
+    for (const [id, job] of mysqlJobs) {
+      expect(job.services?.mysql?.ports, id).toEqual(["127.0.0.1:3306:3306"]);
+    }
+  });
+
   it("accepts PR updates and checks the persisted opt-in label on each event", () => {
     // GitHub's default pull_request events include opened, reopened and synchronize.
     for (const definition of [ci, preflight]) {
