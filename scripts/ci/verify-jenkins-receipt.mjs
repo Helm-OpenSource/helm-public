@@ -4,6 +4,7 @@ import { appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
+import { readSettingsGateScope } from './core-gate-scope.mjs';
 
 export const checks = [
   'Lint + Typecheck + Boundary', 'Type Check', 'Lint', 'Repo Guards',
@@ -21,11 +22,13 @@ function decode(value, limit) {
   return bytes;
 }
 
-function requirePass(results, required) {
+function requireResults(results, expected) {
   assert.ok(results && typeof results === 'object' && !Array.isArray(results), 'Expected check results');
-  assert.deepEqual(Object.keys(results).sort(), [...required].sort(), 'Incomplete check list');
-  for (const name of required) assert.equal(results[name], 'PASS', name);
+  assert.deepEqual(Object.keys(results).sort(), Object.keys(expected).sort(), 'Incomplete check list');
+  for (const [name, status] of Object.entries(expected)) assert.equal(results[name], status, name);
 }
+
+const pass = (names) => Object.fromEntries(names.map((name) => [name, 'PASS']));
 
 export function verifyReceipt(env, candidate) {
   const key = createPublicKey(env.RECEIPT_PUBLIC_KEY);
@@ -35,7 +38,7 @@ export function verifyReceipt(env, candidate) {
   assert.equal(signature.length, 64);
   assert.ok(verify(null, payload, key, signature), 'Invalid Jenkins signature');
   const receipt = JSON.parse(payload.toString('utf8'));
-  assert.equal(receipt.schema, 1);
+  assert.ok(receipt.schema === 1 || receipt.schema === 2, 'Unsupported receipt schema');
   assert.equal(receipt.repository, env.GITHUB_REPOSITORY);
   assert.equal(receipt.job, 'helm-public-pr-gates');
   assert.ok(Number.isSafeInteger(receipt.build) && receipt.build > 0);
@@ -49,8 +52,18 @@ export function verifyReceipt(env, candidate) {
   assert.equal(candidate.base, candidate.main, 'Expected a candidate against current main');
   assert.ok(receipt.tested === candidate.merge ||
     (receipt.tested === candidate.head && candidate.sameTree), 'Tested commit does not cover the merge result');
-  requirePass(receipt.checks, checks);
-  requirePass(receipt.prerequisites, prerequisites);
+  requireResults(receipt.checks, pass(checks));
+  if (receipt.schema === 1) {
+    requireResults(receipt.prerequisites, pass(prerequisites));
+  } else {
+    assert.ok(candidate.settingsScope?.length, 'Candidate is outside the settings scope');
+    assert.deepEqual(receipt.scope, candidate.settingsScope, 'Receipt scope differs from the merge diff');
+    requireResults(receipt.prerequisites, {
+      ...Object.fromEntries(prerequisites.map((name) => [name, name === 'sidebar-navigation' ? 'PASS' : 'N/A'])),
+      ...pass(candidate.settingsScope.map((name) => `settings-${name}`)),
+      ...(candidate.settingsScope.includes('members') ? { 'settings-member-browser': 'PASS' } : {}),
+    });
+  }
   return receipt;
 }
 
@@ -66,6 +79,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     main: revision('.', 'HEAD'),
     sameTree: revision('candidate', 'HEAD^{tree}') === revision('candidate', 'HEAD^2^{tree}'),
   };
+  candidate.settingsScope = readSettingsGateScope('candidate', candidate.base, candidate.merge);
   const { pr, build, base, head, tested } = verifyReceipt(process.env, candidate);
   const verified = { pr, build, base, head, tested, merge: candidate.merge, checks };
   appendFileSync(process.env.GITHUB_OUTPUT, 'verified=' + JSON.stringify(verified) + '\n');
