@@ -76,7 +76,7 @@ export async function loadOpportunitiesPageData(
     }),
     getWorkspaceDingTalkWorkProgress(workspace.id),
     getWorkspaceBusinessLoopGapReadout(workspace.id),
-    intakeSources.length === 0 ? [] : resolveWorkspaceUiLocaleForRequest(workspace).then(locale =>
+    intakeSources.length === 0 ? [] : resolveWorkspaceUiLocaleForRequest({ workspaceDefaultLocale: workspace.defaultLocale }).then(locale =>
       loadCustomerIntakeEntries(intakeSources, {
         workspaceId: workspace.id, userId: user.id, english: locale === "en-US",
       }),
