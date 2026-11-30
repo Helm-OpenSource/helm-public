@@ -9,6 +9,8 @@ import {
 import { findMembershipsWithExistingUsers } from "@/lib/auth/membership-with-user";
 import { getWorkspaceBusinessLoopGapReadout } from "@/lib/helm-v2/runtime-upgrade";
 import type { BusinessLoopGapSummary } from "@/lib/operating-system";
+import { getRegisteredCustomerIntakeSources } from "@/lib/extensions/registry-contract";
+import { loadCustomerIntakeEntries, type CustomerIntakeEntry } from "./customer-intake";
 
 type OpportunityPreset = "all" | "overdue" | "high-risk";
 type OpportunityRisk = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
@@ -40,6 +42,7 @@ export async function loadOpportunitiesPageData(
   companies: Array<{ id: string; name: string }>;
   memberships: Array<{ user: { id: string; name: string } }>;
   currentUserId: string;
+  customerIntakeEntries: CustomerIntakeEntry[];
   initialOpportunityId: string | null;
   initialFilters: OpportunitiesInitialFilters;
   workspaceDingTalkWorkProgress: Awaited<
@@ -57,6 +60,7 @@ export async function loadOpportunitiesPageData(
     memberships,
     workspaceDingTalkWorkProgress,
     businessLoopGapReadout,
+    customerIntakeEntries,
   ] = await Promise.all([
     getOpportunitiesData(workspace.id),
     db.company.findMany({
@@ -70,6 +74,9 @@ export async function loadOpportunitiesPageData(
     }),
     getWorkspaceDingTalkWorkProgress(workspace.id),
     getWorkspaceBusinessLoopGapReadout(workspace.id),
+    loadCustomerIntakeEntries(getRegisteredCustomerIntakeSources(), {
+      workspaceId: workspace.id, userId: user.id, english: workspace.defaultLocale === "en-US",
+    }),
   ]);
 
   return {
@@ -82,6 +89,7 @@ export async function loadOpportunitiesPageData(
     })),
     businessLoopGapSummary: businessLoopGapReadout.businessLoopGapSummary,
     currentUserId: user.id,
+    customerIntakeEntries,
     workspaceDingTalkWorkProgress,
     initialOpportunityId: opportunityId ?? null,
     initialFilters: {
