@@ -1,0 +1,19 @@
+# 代码所有者 / Code owners
+#
+# 改到下列 CI 与必需检查相关路径时，GitHub 会自动请求这两位审查。
+# 分支保护没有开启「必须由 code owner 审查」，所以不阻断合入（owner 2026-12-01 裁定）。
+#
+# GitHub requests review from these owners when a PR touches CI or required-check paths.
+# Branch protection does not require code-owner review, so merges are not blocked.
+
+/.github/                               @hzqian2026 @wxxcarl
+/.husky/                                @hzqian2026 @wxxcarl
+/scripts/ci/                            @hzqian2026 @wxxcarl
+/scripts/required-pr-workflows.test.ts  @hzqian2026 @wxxcarl
+/scripts/check-pr-ci-concurrency.mjs    @hzqian2026 @wxxcarl
+/package.json                           @hzqian2026 @wxxcarl
+/playwright.config.ts                   @hzqian2026 @wxxcarl
+/vitest.config.ts                       @hzqian2026 @wxxcarl
+/vitest.public.config.ts                @hzqian2026 @wxxcarl
+/tsconfig.public.json                   @hzqian2026 @wxxcarl
+/eslint.config.mjs                      @hzqian2026 @wxxcarl
