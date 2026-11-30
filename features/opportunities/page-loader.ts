@@ -10,6 +10,7 @@ import { findMembershipsWithExistingUsers } from "@/lib/auth/membership-with-use
 import { getWorkspaceBusinessLoopGapReadout } from "@/lib/helm-v2/runtime-upgrade";
 import type { BusinessLoopGapSummary } from "@/lib/operating-system";
 import { getRegisteredCustomerIntakeSources } from "@/lib/extensions/registry-contract";
+import { resolveWorkspaceUiLocaleForRequest } from "@/lib/i18n/request-locale.server";
 import { loadCustomerIntakeEntries, type CustomerIntakeEntry } from "./customer-intake";
 
 type OpportunityPreset = "all" | "overdue" | "high-risk";
@@ -54,6 +55,7 @@ export async function loadOpportunitiesPageData(
   const user = await requireCurrentUser();
   const { opportunityId, preset, risk, sort, mine, overdue, action } =
     await searchParams;
+  const intakeSources = getRegisteredCustomerIntakeSources();
   const [
     opportunities,
     companies,
@@ -74,9 +76,11 @@ export async function loadOpportunitiesPageData(
     }),
     getWorkspaceDingTalkWorkProgress(workspace.id),
     getWorkspaceBusinessLoopGapReadout(workspace.id),
-    loadCustomerIntakeEntries(getRegisteredCustomerIntakeSources(), {
-      workspaceId: workspace.id, userId: user.id, english: workspace.defaultLocale === "en-US",
-    }),
+    intakeSources.length === 0 ? [] : resolveWorkspaceUiLocaleForRequest(workspace).then(locale =>
+      loadCustomerIntakeEntries(intakeSources, {
+        workspaceId: workspace.id, userId: user.id, english: locale === "en-US",
+      }),
+    ),
   ]);
 
   return {

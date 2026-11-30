@@ -15,3 +15,16 @@ it("shows only authorized entries with valid counts and local routes", async () 
   ], viewer)).resolves.toEqual([entry]);
   expect(authorized).toHaveBeenCalledWith(viewer);
 });
+
+it("keeps a healthy source visible when another source stops responding", async () => {
+  vi.useFakeTimers();
+  try {
+    const viewer = { workspaceId: "workspace", userId: "owner", english: true };
+    const entry = { label: "Website calls", href: "/integrations/inbound-calls", pendingCount: 3 };
+    const entries = loadCustomerIntakeEntries([() => new Promise(() => {}), async () => entry], viewer);
+    await vi.runAllTimersAsync();
+    await expect(entries).resolves.toEqual([entry]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
