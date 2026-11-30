@@ -367,11 +367,14 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     expect(await reserve(ids, "op:susp", 1)).toEqual(rejected("grant_not_active")); // suspended never runs unbilled
   });
   // S3-w: an active facility; reserve counts its remaining line, settle borrows only the wallet shortfall.
+  // Activated on the pinned clock before every hold (lateNov): settle draws on the facility drawable at reservedAt, so a wall-clock
+  // activatedAt would fall after the holds once real time passes lateNov.
   async function credit(payerAccountId: string, limit: number) {
-    const { facility } = await proposeCreditFacility(a, { actorUserId: maker, payerAccountId, limitFen: fen(limit), validUntil: null,
+    const before = await clocked(midNov, 0);
+    const { facility } = await proposeCreditFacility(before, { actorUserId: maker, payerAccountId, limitFen: fen(limit), validUntil: null,
       operationKey: `credit:${payerAccountId}`, evidenceRef: "owner-ruling:synthetic" });
-    await changeCreditFacility(a, { actorUserId: checker, facilityId: facility.id, action: "approve", expectedVersion: 1, evidenceRef: "review:approve" });
-    return changeCreditFacility(a, { actorUserId: maker, facilityId: facility.id, action: "activate", expectedVersion: 2, evidenceRef: "review:activate" });
+    await changeCreditFacility(before, { actorUserId: checker, facilityId: facility.id, action: "approve", expectedVersion: 1, evidenceRef: "review:approve" });
+    return changeCreditFacility(before, { actorUserId: maker, facilityId: facility.id, action: "activate", expectedVersion: 2, evidenceRef: "review:activate" });
   }
   const draws = (payerAccountId: string) => a.fundsTransaction.count({ where: { payerAccountId, kind: "credit_draw" } });
   const usedFen = async (payerAccountId: string) => (await a.creditFacility.findFirstOrThrow({ where: { payerAccountId } })).usedFen;
@@ -516,8 +519,9 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     return Promise.all(pending);
   }
 
-  /** A post_delivery reservation: delivered work, reserved without the funds check; only it may overdraw. */
-  const deliver = (ids: Pick<Ids, "payerAccountId" | "grantId" | "workspaceId">, key: string, quantity: number) => reserveSpend(a, service, {
+  /** A post_delivery reservation: delivered work, reserved without the funds check; only it may overdraw. Reserved at lateNov like
+   * `reserve`: settle (earlyDec) refuses a reservedAt later than its own database time. */
+  const deliver = async (ids: Pick<Ids, "payerAccountId" | "grantId" | "workspaceId">, key: string, quantity: number) => reserveSpend(await clocked(lateNov, 0), service, {
     idempotencyKey: `idem:${key}`, operationRef: `ref:${key}`, subjectScope: { kind: "workspace", workspaceId: ids.workspaceId },
     payerRef: ids.payerAccountId, grantId: ids.grantId, priceVersionId: priceId, billingEventRef: "service-billing-event-v1:synthetic",
     meterUnit: "document", quantity: String(quantity), admission: "post_delivery" });
@@ -541,7 +545,7 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       expect(await summaryOf(ids.workspaceId)).toMatchObject({ balanceFen: fen(-150), overdraftUsedFen: fen(50), overLimit,
         headroomFen: fen(0), overdraftRoomFen: fen(room), arrears: true }); // zero means stop: overdraft room (even 9950) admits nothing
       // Overdraft room serves post-delivery work only: standard admission is still wallet + credit - held.
-      if (limit === 10000) expect(await reserve(ids, "op:std-after", 1, 0, new Date())).toEqual(rejected("insufficient_funds"));
+      if (limit === 10000) expect(await reserve(ids, "op:std-after", 1, 0, earlyDec)).toEqual(rejected("insufficient_funds"));
       expect(await settle(call.reservationId, `set:od-${limit}`, "2")).toEqual(first); // a replay never overdraws again
       expect(await overdrafts(ids.payerAccountId)).toBe(1);
       expect((await a.$transaction(tx => recomputeFundsProjection(tx, ids.payerAccountId))).consistent).toBe(true);
@@ -634,7 +638,7 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
   });
   it("admits post_delivery work without the funds check and keeps limits; standard work never overdraws", async () => {
     const ids = await setup("enforce", 0);
-    expect(await reserve(ids, "std", 1, 0, new Date())).toEqual(rejected("insufficient_funds")); // standard work still needs funds
+    expect(await reserve(ids, "std", 1)).toEqual(rejected("insufficient_funds")); // standard work still needs funds
     expect(await deliver(ids, "pd-big", 6)).toEqual(rejected("limit_exceeded")); // the 500 per-charge limit still applies
     expect(await reserveSpend(a, service, { idempotencyKey: "idem:bad", operationRef: "ref:bad", subjectScope: { kind: "workspace",
       workspaceId: ids.workspaceId }, payerRef: ids.payerAccountId, grantId: ids.grantId, priceVersionId: priceId,
