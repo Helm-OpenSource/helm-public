@@ -544,6 +544,10 @@ The resource reservation SDK contract supplies strict vector normalization and a
 版本化 server startup 的固定准入、等待屏障与超时边界见[可信用量组合](docs/operations/LLM_TRUSTED_USAGE_EVIDENCE.md)；公开默认保留 legacy，未发行收费安装许可。 Versioned server startup supplies source admission and an awaited barrier, not payment authority.
 
 <!-- CI cost-control boundary -->
-CI / D2 Docker Smoke 仅取消同一 PR 的过期运行；所有重跑（包括旧 PR SHA）、push 和手动运行保持独立。所有现有检查与触发范围不变。
-CI / D2 Docker Smoke cancel superseded runs of the same PR only; all reruns (including old PR SHAs), push and manual runs remain isolated. Existing checks and trigger coverage are unchanged.
+CI / D2 Docker Smoke 仅取消同一 PR 的过期运行。所有重跑（包括旧 PR SHA）、push 和手动运行保持独立。
+CI / D2 Docker Smoke cancel superseded runs of the same PR only; all reruns (including old PR SHAs), push and manual runs remain isolated.
 验证 / Verify: `node scripts/check-pr-ci-concurrency.mjs`（由 CI Repo Guards 执行 / run by CI Repo Guards）。节省金额须以后续账单验证 / Savings require subsequent billing evidence.
+
+普通 PR 无需标签，GitHub Actions 默认运行九项必需检查。`Build` 依赖七项 MySQL 检查，`Test` 还依赖三项 CAIO 与成员网关 MySQL 检查。`Public Guard Regression` 要求侧栏检查成功，`Public Structure Smoke` 要求浏览器回归和密码管理检查成功。九项必需检查仅在 PR 上使用正式名称，push 上跳过时显示为 `Native <检查名> (inactive)`。
+
+验签通过的 Jenkins 回执以 `Jenkins / ` 为前缀发布，作为独立可核验的证据。默认合入门禁只接受原生正式名称下的结果。事故期间若需由 Jenkins 接管，须显式切换门禁策略，并在新候选上验证合入判定。
