@@ -104,7 +104,8 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     const { grant } = await createSpendGrant(a, { actorUserId: owner, payerAccountId: account.id, priceVersionId: price(),
       operationKey: "grant:resv", evidenceRef: "consent:synthetic", validFrom: new Date("2026-11-01T00:00:00Z"),
       validUntil: new Date("2027-02-01T00:00:00Z"), limits: { perChargeLimitFen: per, dailyLimitFen: day, monthlyLimitFen: month } });
-    await changeSpendGrant(a, { actorUserId: owner, grantId: grant.id, expectedVersion: 1, action: "activate", evidenceRef: "consent:on" });
+    // Activated on the pinned clock: activation refuses at or after validUntil (2027-02-01), which the wall clock will pass.
+    await changeSpendGrant(await clocked(midNov, 0), { actorUserId: owner, grantId: grant.id, expectedVersion: 1, action: "activate", evidenceRef: "consent:on" });
     return { payerAccountId: account.id, grantId: grant.id, workspaceId, bindingId: binding.id };
   }
   type Ids = Awaited<ReturnType<typeof setup>>;
@@ -119,7 +120,7 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
   const release = async (reservationId: string, key: string, reasonCode: ReleaseReasonCode = "failed", evidenceRef = "claim:failed", lane = 0, operationRef?: string) =>
     releaseSpend(await clocked(earlyDec, lane), service, { idempotencyKey: `idem:${key}`, reservationId, operationRef: operationRef ?? await refOf(reservationId), reasonCode, evidenceRef });
   const unknown = async (reservationId: string, key: string, evidenceRef = "claim:timeout") =>
-    markUnknownSpend(a, service, { idempotencyKey: `idem:${key}`, reservationId, evidenceRef, operationRef: await refOf(reservationId) });
+    markUnknownSpend(await clocked(earlyDec, 0), service, { idempotencyKey: `idem:${key}`, reservationId, evidenceRef, operationRef: await refOf(reservationId) });
   const rejected = (code: string) => ({ ok: false, code });
   const buckets = (ids: Ids, billingMode: "shadow" | "enforce" = "enforce") => a.budgetBucket.findMany({ where: { grantId: ids.grantId, billingMode }, orderBy: [{ periodKind: "asc" }, { periodKey: "asc" }],
     select: { periodKind: true, periodKey: true, reservedFen: true, settledFen: true } });
