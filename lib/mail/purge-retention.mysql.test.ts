@@ -1,5 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MailConfig } from "./config";
 import type { MailCredentialVault } from "./credential-vault";
@@ -205,6 +205,10 @@ describeMysql("member mail purge and retention on MySQL", () => {
     await admin.auditLog.deleteMany({ where: { workspaceId } });
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   afterAll(async () => {
     if (admin) {
       for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
@@ -359,6 +363,47 @@ describeMysql("member mail purge and retention on MySQL", () => {
     expect(vaultState.secrets.has("ref-alice")).toBe(false);
     expect(await rowCounts(mailboxId)).toEqual(EMPTY);
     expect((await purgeAudits()).map((row) => row.payload)).toEqual([{ messages: 0, bodies: 0, attachments: 0 }]);
+  });
+
+  it("a failure on one mailbox leaves it for the next pass and does not stop the others", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+    }
+    const failing = await seedMailbox("alice", { status: "DISCONNECTING", disconnectRequestedAt: ago(0, -120_000) });
+    await seedContent(failing, users.alice, [{ receivedAt: ago(1) }]);
+    const next = await seedMailbox("bob", { status: "DISCONNECTING", disconnectRequestedAt: ago(0, -60_000) });
+    await seedContent(next, users.bob, [{ receivedAt: ago(1), attachments: 1 }]);
+    // The database fails part-way through the first mailbox, with a message that must not reach the log.
+    const flaky = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$executeRaw") {
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            if (strings.join("?").includes("DELETE FROM MailboxFolderState") && values[0] === failing) {
+              throw new Error("connection lost while talking to alice@example.com");
+            }
+            return target.$executeRaw(strings, ...values);
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect(await purge(T0, "worker-a", flaky)).toEqual({ purged: 1, pending: 1, oldestPendingSeconds: 120 });
+
+    expect(await rowCounts(next)).toEqual(EMPTY);
+    // The failed mailbox keeps its row and its lease is free for the next pass.
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failing } })).toMatchObject({ status: "DISCONNECTING", leaseToken: null });
+    const output = lines.join("\n");
+    expect(lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as unknown)).toContainEqual({ event: "mail_purge_mailbox", mailboxId: failing, code: "purge_failed" });
+    for (const forbidden of ["connection lost", "@example.com", "alice", "ref-"]) expect(output).not.toContain(forbidden);
+
+    // The next pass, with the database back, finishes it.
+    expect(await purge(T0)).toEqual({ purged: 1, pending: 0, oldestPendingSeconds: null });
+    expect(await rowCounts(failing)).toEqual(EMPTY);
   });
 
   it("a mailbox whose lease is held is purged only after the lease ends", async () => {

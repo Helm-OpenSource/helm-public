@@ -139,7 +139,13 @@ export async function purgeDisconnectingMailboxes(deps: Deps): Promise<{ purged:
     SELECT id, workspaceId FROM Mailbox WHERE status = 'DISCONNECTING' ORDER BY disconnectRequestedAt, id`;
   let purged = 0;
   for (const mailbox of candidates) {
-    if (await underLease(deps, mailbox.id, (token) => purgeMailbox(deps, mailbox, token))) purged += 1;
+    try {
+      if (await underLease(deps, mailbox.id, (token) => purgeMailbox(deps, mailbox, token))) purged += 1;
+    } catch {
+      // One mailbox's failure must not hold back the others' 24-hour deadline. It keeps its row and is tried again on
+      // the next pass; the error text may name the database or the vault and is not logged.
+      console.info(JSON.stringify({ event: "mail_purge_mailbox", mailboxId: mailbox.id, code: "purge_failed" }));
+    }
   }
   const [{ pending, oldest }] = await deps.db.$queryRaw<Array<{ pending: bigint; oldest: Date | null }>>`
     SELECT COUNT(*) AS pending, MIN(disconnectRequestedAt) AS oldest FROM Mailbox WHERE status = 'DISCONNECTING'`;

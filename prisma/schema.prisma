@@ -8599,6 +8599,7 @@ model MailMessage {
   @@index([mailboxId, threadKey, receivedAt])
   @@index([mailboxId, receivedAt])
   @@index([bodyState, receivedAt])
+  @@index([receivedAt])
 }
 
 model MailMessageBody {
