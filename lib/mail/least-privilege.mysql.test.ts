@@ -81,15 +81,18 @@ describeMysql("member mail least-privilege matrix on MySQL", () => {
     INSERT INTO AuditLog (id, workspaceId, actor, actorType, actionType, targetType, targetId, summary, payload)
     VALUES (${id}, ${workspaceId}, 'mail', 'SYSTEM', ${actionType}, 'Mailbox', 'mbx-1', ${actionType}, '{"ref":"fixture-ref"}')`;
 
-  /** One mailbox owned by user-1 with a roster row, an INBOX state and one message with its body and attachment. */
+  /**
+   * One mailbox owned by user-1 with a roster row, an INBOX state and one message with its body and attachment.
+   * The admin only creates what the worker may not; everything the sync writes is written by the worker itself.
+   */
   async function seedMailbox() {
     for (const statement of [
       insertMailbox(admin, "mbx-1", "user-1"),
       insertAccess(admin, "acc-1", "mbx-1", "user-1"),
-      insertFolderState(admin, "fs-1", "INBOX"),
-      insertMessage(admin, "msg-1", 1),
-      insertBody(admin, "msg-1"),
-      insertAttachment(admin, "att-1", "msg-1"),
+      insertFolderState(worker, "fs-1", "INBOX"),
+      insertMessage(worker, "msg-1", 1),
+      insertBody(worker, "msg-1"),
+      insertAttachment(worker, "att-1", "msg-1"),
     ]) expect(await errnoOf(statement)).toBeNull();
   }
 
@@ -134,6 +137,16 @@ describeMysql("member mail least-privilege matrix on MySQL", () => {
     expect(await errnoOf(insertAccess(web, "acc-1", "mbx-1", "user-1"))).toBeNull();
     expect(await errnoOf(worker.$executeRaw`UPDATE MailboxAccess SET canRead = 0`)).toBe(TABLE_ACCESS_DENIED);
     expect([await countRows("Mailbox"), await countRows("MailboxAccess")]).toEqual([1, 1]);
+  });
+
+  it("the worker cannot rewrite a stored body or attachment", async () => {
+    await seedMailbox();
+    expect(await errnoOf(worker.$executeRaw`UPDATE MailMessageBody SET truncated = 1`), "MailMessageBody UPDATE").toBe(TABLE_ACCESS_DENIED);
+    expect(await errnoOf(worker.$executeRaw`UPDATE MailAttachment SET sizeBytes = 2`), "MailAttachment UPDATE").toBe(TABLE_ACCESS_DENIED);
+    // Positive control: the header row next to them is the worker's to update.
+    expect(await errnoOf(worker.$executeRaw`UPDATE MailMessage SET hasAttachments = 1`)).toBeNull();
+    expect(await admin.$queryRaw`SELECT b.truncated, a.sizeBytes FROM MailMessageBody b JOIN MailAttachment a ON a.messageId = b.messageId`)
+      .toEqual([{ truncated: 0, sizeBytes: 1 }]);
   });
 
   it("no fixture identity can alter or drop a mail table", async () => {

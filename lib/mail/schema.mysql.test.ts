@@ -4,9 +4,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
 
 /**
- * Member mail tables on a disposable MySQL database (see lib/mail/testing/mysql-fixture.ts):
+ * Member mail tables on a disposable MySQL database (see lib/mail/testing/mysql-fixture.ts). test:mail:mysql also
+ * runs the suites that act as the fixture identities, so root applies the least-privilege grants first:
  *
- *   scripts/member-mail-mysql-local.sh -- sh -c 'npx tsx prisma/setup-db.ts prepare && npm run test:mail:mysql'
+ *   scripts/member-mail-mysql-local.sh -- bash -c 'set -euo pipefail
+ *     npx tsx prisma/setup-db.ts prepare
+ *     npx tsx scripts/mail-grant-fixture.ts "$DB_RESET_ALLOWLIST" 127.0.0.1 |
+ *       mysql --defaults-extra-file="$MAIL_MYSQL_ROOT_DEFAULTS_FILE" --batch
+ *     npm run test:mail:mysql'
  */
 const describeMysql = mailMysqlConfigured() ? describe.sequential : describe.skip;
 

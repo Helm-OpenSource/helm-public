@@ -19,21 +19,20 @@ import { readFileSync } from "node:fs";
 const MATRIX_FILE = new URL("./least-privilege-matrix.json", import.meta.url);
 const PRIVILEGES = new Set(["SELECT", "INSERT", "UPDATE", "DELETE"]);
 
-type MailGrantMatrix = { identities: string[]; tables: Record<string, Record<string, string[]>> };
+export type MailGrantMatrix = { identities: string[]; tables: Record<string, Record<string, string[]>> };
 
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === "string");
 
 /** The matrix is spliced into SQL, so an edit to the JSON must not be able to change the statements' shape. */
-function loadMatrix(): MailGrantMatrix {
-  const raw: unknown = JSON.parse(readFileSync(MATRIX_FILE, "utf8"));
+export function parseMailGrantMatrix(raw: unknown): MailGrantMatrix {
   const { identities, tables } = (raw ?? {}) as { identities?: unknown; tables?: unknown };
   if (!isStringArray(identities) || !identities.every((identity) => /^[a-z_]+$/u.test(identity))) {
     throw new Error("mail matrix: identities must be lower-case MySQL user names");
   }
-  if (typeof tables !== "object" || tables === null) throw new Error("mail matrix: tables must be an object");
+  if (typeof tables !== "object" || tables === null || Array.isArray(tables)) throw new Error("mail matrix: tables must be an object");
   for (const [table, byIdentity] of Object.entries(tables as Record<string, unknown>)) {
-    if (typeof byIdentity !== "object" || byIdentity === null) throw new Error(`mail matrix: ${table} must be an object`);
+    if (typeof byIdentity !== "object" || byIdentity === null || Array.isArray(byIdentity)) throw new Error(`mail matrix: ${table} must be an object`);
     for (const [identity, privileges] of Object.entries(byIdentity as Record<string, unknown>)) {
       if (!identities.includes(identity)) throw new Error(`mail matrix: ${table} names unknown identity ${identity}`);
       if (!isStringArray(privileges) || privileges.length === 0 || !privileges.every((privilege) => PRIVILEGES.has(privilege))) {
@@ -53,7 +52,7 @@ function identifier(value: string): string {
 export function renderMailGrantSql(database: string, host = "%"): string {
   const db = identifier(database);
   if (!/^[A-Za-z0-9_.%-]+$/u.test(host)) throw new Error(`unsafe MySQL host: ${host}`);
-  const matrix = loadMatrix();
+  const matrix = parseMailGrantMatrix(JSON.parse(readFileSync(MATRIX_FILE, "utf8")));
   const lines: string[] = [];
   for (const [table, byIdentity] of Object.entries(matrix.tables)) {
     for (const identity of matrix.identities) {

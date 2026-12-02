@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { renderMailGrantSql } from "./least-privilege-fixture";
+import { parseMailGrantMatrix, renderMailGrantSql } from "./least-privilege-fixture";
 
 describe("member mail least-privilege fixture", () => {
   it("renders one table-level grant per identity and table", () => {
@@ -27,6 +27,25 @@ describe("member mail least-privilege fixture", () => {
     ].join("\n"));
     expect(sql).not.toMatch(/ALL PRIVILEGES|GRANT OPTION|\*\./u);
     expect(renderMailGrantSql(db, "127.0.0.1")).toContain("TO 'mail_worker'@'127.0.0.1';");
+  });
+
+  it("refuses a matrix whose shape could change the rendered statements", () => {
+    const valid = { identities: ["mail_web"], tables: { Mailbox: { mail_web: ["SELECT"] } } };
+    expect(parseMailGrantMatrix(valid)).toEqual(valid);
+    const refused: Array<[unknown, RegExp]> = [
+      [null, /identities must be lower-case/u],
+      [{ ...valid, identities: "mail_web" }, /identities must be lower-case/u],
+      [{ ...valid, identities: ["mail_web'@'%"] }, /identities must be lower-case/u],
+      [{ identities: ["mail_web"] }, /tables must be an object/u],
+      [{ ...valid, tables: [] }, /tables must be an object/u],
+      [{ ...valid, tables: { Mailbox: ["SELECT"] } }, /Mailbox must be an object/u],
+      [{ ...valid, tables: { Mailbox: { mail_wbe: ["SELECT"] } } }, /unknown identity mail_wbe/u],
+      [{ ...valid, tables: { Mailbox: { mail_web: [] } } }, /must list SELECT, INSERT, UPDATE or DELETE/u],
+      [{ ...valid, tables: { Mailbox: { mail_web: "SELECT" } } }, /must list SELECT, INSERT, UPDATE or DELETE/u],
+      [{ ...valid, tables: { Mailbox: { mail_web: ["ALL PRIVILEGES"] } } }, /must list SELECT, INSERT, UPDATE or DELETE/u],
+      [{ ...valid, tables: { Mailbox: { mail_web: ["SELECT", "GRANT OPTION"] } } }, /must list SELECT, INSERT, UPDATE or DELETE/u],
+    ];
+    for (const [raw, message] of refused) expect(() => parseMailGrantMatrix(raw), JSON.stringify(raw)).toThrow(message);
   });
 
   it("refuses an unsafe database or host name", () => {
