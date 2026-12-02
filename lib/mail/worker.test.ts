@@ -79,14 +79,15 @@ const deps = (overrides: Partial<MailWorkerDeps> = {}): MailWorkerDeps => ({
   ...overrides,
 });
 
-/** Runs `work` with the CLI's SIGTERM listener the only one, so emitting the signal reaches nothing of the test runner's. */
-async function withOwnSigterm<T>(work: () => Promise<T>): Promise<T> {
-  const others = process.listeners("SIGTERM");
+/** Runs `work` with the CLI's SIGTERM and SIGINT listeners the only ones, so emitting a signal reaches nothing of the test runner's. */
+async function withOwnSignals<T>(work: () => Promise<T>): Promise<T> {
+  const others = { SIGTERM: process.listeners("SIGTERM"), SIGINT: process.listeners("SIGINT") };
   process.removeAllListeners("SIGTERM");
+  process.removeAllListeners("SIGINT");
   try {
     return await work();
   } finally {
-    for (const listener of others) process.on("SIGTERM", listener);
+    for (const [signal, listeners] of Object.entries(others)) for (const listener of listeners) process.on(signal, listener);
   }
 }
 
@@ -448,7 +449,7 @@ describe("mail worker command line", () => {
     });
 
     // No --once: without the signal this would loop for good.
-    const code = await withOwnSigterm(async () => {
+    const code = await withOwnSignals(async () => {
       const result = await cli(["--interval-seconds=3600"], { config: { ...CONFIG, syncConcurrency: 1 } });
       expect(process.listenerCount("SIGTERM")).toBe(0);
       return result;
@@ -467,7 +468,7 @@ describe("mail worker command line", () => {
       setTimeout(() => process.emit("SIGTERM"), 5);
     });
 
-    const code = await withOwnSigterm(async () => {
+    const code = await withOwnSignals(async () => {
       const result = await cli(["--interval-seconds=3600"]);
       expect(process.listenerCount("SIGTERM")).toBe(0);
       return result;
@@ -475,5 +476,44 @@ describe("mail worker command line", () => {
 
     expect(code).toBe(0);
     expect(jsonLines().filter((line) => "at" in line)).toHaveLength(1);
+  });
+
+  it("SIGINT stops the loop as SIGTERM does", async () => {
+    process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    vi.mocked(console.log).mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+      setTimeout(() => process.emit("SIGINT"), 5);
+    });
+
+    const code = await withOwnSignals(async () => {
+      const result = await cli(["--interval-seconds=3600"]);
+      expect(process.listenerCount("SIGINT")).toBe(0);
+      return result;
+    });
+
+    expect(code).toBe(0);
+    expect(jsonLines().filter((line) => "at" in line)).toHaveLength(1);
+  });
+
+  it("a second signal exits 1 at once, without waiting for the mailbox in hand", async () => {
+    process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    due = ["mb-1"];
+    const exits: Array<number | string | null | undefined> = [];
+    // Recorded instead of ending the test run; the real exit leaves the lease in hand to run out on its own.
+    vi.spyOn(process, "exit").mockImplementation(((code?: number | string | null) => {
+      exits.push(code);
+    }) as typeof process.exit);
+    vi.mocked(syncMailboxOnce).mockImplementation(async (_deps, mailboxId) => {
+      order.push(`sync:${mailboxId}`);
+      process.emit("SIGTERM");
+      expect(exits).toEqual([]);
+      process.emit("SIGINT");
+      expect(exits).toEqual([1]);
+      return { outcome: "synced", inserted: 0, placeholders: 0, duplicates: 0 };
+    });
+
+    await withOwnSignals(() => cli(["--interval-seconds=3600"], { config: { ...CONFIG, syncConcurrency: 1 } }));
+
+    expect(exits).toEqual([1]);
   });
 });

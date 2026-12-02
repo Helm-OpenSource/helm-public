@@ -67,13 +67,15 @@ With the switch off:
 - A member who is already connected can still open settings and disconnect.
 - The worker keeps erasing disconnected mailboxes and applying retention, so the 24-hour erase promise holds whether the switch is on or off.
 
+The worker reads the switch once, when it starts. After changing the switch, restart the worker; until then it keeps syncing, or not, as the switch stood at start.
+
 With the switch on, the older workspace mail connector (`features/connectors`) refuses new connections even when the deployment sets `CONNECTOR_TOKEN_SECRET`: mail synced that way is visible to the whole workspace.
 
 ## Grants of the two database identities
 
 The mail tables' grants have one source: [`lib/mail/least-privilege-matrix.json`](../../lib/mail/least-privilege-matrix.json). This page does not copy it, and a deployment's ACL template is rendered from that file.
 
-- **Web identity:** inserts and updates `Mailbox` (connect, replace the password, disconnect), inserts `MailboxAccess` and `AuditLog`, and reads mail. It deletes no mail row and never reads the credential columns.
+- **Web identity:** inserts and updates `Mailbox` (connect, replace the password, disconnect), inserts `MailboxAccess` and `AuditLog`, and reads mail. It deletes no mail row.
 - **Worker identity:** reads credential references, writes and deletes mail rows, deletes `Mailbox` rows, and reads `Membership` to tell whether an owner is still a member. It cannot insert a `Mailbox`.
 
 The web process only ever seals a credential; it never opens or destroys one. A deployment may give it write-only access to the vault.
@@ -95,11 +97,13 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 | `--interval-seconds=<10..3600>` | Pause between passes; default 30 seconds |
 | `--heartbeat-file=<absolute path>` | Heartbeat file; each write puts the current time in it (ISO 8601) |
 
+No heartbeat is written during the pause between passes, so a deployment's `--interval-seconds` must be shorter than the window its heartbeat monitor allows, or an idle worker reads as stalled.
+
 Exit codes:
 
 - `0`: finished normally, or stopped on a signal.
 - `2`: usage error. The message names the argument at fault and never echoes its value.
-- `1`: configuration error, or a failed step under `--once`.
+- `1`: configuration error, a failed step under `--once`, or a second stop signal.
 
 With the switch off, the worker first prints `{"ok":true,"code":"disabled"}` and then keeps running the erasure and retention steps without syncing. Each pass prints one JSON summary line with the fields `ok`, `at`, `failed`, `orphansDestroyed`, `departed`, `retiredCleared`, `purged`, `purgePending`, `oldestPendingSeconds`, `synced`, `skipped`, `authFailed` and `retention`.
 
@@ -107,7 +111,7 @@ With the switch off, the worker first prints `{"ok":true,"code":"disabled"}` and
 
 In this order:
 
-1. **Destroy orphaned credentials.** When the web process sealed a credential but failed to write its row, it leaves a `mail_credential_orphaned` audit row. The worker reads these rows. Once no mailbox column holds the reference, it calls `destroy` and writes a `mail_credential_orphan_destroyed` row. Both kinds of row carry the reference only. At most 50 attempts per pass. When the vault cannot delete (a seal-only role, say), only a closed code is logged and the record waits for the next pass.
+1. **Destroy orphaned credentials.** When the web process sealed a credential but failed to write its row, it leaves a `mail_credential_orphaned` audit row. The worker reads these rows. Once no mailbox column holds the reference, it calls `destroy` and writes a `mail_credential_orphan_destroyed` row. Both kinds of row carry the reference only. At most 50 attempts per pass. When the vault cannot delete (a seal-only role, say) or the closing row cannot be written, the log holds only the orphan row's id and a closed code; that record waits for the next pass and the other orphans of the pass go on. An orphan record that cannot be read is left alone, and each process logs its id once.
 2. **Disconnect departed owners.** Personal mailboxes whose owner is no longer an active member of the workspace are put into `DISCONNECTING`, each with a system audit row that holds no content. This step runs exactly once per pass, before the purge, so when it succeeds such a mailbox is erased in the same pass. A failure on one mailbox is logged as a closed code, does not hold back the others and is retried on the next pass. This step is not what keeps such a mailbox from being synced: the due query in step 5 is (see below). With the switch on, the web process has already disconnected the mailbox in the transaction that removed the member; with the switch off, the web process does not touch the mail tables and this step is the only one.
 3. **Destroy retired credentials.** When a member replaces the app password, the sync destroys the old credential once the new one is verified. This step handles mailboxes that are no longer polled, such as one whose new password failed at once.
 4. **Erase disconnecting mailboxes.** Removes, in order, the credentials, bodies, attachment metadata, headers, watermarks and access entries, then the `Mailbox` row, together with an audit row that holds counts only.
@@ -125,7 +129,8 @@ Other rules:
 
 - Sync and erasure take the same lease, valid for 600 seconds. Each time a lease is taken, a fresh token is drawn, and every later write to the `Mailbox` row checks that token. If two instances run by mistake, they never work on the same mailbox at the same time.
 - On `SIGTERM` or `SIGINT`, the mailboxes in hand are finished and their leases released by token. No new mailbox or step starts after that, and the worker exits; a pause between passes ends at once.
-- One mailbox's pass can last up to about 9 minutes (`MAIL_SYNC_PASS_DEADLINE_SECONDS`). Set the service manager's stop timeout to at least that.
+- On a second `SIGTERM` or `SIGINT`, the worker exits with code 1 at once, without waiting for the mailboxes in hand.
+- One mailbox's pass can last up to about 9 minutes (`MAIL_SYNC_PASS_DEADLINE_SECONDS`). When the worker is killed, its leases run out on their own within 600 seconds, and no other process can take those mailboxes meanwhile; each message is stored in its own transaction, so mail already stored is not affected.
 
 ## Credential vault port
 
@@ -136,7 +141,7 @@ The interface is `MailCredentialVault` (`lib/mail/credential-vault.ts`):
 - `destroy(ref)`: removes the credential; idempotent.
 - `destroyRequired`: whether credentials live outside the row.
 
-Callers treat any exception from an implementation as `vault_unavailable`, so implementations need not import Core's error class. When a credential cannot be read, the mailbox is skipped for that pass; no other credential is tried.
+Callers treat any exception from an implementation as `vault_unavailable`, so implementations need not import Core's error class. When a credential cannot be read, the mailbox is skipped for that pass; no other credential is tried. The error code the sync records (`Mailbox.lastSyncErrorCode`) tells the two cases apart: `credential_missing` when the vault has no such credential, `vault_unavailable` when the vault threw. Neither carries the error text or the reference.
 
 **Default implementation:** encrypts with `CONNECTOR_TOKEN_SECRET` (at least 32 characters). The reference is the ciphertext itself and lives in the `Mailbox` row. `destroyRequired` is `false`: deleting the row deletes the credential, and no orphan records arise.
 
@@ -157,6 +162,7 @@ Callers treat any exception from an implementation as `vault_unavailable`, so im
 
 - Deletions on the server are not followed: a message deleted in the mailbox stays in the synced copy until its retention ends.
 - Database administrators can read bodies in plain text.
+- The web identity's code does not read the credential columns; its table-level SELECT still covers them, so the grants alone do not keep them out. In the default implementation the credential reference is the ciphertext.
 - When UIDVALIDITY changes, a message without a Message-ID may be stored a second time.
 - A message over the download limit keeps only its body text, and its attachment sizes are estimated from the message structure.
 - The following are not shown on any page:

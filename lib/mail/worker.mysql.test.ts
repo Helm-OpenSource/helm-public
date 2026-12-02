@@ -6,6 +6,7 @@ import { writeAuditLog } from "@/lib/audit";
 import type { MailConfig } from "./config";
 import type { MailCredentialVault } from "./credential-vault";
 import type { MailImapConnector, MailImapSession } from "./imap";
+import { MAIL_ORPHAN_BATCH, destroyOrphanedCredentials, type MailCleanupDeps } from "./purge";
 import { MAIL_SYNC_MAX_MESSAGES_PER_PASS } from "./sync";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
 import { listDueMailboxes, runMailWorkerCli, runMailWorkerPass, type MailWorkerDeps } from "./worker";
@@ -168,6 +169,13 @@ describeMysql("member mail worker on MySQL", () => {
     });
     return id;
   }
+  const cleanupDeps = (overrides: Partial<MailCleanupDeps> = {}): MailCleanupDeps => ({
+    db: worker,
+    vault: fakeVault,
+    now: () => new Date(clock.getTime()),
+    workerId: "worker-a",
+    ...overrides,
+  });
   const mailboxRow = (id: string) => admin.mailbox.findUnique({ where: { id } });
   const messageCount = (mailboxId: string) => admin.mailMessage.count({ where: { mailboxId } });
   const jsonLines = () => lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as Record<string, unknown>);
@@ -374,12 +382,13 @@ describeMysql("member mail worker on MySQL", () => {
   });
 
   it("in a seal-only vault an orphaned credential stays for the next pass, with a closed code in the log", async () => {
-    await recordOrphan("orphan-1");
+    const { id: auditId } = await recordOrphan("orphan-1");
     vaultState.destroyFails = true;
 
     expect(await runMailWorkerPass(deps({ syncEnabled: false }))).toMatchObject({ ok: true, orphansDestroyed: 0 });
     expect(await destroyedRecords()).toEqual([]);
-    expect(jsonLines()).toContainEqual({ event: "mail_credential_orphan", code: "vault_unavailable" });
+    // The record's id says which one is stuck; the record holds the reference, the log line does not.
+    expect(jsonLines()).toContainEqual({ event: "mail_credential_orphan", auditId, code: "vault_unavailable" });
     expect(lines.join("\n")).not.toContain("orphan-1");
 
     vaultState.destroyFails = false;
@@ -394,6 +403,81 @@ describeMysql("member mail worker on MySQL", () => {
     expect(await runMailWorkerPass(deps({ syncEnabled: false }))).toMatchObject({ orphansDestroyed: 0 });
     expect(vaultState.destroyed).toEqual([]);
     expect(await destroyedRecords()).toEqual([]);
+  });
+
+  it(`one pass tries at most ${MAIL_ORPHAN_BATCH} orphans; the rest wait for the next`, async () => {
+    await web.auditLog.createMany({
+      data: Array.from({ length: MAIL_ORPHAN_BATCH + 1 }, (_unused, n) => ({
+        workspaceId, actor: "member", actorType: ActorType.USER, actionType: "mail_credential_orphaned", targetType: "Mailbox", targetId: "none",
+        summary: "orphan", payload: JSON.stringify({ ref: `orphan-${n}` }),
+      })),
+    });
+
+    expect(await destroyOrphanedCredentials(cleanupDeps())).toBe(MAIL_ORPHAN_BATCH);
+    expect(vaultState.destroyed).toHaveLength(MAIL_ORPHAN_BATCH);
+    expect(await destroyOrphanedCredentials(cleanupDeps())).toBe(1);
+    expect(new Set(vaultState.destroyed).size).toBe(MAIL_ORPHAN_BATCH + 1);
+    expect(await destroyedRecords()).toHaveLength(MAIL_ORPHAN_BATCH + 1);
+  });
+
+  it("the orphan step starts no further orphan once told to stop", async () => {
+    for (const ref of ["orphan-1", "orphan-2", "orphan-3"]) await recordOrphan(ref);
+
+    expect(await destroyOrphanedCredentials(cleanupDeps({ shouldStop: () => vaultState.destroyed.length >= 1 }))).toBe(1);
+    expect(vaultState.destroyed).toHaveLength(1);
+    expect(await destroyedRecords()).toHaveLength(1);
+  });
+
+  it("an orphan record that cannot be read is logged by its id once per process and never destroyed", async () => {
+    const { id: auditId } = await web.auditLog.create({
+      data: { workspaceId, actor: "member", actorType: ActorType.USER, actionType: "mail_credential_orphaned", targetType: "Mailbox", targetId: "none", summary: "orphan", payload: '{"credentialRef":"stray-ref"}' },
+      select: { id: true },
+    });
+    await recordOrphan("orphan-1");
+
+    expect(await destroyOrphanedCredentials(cleanupDeps())).toBe(1);
+    clock = new Date(T0.getTime() + 30_000);
+    expect(await destroyOrphanedCredentials(cleanupDeps())).toBe(0);
+
+    expect(vaultState.destroyed).toEqual(["orphan-1"]);
+    expect(jsonLines().filter((line) => line.code === "orphan_unreadable")).toEqual([{ event: "mail_credential_orphan", auditId, code: "orphan_unreadable" }]);
+    expect(lines.join("\n")).not.toContain("stray-ref");
+  });
+
+  it("an orphan whose closing record cannot be written stays open alone; the others in the pass go on", async () => {
+    const { id: failingId } = await recordOrphan("orphan-1");
+    await recordOrphan("orphan-2");
+    // The closing record for orphan-1 fails, with a message that must not reach the log.
+    const failing = new Proxy(worker, {
+      get(target, property) {
+        if (property === "auditLog") {
+          return new Proxy(target.auditLog, {
+            get(inner, key) {
+              if (key === "create") {
+                return (args: { data: { payload?: string } }) => {
+                  if (args.data.payload?.includes("orphan-1")) return Promise.reject(new Error("lock wait timeout closing orphan-1"));
+                  return inner.create(args as Parameters<typeof inner.create>[0]);
+                };
+              }
+              const value = Reflect.get(inner, key, inner) as unknown;
+              return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(inner) : value;
+            },
+          });
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect(await destroyOrphanedCredentials(cleanupDeps({ db: failing }))).toBe(1);
+    expect(vaultState.destroyed.sort()).toEqual(["orphan-1", "orphan-2"]);
+    expect((await destroyedRecords()).map((row) => row.payload)).toEqual([{ ref: "orphan-2" }]);
+    expect(jsonLines()).toContainEqual({ event: "mail_credential_orphan", auditId: failingId, code: "record_failed" });
+    expect(lines.join("\n")).not.toMatch(/lock wait|orphan-1/u);
+
+    // Destroying again is harmless, and the next pass closes it.
+    expect(await destroyOrphanedCredentials(cleanupDeps())).toBe(1);
+    expect((await destroyedRecords()).map((row) => row.payload)).toContainEqual({ ref: "orphan-1" });
   });
 
   it("SIGTERM lets the mailbox in hand finish, releases its lease and starts no other", async () => {

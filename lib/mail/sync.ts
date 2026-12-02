@@ -66,7 +66,8 @@ export type MailSyncOutcome =
   | "unreachable"
   | "timeout"
   | "protocol_error"
-  | "credential_unavailable"
+  | "credential_missing"
+  | "vault_unavailable"
   | "lease_busy"
   | "not_active";
 export type MailSyncResult = { outcome: MailSyncOutcome; inserted: number; placeholders: number; duplicates: number };
@@ -205,13 +206,22 @@ async function readMailbox(db: PrismaClient, mailboxId: string): Promise<Mailbox
   return row ?? null;
 }
 
-/** Whatever a vault implementation throws means the vault is unavailable; the pass is skipped, never retried elsewhere. */
-async function openCredential(vault: MailCredentialVault, ref: string): Promise<string | null> {
+/**
+ * The password, or why the pass cannot have it: the vault has no such entry (`credential_missing`), or the vault failed,
+ * whatever it threw (`vault_unavailable`). Either way the pass is skipped, never retried with another credential; the
+ * code is all that is recorded, never the error text or the reference.
+ */
+async function openCredential(
+  vault: MailCredentialVault,
+  ref: string,
+): Promise<{ password: string } | { code: "credential_missing" | "vault_unavailable" }> {
+  let password: string | null;
   try {
-    return await vault.open(ref);
+    password = await vault.open(ref);
   } catch {
-    return null;
+    return { code: "vault_unavailable" };
   }
+  return password === null ? { code: "credential_missing" } : { password };
 }
 
 async function recordSyncError(deps: MailSyncDeps, mailboxId: string, token: string, code: string): Promise<void> {
@@ -536,11 +546,16 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
   if (!mailbox || (mailbox.status !== "PENDING_VERIFY" && mailbox.status !== "ACTIVE")) return "not_active";
 
   const credentialRef = mailbox.credentialRef;
-  const password = credentialRef === null ? null : await openCredential(deps.vault, credentialRef);
-  if (credentialRef === null || password === null) {
-    await recordSyncError(deps, mailboxId, token, "credential_unavailable");
-    return "credential_unavailable";
+  if (credentialRef === null) {
+    await recordSyncError(deps, mailboxId, token, "credential_missing");
+    return "credential_missing";
   }
+  const opened = await openCredential(deps.vault, credentialRef);
+  if ("code" in opened) {
+    await recordSyncError(deps, mailboxId, token, opened.code);
+    return opened.code;
+  }
+  const { password } = opened;
 
   let session: MailImapSession;
   try {

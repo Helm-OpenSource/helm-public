@@ -565,14 +565,22 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await mailboxRow(pending)).toMatchObject({ status: "PENDING_VERIFY", authFailureCount: 0, lastSyncErrorCode: "timeout" });
   });
 
-  it("a credential the vault cannot open skips the pass without connecting", async () => {
+  it("a credential the vault does not have and a vault that fails are told apart, and neither pass connects", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+    }
     const mailboxId = await seedMailbox();
-    for (const mode of ["missing", "throws"] as const) {
+    for (const [mode, code] of [["missing", "credential_missing"], ["throws", "vault_unavailable"]] as const) {
       vaultState.mode = mode;
-      expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "credential_unavailable", inserted: 0, placeholders: 0, duplicates: 0 });
-      expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", authFailureCount: 0, lastSyncErrorCode: "credential_unavailable", leaseOwner: null });
+      expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: code, inserted: 0, placeholders: 0, duplicates: 0 });
+      expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", authFailureCount: 0, lastSyncErrorCode: code, leaseOwner: null });
     }
     expect(imap.calls).toEqual([]);
+    // Each is a closed code: neither the vault's error text nor the reference is logged.
+    expect(lines.join("\n")).not.toMatch(/unreachable|ref-alice/u);
   });
 
   it("two concurrent passes on one mailbox: one runs, one reports lease_busy", async () => {
@@ -817,6 +825,41 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     // A mailbox already being disconnected is not disconnected, nor audited, again.
     expect(await disconnectMailboxesOfDepartedOwners(worker, { now: T0 })).toBe(0);
     expect(await autoDisconnectAudits()).toHaveLength(1);
+  });
+
+  it("a mailbox that stops being a departed owner's between the check and its update is neither changed nor audited", async () => {
+    const alice = await seedMailbox();
+    const { id: bob } = await admin.mailbox.create({
+      data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
+      select: { id: true },
+    });
+    await admin.membership.updateMany({ where: { workspaceId }, data: { status: "INACTIVE" } });
+    const elsewhere = new Date(T0.getTime() - 60_000);
+    // Both are candidates when the list is read. Before either update: Alice is an active member again, and Bob's
+    // mailbox has been put into disconnect by someone else (the web process removing him, say).
+    const racing = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$queryRaw") {
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            const rows = await target.$queryRaw(strings, ...values);
+            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM Mailbox m")) {
+              expect((rows as Array<{ id: string }>).map((row) => row.id).sort()).toEqual([alice, bob].sort());
+              await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users.alice } }, data: { status: "ACTIVE" } });
+              await admin.mailbox.update({ where: { id: bob }, data: { status: "DISCONNECTING", disconnectRequestedAt: elsewhere } });
+            }
+            return rows;
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect(await disconnectMailboxesOfDepartedOwners(racing, { now: T0 })).toBe(0);
+
+    expect(await mailboxRow(alice)).toMatchObject({ status: "ACTIVE", disconnectRequestedAt: null });
+    expect(await mailboxRow(bob)).toMatchObject({ status: "DISCONNECTING", disconnectRequestedAt: elsewhere });
+    expect(await autoDisconnectAudits()).toEqual([]);
   });
 
   it("a failure on one departed owner's mailbox does not stop the others", async () => {

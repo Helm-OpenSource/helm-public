@@ -247,7 +247,8 @@ function parseArgs(argv: readonly string[]): CliArgs | { error: string } {
  * The worker's command line, also called by a deployment's own entry point after it has registered its credential
  * vault. Returns the exit code: 0 done or stopped, 2 usage error, 1 failure (configuration, or a step that failed
  * under --once). Prints one JSON line per pass. With the feature off it prints {"ok":true,"code":"disabled"} first and
- * goes on erasing. SIGTERM or SIGINT lets the mailboxes in hand finish and give back their leases, then returns.
+ * goes on erasing. SIGTERM or SIGINT lets the mailboxes in hand finish and give back their leases, then returns; a
+ * second one exits 1 at once.
  */
 export async function runMailWorkerCli(argv: readonly string[], overrides: Partial<MailWorkerDeps> = {}): Promise<number> {
   const args = parseArgs(argv);
@@ -270,6 +271,9 @@ export async function runMailWorkerCli(argv: readonly string[], overrides: Parti
   let stopping = false;
   let wake: (() => void) | null = null;
   const onSignal = () => {
+    // A second signal is someone who will not wait: exit now and let the leases in hand run out on their own, within
+    // MAIL_SYNC_LEASE_SECONDS. Nothing is lost, since every message is stored in its own transaction.
+    if (stopping) process.exit(1);
     stopping = true;
     wake?.();
   };

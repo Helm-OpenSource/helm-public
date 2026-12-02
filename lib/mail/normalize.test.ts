@@ -238,6 +238,14 @@ describe("mail / normalize", () => {
     );
     expect(deriveThreadKey({ ...fallback, inReplyTo: "<c@example.com>", messageId: "<d@example.com>" })).toBe(hashRfcMessageId("c@example.com"));
     expect(deriveThreadKey({ ...fallback, messageId: "<d@example.com>" })).toBe(hashRfcMessageId("d@example.com"));
+
+    // Both keys are stored, so their format is pinned to digests worked out apart from this code (sha256 of
+    // "root.1@example.com", and of ["subject+participants","quarterly report",["a@example.com","b@example.com"]] as JSON):
+    // a change to either rule must fail here, not quietly split threads already on disk.
+    expect(hashRfcMessageId("<Root.1@Example.com>")).toBe("0a9ac72e060247f1a3703a8d67de1adaf828b049c81bc9ca90c2804a71899e42");
+    expect(deriveThreadKey({ ...fallback, subject: "Re: Quarterly  Report", participants: ["B@example.com", "a@example.com", " a@example.com"] })).toBe(
+      "6e6f7ed876c0da06f9724477d44647ab2ccd34117f595691257b1fcf1ec5bcca",
+    );
   });
 
   it("a blank or bracket-only message id hashes to null", () => {

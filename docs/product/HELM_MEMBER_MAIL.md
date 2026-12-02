@@ -67,13 +67,15 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 - 已接入的人仍能进设置页提交断开。
 - 工作进程照常清除断开中的邮箱、执行保留期清理，保证「断开后 24 小时内删光」不受开关影响。
 
+工作进程只在启动时读一次开关。改开关后要重启工作进程才生效；在那之前，它按启动时的开关继续同步或不同步。
+
 开关打开后，旧的工作区邮箱连接器（`features/connectors`）拒绝新的接入，即使部署配置了 `CONNECTOR_TOKEN_SECRET`：那条路径同步的邮件整个工作区可见。
 
 ## 两个数据库身份的授权
 
 邮件表的授权只有一个来源：[`lib/mail/least-privilege-matrix.json`](../../lib/mail/least-privilege-matrix.json)。本文不另抄一份，部署的 ACL 模板也从该文件渲染。
 
-- **网页身份**：插入和更新 `Mailbox`（接入、换密码、断开），插入 `MailboxAccess` 和 `AuditLog`，读信。它不删任何邮件行，也不读凭据列。
+- **网页身份**：插入和更新 `Mailbox`（接入、换密码、断开），插入 `MailboxAccess` 和 `AuditLog`，读信。它不删任何邮件行。
 - **工作进程身份**：读取凭据引用，写入和删除邮件行，删除 `Mailbox` 行，读取 `Membership` 判断归属人是否还在。它不能插入 `Mailbox`。
 
 网页进程只封存凭据，从不打开或销毁凭据，部署可以只给网页进程写入凭据库的权限。
@@ -95,11 +97,13 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 | `--interval-seconds=<10..3600>` | 两轮之间的间隔，缺省 30 秒 |
 | `--heartbeat-file=<绝对路径>` | 心跳文件，每次写入当前时间（ISO 8601） |
 
+两轮之间的等待里不写心跳，所以部署用的 `--interval-seconds` 要小于心跳监控的窗口，否则空闲时也会被判为停摆。
+
 退出码：
 
 - `0`：正常结束，或收到停止信号后结束。
 - `2`：用法错误。错误信息只说是哪个参数有问题，不回显参数值。
-- `1`：配置错误，或 `--once` 下有步骤失败。
+- `1`：配置错误，或 `--once` 下有步骤失败，或第二次收到停止信号。
 
 开关关闭时，工作进程先打印一行 `{"ok":true,"code":"disabled"}`，然后继续运行清除和保留期清理，只是不同步。每轮打印一行 JSON 摘要，字段包括 `ok`、`at`、`failed`、`orphansDestroyed`、`departed`、`retiredCleared`、`purged`、`purgePending`、`oldestPendingSeconds`、`synced`、`skipped`、`authFailed`、`retention`。
 
@@ -107,7 +111,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 
 按顺序执行：
 
-1. **销毁孤儿凭据。** 网页端封存了凭据，但对应的行没写成，会留一行 `mail_credential_orphaned` 审计。工作进程读这些行，确认没有任何邮箱列还持有这个引用后，调用 `destroy` 删除，再写一行 `mail_credential_orphan_destroyed`。两种审计行的 payload 都只有引用。每轮最多尝试 50 个。凭据库删不掉（例如只有封存权限）时只记闭集码，留到下一轮。
+1. **销毁孤儿凭据。** 网页端封存了凭据，但对应的行没写成，会留一行 `mail_credential_orphaned` 审计。工作进程读这些行，确认没有任何邮箱列还持有这个引用后，调用 `destroy` 删除，再写一行 `mail_credential_orphan_destroyed`。两种审计行的 payload 都只有引用。每轮最多尝试 50 个。凭据库删不掉（例如只有封存权限）或销毁记录写不进时，日志只记这条孤儿审计行的 id 和闭集码，这一条留到下一轮，本轮其他孤儿照常处理。读不懂的孤儿记录不处理，每个进程只记一次它的 id。
 2. **离职断开。** 归属人已不是工作区有效成员的个人邮箱置为 `DISCONNECTING`，并写一行不含内容的系统审计。这一步每轮恰好执行一次，在清除之前，所以成功时同一轮里就会被清除。某个邮箱断开失败只记闭集码，不影响其他邮箱，下一轮重试。这一步不是不同步的保证：不同步靠第 5 步的到期查询（见下）。开关打开时，成员离开工作区的那个事务里网页端已经断开了他的邮箱；开关关闭时网页端不碰邮件表，只靠这一步。
 3. **销毁退役凭据。** 本人换了专用密码后，旧凭据由同步在新凭据验证通过后销毁。不再轮询的邮箱（例如新密码第一次就失败）由这一步处理。
 4. **清除断开中的邮箱。** 依次删除凭据、正文、附件元数据、信头、水位和名单，最后删除 `Mailbox` 行，同时写一行只有计数的审计。
@@ -125,7 +129,8 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 
 - 同步和清除抢的是同一把租约，有效期 600 秒。每次抢到租约都会生成一个令牌，此后对 `Mailbox` 行的每次写入都比对这个令牌。误起两个实例时，同一个邮箱不会被同时处理。
 - 收到 `SIGTERM` 或 `SIGINT` 后，手上的邮箱会做完并用令牌放掉租约，之后不再开始新的邮箱或步骤，然后退出；两轮之间的等待会立即结束。
-- 单个邮箱的一轮最长约 9 分钟（`MAIL_SYNC_PASS_DEADLINE_SECONDS`），服务管理器的停止超时应不短于此。
+- 再收到一次 `SIGTERM` 或 `SIGINT`，工作进程不等手上的邮箱，立即以退出码 1 退出。
+- 单个邮箱的一轮最长约 9 分钟（`MAIL_SYNC_PASS_DEADLINE_SECONDS`）。被强杀时，租约最多 600 秒后自然过期，这期间别的进程拿不到这个邮箱；每封信单独一个事务，已存的信不受影响。
 
 ## 凭据保管端口
 
@@ -136,7 +141,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 - `destroy(ref)`：删除凭据，幂等。
 - `destroyRequired`：凭据是否存放在行外。
 
-调用方把实现抛出的任何异常都当作 `vault_unavailable` 处理，实现不需要引用 Core 的错误类。读不到凭据时本轮跳过该邮箱，不会退回别的凭据。
+调用方把实现抛出的任何异常都当作 `vault_unavailable` 处理，实现不需要引用 Core 的错误类。读不到凭据时本轮跳过该邮箱，不会退回别的凭据。同步记下的错误码（`Mailbox.lastSyncErrorCode`）区分两种情况：凭据库里没有这条凭据记 `credential_missing`，凭据库抛错记 `vault_unavailable`。两者都不带异常文本和引用。
 
 **缺省实现：** 用 `CONNECTOR_TOKEN_SECRET`（至少 32 个字符）加密，引用就是密文本身，存在 `Mailbox` 行里。`destroyRequired` 为 `false`，删行即删凭据，也不会产生孤儿记录。
 
@@ -157,6 +162,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 
 - 不跟踪服务器端删除：在邮箱里删掉的信，已同步的副本会一直保留到保留期满。
 - 数据库管理者可以读到明文正文。
+- 网页身份的代码不读取凭据列；表级 SELECT 仍覆盖该列，授权本身不挡。缺省实现里凭据引用就是密文。
 - UIDVALIDITY 变化时，没有 Message-ID 的信可能被重复保存一份。
 - 超过下载上限的信只存正文文本部分，附件大小是按信件结构估算的。
 - 以下情况不在任何页面上提示：

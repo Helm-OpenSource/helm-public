@@ -95,6 +95,8 @@ export async function destroyRetiredCredentials(deps: MailCleanupDeps): Promise<
 
 const ORPHANED = "mail_credential_orphaned";
 const ORPHAN_DESTROYED: MailWorkerAuditAction = "mail_credential_orphan_destroyed";
+/** Orphan records already reported as unreadable by this process: such a record is read on every pass, logged once. */
+const reportedUnreadable = new Set<string>();
 
 /** The reference in an orphan record, or null when the payload is not the `{ ref }` that lib/mail/connect writes. */
 function orphanRef(payload: string | null): string | null {
@@ -152,7 +154,10 @@ export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise
       if (row.actionType !== ORPHANED) continue;
       const ref = orphanRef(row.payload);
       if (ref === null) {
-        console.info(JSON.stringify({ event: "mail_credential_orphan", auditId: row.id, code: "orphan_unreadable" }));
+        if (!reportedUnreadable.has(row.id)) {
+          reportedUnreadable.add(row.id);
+          console.info(JSON.stringify({ event: "mail_credential_orphan", auditId: row.id, code: "orphan_unreadable" }));
+        }
       } else if (!closed.has(ref)) {
         closed.add(ref);
         open.push({ id: row.id, workspaceId, ref, createdAt: row.createdAt });
@@ -169,15 +174,21 @@ export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise
       SELECT COUNT(*) AS holders FROM Mailbox WHERE credentialRef = ${orphan.ref} OR retiredCredentialRef = ${orphan.ref}`;
     if (Number(holders) > 0) continue;
     attempts += 1;
+    // The record's id says which one is stuck; neither the reference nor the error text is logged. Either way the record
+    // stays open and the next pass tries again, which for a credential already gone is a harmless second delete.
     try {
       await deps.vault.destroy(orphan.ref);
     } catch {
-      // Not recorded: the record stays open and the next pass tries again. Neither the reference nor the error text
-      // is logged.
-      console.info(JSON.stringify({ event: "mail_credential_orphan", code: "vault_unavailable" }));
+      console.info(JSON.stringify({ event: "mail_credential_orphan", auditId: orphan.id, code: "vault_unavailable" }));
       continue;
     }
-    await writeOrphanDestroyedAudit(deps.db, orphan);
+    try {
+      await writeOrphanDestroyedAudit(deps.db, orphan);
+    } catch {
+      // As in the purge and the retired sweep: one orphan's failure does not hold back the rest of the pass.
+      console.info(JSON.stringify({ event: "mail_credential_orphan", auditId: orphan.id, code: "record_failed" }));
+      continue;
+    }
     destroyed += 1;
   }
   return destroyed;
