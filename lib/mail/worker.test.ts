@@ -307,8 +307,11 @@ describe("mail worker pass", () => {
   });
 
   it("a failing step is logged with its name only, and the steps after it still run", async () => {
+    // A failed departure step is not among the steps that may simply be passed over: the due query itself leaves out
+    // personal mailboxes whose owner is no longer an active member (lib/mail/worker.mysql.test.ts), so syncing after it
+    // fails cannot reach a departed member's mailbox. Here a step that guards nothing of the sort fails.
     due = ["mb-1"];
-    vi.mocked(disconnectMailboxesOfDepartedOwners).mockImplementation(async () => {
+    vi.mocked(destroyRetiredCredentials).mockImplementation(async () => {
       throw new Error("connection lost while talking to alice@example.com");
     });
     vi.mocked(syncMailboxOnce).mockImplementation(async (_deps, mailboxId) => {
@@ -318,10 +321,10 @@ describe("mail worker pass", () => {
 
     const summary = await runMailWorkerPass(deps({ writeHeartbeat: undefined }));
 
-    expect(order).toEqual(["orphans", "retired", "purge", "due", "sync:mb-1", "retention"]);
-    expect(summary).toMatchObject({ ok: false, failed: ["departed"], synced: 0, skipped: 1 });
+    expect(order).toEqual(["orphans", "departed", "purge", "due", "sync:mb-1", "retention"]);
+    expect(summary).toMatchObject({ ok: false, failed: ["retired"], synced: 0, skipped: 1 });
     expect(jsonLines()).toEqual([
-      { event: "mail_worker_step", step: "departed", code: "step_failed" },
+      { event: "mail_worker_step", step: "retired", code: "step_failed" },
       { event: "mail_worker_sync", mailboxId: "mb-1", code: "sync_failed" },
     ]);
     expect(lines.join("\n")).not.toMatch(/alice|example\.com|connection lost|deadlock/u);
@@ -411,7 +414,7 @@ describe("mail worker command line", () => {
     ]);
   });
 
-  it("the heartbeat file gets the time of each write", async () => {
+  it("the heartbeat file is replaced whole with the time of each write", async () => {
     process.env.HELM_MEMBER_MAIL_ENABLED = "true";
     const fs = await import("node:fs/promises");
     const os = await import("node:os");
@@ -419,8 +422,14 @@ describe("mail worker command line", () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mail-worker-test-"));
     try {
       const file = path.join(dir, "heartbeat");
+      // Written to a temporary file and renamed over the old one, so a reader never sees a truncated file: the
+      // heartbeat ends up a new file, not the old one rewritten in place, and no temporary file is left behind.
+      await fs.writeFile(file, "previous\n");
+      const before = (await fs.stat(file)).ino;
       expect(await cli(["--once", `--heartbeat-file=${file}`], { writeHeartbeat: undefined })).toBe(0);
       expect(await fs.readFile(file, "utf8")).toBe(`${T0.toISOString()}\n`);
+      expect((await fs.stat(file)).ino).not.toBe(before);
+      expect(await fs.readdir(dir)).toEqual(["heartbeat"]);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

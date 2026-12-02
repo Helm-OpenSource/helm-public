@@ -819,6 +819,60 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await autoDisconnectAudits()).toHaveLength(1);
   });
 
+  it("a failure on one departed owner's mailbox does not stop the others", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+    }
+    const alice = await seedMailbox();
+    const { id: bob } = await admin.mailbox.create({
+      data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
+      select: { id: true },
+    });
+    await admin.membership.updateMany({ where: { workspaceId }, data: { status: "INACTIVE" } });
+    // Alice's disconnect fails inside its transaction, with a message that must not reach the log.
+    const flaky = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$transaction") {
+          return (work: (tx: unknown) => Promise<unknown>) =>
+            target.$transaction(async (tx) =>
+              work(
+                new Proxy(tx, {
+                  get(inner, key) {
+                    if (key === "$executeRaw") {
+                      return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                        if (values.includes(alice)) throw new Error("deadlock while disconnecting alice@example.com");
+                        return inner.$executeRaw(strings, ...values);
+                      };
+                    }
+                    const value = Reflect.get(inner, key, inner) as unknown;
+                    return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(inner) : value;
+                  },
+                }),
+              ),
+            );
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect(await disconnectMailboxesOfDepartedOwners(flaky, { now: T0 })).toBe(1);
+
+    expect((await mailboxRow(bob)).status).toBe("DISCONNECTING");
+    expect((await mailboxRow(alice)).status).toBe("ACTIVE");
+    expect(await autoDisconnectAudits()).toEqual([autoDisconnectAudit(bob)]);
+    expect(lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as unknown))
+      .toContainEqual({ event: "mail_departed_disconnect", mailboxId: alice, code: "disconnect_failed" });
+    expect(lines.join("\n")).not.toMatch(/deadlock|@example\.com|alice/u);
+
+    // The next run, with the database back, disconnects the one left.
+    expect(await disconnectMailboxesOfDepartedOwners(worker, { now: T0 })).toBe(1);
+    expect((await mailboxRow(alice)).status).toBe("DISCONNECTING");
+  });
+
   it("folders are opened read-only", async () => {
     const mailboxId = await seedMailbox();
     imap.folder("INBOX").push(mail(1, 1));

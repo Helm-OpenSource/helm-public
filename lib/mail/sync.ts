@@ -97,9 +97,14 @@ export async function releaseMailboxLease(db: PrismaClient, input: { mailboxId: 
 /** Audit actions the worker writes, as a system actor. */
 export type MailWorkerAuditAction = "MAILBOX_AUTO_DISCONNECTED" | "MAILBOX_PURGED" | "mail_credential_orphan_destroyed";
 export const MAIL_WORKER_ACTOR = "member mail sync";
+/**
+ * The mailbox (aliased `m`) has an owner who is an ACTIVE member of its workspace. Shared mailboxes have no owner and
+ * never match; callers decide what that means for them.
+ */
+export const MAILBOX_OWNER_IS_ACTIVE_MEMBER: Prisma.Sql = Prisma.sql`
+  EXISTS (SELECT 1 FROM Membership ms WHERE ms.workspaceId = m.workspaceId AND ms.userId = m.ownerUserId AND ms.status = 'ACTIVE')`;
 const DEPARTED_OWNER: Prisma.Sql = Prisma.sql`
-  m.kind = 'PERSONAL' AND m.status <> 'DISCONNECTING'
-  AND NOT EXISTS (SELECT 1 FROM Membership ms WHERE ms.workspaceId = m.workspaceId AND ms.userId = m.ownerUserId AND ms.status = 'ACTIVE')`;
+  m.kind = 'PERSONAL' AND m.status <> 'DISCONNECTING' AND NOT ${MAILBOX_OWNER_IS_ACTIVE_MEMBER}`;
 
 /** The row carries the mailbox id and a closed reason only: no address, no owner. */
 function writeAutoDisconnectAudit(client: Prisma.TransactionClient, mailbox: { id: string; workspaceId: string }) {
@@ -123,24 +128,30 @@ function writeAutoDisconnectAudit(client: Prisma.TransactionClient, mailbox: { i
 /**
  * Puts into disconnect every personal mailbox whose owner is no longer an ACTIVE member of its workspace, each in its
  * own transaction with a system audit row. Shared mailboxes have no owner and are left alone. Each mailbox is
- * re-checked by its own conditional update, so one disconnected meanwhile is neither changed nor audited again.
- * Returns the number changed. The mail worker runs it once at the start of every pass, before the purge (lib/mail/worker);
- * a sync pass does not run it again.
+ * re-checked by its own conditional update, so one disconnected meanwhile is neither changed nor audited again, and
+ * one mailbox's failure is logged with a closed code and does not hold back the others. Returns the number changed.
+ * The mail worker runs it once at the start of every pass, before the purge (lib/mail/worker); a sync pass does not
+ * run it again, and the worker's due query leaves such mailboxes out whether or not this step succeeded.
  */
 export async function disconnectMailboxesOfDepartedOwners(db: PrismaClient, input: { now: Date }): Promise<number> {
   const candidates = await db.$queryRaw<Array<{ id: string; workspaceId: string }>>`
     SELECT m.id, m.workspaceId FROM Mailbox m WHERE ${DEPARTED_OWNER}`;
   let changed = 0;
   for (const mailbox of candidates) {
-    const done = await db.$transaction(async (tx) => {
-      const rows = await tx.$executeRaw`
-        UPDATE Mailbox m SET m.status = 'DISCONNECTING', m.disconnectRequestedAt = ${input.now}, m.updatedAt = ${input.now}
-        WHERE m.id = ${mailbox.id} AND ${DEPARTED_OWNER}`;
-      if (rows !== 1) return false;
-      await writeAutoDisconnectAudit(tx, mailbox);
-      return true;
-    });
-    if (done) changed += 1;
+    try {
+      const done = await db.$transaction(async (tx) => {
+        const rows = await tx.$executeRaw`
+          UPDATE Mailbox m SET m.status = 'DISCONNECTING', m.disconnectRequestedAt = ${input.now}, m.updatedAt = ${input.now}
+          WHERE m.id = ${mailbox.id} AND ${DEPARTED_OWNER}`;
+        if (rows !== 1) return false;
+        await writeAutoDisconnectAudit(tx, mailbox);
+        return true;
+      });
+      if (done) changed += 1;
+    } catch {
+      // Tried again on the next pass and never synced meanwhile; the error text may name the address and is not logged.
+      log({ event: "mail_departed_disconnect", mailboxId: mailbox.id, code: "disconnect_failed" });
+    }
   }
   return changed;
 }

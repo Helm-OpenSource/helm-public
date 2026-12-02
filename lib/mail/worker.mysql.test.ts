@@ -94,12 +94,13 @@ class FakeImap {
   };
 }
 
-const vaultState = { destroyed: [] as string[], destroyFails: false, destroyRequired: true };
+const vaultState = { opened: [] as string[], destroyed: [] as string[], destroyFails: false, destroyRequired: true };
 const fakeVault: MailCredentialVault = {
   async seal() {
     throw new Error("the worker never seals");
   },
   async open(ref) {
+    vaultState.opened.push(ref);
     return `secret-for-${ref}`;
   },
   async destroy(ref) {
@@ -212,6 +213,7 @@ describeMysql("member mail worker on MySQL", () => {
     imap = new FakeImap();
     clock = T0;
     lines = [];
+    vaultState.opened = [];
     vaultState.destroyed = [];
     vaultState.destroyFails = false;
     vaultState.destroyRequired = true;
@@ -302,6 +304,48 @@ describeMysql("member mail worker on MySQL", () => {
     expect(vaultState.destroyed).toEqual(["ref-0"]);
     const audits = await admin.auditLog.findMany({ where: { workspaceId, targetId: departed }, select: { actionType: true } });
     expect(audits.map((row) => row.actionType).sort()).toEqual(["MAILBOX_AUTO_DISCONNECTED", "MAILBOX_PURGED"]);
+  });
+
+  it("a mailbox whose owner is no longer an active member is never synced, even when the departure step fails", async () => {
+    imap.account("member0@example.com", 2);
+    imap.account("member1@example.com", 2);
+    imap.account("team@example.com", 2);
+    const departed = await seedMailbox(0);
+    const staying = await seedMailbox(1);
+    // A shared mailbox has no owner and stays due (Ruling R-M4).
+    const { id: shared } = await admin.mailbox.create({
+      data: { workspaceId, kind: "SHARED", address: "team@example.com", status: "ACTIVE", credentialRef: "ref-team", consentVersion: "v1", consentAt: T0, consentByUserId: users[1]! },
+      select: { id: true },
+    });
+    await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users[0]! } }, data: { status: "INACTIVE" } });
+    // The departure step's query fails outright, with a message that must not reach the log.
+    const flaky = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$queryRaw") {
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM Mailbox m")) throw new Error("lock wait timeout on member0@example.com");
+            return target.$queryRaw(strings, ...values);
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect((await listDueMailboxes(worker, { now: T0, intervalSeconds: CONFIG.syncIntervalSeconds })).sort()).toEqual([staying, shared].sort());
+    const summary = await runMailWorkerPass(deps({ db: flaky }));
+
+    expect(summary).toMatchObject({ ok: false, failed: ["departed"], departed: 0, synced: 2 });
+    expect(imap.connects.sort()).toEqual(["member1@example.com", "team@example.com"]);
+    expect(vaultState.opened).not.toContain("ref-0");
+    expect(await messageCount(departed)).toBe(0);
+    expect(await mailboxRow(departed)).toMatchObject({ status: "ACTIVE", lastSyncAttemptAt: null, leaseToken: null });
+    expect(lines.join("\n")).not.toMatch(/lock wait|member0/u);
+
+    // With the database back, the next pass disconnects and erases it.
+    clock = new Date(T0.getTime() + 30_000);
+    expect(await runMailWorkerPass(deps())).toMatchObject({ ok: true, departed: 1, purged: 1 });
+    expect(await mailboxRow(departed)).toBeNull();
   });
 
   it("orphaned credentials are destroyed once, recorded by reference only, and not handled again", async () => {

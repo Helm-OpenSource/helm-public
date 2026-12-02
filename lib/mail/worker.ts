@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { PrismaClient } from "@prisma/client";
@@ -11,7 +11,7 @@ import { getMailCredentialVault } from "./credential-vault";
 import { connectImapflow } from "./imap";
 import { destroyOrphanedCredentials, destroyRetiredCredentials, purgeDisconnectingMailboxes, type MailCleanupDeps } from "./purge";
 import { MAIL_RETENTION_BATCH, applyMailRetention } from "./retention";
-import { disconnectMailboxesOfDepartedOwners, syncMailboxOnce, type MailSyncDeps } from "./sync";
+import { MAILBOX_OWNER_IS_ACTIVE_MEMBER, disconnectMailboxesOfDepartedOwners, syncMailboxOnce, type MailSyncDeps } from "./sync";
 
 /**
  * The mail worker: one long-running process under the worker identity, the only one that opens member credentials and
@@ -19,10 +19,11 @@ import { disconnectMailboxesOfDepartedOwners, syncMailboxOnce, type MailSyncDeps
  *
  *   1. destroy orphaned credentials (sealed for a row that was never written);
  *   2. put into disconnect the personal mailboxes whose owner is no longer an active member: once per pass, over every
- *      mailbox, before the purge, so a departed member's mailbox is erased in the same pass and never synced;
+ *      mailbox, before the purge, so a departed member's mailbox is normally erased in the same pass;
  *   3. destroy the retired credentials no sync pass will reach;
  *   4. erase disconnecting mailboxes;
- *   5. sync the due mailboxes, at most `syncConcurrency` at a time;
+ *   5. sync the due mailboxes, at most `syncConcurrency` at a time. The due query itself leaves out personal mailboxes
+ *      whose owner is no longer an active member, so a failed step 2 never lets one be synced;
  *   6. apply retention, at most once a day per process and on its first pass;
  *   7. write the heartbeat, which is also written after every mailbox purged or synced.
  *
@@ -80,14 +81,17 @@ function log(entry: Record<string, string | number>) {
 /**
  * The mailboxes due for a sync pass (Ruling R-M1): PENDING_VERIFY or ACTIVE, and never tried or last tried earlier than
  * `intervalSeconds` ago. A connect or reconnect clears the attempt time, so a new password is tried on the next pass.
- * Longest waiting first, never tried before all others.
+ * A personal mailbox whose owner is no longer an ACTIVE member is never due, whether or not the departure step has
+ * disconnected it yet (Ruling T15-7); a shared mailbox has no owner and is due on its interval. Longest waiting first,
+ * never tried before all others.
  */
 export async function listDueMailboxes(db: PrismaClient, input: { now: Date; intervalSeconds: number }): Promise<string[]> {
   const cutoff = new Date(input.now.getTime() - input.intervalSeconds * 1000);
   const rows = await db.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Mailbox
-    WHERE status IN ('PENDING_VERIFY', 'ACTIVE') AND (lastSyncAttemptAt IS NULL OR lastSyncAttemptAt < ${cutoff})
-    ORDER BY lastSyncAttemptAt, id`;
+    SELECT m.id FROM Mailbox m
+    WHERE m.status IN ('PENDING_VERIFY', 'ACTIVE') AND (m.lastSyncAttemptAt IS NULL OR m.lastSyncAttemptAt < ${cutoff})
+      AND (m.kind = 'SHARED' OR ${MAILBOX_OWNER_IS_ACTIVE_MEMBER})
+    ORDER BY m.lastSyncAttemptAt, m.id`;
   return rows.map((row) => row.id);
 }
 
@@ -202,6 +206,22 @@ export async function runMailWorkerPass(deps: MailWorkerDeps): Promise<MailWorke
   return summary;
 }
 
+/**
+ * Written beside the target and renamed over it, so a monitor reading the file never sees it empty or half written.
+ * Each write has its own temporary name: the runners of one worker may write at the same moment. One worker runs per
+ * host (the deployment's service unit), so no lock is taken.
+ */
+async function writeHeartbeatFile(file: string, at: Date): Promise<void> {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, `${at.toISOString()}\n`, "utf8");
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
 type CliArgs = { once: boolean; intervalMs: number; heartbeatFile: string | null };
 
 /** Usage errors name the flag, never the value given: a mistyped command line can carry anything. */
@@ -262,8 +282,7 @@ export async function runMailWorkerCli(argv: readonly string[], overrides: Parti
     config,
     // leaseOwner is VARCHAR(64).
     workerId: overrides.workerId ?? `mail-worker:${process.pid}:${randomUUID()}`,
-    writeHeartbeat:
-      overrides.writeHeartbeat ?? (heartbeatFile === null ? undefined : (at) => writeFile(heartbeatFile, `${at.toISOString()}\n`, "utf8")),
+    writeHeartbeat: overrides.writeHeartbeat ?? (heartbeatFile === null ? undefined : (at) => writeHeartbeatFile(heartbeatFile, at)),
     syncEnabled,
     state: overrides.state ?? { retentionCompletedAt: null },
     stopRequested: () => stopping || (overrides.stopRequested?.() ?? false),
