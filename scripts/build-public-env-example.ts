@@ -148,6 +148,28 @@ HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS="0"
 HELM_CAIO_MEMBER_FEEDBACK_SUPPLEMENT_ENABLED="false"
 HELM_MCP_ALLOWED_ORIGINS=""
 
+# Member mail (lib/mail): members connect their own company mailbox with an app
+# password. Off by default; enable only after the mail migrations, the database
+# grants, a credential vault, and the member notice are in place. The user id
+# list opens it per user ("*" = everyone); empty keeps it closed to everyone.
+# The IMAP host (bare host name, SSL) is required when on; addresses must be in
+# the comma-separated domain list (empty admits no one). Empty numeric keys use
+# the defaults shown. The notice URL is linked from the consent text.
+# While on, the legacy mail connector actions below are refused.
+HELM_MEMBER_MAIL_ENABLED="false"
+HELM_MEMBER_MAIL_ALLOWED_USER_IDS=""
+HELM_MEMBER_MAIL_IMAP_HOST=""
+HELM_MEMBER_MAIL_IMAP_PORT="993"
+HELM_MEMBER_MAIL_ALLOWED_DOMAINS=""
+HELM_MEMBER_MAIL_BACKFILL_DAYS="180"
+HELM_MEMBER_MAIL_BODY_RETENTION_DAYS="365"
+HELM_MEMBER_MAIL_HEADER_RETENTION_DAYS="1095"
+HELM_MEMBER_MAIL_SYNC_INTERVAL_SECONDS="300"
+HELM_MEMBER_MAIL_SYNC_CONCURRENCY="2"
+HELM_MEMBER_MAIL_FETCH_MAX_BYTES="26214400"
+HELM_MEMBER_MAIL_BODY_MAX_BYTES="1048576"
+HELM_MEMBER_MAIL_NOTICE_URL=""
+
 ALIYUN_MAIL_FOUNDER_EMAIL=""
 ALIYUN_MAIL_FOUNDER_PASSWORD=""
 ALIYUN_MAIL_SYSTEM_EMAIL=""
