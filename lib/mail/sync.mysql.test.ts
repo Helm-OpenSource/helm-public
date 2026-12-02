@@ -785,15 +785,16 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(imap.calls.at(-1)).toBe("close");
   });
 
-  it("an owner who is no longer an active member is disconnected instead of synced", async () => {
+  it("a sync pass does not run the departed-owner check: the worker runs it once per pass, before the purge", async () => {
+    // Ruling T15-1. lib/mail/worker.mysql.test.ts shows such a mailbox disconnected and erased before any sync.
     const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
     await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users.alice } }, data: { status: "INACTIVE" } });
 
-    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
-    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", disconnectRequestedAt: T0, leaseOwner: null });
-    expect(imap.calls).toEqual([]);
-    expect(vaultState.destroyed).toEqual([]);
-    expect(await autoDisconnectAudits()).toEqual([autoDisconnectAudit(mailboxId)]);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", disconnectRequestedAt: null, leaseOwner: null });
+    expect(await autoDisconnectAudits()).toEqual([]);
   });
 
   it("the departed-owner check disconnects only personal mailboxes whose owner is not active", async () => {

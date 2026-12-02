@@ -95,7 +95,7 @@ export async function releaseMailboxLease(db: PrismaClient, input: { mailboxId: 
 }
 
 /** Audit actions the worker writes, as a system actor. */
-export type MailWorkerAuditAction = "MAILBOX_AUTO_DISCONNECTED" | "MAILBOX_PURGED";
+export type MailWorkerAuditAction = "MAILBOX_AUTO_DISCONNECTED" | "MAILBOX_PURGED" | "mail_credential_orphan_destroyed";
 export const MAIL_WORKER_ACTOR = "member mail sync";
 const DEPARTED_OWNER: Prisma.Sql = Prisma.sql`
   m.kind = 'PERSONAL' AND m.status <> 'DISCONNECTING'
@@ -121,15 +121,15 @@ function writeAutoDisconnectAudit(client: Prisma.TransactionClient, mailbox: { i
 }
 
 /**
- * Puts into disconnect every personal mailbox (or just `mailboxId`) whose owner is no longer an ACTIVE member of its
- * workspace, each in its own transaction with a system audit row. Shared mailboxes have no owner and are left alone.
- * Each mailbox is re-checked by its own conditional update, so one disconnected meanwhile is neither changed nor
- * audited again. Returns the number changed.
+ * Puts into disconnect every personal mailbox whose owner is no longer an ACTIVE member of its workspace, each in its
+ * own transaction with a system audit row. Shared mailboxes have no owner and are left alone. Each mailbox is
+ * re-checked by its own conditional update, so one disconnected meanwhile is neither changed nor audited again.
+ * Returns the number changed. The mail worker runs it once at the start of every pass, before the purge (lib/mail/worker);
+ * a sync pass does not run it again.
  */
-export async function disconnectMailboxesOfDepartedOwners(db: PrismaClient, input: { now: Date; mailboxId?: string }): Promise<number> {
+export async function disconnectMailboxesOfDepartedOwners(db: PrismaClient, input: { now: Date }): Promise<number> {
   const candidates = await db.$queryRaw<Array<{ id: string; workspaceId: string }>>`
-    SELECT m.id, m.workspaceId FROM Mailbox m
-    WHERE ${DEPARTED_OWNER} ${input.mailboxId === undefined ? Prisma.empty : Prisma.sql`AND m.id = ${input.mailboxId}`}`;
+    SELECT m.id, m.workspaceId FROM Mailbox m WHERE ${DEPARTED_OWNER}`;
   let changed = 0;
   for (const mailbox of candidates) {
     const done = await db.$transaction(async (tx) => {
@@ -523,7 +523,6 @@ async function syncFolders(pass: Pass): Promise<boolean> {
 async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, started: Date, counts: Pass["counts"]): Promise<MailSyncOutcome> {
   const mailbox = await readMailbox(deps.db, mailboxId);
   if (!mailbox || (mailbox.status !== "PENDING_VERIFY" && mailbox.status !== "ACTIVE")) return "not_active";
-  if ((await disconnectMailboxesOfDepartedOwners(deps.db, { now: started, mailboxId })) > 0) return "not_active";
 
   const credentialRef = mailbox.credentialRef;
   const password = credentialRef === null ? null : await openCredential(deps.vault, credentialRef);

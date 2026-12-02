@@ -178,7 +178,7 @@ describeMysql("member mail purge and retention on MySQL", () => {
     ).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
 
   const purge = (now: Date, workerId = "worker-a", db: PrismaClient = worker) =>
-    purgeDisconnectingMailboxes({ db, vault: fakeVault, now, workerId });
+    purgeDisconnectingMailboxes({ db, vault: fakeVault, now: () => now, workerId });
 
   beforeAll(async () => {
     ({ admin, worker } = mailTestClients());
@@ -271,7 +271,7 @@ describeMysql("member mail purge and retention on MySQL", () => {
     // A polled mailbox's retired credential is the sync pass's to destroy.
     const polled = await seedMailbox("bob", { status: "PENDING_VERIFY", credentialRef: "ref-new-bob", retiredCredentialRef: "ref-bob" });
 
-    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: T0, workerId: "worker-a" })).toBe(1);
+    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a" })).toBe(1);
 
     expect(vaultState.destroyed).toEqual(["ref-alice"]);
     expect(vaultState.secrets.has("ref-alice")).toBe(false);
@@ -287,10 +287,10 @@ describeMysql("member mail purge and retention on MySQL", () => {
     // A vault that cannot delete leaves the column for the pass after.
     await admin.mailbox.update({ where: { id: failed }, data: { retiredCredentialRef: "ref-old" } });
     vaultState.destroyFails = true;
-    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: T0, workerId: "worker-a" })).toBe(0);
+    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a" })).toBe(0);
     expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ retiredCredentialRef: "ref-old", leaseToken: null });
     vaultState.destroyFails = false;
-    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: T0, workerId: "worker-a" })).toBe(1);
+    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a" })).toBe(1);
     expect(vaultState.destroyed).toEqual(["ref-alice", "ref-old", "ref-old"]);
     expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ retiredCredentialRef: null });
   });
@@ -298,7 +298,7 @@ describeMysql("member mail purge and retention on MySQL", () => {
   it("a retired credential seen by both the sync pass and destroyRetiredCredentials is destroyed exactly once", async () => {
     const sync = (mailboxId: string) =>
       syncMailboxOnce({ db: worker, now: () => T0, connectImap: emptyImap, vault: fakeVault, config: CONFIG, workerId: "worker-a" }, mailboxId);
-    const sweep = () => destroyRetiredCredentials({ db: worker, vault: fakeVault, now: T0, workerId: "worker-a" });
+    const sweep = () => destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a" });
 
     // Polled: the sync pass retires it once the new credential works; the sweep leaves it alone before and after.
     const polled = await seedMailbox("alice", { status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
@@ -338,7 +338,7 @@ describeMysql("member mail purge and retention on MySQL", () => {
       },
     });
 
-    expect(await destroyRetiredCredentials({ db: raced, vault: fakeVault, now: T0, workerId: "worker-a" })).toBe(0);
+    expect(await destroyRetiredCredentials({ db: raced, vault: fakeVault, now: () => T0, workerId: "worker-a" })).toBe(0);
     expect(vaultState.destroyed).toEqual([]);
     expect(await admin.mailbox.findUniqueOrThrow({ where: { id: mailboxId } })).toMatchObject({ retiredCredentialRef: "ref-new", leaseToken: null });
   });
@@ -404,6 +404,66 @@ describeMysql("member mail purge and retention on MySQL", () => {
     // The next pass, with the database back, finishes it.
     expect(await purge(T0)).toEqual({ purged: 1, pending: 0, oldestPendingSeconds: null });
     expect(await rowCounts(failing)).toEqual(EMPTY);
+  });
+
+  it("a failure on one retired credential leaves it for the next sweep and does not stop the others", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+    }
+    const failing = await seedMailbox("alice", { status: "AUTH_FAILED", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+    const next = await seedMailbox("bob", { status: "AUTH_FAILED", credentialRef: "ref-new-bob", retiredCredentialRef: "ref-bob" });
+    // The database fails while the first mailbox is read under its lease, with a message that must not reach the log.
+    const flaky = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$queryRaw") {
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            if (strings.join("?").includes("SELECT status, credentialRef, retiredCredentialRef FROM Mailbox") && values[0] === failing) {
+              throw new Error("connection lost while reading ref-alice for alice@example.com");
+            }
+            return target.$queryRaw(strings, ...values);
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const sweep = (db: PrismaClient) => destroyRetiredCredentials({ db, vault: fakeVault, now: () => T0, workerId: "worker-a" });
+
+    expect(await sweep(flaky)).toBe(1);
+
+    expect(vaultState.destroyed).toEqual(["ref-bob"]);
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: next } })).toMatchObject({ retiredCredentialRef: null });
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failing } })).toMatchObject({ retiredCredentialRef: "ref-alice", leaseToken: null });
+    expect(lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as unknown))
+      .toContainEqual({ event: "mail_retired_credential_sweep", mailboxId: failing, code: "sweep_failed" });
+    for (const forbidden of ["connection lost", "@example.com", "alice", "ref-"]) expect(lines.join("\n")).not.toContain(forbidden);
+
+    expect(await sweep(worker)).toBe(1);
+    expect(vaultState.destroyed).toEqual(["ref-bob", "ref-alice"]);
+  });
+
+  it("purge and the retired sweep start no new mailbox once told to stop, and report each mailbox they finish", async () => {
+    await seedMailbox("alice", { status: "DISCONNECTING", disconnectRequestedAt: ago(0, -120_000) });
+    await seedMailbox("bob", { status: "DISCONNECTING", disconnectRequestedAt: ago(0, -60_000) });
+    let finished = 0;
+    const pace = { shouldStop: () => finished >= 1, afterMailbox: async () => void (finished += 1) };
+
+    expect(await purgeDisconnectingMailboxes({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a", ...pace }))
+      .toEqual({ purged: 1, pending: 1, oldestPendingSeconds: 60 });
+    expect(finished).toBe(1);
+
+    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    await seedMailbox("alice", { status: "AUTH_FAILED", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+    await seedMailbox("bob", { status: "AUTH_FAILED", credentialRef: "ref-new-bob", retiredCredentialRef: "ref-bob" });
+    finished = 0;
+    vaultState.destroyed = [];
+
+    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a", ...pace })).toBe(1);
+    expect(finished).toBe(1);
+    expect(vaultState.destroyed).toHaveLength(1);
   });
 
   it("a mailbox whose lease is held is purged only after the lease ends", async () => {
