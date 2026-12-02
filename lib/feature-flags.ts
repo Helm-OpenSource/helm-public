@@ -112,3 +112,37 @@ export function readOperatingSignalFlowRuntimeShadowFlagSnapshot(): {
     allowlist: readCsvEnv(OPERATING_SIGNAL_FLOW_SHADOW_ENV_KEYS.RUNTIME_SHADOW_ALLOWLIST),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Member mail — members connect their own company mailbox (lib/mail)
+// ---------------------------------------------------------------------------
+// Default: off. With the flag unset, no mail entry is shown, no mailbox can
+// be connected, the legacy connector actions behave as before, and nothing
+// in the web process touches the mail tables.
+// Enable only after ALL of:
+//   1. the mail table migrations are applied;
+//   2. the deployment's database identities are granted per
+//      lib/mail/least-privilege-matrix.json;
+//   3. a credential vault implementation is wired in;
+//   4. the member notice has been sent.
+// Then HELM_MEMBER_MAIL_ALLOWED_USER_IDS opens it to listed user ids, or to
+// everyone with "*"; an empty list keeps it closed to everyone.
+// Turning the flag off stops new connections and syncing only. Disconnect
+// purges and retention clean-up are not gated by it: a disconnected mailbox
+// is still erased within the deadline.
+// Default-state tests: lib/feature-flags.test.ts "feature-flags / member mail".
+
+const MEMBER_MAIL_ENV_KEYS = {
+  ENABLED: "HELM_MEMBER_MAIL_ENABLED",
+  ALLOWED_USER_IDS: "HELM_MEMBER_MAIL_ALLOWED_USER_IDS",
+} as const;
+
+export function isMemberMailEnabled(): boolean {
+  return readBooleanEnv(MEMBER_MAIL_ENV_KEYS.ENABLED);
+}
+
+export function isMemberMailEnabledForUser(userId: string): boolean {
+  if (!isMemberMailEnabled() || userId.length === 0) return false;
+  const allowlist = readCsvEnv(MEMBER_MAIL_ENV_KEYS.ALLOWED_USER_IDS);
+  return allowlist.includes("*") || allowlist.includes(userId);
+}
