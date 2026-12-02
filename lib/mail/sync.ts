@@ -1,0 +1,521 @@
+import { createHash, randomUUID } from "node:crypto";
+
+import { Prisma, type PrismaClient } from "@prisma/client";
+
+import { MAIL_AUTH_FAILURE_LIMIT, type MailConfig } from "./config";
+import type { MailCredentialVault } from "./credential-vault";
+import { MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
+import { MailParseError, hashRfcMessageId, normalizeMailSource, type NormalizedMail } from "./normalize";
+import type { MailFolderRole } from "./types";
+
+/**
+ * One sync pass over one mailbox, run by the mail worker under the worker identity: lease, credential, connection,
+ * then the inbox and the sent folder, each read-only.
+ *
+ * A pass holds the mailbox's lease for its whole run. Every write that adds or moves mail is a single statement whose
+ * WHERE also requires the mailbox to be PENDING_VERIFY or ACTIVE and leased to this worker, so a disconnect, a
+ * reconnect or a takeover by another worker stops the pass before its next row. Each message is one transaction: its
+ * rows and the folder watermark (or back-fill cursor) move together, so a crash leaves neither a gap nor a duplicate.
+ *
+ * Logs carry the mailbox id, closed codes, counts and a duration only.
+ */
+
+export const MAIL_SYNC_LEASE_SECONDS = 600;
+/** New mail and back-fill together, over both folders. */
+export const MAIL_SYNC_MAX_MESSAGES_PER_PASS = 200;
+/** Tried in order when no folder carries the \Sent special-use flag. */
+export const MAIL_SENT_FOLDER_FALLBACK_NAMES: readonly string[] = Object.freeze(["Sent", "Sent Messages", "已发送"]);
+/**
+ * The most bytes one message hands the parser. Parsing was measured at about 0.32 s per MiB, nearly all of it MIME
+ * decoding (10 MiB of base64 HTML: 4.6 s; 50 MiB: 16 s), so one message costs at most about 0.64 s and a full pass of
+ * 200 at most about 128 s. A larger message is fetched as its header block and one text part within this size, and
+ * its attachments are listed from the message structure.
+ */
+export const MAIL_NORMALIZE_SOURCE_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * A pass starts no new message after this long. Download time is not bounded by the parser limit; stopping here
+ * leaves the rest of the lease for the message in hand and the end of the pass.
+ */
+export const MAIL_SYNC_PASS_BUDGET_SECONDS = MAIL_SYNC_LEASE_SECONDS - 120;
+
+export type MailSyncDeps = {
+  db: PrismaClient;
+  now: () => Date;
+  connectImap: MailImapConnector;
+  vault: MailCredentialVault;
+  config: MailConfig;
+  workerId: string;
+};
+export type MailSyncOutcome =
+  | "synced"
+  | "verified"
+  | "auth_failed"
+  | "unreachable"
+  | "timeout"
+  | "protocol_error"
+  | "credential_unavailable"
+  | "lease_busy"
+  | "not_active";
+export type MailSyncResult = { outcome: MailSyncOutcome; inserted: number; placeholders: number; duplicates: number };
+
+const DAY_MS = 86_400_000;
+const MAX_INT = 2_147_483_647;
+
+/** Takes the mailbox when nobody holds it or the holder's lease has run out, and records the attempt. */
+export async function claimMailboxLease(db: PrismaClient, input: { mailboxId: string; workerId: string; now: Date }): Promise<boolean> {
+  const expires = new Date(input.now.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000);
+  const rows = await db.$executeRaw`
+    UPDATE Mailbox
+    SET leaseOwner = ${input.workerId}, leaseExpiresAt = ${expires}, lastSyncAttemptAt = ${input.now}, updatedAt = ${input.now}
+    WHERE id = ${input.mailboxId} AND (leaseOwner IS NULL OR leaseExpiresAt IS NULL OR leaseExpiresAt <= ${input.now})`;
+  return rows === 1;
+}
+
+export async function releaseMailboxLease(db: PrismaClient, input: { mailboxId: string; workerId: string }): Promise<void> {
+  await db.$executeRaw`
+    UPDATE Mailbox SET leaseOwner = NULL, leaseExpiresAt = NULL, updatedAt = ${new Date()}
+    WHERE id = ${input.mailboxId} AND leaseOwner = ${input.workerId}`;
+}
+
+/**
+ * Puts into disconnect every personal mailbox (or just `mailboxId`) whose owner is no longer an ACTIVE member of its
+ * workspace, in one statement. Shared mailboxes have no owner and are left alone. Returns the number changed.
+ */
+export async function disconnectMailboxesOfDepartedOwners(
+  db: PrismaClient | Prisma.TransactionClient,
+  input: { now: Date; mailboxId?: string },
+): Promise<number> {
+  return db.$executeRaw`
+    UPDATE Mailbox m SET m.status = 'DISCONNECTING', m.disconnectRequestedAt = ${input.now}, m.updatedAt = ${input.now}
+    WHERE m.kind = 'PERSONAL' AND m.status <> 'DISCONNECTING'
+      ${input.mailboxId === undefined ? Prisma.empty : Prisma.sql`AND m.id = ${input.mailboxId}`}
+      AND NOT EXISTS (
+        SELECT 1 FROM Membership ms WHERE ms.workspaceId = m.workspaceId AND ms.userId = m.ownerUserId AND ms.status = 'ACTIVE')`;
+}
+
+type MailboxRow = {
+  id: string;
+  workspaceId: string;
+  address: string;
+  ownerUserId: string | null;
+  status: string;
+  credentialRef: string | null;
+  retiredCredentialRef: string | null;
+};
+type FolderState = { role: MailFolderRole; path: string; uidValidity: bigint; lastUid: number; cursor: number | null; backfillDone: boolean };
+type Pass = {
+  deps: MailSyncDeps;
+  mailbox: MailboxRow;
+  session: MailImapSession;
+  started: number;
+  remaining: number;
+  counts: Omit<MailSyncResult, "outcome">;
+};
+type Step = { lastUid: number } | { cursor: number };
+
+/** The mailbox stopped being this pass's to write: disconnected, reconnected, failed or taken over. */
+class PassStopped extends Error {
+  constructor() {
+    super("mail sync pass stopped");
+    this.name = "PassStopped";
+  }
+}
+
+function log(entry: Record<string, string | number>) {
+  console.info(JSON.stringify(entry));
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+async function collect<T>(items: AsyncIterable<T>): Promise<T[]> {
+  const out: T[] = [];
+  for await (const item of items) out.push(item);
+  return out;
+}
+
+async function readMailbox(db: PrismaClient, mailboxId: string): Promise<MailboxRow | null> {
+  const [row] = await db.$queryRaw<MailboxRow[]>`
+    SELECT id, workspaceId, address, ownerUserId, status, credentialRef, retiredCredentialRef FROM Mailbox WHERE id = ${mailboxId}`;
+  return row ?? null;
+}
+
+/** Whatever a vault implementation throws means the vault is unavailable; the pass is skipped, never retried elsewhere. */
+async function openCredential(vault: MailCredentialVault, ref: string): Promise<string | null> {
+  try {
+    return await vault.open(ref);
+  } catch {
+    return null;
+  }
+}
+
+async function recordSyncError(deps: MailSyncDeps, mailboxId: string, code: string): Promise<void> {
+  await deps.db.$executeRaw`
+    UPDATE Mailbox SET lastSyncErrorCode = ${code}, updatedAt = ${deps.now()}
+    WHERE id = ${mailboxId} AND leaseOwner = ${deps.workerId} AND status IN ('PENDING_VERIFY', 'ACTIVE')`;
+}
+
+/**
+ * A refused password counts only against the credential that was tried: a member who pasted a new one meanwhile is
+ * not judged by the old one. A never-verified credential fails at once; a working one after MAIL_AUTH_FAILURE_LIMIT
+ * failures in a row. MySQL assigns left to right, so `status` still sees the count from before this failure.
+ */
+async function recordAuthFailure(deps: MailSyncDeps, mailboxId: string, credentialRef: string): Promise<boolean> {
+  const rows = await deps.db.$executeRaw`
+    UPDATE Mailbox
+    SET status = CASE WHEN status = 'PENDING_VERIFY' OR authFailureCount + 1 >= ${MAIL_AUTH_FAILURE_LIMIT} THEN 'AUTH_FAILED' ELSE status END,
+        authFailureCount = authFailureCount + 1, lastSyncErrorCode = 'auth_failed', updatedAt = ${deps.now()}
+    WHERE id = ${mailboxId} AND leaseOwner = ${deps.workerId} AND status IN ('PENDING_VERIFY', 'ACTIVE')
+      AND credentialRef = ${credentialRef}`;
+  return rows === 1;
+}
+
+async function markConnected(deps: MailSyncDeps, mailboxId: string, credentialRef: string): Promise<boolean> {
+  const rows = await deps.db.$executeRaw`
+    UPDATE Mailbox SET status = 'ACTIVE', authFailureCount = 0, updatedAt = ${deps.now()}
+    WHERE id = ${mailboxId} AND leaseOwner = ${deps.workerId} AND status IN ('PENDING_VERIFY', 'ACTIVE')
+      AND credentialRef = ${credentialRef}`;
+  return rows === 1;
+}
+
+/**
+ * The credential a reconnect replaced, once the new one has worked: destroyed when the vault keeps credentials outside
+ * the row and no mailbox column still refers to it, then the column is cleared. A vault that cannot delete leaves the
+ * column for the next pass.
+ */
+async function retireCredential(deps: MailSyncDeps, mailboxId: string, ref: string): Promise<void> {
+  const [{ holders }] = await deps.db.$queryRaw<Array<{ holders: bigint }>>`
+    SELECT COUNT(*) AS holders FROM Mailbox
+    WHERE credentialRef = ${ref} OR (retiredCredentialRef = ${ref} AND id <> ${mailboxId})`;
+  if (Number(holders) === 0 && deps.vault.destroyRequired) {
+    try {
+      await deps.vault.destroy(ref);
+    } catch {
+      log({ event: "mail_sync_retired_credential", mailboxId, code: "vault_unavailable" });
+      return;
+    }
+  }
+  await deps.db.$executeRaw`
+    UPDATE Mailbox SET retiredCredentialRef = NULL, updatedAt = ${deps.now()}
+    WHERE id = ${mailboxId} AND retiredCredentialRef = ${ref}`;
+}
+
+/** Counts one message against the pass, unless the pass is full or out of time. */
+function takeOne(pass: Pass): boolean {
+  if (pass.remaining <= 0) return false;
+  if (pass.deps.now().getTime() - pass.started >= MAIL_SYNC_PASS_BUDGET_SECONDS * 1000) return false;
+  pass.remaining -= 1;
+  return true;
+}
+
+function advance(db: PrismaClient | Prisma.TransactionClient, pass: Pass, folder: FolderState, step: Step) {
+  const [set, forward] =
+    "lastUid" in step
+      ? [Prisma.sql`s.lastUid = ${step.lastUid}`, Prisma.sql`s.lastUid < ${step.lastUid}`]
+      : [Prisma.sql`s.backfillCursorUid = ${step.cursor}`, Prisma.sql`(s.backfillCursorUid IS NULL OR s.backfillCursorUid > ${step.cursor})`];
+  return db.$executeRaw`
+    UPDATE MailboxFolderState s JOIN Mailbox b ON b.id = s.mailboxId
+    SET ${set}, s.updatedAt = ${pass.deps.now()}
+    WHERE s.mailboxId = ${pass.mailbox.id} AND s.folderRole = ${folder.role} AND s.uidValidity = ${folder.uidValidity} AND ${forward}
+      AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseOwner = ${pass.deps.workerId}`;
+}
+
+async function advanceOnly(pass: Pass, folder: FolderState, step: Step): Promise<void> {
+  if ((await advance(pass.deps.db, pass, folder, step)) !== 1) throw new PassStopped();
+}
+
+async function messageExists(pass: Pass, folder: FolderState, uid: number, hash: string | null): Promise<boolean> {
+  const rows = await pass.deps.db.$queryRaw<Array<{ id: string }>>`
+    SELECT id FROM MailMessage
+    WHERE mailboxId = ${pass.mailbox.id} AND folderRole = ${folder.role}
+      AND ((uidValidity = ${folder.uidValidity} AND uid = ${uid}) ${hash === null ? Prisma.empty : Prisma.sql`OR rfcMessageIdHash = ${hash}`})
+    LIMIT 1`;
+  return rows.length > 0;
+}
+
+type Fetched = { mail: NormalizedMail; attachments: MailImapAttachment[] } | null;
+
+/**
+ * Up to the parser limit a message is fetched whole. Beyond it only the header block and one text part are fetched
+ * (attachments come from the structure), and a message over the deployment's fetch limit is always marked truncated.
+ * null: the source could not be parsed.
+ */
+async function fetchMail(pass: Pass, header: MailImapHeader): Promise<Fetched> {
+  const { config } = pass.deps;
+  const wholeLimit = Math.min(config.fetchMaxBytes, MAIL_NORMALIZE_SOURCE_MAX_BYTES);
+  let source: Buffer;
+  let truncated: boolean;
+  let attachments: MailImapAttachment[] | null = null;
+  if (header.sizeBytes <= wholeLimit) {
+    ({ source, truncated } = await pass.session.fetchSource(header.uid, wholeLimit));
+  } else {
+    const parts = await pass.session.fetchTextParts(header.uid, MAIL_NORMALIZE_SOURCE_MAX_BYTES);
+    ({ source, attachments } = parts);
+    truncated = parts.truncated || header.sizeBytes > config.fetchMaxBytes;
+  }
+  let mail: NormalizedMail;
+  try {
+    mail = await normalizeMailSource(source, { bodyMaxBytes: config.bodyMaxBytes, sourceTruncated: truncated });
+  } catch (error) {
+    if (error instanceof MailParseError) return null;
+    throw error;
+  }
+  if (truncated) {
+    // A fetch that stopped inside a multi-byte character decodes it as U+FFFD; the stored text ends before it instead.
+    const textBody = mail.textBody.replace(/�+\s*$/u, "");
+    mail = { ...mail, textBody, bodyBytes: Buffer.byteLength(textBody, "utf8") };
+  }
+  return { mail, attachments: attachments ?? mail.attachments };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+}
+
+/** One message: skipped if already stored, otherwise fetched, parsed and committed together with the watermark step. */
+async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
+  const { mailbox } = pass;
+  const headerHash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
+  if (await messageExists(pass, folder, header.uid, headerHash)) {
+    await advanceOnly(pass, folder, step);
+    pass.counts.duplicates += 1;
+    return;
+  }
+
+  const fetched = await fetchMail(pass, header);
+  const mail = fetched?.mail ?? null;
+  const attachments = fetched?.attachments ?? [];
+  const outbound = folder.role === "SENT" || (mail !== null && mail.fromAddress === mailbox.address);
+  try {
+    await pass.deps.db.$transaction(async (tx) => {
+      if ((await advance(tx, pass, folder, step)) !== 1) throw new PassStopped();
+      const { id } = await tx.mailMessage.create({
+        data: {
+          workspaceId: mailbox.workspaceId,
+          mailboxId: mailbox.id,
+          folderRole: folder.role,
+          uidValidity: folder.uidValidity,
+          uid: BigInt(header.uid),
+          rfcMessageIdHash: headerHash ?? mail?.rfcMessageIdHash ?? null,
+          // A placeholder still needs a thread of its own.
+          threadKey: mail?.threadKey ?? headerHash ?? sha256(`placeholder:${mailbox.id}:${folder.role}:${folder.uidValidity}:${header.uid}`),
+          subject: mail?.subject ?? "",
+          fromName: mail?.fromName ?? null,
+          fromAddress: mail?.fromAddress ?? null,
+          toJson: JSON.stringify(mail?.to ?? []),
+          ccJson: JSON.stringify(mail?.cc ?? []),
+          sentAt: mail?.sentAt ?? null,
+          receivedAt: header.internalDate,
+          direction: outbound ? "OUTBOUND" : "INBOUND",
+          hasAttachments: attachments.length > 0,
+          sizeBytes: Math.min(header.sizeBytes, MAX_INT),
+          bodyState: mail ? "STORED" : "PARSE_FAILED",
+        },
+        select: { id: true },
+      });
+      if (mail) await tx.mailMessageBody.create({ data: { messageId: id, textBody: mail.textBody, truncated: mail.truncated, bytes: mail.bodyBytes } });
+      if (attachments.length > 0) {
+        await tx.mailAttachment.createMany({
+          data: attachments.map((attachment) => ({ messageId: id, ...attachment, sizeBytes: Math.min(attachment.sizeBytes, MAX_INT) })),
+        });
+      }
+    });
+  } catch (error) {
+    // The same message under another UID (a duplicate delivery, say) is already stored.
+    if (!isUniqueViolation(error)) throw error;
+    await advanceOnly(pass, folder, step);
+    pass.counts.duplicates += 1;
+    return;
+  }
+  if (mail) pass.counts.inserted += 1;
+  else pass.counts.placeholders += 1;
+}
+
+/** First sight of a folder: everything already in it is back-fill, newest first; only later arrivals are new mail. */
+async function createFolderState(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }) {
+  const rows = await pass.deps.db.$executeRaw`
+    INSERT INTO MailboxFolderState (id, mailboxId, folderRole, folderPath, uidValidity, lastUid, backfillCursorUid, backfillDone, updatedAt)
+    SELECT ${randomUUID()}, b.id, ${role}, ${path}, ${opened.uidValidity}, ${opened.uidNext - 1}, ${opened.uidNext}, false, ${pass.deps.now()}
+    FROM Mailbox b WHERE b.id = ${pass.mailbox.id} AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseOwner = ${pass.deps.workerId}`;
+  if (rows !== 1) throw new PassStopped();
+}
+
+/**
+ * The folder's UIDs were renumbered (UIDVALIDITY changed) or the role now points at another folder. Rows already
+ * stored are moved to their new UIDs by Message-ID, nothing is deleted, and the folder starts over as on first sight:
+ * back-fill walks the window again and fetches only messages that have no row.
+ */
+async function realignFolder(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }, samePath: boolean) {
+  const { db, workerId } = pass.deps;
+  const known = await db.$queryRaw<Array<{ rfcMessageIdHash: string }>>`
+    SELECT DISTINCT rfcMessageIdHash FROM MailMessage
+    WHERE mailboxId = ${pass.mailbox.id} AND folderRole = ${role} AND rfcMessageIdHash IS NOT NULL
+      ${samePath ? Prisma.sql`AND uidValidity <> ${opened.uidValidity}` : Prisma.empty}`;
+  const wanted = new Set(known.map((row) => row.rfcMessageIdHash));
+  const moves = new Map<string, number>();
+  if (wanted.size > 0) {
+    for (const header of await collect(pass.session.fetchHeaders({ fromUid: 1 }))) {
+      const hash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
+      if (hash !== null && wanted.has(hash) && !moves.has(hash)) moves.set(hash, header.uid);
+    }
+  }
+  for (const [hash, uid] of moves) {
+    await db.$executeRaw`
+      UPDATE MailMessage m JOIN Mailbox b ON b.id = m.mailboxId
+      SET m.uidValidity = ${opened.uidValidity}, m.uid = ${uid}
+      WHERE m.mailboxId = ${pass.mailbox.id} AND m.folderRole = ${role} AND m.rfcMessageIdHash = ${hash}
+        AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseOwner = ${workerId}`;
+  }
+  const rows = await db.$executeRaw`
+    UPDATE MailboxFolderState s JOIN Mailbox b ON b.id = s.mailboxId
+    SET s.uidValidity = ${opened.uidValidity}, s.folderPath = ${path}, s.lastUid = ${opened.uidNext - 1},
+        s.backfillCursorUid = ${opened.uidNext}, s.backfillDone = false, s.updatedAt = ${pass.deps.now()}
+    WHERE s.mailboxId = ${pass.mailbox.id} AND s.folderRole = ${role}
+      AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseOwner = ${workerId}`;
+  if (rows !== 1) throw new PassStopped();
+}
+
+async function readFolderState(pass: Pass, role: MailFolderRole): Promise<FolderState | null> {
+  const [row] = await pass.deps.db.$queryRaw<
+    Array<{ folderPath: string; uidValidity: bigint; lastUid: bigint; backfillCursorUid: bigint | null; backfillDone: number | boolean }>
+  >`
+    SELECT folderPath, uidValidity, lastUid, backfillCursorUid, backfillDone FROM MailboxFolderState
+    WHERE mailboxId = ${pass.mailbox.id} AND folderRole = ${role}`;
+  if (!row) return null;
+  return {
+    role,
+    path: row.folderPath,
+    uidValidity: BigInt(row.uidValidity),
+    lastUid: Number(row.lastUid),
+    cursor: row.backfillCursorUid === null ? null : Number(row.backfillCursorUid),
+    backfillDone: Boolean(Number(row.backfillDone)),
+  };
+}
+
+/** Opens the folder, brings its state in line with the server, and takes the new mail above the watermark, oldest first. */
+async function syncNewMail(pass: Pass, role: MailFolderRole, path: string): Promise<FolderState> {
+  const opened = await pass.session.openReadOnly(path);
+  const previous = await readFolderState(pass, role);
+  if (!previous) await createFolderState(pass, role, path, opened);
+  else if (previous.uidValidity !== opened.uidValidity || previous.path !== path) {
+    await realignFolder(pass, role, path, opened, previous.path === path);
+  }
+  const folder = (await readFolderState(pass, role))!;
+
+  // `n:*` returns the last message even when it is below n, so anything at or under the watermark is dropped.
+  const fresh = (await collect(pass.session.fetchHeaders({ fromUid: folder.lastUid + 1 })))
+    .filter((header) => header.uid > folder.lastUid)
+    .sort((a, b) => a.uid - b.uid);
+  for (const header of fresh) {
+    if (!takeOne(pass)) break;
+    await syncMessage(pass, folder, header, { lastUid: header.uid });
+  }
+  return folder;
+}
+
+/** Older mail inside the look-back window, newest first, below the back-fill cursor. */
+async function backfill(pass: Pass, folder: FolderState): Promise<void> {
+  if (folder.backfillDone || pass.remaining <= 0) return;
+  const opened = await pass.session.openReadOnly(folder.path);
+  // Renumbered since the start of this pass: realigned on the next one.
+  if (opened.uidValidity !== folder.uidValidity) return;
+
+  const since = new Date(pass.started - pass.deps.config.backfillDays * DAY_MS);
+  const candidates = (await pass.session.searchUidsSince(since))
+    .filter((uid) => folder.cursor === null || uid < folder.cursor)
+    .sort((a, b) => b - a);
+  const chosen = candidates.slice(0, pass.remaining);
+  const headers = new Map((await collect(pass.session.fetchHeaders({ uids: chosen }))).map((header) => [header.uid, header]));
+  let handled = 0;
+  for (const uid of chosen) {
+    if (!takeOne(pass)) break;
+    const header = headers.get(uid);
+    // SEARCH SINCE compares whole days, so the cutoff day can bring messages a few hours too old; an expunged message
+    // has no header. Either way the cursor moves past it.
+    if (!header || header.internalDate.getTime() < since.getTime()) await advanceOnly(pass, folder, { cursor: uid });
+    else await syncMessage(pass, folder, header, { cursor: uid });
+    handled += 1;
+  }
+  if (handled < candidates.length) return;
+  const rows = await pass.deps.db.$executeRaw`
+    UPDATE MailboxFolderState s JOIN Mailbox b ON b.id = s.mailboxId
+    SET s.backfillDone = true, s.updatedAt = ${pass.deps.now()}
+    WHERE s.mailboxId = ${pass.mailbox.id} AND s.folderRole = ${folder.role} AND s.uidValidity = ${folder.uidValidity}
+      AND s.backfillDone = false AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseOwner = ${pass.deps.workerId}`;
+  if (rows !== 1) throw new PassStopped();
+}
+
+/** New mail in both folders first, then back-fill with what is left of the pass. Returns false when there is no sent folder. */
+async function syncFolders(pass: Pass): Promise<boolean> {
+  const folders = await pass.session.listFolders();
+  const sentPath =
+    folders.find((folder) => folder.specialUse === "\\Sent")?.path ??
+    MAIL_SENT_FOLDER_FALLBACK_NAMES.find((name) => folders.some((folder) => folder.path === name)) ??
+    null;
+  const targets: Array<[MailFolderRole, string]> = sentPath === null ? [["INBOX", "INBOX"]] : [["INBOX", "INBOX"], ["SENT", sentPath]];
+  const states: FolderState[] = [];
+  for (const [role, path] of targets) states.push(await syncNewMail(pass, role, path));
+  for (const folder of states) await backfill(pass, folder);
+  return sentPath !== null;
+}
+
+async function runPass(deps: MailSyncDeps, mailboxId: string, started: Date, counts: Pass["counts"]): Promise<MailSyncOutcome> {
+  const mailbox = await readMailbox(deps.db, mailboxId);
+  if (!mailbox || (mailbox.status !== "PENDING_VERIFY" && mailbox.status !== "ACTIVE")) return "not_active";
+  if ((await disconnectMailboxesOfDepartedOwners(deps.db, { now: started, mailboxId })) > 0) return "not_active";
+
+  const credentialRef = mailbox.credentialRef;
+  const password = credentialRef === null ? null : await openCredential(deps.vault, credentialRef);
+  if (credentialRef === null || password === null) {
+    await recordSyncError(deps, mailboxId, "credential_unavailable");
+    return "credential_unavailable";
+  }
+
+  let session: MailImapSession;
+  try {
+    session = await deps.connectImap({ host: deps.config.imapHost, port: deps.config.imapPort, address: mailbox.address, password });
+  } catch (error) {
+    if (!(error instanceof MailImapError)) throw error;
+    if (error.code === "auth_failed") return (await recordAuthFailure(deps, mailboxId, credentialRef)) ? "auth_failed" : "not_active";
+    // Unreachable, timed out or garbled: not the password's fault. Status and failure count stay as they are.
+    await recordSyncError(deps, mailboxId, error.code);
+    return error.code;
+  }
+
+  try {
+    if (!(await markConnected(deps, mailboxId, credentialRef))) return "not_active";
+    if (mailbox.retiredCredentialRef !== null) await retireCredential(deps, mailboxId, mailbox.retiredCredentialRef);
+
+    const pass: Pass = { deps, mailbox, session, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, counts };
+    const sentFound = await syncFolders(pass);
+    // A missing sent folder stays reported; any other earlier error is cleared by a complete pass.
+    const finished = await deps.db.$executeRaw`
+      UPDATE Mailbox SET lastSyncAt = ${deps.now()}, lastSyncErrorCode = ${sentFound ? null : "sent_folder_not_found"}, updatedAt = ${deps.now()}
+      WHERE id = ${mailboxId} AND leaseOwner = ${deps.workerId} AND status IN ('PENDING_VERIFY', 'ACTIVE')`;
+    if (finished !== 1) return "not_active";
+    return mailbox.status === "PENDING_VERIFY" ? "verified" : "synced";
+  } catch (error) {
+    if (error instanceof PassStopped) return "not_active";
+    if (!(error instanceof MailImapError)) throw error;
+    await recordSyncError(deps, mailboxId, error.code);
+    return error.code;
+  } finally {
+    await session.close();
+  }
+}
+
+export async function syncMailboxOnce(deps: MailSyncDeps, mailboxId: string): Promise<MailSyncResult> {
+  const started = deps.now();
+  const counts = { inserted: 0, placeholders: 0, duplicates: 0 };
+  let outcome: MailSyncOutcome = "lease_busy";
+  if (await claimMailboxLease(deps.db, { mailboxId, workerId: deps.workerId, now: started })) {
+    try {
+      outcome = await runPass(deps, mailboxId, started, counts);
+    } finally {
+      await releaseMailboxLease(deps.db, { mailboxId, workerId: deps.workerId });
+    }
+  }
+  log({ event: "mail_sync_pass", mailboxId, outcome, ...counts, durationMs: deps.now().getTime() - started.getTime() });
+  return { outcome, ...counts };
+}

@@ -1,0 +1,822 @@
+import type { PrismaClient } from "@prisma/client";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { MailConfig } from "./config";
+import { requestMailboxDisconnect } from "./connect";
+import type { MailCredentialVault } from "./credential-vault";
+import {
+  MailImapError,
+  type MailImapConnector,
+  type MailImapErrorCode,
+  type MailImapSession,
+  type MailImapTextParts,
+} from "./imap";
+import { hashRfcMessageId } from "./normalize";
+import {
+  MAIL_NORMALIZE_SOURCE_MAX_BYTES,
+  MAIL_SYNC_LEASE_SECONDS,
+  MAIL_SYNC_MAX_MESSAGES_PER_PASS,
+  claimMailboxLease,
+  disconnectMailboxesOfDepartedOwners,
+  syncMailboxOnce,
+  type MailSyncDeps,
+} from "./sync";
+import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+
+/**
+ * The IMAP sync on a disposable MySQL (see lib/mail/testing/mysql-fixture.ts). The sync runs through the worker
+ * identity with exactly its least-privilege grants; the admin client seeds and inspects rows, the web client stands in
+ * for a member disconnecting. IMAP and the credential vault are in-memory fakes.
+ */
+const describeMysql = mailMysqlConfigured() ? describe.sequential : describe.skip;
+
+const MAIL_TABLES = ["MailAttachment", "MailMessageBody", "MailMessage", "MailboxFolderState", "MailboxAccess", "Mailbox"];
+const T0 = new Date("2026-12-03T08:00:00.000Z");
+const DAY_MS = 86_400_000;
+const ADDRESS = "alice@example.com";
+const SECRET = "app-secret-alice";
+const PORT_METHODS = new Set(["listFolders", "openReadOnly", "searchUidsSince", "fetchHeaders", "fetchSource", "fetchTextParts", "close"]);
+
+const CONFIG: MailConfig = Object.freeze({
+  imapHost: "imap.example.com",
+  imapPort: 993,
+  allowedDomains: ["example.com"],
+  backfillDays: 180,
+  bodyRetentionDays: 365,
+  headerRetentionDays: 1095,
+  syncIntervalSeconds: 300,
+  syncConcurrency: 2,
+  fetchMaxBytes: 52_428_800,
+  bodyMaxBytes: 1_048_576,
+  noticeUrl: null,
+});
+
+type FakeMessage = {
+  uid: number;
+  internalDate: Date;
+  messageId: string | null;
+  source: Buffer;
+  sizeBytes: number;
+  textParts?: MailImapTextParts;
+};
+type FakeFolder = { specialUse: string | null; uidValidity: bigint; messages: FakeMessage[] };
+
+/** Raw message bytes with the usual headers; `messageId: null` leaves Message-ID out. */
+function rawMail(input: { messageId: string | null; from: string; to: string; subject: string; body: string; date: Date }): Buffer {
+  const headers = [
+    ...(input.messageId === null ? [] : [`Message-ID: ${input.messageId}`]),
+    `From: ${input.from}`,
+    `To: ${input.to}`,
+    `Subject: ${input.subject}`,
+    `Date: ${input.date.toUTCString()}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=utf-8",
+  ];
+  return Buffer.from(`${headers.join("\r\n")}\r\n\r\n${input.body}\r\n`);
+}
+
+function mail(
+  uid: number,
+  daysAgo: number,
+  input: Partial<{ messageId: string | null; from: string; to: string; subject: string; body: string; source: Buffer; sizeBytes: number; textParts: MailImapTextParts }> = {},
+): FakeMessage {
+  const internalDate = new Date(T0.getTime() - daysAgo * DAY_MS);
+  const messageId = input.messageId === undefined ? `<m${uid}.${Math.round(daysAgo * 1000)}@example.com>` : input.messageId;
+  const source =
+    input.source ??
+    rawMail({
+      messageId,
+      from: input.from ?? "Sender <sender@example.com>",
+      to: input.to ?? ADDRESS,
+      subject: input.subject ?? `message ${uid}`,
+      body: input.body ?? `body of message ${uid}`,
+      date: internalDate,
+    });
+  return { uid, internalDate, messageId, source, sizeBytes: input.sizeBytes ?? source.length, textParts: input.textParts };
+}
+
+/**
+ * An in-memory IMAP account. Like a real server, `n:*` returns the last message when nothing is newer, and SEARCH SINCE
+ * compares whole days, so a message earlier on the cutoff day is still returned.
+ */
+class FakeImap {
+  folders = new Map<string, FakeFolder>();
+  calls: string[] = [];
+  passwords: string[] = [];
+  strayAccess: string[] = [];
+  connectResults: Array<MailImapErrorCode | null> = [];
+  onConnect: (() => Promise<void>) | null = null;
+  beforeFetch: ((uid: number) => Promise<void>) | null = null;
+  fetchFailure: ((uid: number) => Error | null) | null = null;
+
+  folder(path: string, specialUse: string | null = null, uidValidity = 1n): FakeMessage[] {
+    const folder = { specialUse, uidValidity, messages: [] as FakeMessage[] };
+    this.folders.set(path, folder);
+    return folder.messages;
+  }
+
+  fetched(): number[] {
+    return this.calls.filter((call) => call.startsWith("fetch")).map((call) => Number(call.split(":")[1]));
+  }
+
+  connector: MailImapConnector = async ({ password }) => {
+    this.calls.push("connect");
+    this.passwords.push(password);
+    await this.onConnect?.();
+    const failure = this.connectResults.shift();
+    if (failure) throw new MailImapError(failure);
+
+    let open: FakeFolder | null = null;
+    const opened = () => {
+      if (!open) throw new Error("no folder open");
+      return open;
+    };
+    const find = (uid: number) => {
+      const message = opened().messages.find((candidate) => candidate.uid === uid);
+      if (!message) throw new MailImapError("protocol_error");
+      return message;
+    };
+    const fetchStep = async (uid: number) => {
+      await this.beforeFetch?.(uid);
+      const failure = this.fetchFailure?.(uid);
+      if (failure) throw failure;
+    };
+    const session: MailImapSession = {
+      listFolders: async () => {
+        this.calls.push("listFolders");
+        return [...this.folders].map(([path, folder]) => ({ path, specialUse: folder.specialUse }));
+      },
+      openReadOnly: async (path) => {
+        this.calls.push(`openReadOnly:${path}`);
+        const folder = this.folders.get(path);
+        if (!folder) throw new MailImapError("protocol_error");
+        open = folder;
+        return { uidValidity: folder.uidValidity, uidNext: Math.max(0, ...folder.messages.map((m) => m.uid)) + 1 };
+      },
+      searchUidsSince: async (since) => {
+        this.calls.push("searchUidsSince");
+        const day = Date.UTC(since.getUTCFullYear(), since.getUTCMonth(), since.getUTCDate());
+        return opened().messages.filter((m) => m.internalDate.getTime() >= day).map((m) => m.uid).sort((a, b) => a - b);
+      },
+      fetchHeaders: (range) => {
+        const messages = [...opened().messages].sort((a, b) => a.uid - b.uid);
+        let selected: FakeMessage[];
+        if ("fromUid" in range) {
+          selected = messages.filter((m) => m.uid >= range.fromUid);
+          if (selected.length === 0 && messages.length > 0) selected = [messages[messages.length - 1]!];
+        } else {
+          selected = messages.filter((m) => range.uids.includes(m.uid));
+        }
+        this.calls.push(`headers:${"fromUid" in range ? `${range.fromUid}:*` : range.uids.length}`);
+        return (async function* () {
+          for (const m of selected) yield { uid: m.uid, rfcMessageId: m.messageId, sizeBytes: m.sizeBytes, internalDate: m.internalDate };
+        })();
+      },
+      fetchSource: async (uid, maxBytes) => {
+        this.calls.push(`fetchSource:${uid}:${maxBytes}`);
+        await fetchStep(uid);
+        const message = find(uid);
+        return { source: message.source.subarray(0, maxBytes), truncated: message.source.length > maxBytes };
+      },
+      fetchTextParts: async (uid, maxBytes) => {
+        this.calls.push(`fetchTextParts:${uid}:${maxBytes}`);
+        await fetchStep(uid);
+        const message = find(uid);
+        if (!message.textParts) throw new Error("test message has no text parts");
+        return message.textParts;
+      },
+      close: async () => {
+        this.calls.push("close");
+      },
+    };
+    // Any member beyond the read-only port (a flag, move or delete call) is recorded and fails the read-only test.
+    return new Proxy(session, {
+      get: (target, property, receiver) => {
+        if (typeof property === "string" && property !== "then" && !PORT_METHODS.has(property)) this.strayAccess.push(property);
+        return Reflect.get(target, property, receiver);
+      },
+    });
+  };
+}
+
+const vaultState = {
+  secrets: new Map<string, string>(),
+  mode: "ok" as "ok" | "missing" | "throws",
+  destroyed: [] as string[],
+  destroyFails: false,
+  destroyRequired: true,
+};
+const fakeVault: MailCredentialVault = {
+  async seal() {
+    throw new Error("the worker never seals");
+  },
+  async open(ref) {
+    // A plain Error: an implementation outside Core need not use Core's error class.
+    if (vaultState.mode === "throws") throw new Error("secret store endpoint unreachable");
+    if (vaultState.mode === "missing") return null;
+    return vaultState.secrets.get(ref) ?? null;
+  },
+  async destroy(ref) {
+    vaultState.destroyed.push(ref);
+    if (vaultState.destroyFails) throw new Error("secret store refused the delete");
+  },
+  get destroyRequired() {
+    return vaultState.destroyRequired;
+  },
+};
+
+describeMysql("member mail IMAP sync on MySQL", () => {
+  let admin: PrismaClient;
+  let web: PrismaClient;
+  let worker: PrismaClient;
+  let workspaceId: string;
+  const users = { alice: "", bob: "" };
+  let imap: FakeImap;
+  let clock: Date;
+
+  const deps = (overrides: Partial<MailSyncDeps> = {}): MailSyncDeps => ({
+    db: worker,
+    now: () => new Date(clock.getTime()),
+    connectImap: imap.connector,
+    vault: fakeVault,
+    config: CONFIG,
+    workerId: "worker-a",
+    ...overrides,
+  });
+
+  async function seedMailbox(data: Partial<{ status: string; credentialRef: string | null; retiredCredentialRef: string | null; authFailureCount: number }> = {}) {
+    const { id } = await admin.mailbox.create({
+      data: {
+        workspaceId,
+        kind: "PERSONAL",
+        address: ADDRESS,
+        ownerUserId: users.alice,
+        status: "ACTIVE",
+        credentialRef: "ref-alice",
+        consentVersion: "v1",
+        consentAt: T0,
+        consentByUserId: users.alice,
+        ...data,
+      },
+      select: { id: true },
+    });
+    return id;
+  }
+
+  const mailboxRow = (id: string) => admin.mailbox.findUniqueOrThrow({ where: { id } });
+  const messages = (mailboxId: string, folderRole?: string) =>
+    admin.mailMessage.findMany({ where: { mailboxId, ...(folderRole ? { folderRole } : {}) }, orderBy: [{ folderRole: "asc" }, { uid: "asc" }] });
+  const folderState = (mailboxId: string, folderRole: "INBOX" | "SENT") =>
+    admin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId, folderRole } } });
+
+  beforeAll(async () => {
+    ({ admin, web, worker } = mailTestClients());
+    const suffix = Date.now().toString(36);
+    ({ id: workspaceId } = await admin.workspace.create({ data: { name: "Mail sync fixture", slug: `mail-sync-${suffix}` } }));
+    for (const name of Object.keys(users) as Array<keyof typeof users>) {
+      ({ id: users[name] } = await admin.user.create({ data: { email: `${name}-${suffix}@example.com`, name } }));
+      await admin.membership.create({ data: { workspaceId, userId: users[name], role: "MEMBER" } });
+    }
+  });
+
+  beforeEach(async () => {
+    imap = new FakeImap();
+    clock = T0;
+    vaultState.secrets = new Map([["ref-alice", SECRET]]);
+    vaultState.mode = "ok";
+    vaultState.destroyed = [];
+    vaultState.destroyFails = false;
+    vaultState.destroyRequired = true;
+    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    await admin.membership.updateMany({ where: { workspaceId }, data: { status: "ACTIVE" } });
+    await admin.auditLog.deleteMany({ where: { workspaceId } });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    // No pass may reach past the read-only port.
+    expect(imap.strayAccess).toEqual([]);
+  });
+
+  afterAll(async () => {
+    if (admin) {
+      for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+      const ids = Object.values(users).filter(Boolean);
+      await admin.auditLog.deleteMany({ where: { workspaceId } });
+      await admin.workspace.deleteMany({ where: { id: workspaceId } });
+      await admin.membership.deleteMany({ where: { userId: { in: ids } } });
+      await admin.user.deleteMany({ where: { id: { in: ids } } });
+    }
+    await Promise.all([admin, web, worker].map((client) => client?.$disconnect()));
+  });
+
+  it("new messages advance the watermark and a pass with nothing new inserts nothing", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    inbox.push(mail(1, 3), mail(2, 2), mail(3, 1));
+    imap.folder("Sent Messages", "\\Sent").push(mail(1, 2, { from: ADDRESS, to: "bob@example.com" }));
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 4, placeholders: 0, duplicates: 0 });
+    // The connector got the vault's secret and the deployment's host, never anything the member typed.
+    expect(imap.passwords).toEqual([SECRET]);
+
+    inbox.push(mail(4, 0.5), mail(5, 0.25));
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ uidValidity: 1n, lastUid: 5n });
+
+    imap.calls = [];
+    // The server answers 6:* with message 5; it is below the watermark and is dropped without a fetch.
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 0, placeholders: 0, duplicates: 0 });
+    expect(imap.calls).toContain("headers:6:*");
+    expect(imap.fetched()).toEqual([]);
+    expect((await messages(mailboxId, "INBOX")).map((row) => row.uid)).toEqual([1n, 2n, 3n, 4n, 5n]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncAt: T0, lastSyncErrorCode: null, leaseOwner: null, leaseExpiresAt: null });
+  });
+
+  it("a crash in the middle of a batch leaves no gap and no duplicate on the next pass", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(...[1, 2, 3, 4, 5].map((uid) => mail(uid, 10 - uid)));
+    imap.folder("Sent", "\\Sent");
+    // Back-fill runs newest first: 5 and 4 commit, then the process dies while fetching 3.
+    imap.fetchFailure = (uid) => (uid === 3 ? new Error("simulated crash") : null);
+
+    await expect(syncMailboxOnce(deps(), mailboxId)).rejects.toThrow("simulated crash");
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([4n, 5n]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 4n });
+
+    // A crashed process leaves its lease behind; another worker takes over once it has expired.
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-a", leaseExpiresAt: new Date(T0.getTime() + 1000) } });
+    imap.fetchFailure = null;
+    clock = new Date(T0.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000 + 1000);
+    expect(await syncMailboxOnce(deps({ workerId: "worker-b" }), mailboxId)).toMatchObject({ outcome: "synced", inserted: 3, duplicates: 0 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([1n, 2n, 3n, 4n, 5n]);
+    expect(await syncMailboxOnce(deps({ workerId: "worker-b" }), mailboxId)).toMatchObject({ inserted: 0 });
+    expect(await messages(mailboxId)).toHaveLength(5);
+  });
+
+  it("a UIDVALIDITY change realigns existing rows by message id and fetches only unseen sources", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX", null, 7n);
+    inbox.push(mail(1, 3), mail(2, 2), mail(3, 1));
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    const before = await messages(mailboxId, "INBOX");
+
+    // The server renumbers the folder: the same three messages come back as 11–13, and 14 is new.
+    const renumbered = inbox.map((message) => ({ ...message, uid: message.uid + 10 }));
+    imap.folders.set("INBOX", { specialUse: null, uidValidity: 8n, messages: [...renumbered, mail(14, 0.5)] });
+    imap.calls = [];
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1, duplicates: 3 });
+    expect(imap.fetched()).toEqual([14]);
+    const after = await messages(mailboxId, "INBOX");
+    expect(after.map((row) => [row.uidValidity, row.uid])).toEqual([[8n, 11n], [8n, 12n], [8n, 13n], [8n, 14n]]);
+    // Realigned in place: same rows, same bodies, nothing deleted.
+    expect(after.slice(0, 3).map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(await admin.mailMessageBody.count({ where: { messageId: { in: before.map((row) => row.id) } } })).toBe(3);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ uidValidity: 8n, lastUid: 14n });
+  });
+
+  it("an unparseable message becomes a placeholder and does not block the next one", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 2), mail(2, 1, { source: Buffer.from("not a mail message at all") }), mail(3, 0.5));
+    imap.folder("Sent", "\\Sent");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 2, placeholders: 1, duplicates: 0 });
+    const rows = await messages(mailboxId, "INBOX");
+    expect(rows.map((row) => [row.uid, row.bodyState])).toEqual([[1n, "STORED"], [2n, "PARSE_FAILED"], [3n, "STORED"]]);
+    const placeholder = rows[1]!;
+    expect(placeholder).toMatchObject({ subject: "", fromAddress: null, toJson: "[]", ccJson: "[]", direction: "INBOUND" });
+    expect(placeholder.rfcMessageIdHash).toBe(hashRfcMessageId(imap.folders.get("INBOX")!.messages[1]!.messageId!));
+    expect(await admin.mailMessageBody.findUnique({ where: { messageId: placeholder.id } })).toBeNull();
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 1n });
+  });
+
+  it("an oversized message stores only its text part, takes attachment metadata from the structure and is marked truncated", async () => {
+    const mailboxId = await seedMailbox();
+    const textOnly = (text: string) =>
+      Buffer.from(
+        `Message-ID: <big@example.com>\r\nFrom: sender@example.com\r\nTo: ${ADDRESS}\r\nSubject: big\r\nMIME-Version: 1.0\r\n` +
+          `Content-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${text}\r\n`,
+      );
+    imap.folder("INBOX").push(
+      // Over the deployment's fetch limit.
+      mail(1, 2, {
+        messageId: "<big@example.com>",
+        sizeBytes: 141_970_149,
+        textParts: { source: textOnly("see the archive"), truncated: false, attachments: [{ filename: "archive.zip", contentType: "application/zip", sizeBytes: 141_000_000 }] },
+      }),
+      // Under the fetch limit but over what one message may feed the parser.
+      mail(2, 1, {
+        messageId: "<mid@example.com>",
+        sizeBytes: MAIL_NORMALIZE_SOURCE_MAX_BYTES + 1,
+        textParts: { source: textOnly("slides attached"), truncated: false, attachments: [{ filename: "slides.pdf", contentType: "application/pdf", sizeBytes: 2_200_000 }] },
+      }),
+      mail(3, 0.5),
+    );
+    imap.folder("Sent", "\\Sent");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 3 });
+    expect(imap.calls.filter((call) => call.startsWith("fetchTextParts"))).toEqual([
+      `fetchTextParts:2:${MAIL_NORMALIZE_SOURCE_MAX_BYTES}`,
+      `fetchTextParts:1:${MAIL_NORMALIZE_SOURCE_MAX_BYTES}`,
+    ]);
+    expect(imap.calls.filter((call) => call.startsWith("fetchSource"))).toEqual([`fetchSource:3:${MAIL_NORMALIZE_SOURCE_MAX_BYTES}`]);
+
+    const [big, mid] = await messages(mailboxId, "INBOX");
+    expect(big).toMatchObject({ sizeBytes: 141_970_149, hasAttachments: true, bodyState: "STORED" });
+    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: big!.id } })).toMatchObject({ textBody: "see the archive\n", truncated: true });
+    expect(await admin.mailAttachment.findMany({ where: { messageId: big!.id }, select: { filename: true, contentType: true, sizeBytes: true } })).toEqual([
+      { filename: "archive.zip", contentType: "application/zip", sizeBytes: 141_000_000 },
+    ]);
+    // Within the fetch limit and with its whole text part, nothing was cut.
+    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: mid!.id } })).toMatchObject({ truncated: false });
+    expect(await admin.mailAttachment.count({ where: { messageId: mid!.id } })).toBe(1);
+  });
+
+  it("a text part cut at the fetch limit is marked truncated without a broken character at the end", async () => {
+    const mailboxId = await seedMailbox();
+    // The fetch stopped inside the three bytes of the last "文".
+    const cut = Buffer.concat([
+      Buffer.from(`Message-ID: <cut@example.com>\r\nFrom: sender@example.com\r\nSubject: cut\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n`),
+      Buffer.from("中文中文", "utf8").subarray(0, 10),
+    ]);
+    imap.folder("INBOX").push(mail(1, 1, { messageId: "<cut@example.com>", sizeBytes: 90_000_000, textParts: { source: cut, truncated: true, attachments: [] } }));
+    imap.folder("Sent", "\\Sent");
+
+    await syncMailboxOnce(deps(), mailboxId);
+    const [row] = await messages(mailboxId);
+    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "中文中", truncated: true, bytes: 9 });
+  });
+
+  it("a self-addressed message appears once in inbox and once in sent with one thread key", async () => {
+    const mailboxId = await seedMailbox();
+    const self = { messageId: "<note-to-self@example.com>", from: `Alice <${ADDRESS}>`, to: ADDRESS, subject: "reminder" };
+    imap.folder("INBOX").push(mail(1, 1, self));
+    imap.folder("已发送", "\\Sent").push(mail(1, 1, self));
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 2 });
+    const rows = await messages(mailboxId);
+    expect(rows.map((row) => [row.folderRole, row.direction])).toEqual([["INBOX", "OUTBOUND"], ["SENT", "OUTBOUND"]]);
+    expect(rows[0]!.threadKey).toBe(rows[1]!.threadKey);
+    expect(await folderState(mailboxId, "SENT")).toMatchObject({ folderPath: "已发送" });
+  });
+
+  it("three consecutive authentication failures stop polling; a success in between resets the count", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    imap.connectResults = ["auth_failed", "auth_failed", null, "auth_failed", "auth_failed", "auth_failed"];
+
+    const outcomes: string[] = [];
+    const states: Array<[string, number]> = [];
+    for (let pass = 0; pass < 6; pass += 1) {
+      outcomes.push((await syncMailboxOnce(deps(), mailboxId)).outcome);
+      const row = await mailboxRow(mailboxId);
+      states.push([row.status, row.authFailureCount]);
+    }
+    expect(outcomes).toEqual(["auth_failed", "auth_failed", "synced", "auth_failed", "auth_failed", "auth_failed"]);
+    expect(states).toEqual([["ACTIVE", 1], ["ACTIVE", 2], ["ACTIVE", 0], ["ACTIVE", 1], ["ACTIVE", 2], ["AUTH_FAILED", 3]]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "auth_failed" });
+
+    imap.calls = [];
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
+    expect(imap.calls).toEqual([]);
+  });
+
+  it("a never-verified mailbox is marked failed on its first authentication failure", async () => {
+    const mailboxId = await seedMailbox({ status: "PENDING_VERIFY" });
+    imap.connectResults = ["auth_failed"];
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "auth_failed", inserted: 0, placeholders: 0, duplicates: 0 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "AUTH_FAILED", authFailureCount: 1, lastSyncErrorCode: "auth_failed" });
+  });
+
+  it("a first successful connection verifies the mailbox and syncs in the same pass", async () => {
+    const mailboxId = await seedMailbox({ status: "PENDING_VERIFY" });
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "verified", inserted: 1, placeholders: 0, duplicates: 0 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", authFailureCount: 0 });
+  });
+
+  it("unreachable and timeout errors never count as authentication failures", async () => {
+    const active = await seedMailbox({ authFailureCount: 2 });
+    imap.folder("INBOX").push(mail(1, 1), mail(2, 0.5));
+    imap.folder("Sent", "\\Sent");
+    imap.connectResults = ["unreachable", "timeout", "protocol_error"];
+    for (const code of ["unreachable", "timeout", "protocol_error"]) {
+      expect(await syncMailboxOnce(deps(), active)).toMatchObject({ outcome: code, inserted: 0 });
+      expect(await mailboxRow(active)).toMatchObject({ status: "ACTIVE", authFailureCount: 2, lastSyncErrorCode: code, lastSyncAt: null });
+    }
+
+    // A timeout in the middle of a pass keeps what was committed and the state.
+    imap.fetchFailure = (uid) => (uid === 1 ? new MailImapError("timeout") : null);
+    expect(await syncMailboxOnce(deps(), active)).toMatchObject({ outcome: "timeout", inserted: 1 });
+    expect(await mailboxRow(active)).toMatchObject({ status: "ACTIVE", authFailureCount: 0, lastSyncErrorCode: "timeout" });
+
+    await admin.mailbox.delete({ where: { id: active } });
+    const pending = await seedMailbox({ status: "PENDING_VERIFY" });
+    imap.connectResults = ["timeout"];
+    expect(await syncMailboxOnce(deps(), pending)).toMatchObject({ outcome: "timeout" });
+    expect(await mailboxRow(pending)).toMatchObject({ status: "PENDING_VERIFY", authFailureCount: 0, lastSyncErrorCode: "timeout" });
+  });
+
+  it("a credential the vault cannot open skips the pass without connecting", async () => {
+    const mailboxId = await seedMailbox();
+    for (const mode of ["missing", "throws"] as const) {
+      vaultState.mode = mode;
+      expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "credential_unavailable", inserted: 0, placeholders: 0, duplicates: 0 });
+      expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", authFailureCount: 0, lastSyncErrorCode: "credential_unavailable", leaseOwner: null });
+    }
+    expect(imap.calls).toEqual([]);
+  });
+
+  it("two concurrent passes on one mailbox: one runs, one reports lease_busy", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
+    let entered!: () => void;
+    const connecting = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    imap.onConnect = async () => {
+      entered();
+      await gate;
+    };
+
+    const first = syncMailboxOnce(deps({ workerId: "worker-a" }), mailboxId);
+    await connecting;
+    expect(await syncMailboxOnce(deps({ workerId: "worker-b" }), mailboxId)).toEqual({ outcome: "lease_busy", inserted: 0, placeholders: 0, duplicates: 0 });
+    release();
+    expect(await first).toMatchObject({ outcome: "synced", inserted: 1 });
+    expect(imap.calls.filter((call) => call === "connect")).toHaveLength(1);
+  });
+
+  it("an expired lease can be taken over", async () => {
+    const mailboxId = await seedMailbox();
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-x", leaseExpiresAt: new Date(T0.getTime() + 1) } });
+    expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: T0 })).toBe(false);
+
+    const later = new Date(T0.getTime() + 1);
+    expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: later })).toBe(true);
+    expect(await mailboxRow(mailboxId)).toMatchObject({
+      leaseOwner: "worker-a",
+      leaseExpiresAt: new Date(later.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000),
+      lastSyncAttemptAt: later,
+    });
+  });
+
+  it("first sync fetches newest first, at most 200 per pass, and nothing older than 180 days", { timeout: 180_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    // 40 old messages first (190–229 days), one on the cutoff day but an hour too old, then 1000 inside the window.
+    for (let uid = 1; uid <= 40; uid += 1) inbox.push(mail(uid, 230 - uid));
+    inbox.push(mail(41, 180 + 1 / 24));
+    for (let uid = 42; uid <= 1041; uid += 1) inbox.push(mail(uid, 179 - ((uid - 42) * 178) / 1000));
+    imap.folder("Sent", "\\Sent");
+
+    const inserted: number[] = [];
+    for (let pass = 0; pass < 5; pass += 1) {
+      imap.calls = [];
+      const result = await syncMailboxOnce(deps(), mailboxId);
+      inserted.push(result.inserted);
+      const fetched = imap.fetched();
+      expect(fetched).toEqual([...fetched].sort((a, b) => b - a));
+      if (pass === 0) expect(fetched[0]).toBe(1041);
+    }
+    expect(inserted).toEqual([200, 200, 200, 200, 200]);
+    expect(MAIL_SYNC_MAX_MESSAGES_PER_PASS).toBe(200);
+    const rows = await admin.mailMessage.findMany({ where: { mailboxId }, select: { uid: true, receivedAt: true } });
+    expect(rows).toHaveLength(1000);
+    expect(Math.min(...rows.map((row) => Number(row.uid)))).toBe(42);
+    const cutoff = T0.getTime() - 180 * DAY_MS;
+    expect(rows.every((row) => row.receivedAt.getTime() >= cutoff)).toBe(true);
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 0 });
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillDone: true });
+    expect(await admin.mailMessage.count({ where: { mailboxId } })).toBe(1000);
+  });
+
+  it("new mail in both folders is taken before back-fill uses the rest of the pass", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    for (let uid = 1; uid <= 250; uid += 1) inbox.push(mail(uid, 100 - uid / 10));
+    const sent = imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+
+    inbox.push(mail(251, 0.1));
+    sent.push(mail(1, 0.1, { from: ADDRESS }));
+    imap.calls = [];
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 52 });
+    expect(imap.fetched().slice(0, 2)).toEqual([251, 1]);
+    expect(await admin.mailMessage.count({ where: { mailboxId, folderRole: "SENT" } })).toBe(1);
+  });
+
+  it("a missing sent folder syncs the inbox and records sent_folder_not_found", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Drafts", "\\Drafts");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncAt: T0, lastSyncErrorCode: "sent_folder_not_found" });
+    expect(await folderState(mailboxId, "SENT")).toBeNull();
+
+    // Found by name when the server marks nothing as \Sent.
+    imap.folder("Sent Messages");
+    clock = new Date(T0.getTime() + 1000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced" });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+    expect(await folderState(mailboxId, "SENT")).toMatchObject({ folderPath: "Sent Messages" });
+  });
+
+  it("a disconnect requested mid-pass stops further rows from being committed", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(...[1, 2, 3, 4, 5].map((uid) => mail(uid, 10 - uid)));
+    imap.folder("Sent", "\\Sent").push(mail(1, 1, { from: ADDRESS }));
+    imap.beforeFetch = async (uid) => {
+      if (uid !== 3) return;
+      expect(await requestMailboxDisconnect(web, { viewer: { workspaceId, userId: users.alice }, actorName: "alice", mailboxId, now: T0 })).toEqual({ ok: true });
+    };
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active", inserted: 2 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([4n, 5n]);
+    expect(imap.fetched()).toEqual([5, 4, 3]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", leaseOwner: null, lastSyncAt: null });
+    expect(imap.calls.at(-1)).toBe("close");
+  });
+
+  it("an owner who is no longer an active member is disconnected instead of synced", async () => {
+    const mailboxId = await seedMailbox();
+    await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users.alice } }, data: { status: "INACTIVE" } });
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", disconnectRequestedAt: T0, leaseOwner: null });
+    expect(imap.calls).toEqual([]);
+    expect(vaultState.destroyed).toEqual([]);
+  });
+
+  it("the departed-owner check disconnects only personal mailboxes whose owner is not active", async () => {
+    const alice = await seedMailbox();
+    const { id: bob } = await admin.mailbox.create({
+      data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "AUTH_FAILED", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
+      select: { id: true },
+    });
+    const { id: shared } = await admin.mailbox.create({
+      data: { workspaceId, kind: "SHARED", address: "team@example.com", status: "ACTIVE", credentialRef: "ref-team", consentVersion: "v1", consentAt: T0, consentByUserId: users.alice },
+      select: { id: true },
+    });
+    await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users.bob } }, data: { status: "INACTIVE" } });
+
+    expect(await disconnectMailboxesOfDepartedOwners(worker, { now: T0 })).toBe(1);
+    expect((await mailboxRow(bob)).status).toBe("DISCONNECTING");
+    expect((await mailboxRow(alice)).status).toBe("ACTIVE");
+    expect((await mailboxRow(shared)).status).toBe("ACTIVE");
+    expect(await disconnectMailboxesOfDepartedOwners(worker, { now: T0 })).toBe(0);
+  });
+
+  it("folders are opened read-only", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent").push(mail(1, 1, { from: ADDRESS }));
+
+    await syncMailboxOnce(deps(), mailboxId);
+    expect(imap.calls.filter((call) => call.startsWith("openReadOnly"))).toEqual(["openReadOnly:INBOX", "openReadOnly:Sent", "openReadOnly:INBOX", "openReadOnly:Sent"]);
+    // afterEach asserts that nothing outside the read-only port was touched.
+  });
+
+  it("a member replacing the password during a pass is not judged by the old credential", async () => {
+    vaultState.secrets.set("ref-new", "app-secret-new");
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
+    const reconnect = async () => {
+      await admin.$executeRaw`
+        UPDATE Mailbox SET retiredCredentialRef = credentialRef, credentialRef = 'ref-new', status = 'PENDING_VERIFY',
+          authFailureCount = 0, lastSyncErrorCode = NULL, lastSyncAttemptAt = NULL, updatedAt = ${T0}
+        WHERE id = ${mailboxId}`;
+    };
+
+    // The old password fails while the new one is being saved: the new one is not marked failed.
+    imap.onConnect = reconnect;
+    imap.connectResults = ["auth_failed"];
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "PENDING_VERIFY", authFailureCount: 0, credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+
+    // The old password still works while the new one is being saved: the new one stays unverified and the old one is not destroyed.
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "ACTIVE", credentialRef: "ref-alice", retiredCredentialRef: null } });
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active", inserted: 0 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+    expect(vaultState.destroyed).toEqual([]);
+    expect(await messages(mailboxId)).toEqual([]);
+  });
+
+  it("a disconnect while connecting is not overwritten by an authentication failure", async () => {
+    const mailboxId = await seedMailbox({ status: "PENDING_VERIFY" });
+    imap.onConnect = async () => {
+      await requestMailboxDisconnect(web, { viewer: { workspaceId, userId: users.alice }, actorName: "alice", mailboxId, now: T0 });
+    };
+    imap.connectResults = ["auth_failed"];
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", authFailureCount: 0, lastSyncErrorCode: null });
+  });
+
+  it("a second copy of a message under another UID is stored once", async () => {
+    const mailboxId = await seedMailbox();
+    const original = mail(2, 1, { messageId: "<copy@example.com>" });
+    // Back-fill takes 2 first. The server's envelope for the older copy has no Message-ID, so only the insert finds it
+    // already stored.
+    imap.folder("INBOX").push({ ...original, uid: 1, messageId: null }, original);
+    imap.folder("Sent", "\\Sent");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 1 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([2n]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 1n });
+  });
+
+  it("a retired credential is destroyed once the new one is verified, and kept when the vault cannot delete it", async () => {
+    vaultState.secrets.set("ref-new", "app-secret-new");
+    imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+
+    const failing = await seedMailbox({ status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+    vaultState.destroyFails = true;
+    expect(await syncMailboxOnce(deps(), failing)).toMatchObject({ outcome: "verified" });
+    expect(vaultState.destroyed).toEqual(["ref-alice"]);
+    expect(await mailboxRow(failing)).toMatchObject({ status: "ACTIVE", retiredCredentialRef: "ref-alice" });
+
+    // Retried on the next pass.
+    vaultState.destroyFails = false;
+    expect(await syncMailboxOnce(deps(), failing)).toMatchObject({ outcome: "synced" });
+    expect(vaultState.destroyed).toEqual(["ref-alice", "ref-alice"]);
+    expect(await mailboxRow(failing)).toMatchObject({ retiredCredentialRef: null, credentialRef: "ref-new" });
+    expect(imap.passwords).toEqual(["app-secret-new", "app-secret-new"]);
+
+    // A vault whose reference is the ciphertext itself has nothing to delete: the column is just cleared.
+    await admin.mailbox.update({ where: { id: failing }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-alice" } });
+    vaultState.destroyRequired = false;
+    vaultState.destroyed = [];
+    await syncMailboxOnce(deps(), failing);
+    expect(vaultState.destroyed).toEqual([]);
+    expect(await mailboxRow(failing)).toMatchObject({ retiredCredentialRef: null });
+  });
+
+  it("a retired reference still held by another mailbox is not destroyed", async () => {
+    vaultState.secrets.set("ref-new", "app-secret-new");
+    imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    const mailboxId = await seedMailbox({ status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-shared" });
+    await admin.mailbox.create({
+      data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-shared", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
+    });
+
+    await syncMailboxOnce(deps(), mailboxId);
+    expect(vaultState.destroyed).toEqual([]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ retiredCredentialRef: null });
+  });
+
+  it("a pass stops taking new messages once its time budget is spent and resumes on the next", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(...[1, 2, 3, 4].map((uid) => mail(uid, 10 - uid)));
+    imap.folder("Sent", "\\Sent");
+    // Each fetch takes four minutes of wall time.
+    imap.beforeFetch = async () => {
+      clock = new Date(clock.getTime() + 240_000);
+    };
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([3n, 4n]);
+    imap.beforeFetch = null;
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
+    expect(await messages(mailboxId)).toHaveLength(4);
+  });
+
+  it("no log line carries a subject, an address or body text", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg, (_key, value) => (typeof value === "bigint" ? value.toString() : value)))).join(" "));
+      });
+    }
+    const mailboxId = await seedMailbox();
+    const secretBits = { subject: "Quarterly payroll adjustments", from: "Carol Payroll <carol.payroll@example.com>", body: "The confidential figure is 98765." };
+    imap.folder("INBOX").push(mail(1, 1, secretBits), mail(2, 0.5, { source: Buffer.from("garbage without headers") }));
+    imap.folder("Sent", "\\Sent").push(mail(1, 1, { from: ADDRESS, to: "dave.outside@example.com", subject: secretBits.subject }));
+
+    await syncMailboxOnce(deps(), mailboxId);
+    imap.connectResults = ["auth_failed"];
+    await syncMailboxOnce(deps(), mailboxId);
+    vaultState.destroyFails = true;
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-old" } });
+    await syncMailboxOnce(deps(), mailboxId);
+
+    expect(lines.length).toBeGreaterThan(0);
+    const output = lines.join("\n");
+    for (const forbidden of ["Quarterly", "payroll", "98765", "@example.com", "alice", "dave", SECRET, "ref-old", "ref-alice"]) {
+      expect(output).not.toContain(forbidden);
+    }
+    expect(output).toContain(mailboxId);
+  });
+});
