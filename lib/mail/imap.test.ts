@@ -468,6 +468,11 @@ describe("mail / imap port against a loopback IMAP server", () => {
     session.abort();
     const error = await fetching;
     expect(error).toBeInstanceOf(MailImapError);
+    // Later calls fail too, rather than answering "nothing found" from a client that still thinks a folder is open.
+    await expect(collect(session.fetchHeaders({ fromUid: 1 }))).rejects.toBeInstanceOf(MailImapError);
+    await expect(session.searchUidsSince(new Date())).rejects.toBeInstanceOf(MailImapError);
+    await expect(session.fetchSource(3, 1000)).rejects.toBeInstanceOf(MailImapError);
+    await expect(session.openReadOnly("INBOX")).rejects.toBeInstanceOf(MailImapError);
     await session.close();
     // Well inside the socket timeout: nothing waited for the server.
     expect(Date.now() - started).toBeLessThan(2000);
