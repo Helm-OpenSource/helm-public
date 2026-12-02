@@ -8515,3 +8515,104 @@ model CaioGoalLedgerHead {
   updatedAt       DateTime @default(now()) @updatedAt
 }
 
+// Member mail (read-only company mailbox sync). Closed sets are VarChar plus CHECK constraints in
+// prisma/migrations/20261203100000_member_mail_tables; no relations (relationMode = "prisma").
+model Mailbox {
+  id                    String    @id @default(cuid())
+  workspaceId           String
+  kind                  String    @db.VarChar(16) // PERSONAL | SHARED
+  address               String    @db.VarChar(191) // lower-case
+  ownerUserId           String?
+  status                String    @db.VarChar(24) // PENDING_VERIFY | ACTIVE | AUTH_FAILED | DISCONNECTING
+  credentialRef         String?   @db.Text
+  retiredCredentialRef  String?   @db.Text
+  consentVersion        String    @db.VarChar(32)
+  consentAt             DateTime
+  consentByUserId       String
+  authFailureCount      Int       @default(0)
+  lastSyncAttemptAt     DateTime?
+  lastSyncAt            DateTime?
+  lastSyncErrorCode     String?   @db.VarChar(64)
+  disconnectRequestedAt DateTime?
+  leaseOwner            String?   @db.VarChar(64)
+  leaseExpiresAt        DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@unique([workspaceId, address])
+  @@unique([workspaceId, ownerUserId])
+  @@index([status, lastSyncAttemptAt])
+}
+
+model MailboxAccess {
+  id              String   @id @default(cuid())
+  mailboxId       String
+  userId          String
+  canRead         Boolean  @default(true)
+  canSend         Boolean  @default(false)
+  grantedByUserId String
+  createdAt       DateTime @default(now())
+
+  @@unique([mailboxId, userId])
+  @@index([userId])
+}
+
+model MailboxFolderState {
+  id                String   @id @default(cuid())
+  mailboxId         String
+  folderRole        String   @db.VarChar(8) // INBOX | SENT
+  folderPath        String   @db.VarChar(255)
+  uidValidity       BigInt
+  lastUid           BigInt   @default(0)
+  backfillCursorUid BigInt?
+  backfillDone      Boolean  @default(false)
+  updatedAt         DateTime @updatedAt
+
+  @@unique([mailboxId, folderRole])
+}
+
+model MailMessage {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  mailboxId        String
+  folderRole       String    @db.VarChar(8)
+  uidValidity      BigInt
+  uid              BigInt
+  rfcMessageIdHash String?   @db.Char(64)
+  threadKey        String    @db.Char(64)
+  subject          String    @db.Text
+  fromName         String?   @db.VarChar(255)
+  fromAddress      String?   @db.VarChar(320)
+  toJson           String    @db.LongText
+  ccJson           String    @db.LongText
+  sentAt           DateTime?
+  receivedAt       DateTime
+  direction        String    @db.VarChar(8) // INBOUND | OUTBOUND
+  hasAttachments   Boolean   @default(false)
+  sizeBytes        Int
+  bodyState        String    @db.VarChar(16) // STORED | PARSE_FAILED | PURGED
+  createdAt        DateTime  @default(now())
+
+  @@unique([mailboxId, folderRole, uidValidity, uid])
+  @@unique([mailboxId, folderRole, rfcMessageIdHash])
+  @@index([mailboxId, threadKey, receivedAt])
+  @@index([mailboxId, receivedAt])
+  @@index([bodyState, receivedAt])
+}
+
+model MailMessageBody {
+  messageId String  @id
+  textBody  String  @db.LongText
+  truncated Boolean @default(false)
+  bytes     Int
+}
+
+model MailAttachment {
+  id          String @id @default(cuid())
+  messageId   String
+  filename    String @db.VarChar(255)
+  contentType String @db.VarChar(127)
+  sizeBytes   Int
+
+  @@index([messageId])
+}

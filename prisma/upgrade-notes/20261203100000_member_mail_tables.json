@@ -1,0 +1,75 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261203100000_member_mail_tables",
+  "summary": {
+    "zh": "新建成员邮件的六张表：邮箱、邮箱访问授权、文件夹水位、邮件信头、邮件纯文本正文、附件元数据。不改任何已有表，不写数据；本片不含读写代码，也不加环境开关。",
+    "en": "Creates the six member mail tables: mailbox, mailbox access, folder watermark, message headers, plain-text message body and attachment metadata. No existing table changes and no data is written; this part ships no read or write code and no environment switch."
+  },
+  "ddl": [
+    {
+      "table": "Mailbox",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "MailboxAccess",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "MailboxFolderState",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "MailMessage",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "MailMessageBody",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "MailAttachment",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "新增表，回滚是回代码、保留表；删表不是回滚。",
+      "en": "New tables only: roll back the code and keep the tables; dropping them is not a rollback."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "在 information_schema.COLUMNS 中确认六张表的列与迁移文件一致，其中邮件正文、收件人和抄送列表是 longtext，主题和凭据引用是 text。",
+      "en": "Confirm the six tables' columns against the migration file in information_schema.COLUMNS; the message body and the to / cc lists are longtext, the subject and the credential reference are text."
+    },
+    {
+      "zh": "在 information_schema.TABLE_CONSTRAINTS 中确认闭集 CHECK（邮箱类型与状态、文件夹角色、方向、正文状态）、个人邮箱必须有归属人而共享邮箱没有的 CHECK，以及各唯一键都已建立。",
+      "en": "Confirm in information_schema.TABLE_CONSTRAINTS the closed-set CHECKs (mailbox kind and status, folder role, direction, body state), the CHECK that a personal mailbox has an owner and a shared one has none, and every unique key."
+    },
+    {
+      "zh": "上表的算法与锁为 MySQL 8.0 / 8.4 新建表的预期行为，未实测；CHECK 约束要求 MySQL 8.0.16 及以上才会生效。升级前先在同版本 MySQL 上演练迁移。",
+      "en": "The algorithms and locks above are expected MySQL 8.0 / 8.4 behaviour for new tables, not measured; CHECK constraints are enforced only from MySQL 8.0.16. Rehearse the migration on the same MySQL version before upgrading."
+    }
+  ]
+}
