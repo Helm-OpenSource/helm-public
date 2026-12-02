@@ -1,12 +1,13 @@
 -- Member mail (2026-12-03, phase 1): a member connects their own company mailbox read-only and the sync worker
--- copies the inbox and sent folders into these six tables. New tables only; no existing table is touched. Until
--- the deployment switch HELM_MEMBER_MAIL_ENABLED is first turned on (it defaults to off) every table stays empty.
+-- copies the inbox and sent folders into these six tables. New tables only; no existing table is touched. No code
+-- writes them yet and the deployment switch for the feature comes with a later change; until then every table
+-- stays empty.
 --
 -- Mailbox: one row per connected mailbox. A PERSONAL mailbox belongs to exactly one member (one per member per
 -- workspace; MySQL admits repeated NULLs, so SHARED rows without an owner coexist). The credential is held in a
 -- vault outside the database; only its reference is stored. lastSyncAttemptAt is written by the worker's lease
 -- claim and drives the polling interval.
--- MailboxAccess: members other than the owner who may read a mailbox.
+-- MailboxAccess: who may read a mailbox, one row per member; a personal mailbox's owner has a row of their own too.
 -- MailboxFolderState: per-folder IMAP watermark (UIDVALIDITY, last UID, backfill cursor).
 -- MailMessage / MailMessageBody / MailAttachment: message headers, the plain-text body, and attachment metadata
 -- only (file name, type, size; never content).
