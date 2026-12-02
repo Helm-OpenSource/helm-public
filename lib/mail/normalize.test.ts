@@ -89,6 +89,8 @@ describe("mail / normalize", () => {
       expect(mail.textBody).not.toContain("color:red");
       expect(mail.textBody).not.toContain("iVBORw0KGgo");
     }
+    // An inline image is recorded like any other attachment: metadata only, no name of its own.
+    expect((await normalizeMailSource(related, LIMITS)).attachments).toEqual([{ filename: "", contentType: "image/png", sizeBytes: 8 }]);
   });
 
   it("a body over the limit is cut on a character boundary and marked truncated", async () => {
@@ -203,6 +205,9 @@ describe("mail / normalize", () => {
     expect(blank.sentAt).toBeNull();
     const dated = await normalizeMailSource(message([...BASE, PLAIN, "Date: Tue, 01 Dec 2026 09:30:00 +0800"], "x"), LIMITS);
     expect(dated.sentAt?.toISOString()).toBe("2026-12-01T01:30:00.000Z");
+    // The trailing zone comment many mail servers add does not stop the date from parsing.
+    const commented = await normalizeMailSource(message([...BASE, PLAIN, "Date: Tue, 01 Dec 2026 09:30:00 +0800 (CST)"], "x"), LIMITS);
+    expect(commented.sentAt?.toISOString()).toBe("2026-12-01T01:30:00.000Z");
   });
 
   it("attachments yield metadata only", async () => {
