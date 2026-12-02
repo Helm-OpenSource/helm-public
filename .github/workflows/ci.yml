@@ -193,7 +193,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
-            caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
+            caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
+            member-mail-mysql]
     steps:
       - name: Require successful upstream checks
         env:
@@ -234,7 +235,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
-            caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql]
+            caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
+            member-mail-mysql]
     steps:
       - name: Require successful upstream checks
         env:
@@ -1414,6 +1416,124 @@ jobs:
       - name: Remove isolated bootstrap credential on all outcomes
         if: always()
         run: rm -f "${RUNNER_TEMP}/helm-goal-ledger-root-password"
+
+  member-mail-mysql:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
+    name: Member Mail MySQL
+    runs-on: ubuntu-latest
+    needs: [type-check, repo-guards]
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: helm_member_mail_ci
+        ports:
+          - '127.0.0.1:3306:3306'
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      HELM_CI_MYSQL_DATABASE: helm_member_mail_ci
+      HELM_CI_MYSQL_USER: helm_ci
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mint isolated migration and fixture MySQL credentials
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          app_password="$(openssl rand -hex 24)"
+          web_password="$(openssl rand -hex 24)"
+          worker_password="$(openssl rand -hex 24)"
+          root_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${app_password}"
+          echo "::add-mask::${web_password}"
+          echo "::add-mask::${worker_password}"
+          echo "::add-mask::${root_password}"
+          bootstrap_sql="$(mktemp)"
+          chmod 600 "${bootstrap_sql}"
+          {
+            printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s';\n" \
+              "${HELM_CI_MYSQL_USER}" "${app_password}"
+            printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+              "${HELM_CI_MYSQL_DATABASE}" "${HELM_CI_MYSQL_USER}"
+            # Fixture identities start with no privilege; the grant step below
+            # applies exactly lib/mail/least-privilege-matrix.json after the
+            # migrations exist.
+            printf "CREATE USER 'mail_web'@'%%' IDENTIFIED BY '%s';\n" "${web_password}"
+            printf "CREATE USER 'mail_worker'@'%%' IDENTIFIED BY '%s';\n" "${worker_password}"
+            # Same ephemeral-container-only exception as the jobs above: older
+            # migrations create triggers under binary logging (error 1419).
+            printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"
+            printf "ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "FLUSH PRIVILEGES;\n"
+          } >"${bootstrap_sql}"
+          docker exec -i "${HELM_CI_MYSQL_CONTAINER}" \
+            mysql --host=127.0.0.1 --protocol=tcp --user=root --batch \
+            <"${bootstrap_sql}"
+          rm -f "${bootstrap_sql}"
+          (umask 077; printf '%s\n' "${root_password}" >"${RUNNER_TEMP}/helm-member-mail-root-password")
+          credential="${HELM_CI_MYSQL_USER}:${app_password}"
+          url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
+          {
+            printf 'DATABASE_URL=%s\n' "${url}"
+            printf 'MAIL_DATABASE_URL=%s\n' "${url}"
+          } >>"${GITHUB_ENV}"
+          credential="mail_web:${web_password}"
+          url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
+          {
+            printf 'MAIL_WEB_DATABASE_URL=%s\n' "${url}"
+          } >>"${GITHUB_ENV}"
+          credential="mail_worker:${worker_password}"
+          url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
+          {
+            printf 'MAIL_WORKER_DATABASE_URL=%s\n' "${url}"
+          } >>"${GITHUB_ENV}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run db:generate
+
+      - name: Replay migrations on an empty database
+        run: npx tsx prisma/setup-db.ts prepare
+
+      - name: Grant the least-privilege fixture identities
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          IFS= read -r root_password <"${RUNNER_TEMP}/helm-member-mail-root-password"
+          npx tsx scripts/mail-grant-fixture.ts "${HELM_CI_MYSQL_DATABASE}" |
+            MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          unset root_password
+
+      # Runs every lib/mail/*.mysql.test.ts the script lists, as the fixture identities.
+      - name: Verify the member mail tables against MySQL as the fixture identities
+        run: npm run test:mail:mysql
+
+      - name: Remove isolated bootstrap credential on all outcomes
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/helm-member-mail-root-password"
 
   member-gateway-signal-mysql:
     if: >-
