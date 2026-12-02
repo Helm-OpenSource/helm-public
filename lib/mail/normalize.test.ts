@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAIL_HTML_TO_TEXT_MAX_BYTES,
   MAIL_SUBJECT_MAX_CHARS,
   MailParseError,
   deriveThreadKey,
@@ -367,6 +368,64 @@ describe("mail / normalize", () => {
     expect(mail.fromAddress).toBeNull();
     expect(mail.attachments[0]!.filename).toHaveLength(255);
     expect(mail.attachments[0]!.contentType.length).toBeLessThanOrEqual(127);
+  });
+
+  it("names, subject and file names are well-formed text even when an encoded word carries a lone surrogate", async () => {
+    // UTF-16BE bytes D8 00 00 41: a high surrogate with nothing after it, then "A".
+    const lone = "=?UTF-16BE?B?2AAAQQ==?=";
+    const mail = await normalizeMailSource(
+      message(
+        [`From: ${lone} <sender@example.com>`, `To: ${lone} <reader@example.com>`, `Subject: ${lone}`, "MIME-Version: 1.0", 'Content-Type: multipart/mixed; boundary="b"'],
+        ["--b", PLAIN, "", "hello", "--b", `Content-Type: application/pdf; name="${lone}"`, `Content-Disposition: attachment; filename="${lone}"`,
+          "Content-Transfer-Encoding: base64", "", "AAAA", "--b--", ""].join("\r\n"),
+      ),
+      LIMITS,
+    );
+    expect(mail.subject).toBe("\uFFFDA");
+    expect(mail.fromName).toBe("\uFFFDA");
+    expect(mail.to).toEqual([{ name: "\uFFFDA", address: "reader@example.com" }]);
+    expect(mail.attachments.map((attachment) => attachment.filename)).toEqual(["\uFFFDA"]);
+  });
+
+  it("a Date header outside the years the database can store gives no date", async () => {
+    const sentAt = async (date: string) => (await normalizeMailSource(message([...BASE, PLAIN, `Date: ${date}`], "x"), LIMITS)).sentAt;
+    expect(await sentAt("Fri, 01 Jan 10000 00:00:00 +0000")).toBeNull();
+    expect(await sentAt("Tue, 31 Dec 0999 23:59:59 +0000")).toBeNull();
+    expect(await sentAt("Fri, 31 Dec 9999 23:59:59 +0000")).toEqual(new Date("9999-12-31T23:59:59.000Z"));
+    expect(await sentAt("Wed, 01 Jan 1000 00:00:00 +0000")).toEqual(new Date("1000-01-01T00:00:00.000Z"));
+  });
+
+  it("a header block over the parser's per-part limit is a parse error, not a crash", async () => {
+    // About 1.1 MiB of To addresses: the parser returns such a message without any headers at all.
+    const to = `To: ${Array.from({ length: 56_000 }, (_unused, n) => `r${n}@example.com`).join(",\r\n ")}`;
+    const error = await normalizeMailSource(message(["From: sender@example.com", to, "Subject: s", PLAIN], "x"), LIMITS).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(MailParseError);
+  });
+
+  it("deeply nested HTML is cut before it is turned into text, so a large one is done in seconds", { timeout: 120_000 }, async () => {
+    const html = `<html><body>${"<div>".repeat(380_000)}deep text</body></html>`;
+    expect(Buffer.byteLength(html)).toBeGreaterThan(1_800_000);
+    const started = Date.now();
+    const outcome = await normalizeMailSource(message([...BASE, "Content-Type: text/html; charset=utf-8"], html), LIMITS).then(
+      (mail) => mail,
+      (caught: unknown) => caught,
+    );
+    expect(Date.now() - started).toBeLessThan(3000);
+    // Even cut, nesting this deep is more than the converter takes: the message is unreadable, and is stored as a
+    // placeholder, instead of holding up the worker for a minute.
+    expect(outcome).toBeInstanceOf(MailParseError);
+  });
+
+  it("HTML longer than the converter's limit is cut and the body marked truncated", async () => {
+    const html = `<p>${"word ".repeat(80_000)}</p><p>tail marker</p>`;
+    expect(Buffer.byteLength(html)).toBeGreaterThan(MAIL_HTML_TO_TEXT_MAX_BYTES);
+    const mail = await normalizeMailSource(message([...BASE, "Content-Type: text/html; charset=utf-8"], html), LIMITS);
+    expect(mail.truncated).toBe(true);
+    expect(mail.textBody).toContain("word word");
+    expect(mail.textBody).not.toContain("tail marker");
   });
 
   it("garbage input raises a parse error", async () => {

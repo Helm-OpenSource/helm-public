@@ -434,6 +434,123 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 1n });
   });
 
+  it("messages a sender can shape against the parser or the database are stored, and the folder moves past them", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    const raw = (uid: number, headers: string[]) =>
+      Buffer.from([`Message-ID: <shaped.${uid}@example.com>`, "From: sender@example.com", `To: ${ADDRESS}`, ...headers, "MIME-Version: 1.0",
+        "Content-Type: text/plain; charset=utf-8", "", `body ${uid}`, ""].join("\r\n"));
+    const shaped = (uid: number, headers: string[]) => mail(uid, 0.5, { messageId: `<shaped.${uid}@example.com>`, source: raw(uid, headers) });
+    inbox.push(
+      // A Date header in the year 10000.
+      shaped(1, ["Subject: far future", "Date: Fri, 01 Jan 10000 00:00:00 +0000"]),
+      // About 1.1 MiB of To addresses: over the parser's header limit, under the whole-message fetch limit.
+      shaped(2, ["Subject: many recipients", `Cc: ${Array.from({ length: 56_000 }, (_unused, n) => `r${n}@example.com`).join(",\r\n ")}`]),
+      // A UTF-16 encoded word holding a lone surrogate.
+      shaped(3, ["Subject: =?UTF-16BE?B?2AAAQQ==?="]),
+      mail(4, 0.25),
+    );
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 3, placeholders: 1, duplicates: 0 });
+    const rows = await messages(mailboxId, "INBOX");
+    expect(rows.map((row) => [row.uid, row.bodyState])).toEqual([[1n, "STORED"], [2n, "PARSE_FAILED"], [3n, "STORED"], [4n, "STORED"]]);
+    expect(rows[0]).toMatchObject({ subject: "far future", sentAt: null });
+    expect(rows[2]).toMatchObject({ subject: "\uFFFDA" });
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 4n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null, leaseToken: null });
+  });
+
+  it("a server date the database cannot hold is a protocol error, recorded before anything is fetched", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push({ ...mail(1, 0.5), internalDate: new Date(Date.UTC(10000, 0, 1)) });
+    imap.calls = [];
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "protocol_error", inserted: 0, placeholders: 0 });
+    expect(imap.fetched()).toEqual([]);
+    expect(await messages(mailboxId)).toEqual([]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "protocol_error", leaseToken: null });
+  });
+
+  /** Fails the message insert inside the store transaction while `fails` says so; everything else goes to the database. */
+  const failingInsert = (fails: (data: { uid: bigint; bodyState: string }) => boolean) =>
+    new Proxy(worker, {
+      get(target, property) {
+        if (property === "$transaction") {
+          return (work: (tx: unknown) => Promise<unknown>) =>
+            target.$transaction(async (tx) =>
+              work(
+                new Proxy(tx, {
+                  get(inner, key) {
+                    if (key === "mailMessage") {
+                      return {
+                        create: (args: { data: { uid: bigint; bodyState: string } }) =>
+                          fails(args.data) ? Promise.reject(new Error("lock wait timeout storing the message")) : inner.mailMessage.create(args as never),
+                      };
+                    }
+                    const value = Reflect.get(inner, key, inner) as unknown;
+                    return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(inner) : value;
+                  },
+                }),
+              ),
+            );
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+  it("a message the database refuses is stored as a placeholder and the folder moves past it", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5), mail(2, 0.25));
+
+    const db = failingInsert((data) => data.uid === 1n && data.bodyState === "STORED");
+    expect(await syncMailboxOnce(deps({ db }), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 1, duplicates: 0 });
+    expect((await messages(mailboxId, "INBOX")).map((row) => [row.uid, row.bodyState])).toEqual([[1n, "PARSE_FAILED"], [2n, "STORED"]]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 2n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+  });
+
+  it("a message whose placeholder cannot be stored either stops the pass with store_failed and is tried again", async () => {
+    const lines: string[] = [];
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(" "));
+      });
+    }
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5), mail(2, 0.25));
+    imap.calls = [];
+
+    expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n) }), mailboxId)).toEqual({
+      outcome: "store_failed",
+      inserted: 0,
+      placeholders: 0,
+      duplicates: 0,
+    });
+    expect(await messages(mailboxId)).toEqual([]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed", leaseToken: null });
+    // The pass stopped at the message: the next one was not fetched, nor the sent folder opened.
+    expect(imap.fetched()).toEqual([1]);
+    expect(imap.calls).not.toContain("openReadOnly:Sent");
+    expect(lines.join("\n")).not.toMatch(/lock wait|example\.com|message 1/u);
+
+    clock = new Date(T0.getTime() + 600_000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+  });
+
   it("an oversized message stores only its text part, takes attachment metadata from the structure and is marked truncated", async () => {
     const mailboxId = await seedMailbox();
     const textOnly = (text: string) =>

@@ -44,8 +44,30 @@ const ATTACHMENT_CONTENT_TYPE_MAX_CHARS = 127;
 // simpleParser never rejects on arbitrary bytes, so a source carrying none of these is not a mail message.
 const MESSAGE_HEADERS = ["from", "sender", "to", "cc", "subject", "date", "message-id", "content-type", "mime-version", "received"];
 
-// Keep inline images as cid: links (not base64 data URIs) and skip the HTML renderings of the text we never use.
-const PARSER_OPTIONS: SimpleParserOptions = { keepCidLinks: true, skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true };
+// Keep inline images as cid: links (not base64 data URIs) and skip the HTML renderings of the text we never use. The
+// message itself is parsed without turning HTML into text: that conversion is done in htmlToText, on a bounded input.
+const MESSAGE_PARSER_OPTIONS: SimpleParserOptions = {
+  keepCidLinks: true,
+  skipImageLinks: true,
+  skipTextToHtml: true,
+  skipTextLinks: true,
+  skipHtmlToText: true,
+};
+const HTML_TO_TEXT_OPTIONS: SimpleParserOptions = { keepCidLinks: true, skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true };
+/**
+ * The most HTML handed to the text converter. Its cost grows faster than the input on deeply nested markup: measured
+ * on nested divs, 256 KiB took about 0.56 s, 512 KiB 3.6 s and 1.9 MiB about a minute, with the event loop blocked
+ * throughout. Longer HTML is cut here and the body marked truncated.
+ */
+export const MAIL_HTML_TO_TEXT_MAX_BYTES = 256 * 1024;
+
+/** MailMessage.sentAt and receivedAt are DATETIME columns, which hold the years 1000 to 9999. */
+const DATETIME_MIN_MS = Date.UTC(1000, 0, 1);
+const DATETIME_MAX_MS = Date.UTC(10000, 0, 1) - 1;
+export function isStorableDateTime(date: Date): boolean {
+  const time = date.getTime();
+  return time >= DATETIME_MIN_MS && time <= DATETIME_MAX_MS;
+}
 
 const REPLY_PREFIX = /^\s*(?:re|fw|fwd|回复|答复|转发)\s*(?:\[\d+\])?\s*[:：]\s*/i;
 
@@ -101,14 +123,9 @@ function cutToBytes(text: string, maxBytes: number): { text: string; bytes: numb
 
 async function parse(source: Buffer): Promise<ParsedMail> {
   if (source.length === 0) throw new MailParseError("mail source is empty");
-  let mail: ParsedMail;
-  try {
-    mail = await simpleParser(source, PARSER_OPTIONS);
-  } catch {
-    // The parser's own message can quote the source; it is not carried.
-    throw new MailParseError("mail source could not be parsed");
-  }
-  if (!MESSAGE_HEADERS.some((key) => mail.headers.has(key))) throw new MailParseError("mail source has no message headers");
+  const mail = await simpleParser(source, MESSAGE_PARSER_OPTIONS);
+  // A header block over the parser's 1 MiB limit per part comes back with no headers at all.
+  if (!mail.headers || !MESSAGE_HEADERS.some((key) => mail.headers.has(key))) throw new MailParseError("mail source has no message headers");
   return mail;
 }
 
@@ -118,16 +135,19 @@ function addressesOf(field: AddressObject | AddressObject[] | undefined): MailAd
     .flatMap((entry) => entry.group ?? [entry])
     .flatMap((entry) => {
       const address = (entry.address ?? "").trim().toLowerCase();
-      return address ? [{ name: entry.name.trim() || null, address }] : [];
+      return address ? [{ name: entry.name.trim().toWellFormed() || null, address: address.toWellFormed() }] : [];
     });
 }
 
-/** mailparser replaces an unparseable Date header with the time of parsing, so the raw header is read instead. */
+/**
+ * mailparser replaces an unparseable Date header with the time of parsing, so the raw header is read instead. The
+ * sender writes this header; a date the column cannot hold is no date.
+ */
 function sentAtOf(mail: ParsedMail): Date | null {
   const line = mail.headerLines.find((header) => header.key === "date")?.line;
   if (!line) return null;
   const sentAt = new Date(line.slice(line.indexOf(":") + 1).replace(/\s+/g, " ").trim());
-  return Number.isNaN(sentAt.getTime()) ? null : sentAt;
+  return isStorableDateTime(sentAt) ? sentAt : null;
 }
 
 /**
@@ -135,15 +155,12 @@ function sentAtOf(mail: ParsedMail): Date | null {
  * with an inline logo or an attachment) comes back as html alone. Re-parsing it as a one-part HTML message runs the
  * same converter, which drops tags, script and style.
  */
-async function htmlToText(html: string): Promise<string> {
+async function htmlToText(html: string): Promise<{ text: string; cut: boolean }> {
+  const bounded = cutToBytes(html, MAIL_HTML_TO_TEXT_MAX_BYTES);
   const wrapped = Buffer.from(
-    `Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(html, "utf8").toString("base64")}\r\n`,
+    `Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from(bounded.text, "utf8").toString("base64")}\r\n`,
   );
-  try {
-    return (await simpleParser(wrapped, PARSER_OPTIONS)).text ?? "";
-  } catch {
-    throw new MailParseError("mail html body could not be converted to text");
-  }
+  return { text: (await simpleParser(wrapped, HTML_TO_TEXT_OPTIONS)).text ?? "", cut: bounded.cut };
 }
 
 /** Content-IDs the HTML points at with cid: links (the same pattern mailparser uses to inline images). */
@@ -160,24 +177,43 @@ function isEmbeddedImage(attachment: Attachment, embeddedCids: Set<string>): boo
   return attachment.related === true && attachment.cid !== undefined && embeddedCids.has(attachment.cid);
 }
 
-async function bodyTextOf(mail: ParsedMail): Promise<string> {
-  if (mail.text?.trim()) return mail.text;
+async function bodyTextOf(mail: ParsedMail): Promise<{ text: string; cut: boolean }> {
+  if (mail.text?.trim()) return { text: mail.text, cut: false };
   if (mail.html) return htmlToText(mail.html);
-  return mail.text ?? "";
+  return { text: mail.text ?? "", cut: false };
 }
 
+/**
+ * Any failure after the bytes are read (the parser's, or this module's on a shape it did not expect) is a parse error,
+ * so one odd message becomes a placeholder rather than an error that stops the mailbox's sync on it for good. The
+ * parser's own message can quote the source; it is not carried.
+ */
 export async function normalizeMailSource(
   source: Buffer,
   options: { bodyMaxBytes: number; sourceTruncated: boolean },
 ): Promise<NormalizedMail> {
+  try {
+    return await normalize(source, options);
+  } catch (error) {
+    if (error instanceof MailParseError) throw error;
+    throw new MailParseError("mail source could not be parsed");
+  }
+}
+
+/**
+ * Text the sender controls can carry a lone surrogate (an encoded word in UTF-16, say), which the database driver may
+ * refuse; it is replaced with U+FFFD before anything is stored.
+ */
+async function normalize(source: Buffer, options: { bodyMaxBytes: number; sourceTruncated: boolean }): Promise<NormalizedMail> {
   const mail = await parse(source);
 
   const from = addressesOf(mail.from)[0] ?? null;
   const to = addressesOf(mail.to);
   const cc = addressesOf(mail.cc);
-  const subject = cutToChars(mail.subject ?? "", MAIL_SUBJECT_MAX_CHARS);
+  const subject = cutToChars((mail.subject ?? "").toWellFormed(), MAIL_SUBJECT_MAX_CHARS);
   const references = typeof mail.references === "string" ? [mail.references] : (mail.references ?? []);
-  const body = cutToBytes(await bodyTextOf(mail), options.bodyMaxBytes);
+  const bodyText = await bodyTextOf(mail);
+  const body = cutToBytes(bodyText.text.toWellFormed(), options.bodyMaxBytes);
   const embeddedCids = cidsReferencedBy(mail.html);
 
   return {
@@ -198,12 +234,12 @@ export async function normalizeMailSource(
     sentAt: sentAtOf(mail),
     textBody: body.text,
     bodyBytes: body.bytes,
-    truncated: options.sourceTruncated || body.cut,
+    truncated: options.sourceTruncated || bodyText.cut || body.cut,
     attachments: mail.attachments
       .filter((attachment) => !isEmbeddedImage(attachment, embeddedCids))
       .map((attachment) => ({
-        filename: cutToChars(attachment.filename ?? "", ATTACHMENT_FILENAME_MAX_CHARS),
-        contentType: cutToChars(attachment.contentType || "application/octet-stream", ATTACHMENT_CONTENT_TYPE_MAX_CHARS),
+        filename: cutToChars((attachment.filename ?? "").toWellFormed(), ATTACHMENT_FILENAME_MAX_CHARS),
+        contentType: cutToChars((attachment.contentType || "application/octet-stream").toWellFormed(), ATTACHMENT_CONTENT_TYPE_MAX_CHARS),
         sizeBytes: attachment.size,
       })),
   };

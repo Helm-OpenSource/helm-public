@@ -7,7 +7,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { MAIL_AUTH_FAILURE_LIMIT, type MailConfig } from "./config";
 import type { MailCredentialVault } from "./credential-vault";
 import { MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
-import { MailParseError, hashRfcMessageId, normalizeMailSource, type NormalizedMail } from "./normalize";
+import { MailParseError, hashRfcMessageId, isStorableDateTime, normalizeMailSource, type NormalizedMail } from "./normalize";
 import type { MailFolderRole } from "./types";
 
 /**
@@ -31,9 +31,12 @@ export const MAIL_SYNC_MAX_MESSAGES_PER_PASS = 200;
 export const MAIL_SENT_FOLDER_FALLBACK_NAMES: readonly string[] = Object.freeze(["Sent", "Sent Messages", "已发送"]);
 /**
  * The most bytes one message hands the parser. Parsing was measured at about 0.32 s per MiB, nearly all of it MIME
- * decoding (10 MiB of base64 HTML: 4.6 s, about 0.46 s per MiB; 50 MiB: 16 s). Taking the slower rate, one message
- * costs at most about 0.9 s and a full pass of 200 at most about 3 minutes. A larger message is fetched as its header
- * block and one text part within this size, and its attachments are listed from the message structure.
+ * decoding (10 MiB of base64 HTML: 4.6 s, about 0.46 s per MiB; 50 MiB: 16 s). Taking the slower rate, decoding one
+ * message costs at most about 0.9 s. Turning an HTML-only body into text comes on top: it is bounded separately
+ * (MAIL_HTML_TO_TEXT_MAX_BYTES in lib/mail/normalize, about 0.56 s at its limit on deeply nested markup), so one message
+ * costs at most about 1.5 s and a full pass of 200 at most about 5 minutes, inside the pass budget below. A larger
+ * message is fetched as its header block and one text part within this size, and its attachments are listed from the
+ * message structure.
  */
 export const MAIL_NORMALIZE_SOURCE_MAX_BYTES = 2 * 1024 * 1024;
 /**
@@ -68,6 +71,7 @@ export type MailSyncOutcome =
   | "protocol_error"
   | "credential_missing"
   | "vault_unavailable"
+  | "store_failed"
   | "lease_busy"
   | "not_active";
 export type MailSyncResult = { outcome: MailSyncOutcome; inserted: number; placeholders: number; duplicates: number };
@@ -183,6 +187,14 @@ class PassStopped extends Error {
   constructor() {
     super("mail sync pass stopped");
     this.name = "PassStopped";
+  }
+}
+
+/** Neither a message nor its placeholder could be stored: the pass stops at it, and the next pass tries it again. */
+class StoreFailed extends Error {
+  constructor() {
+    super("mail message could not be stored");
+    this.name = "StoreFailed";
   }
 }
 
@@ -354,17 +366,9 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
-/** One message: skipped if already stored, otherwise fetched, parsed and committed together with the watermark step. */
-async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
+/** The message's rows and its watermark step in one transaction. A message stored under another UID is a duplicate. */
+async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step, headerHash: string | null, fetched: Fetched) {
   const { mailbox } = pass;
-  const headerHash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
-  if (await messageExists(pass, folder, header.uid, headerHash)) {
-    await advanceOnly(pass, folder, step);
-    pass.counts.duplicates += 1;
-    return;
-  }
-
-  const fetched = await fetchMail(pass, header);
   const mail = fetched?.mail ?? null;
   const attachments = fetched?.attachments ?? [];
   const outbound = folder.role === "SENT" || (mail !== null && mail.fromAddress === mailbox.address);
@@ -406,10 +410,46 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
     // The same message under another UID (a duplicate delivery, say) is already stored.
     if (!isUniqueViolation(error)) throw error;
     await advanceOnly(pass, folder, step);
+    return "duplicate";
+  }
+  return "stored";
+}
+
+/**
+ * One message: skipped if already stored, otherwise fetched, parsed and committed together with the watermark step.
+ * A message the database refuses (a value the sender shaped that got past the parser, say) is stored as a placeholder
+ * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, the pass stops
+ * here with `store_failed` and the next pass tries the message again. The database's error is never logged: it can
+ * quote the values.
+ */
+async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
+  const headerHash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
+  if (await messageExists(pass, folder, header.uid, headerHash)) {
+    await advanceOnly(pass, folder, step);
     pass.counts.duplicates += 1;
     return;
   }
-  if (mail) pass.counts.inserted += 1;
+  // The server's own date for the message; one the column cannot hold is a garbled answer.
+  if (!isStorableDateTime(header.internalDate)) throw new MailImapError("protocol_error");
+
+  let fetched = await fetchMail(pass, header);
+  let stored: "stored" | "duplicate";
+  try {
+    stored = await storeMessage(pass, folder, header, step, headerHash, fetched);
+  } catch (error) {
+    if (error instanceof PassStopped) throw error;
+    if (fetched === null) throw new StoreFailed();
+    log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "stored_as_placeholder" });
+    fetched = null;
+    try {
+      stored = await storeMessage(pass, folder, header, step, headerHash, null);
+    } catch (retryError) {
+      if (retryError instanceof PassStopped) throw retryError;
+      throw new StoreFailed();
+    }
+  }
+  if (stored === "duplicate") pass.counts.duplicates += 1;
+  else if (fetched) pass.counts.inserted += 1;
   else pass.counts.placeholders += 1;
 }
 
@@ -591,6 +631,10 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
     return mailbox.status === "PENDING_VERIFY" ? "verified" : "synced";
   } catch (error) {
     if (error instanceof PassStopped) return "not_active";
+    if (error instanceof StoreFailed) {
+      await recordSyncError(deps, mailboxId, token, "store_failed");
+      return "store_failed";
+    }
     if (!(error instanceof MailImapError)) throw error;
     // The connection this pass dropped itself fails as unreachable; the cause was the deadline.
     const code = cutOff ? "timeout" : error.code;
