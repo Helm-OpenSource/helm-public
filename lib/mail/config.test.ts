@@ -95,6 +95,42 @@ describe("mail / config", () => {
     );
   });
 
+  it("a look-back window longer than body retention is refused", () => {
+    expectConfigError(
+      {
+        ...HOST,
+        HELM_MEMBER_MAIL_BACKFILL_DAYS: "366",
+        HELM_MEMBER_MAIL_BODY_RETENTION_DAYS: "365",
+      },
+      "HELM_MEMBER_MAIL_BACKFILL_DAYS",
+    );
+  });
+
+  it("a body limit larger than the fetch limit is refused", () => {
+    expectConfigError(
+      {
+        ...HOST,
+        HELM_MEMBER_MAIL_FETCH_MAX_BYTES: "1048575",
+        HELM_MEMBER_MAIL_BODY_MAX_BYTES: "1048576",
+      },
+      "HELM_MEMBER_MAIL_BODY_MAX_BYTES",
+    );
+  });
+
+  it("the defaults satisfy the cross-key rules, and equal values are allowed", () => {
+    const defaults = readMailConfig(HOST);
+    expect(defaults.backfillDays).toBeLessThanOrEqual(defaults.bodyRetentionDays);
+    expect(defaults.bodyMaxBytes).toBeLessThanOrEqual(defaults.fetchMaxBytes);
+
+    const equal = readMailConfig({
+      ...HOST,
+      HELM_MEMBER_MAIL_BACKFILL_DAYS: "365",
+      HELM_MEMBER_MAIL_FETCH_MAX_BYTES: "1048576",
+    });
+    expect(equal.backfillDays).toBe(equal.bodyRetentionDays);
+    expect(equal.bodyMaxBytes).toBe(equal.fetchMaxBytes);
+  });
+
   it("a host with a scheme or path is refused", () => {
     for (const host of [
       "imaps://imap.example.com",

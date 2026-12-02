@@ -104,17 +104,33 @@ export function readMailConfig(env: Env = process.env): MailConfig {
       `${KEY_PREFIX}HEADER_RETENTION_DAYS must not be shorter than ${KEY_PREFIX}BODY_RETENTION_DAYS`,
     );
   }
+  // Back-filled mail older than body retention would be purged on the next
+  // clean-up, so the look-back window may not exceed it.
+  const backfillDays = readPositiveInteger(env, "BACKFILL_DAYS", 180);
+  if (backfillDays > bodyRetentionDays) {
+    throw new MailConfigError(
+      `${KEY_PREFIX}BACKFILL_DAYS must not be longer than ${KEY_PREFIX}BODY_RETENTION_DAYS`,
+    );
+  }
+  // A body limit above the fetch limit could never be reached.
+  const fetchMaxBytes = readPositiveInteger(env, "FETCH_MAX_BYTES", 26214400);
+  const bodyMaxBytes = readPositiveInteger(env, "BODY_MAX_BYTES", 1048576);
+  if (bodyMaxBytes > fetchMaxBytes) {
+    throw new MailConfigError(
+      `${KEY_PREFIX}BODY_MAX_BYTES must not be larger than ${KEY_PREFIX}FETCH_MAX_BYTES`,
+    );
+  }
   return {
     imapHost: readImapHost(env),
     imapPort: readPositiveInteger(env, "IMAP_PORT", 993, 65535),
     allowedDomains: readAllowedDomains(env),
-    backfillDays: readPositiveInteger(env, "BACKFILL_DAYS", 180),
+    backfillDays,
     bodyRetentionDays,
     headerRetentionDays,
     syncIntervalSeconds: readPositiveInteger(env, "SYNC_INTERVAL_SECONDS", 300),
     syncConcurrency: readPositiveInteger(env, "SYNC_CONCURRENCY", 2),
-    fetchMaxBytes: readPositiveInteger(env, "FETCH_MAX_BYTES", 26214400),
-    bodyMaxBytes: readPositiveInteger(env, "BODY_MAX_BYTES", 1048576),
+    fetchMaxBytes,
+    bodyMaxBytes,
     noticeUrl: readNoticeUrl(env),
   };
 }
