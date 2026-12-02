@@ -95,8 +95,8 @@ export async function releaseMailboxLease(db: PrismaClient, input: { mailboxId: 
 }
 
 /** Audit actions the worker writes, as a system actor. */
-type MailWorkerAuditAction = "MAILBOX_AUTO_DISCONNECTED";
-const MAIL_WORKER_ACTOR = "member mail sync";
+export type MailWorkerAuditAction = "MAILBOX_AUTO_DISCONNECTED" | "MAILBOX_PURGED";
+export const MAIL_WORKER_ACTOR = "member mail sync";
 const DEPARTED_OWNER: Prisma.Sql = Prisma.sql`
   m.kind = 'PERSONAL' AND m.status <> 'DISCONNECTING'
   AND NOT EXISTS (SELECT 1 FROM Membership ms WHERE ms.workspaceId = m.workspaceId AND ms.userId = m.ownerUserId AND ms.status = 'ACTIVE')`;
@@ -235,9 +235,15 @@ async function markConnected(deps: MailSyncDeps, mailboxId: string, token: strin
 /**
  * The credential a reconnect replaced, once the new one has worked: destroyed when the vault keeps credentials outside
  * the row and no mailbox column still refers to it, then the column is cleared. A vault that cannot delete leaves the
- * column for the next pass.
+ * column for the next pass. Also used by lib/mail/purge for mailboxes no pass visits, under its own lease. Returns
+ * whether the column was cleared.
  */
-async function retireCredential(deps: MailSyncDeps, mailboxId: string, token: string, ref: string): Promise<void> {
+export async function retireCredential(
+  deps: Pick<MailSyncDeps, "db" | "vault" | "now">,
+  mailboxId: string,
+  token: string,
+  ref: string,
+): Promise<boolean> {
   const [{ holders }] = await deps.db.$queryRaw<Array<{ holders: bigint }>>`
     SELECT COUNT(*) AS holders FROM Mailbox
     WHERE credentialRef = ${ref} OR (retiredCredentialRef = ${ref} AND id <> ${mailboxId})`;
@@ -246,12 +252,13 @@ async function retireCredential(deps: MailSyncDeps, mailboxId: string, token: st
       await deps.vault.destroy(ref);
     } catch {
       log({ event: "mail_sync_retired_credential", mailboxId, code: "vault_unavailable" });
-      return;
+      return false;
     }
   }
-  await deps.db.$executeRaw`
+  const rows = await deps.db.$executeRaw`
     UPDATE Mailbox SET retiredCredentialRef = NULL, updatedAt = ${deps.now()}
     WHERE id = ${mailboxId} AND retiredCredentialRef = ${ref} AND leaseToken = ${token}`;
+  return rows === 1;
 }
 
 /** Counts one message against the pass, unless the pass is full or out of time. */
