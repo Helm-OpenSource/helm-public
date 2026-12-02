@@ -1,7 +1,6 @@
 -- Member mail (2026-12-03, phase 1): a member connects their own company mailbox read-only and the sync worker
--- copies the inbox and sent folders into these six tables. New tables only; no existing table is touched. New
--- rows appear only once the deployment switch HELM_MEMBER_MAIL_ENABLED is on, so with the switch off (the
--- default) every table stays empty.
+-- copies the inbox and sent folders into these six tables. New tables only; no existing table is touched. Until
+-- the deployment switch HELM_MEMBER_MAIL_ENABLED is first turned on (it defaults to off) every table stays empty.
 --
 -- Mailbox: one row per connected mailbox. A PERSONAL mailbox belongs to exactly one member (one per member per
 -- workspace; MySQL admits repeated NULLs, so SHARED rows without an owner coexist). The credential is held in a

@@ -2,8 +2,8 @@
   "schema": "helm.upgrade-note/v1",
   "migration": "20261203100000_member_mail_tables",
   "summary": {
-    "zh": "新建成员邮件的六张表：邮箱、邮箱访问授权、文件夹水位、邮件信头、邮件纯文本正文、附件元数据。不改任何已有表，不写数据；本片不含读写代码，也不加环境开关。",
-    "en": "Creates the six member mail tables: mailbox, mailbox access, folder watermark, message headers, plain-text message body and attachment metadata. No existing table changes and no data is written; this part ships no read or write code and no environment switch."
+    "zh": "新建成员邮件的六张表：邮箱、邮箱访问授权、文件夹水位、邮件信头、邮件纯文本正文、附件元数据。不改任何已有表，迁移本身不写数据。",
+    "en": "Creates the six member mail tables: mailbox, mailbox access, folder watermark, message headers, plain-text message body and attachment metadata. No existing table changes and the migration writes no data."
   },
   "ddl": [
     {
