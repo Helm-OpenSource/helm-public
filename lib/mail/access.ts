@@ -56,7 +56,8 @@ function encodeThreadCursor(lastReceivedAt: Date, threadKey: string): string {
 }
 
 function decodeThreadCursor(cursor: string): { at: Date; threadKey: string } | null {
-  const match = /^(\d{1,15}):([^\s:]{1,64})$/.exec(Buffer.from(cursor, "base64url").toString("utf8"));
+  // At most 13 digits of milliseconds (up to the year 2286), so a forged cursor cannot carry a time MySQL rejects.
+  const match = /^(\d{1,13}):([^\s:]{1,64})$/.exec(Buffer.from(cursor, "base64url").toString("utf8"));
   return match ? { at: new Date(Number(match[1])), threadKey: match[2] } : null;
 }
 

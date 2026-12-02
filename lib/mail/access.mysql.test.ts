@@ -323,6 +323,8 @@ describeMysql("member mail access module on MySQL", () => {
     expect((await listMailThreads(web, viewer("alice"), { mailboxId: "mbx-alice", limit: 7 }))!.threads).toHaveLength(7);
     // A cursor that was not issued here finds nothing, like an unreadable mailbox.
     expect(await listMailThreads(web, viewer("alice"), { mailboxId: "mbx-alice", cursor: "not-a-cursor" })).toBeNull();
+    const farFuture = Buffer.from(`999999999999999:${key(1)}`, "utf8").toString("base64url");
+    expect(await listMailThreads(web, viewer("alice"), { mailboxId: "mbx-alice", cursor: farFuture })).toBeNull();
     await expect(listMailThreads(web, viewer("alice"), { mailboxId: "mbx-alice", limit: 0 })).rejects.toThrow(RangeError);
   });
 
