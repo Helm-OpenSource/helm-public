@@ -114,6 +114,8 @@ import { findFirstMembershipWithExistingUser } from "@/lib/auth/membership-with-
 import { isSeatDeviceAuthDeploymentEnabled } from "@/lib/seat-device/contract";
 import { isSeatDeviceRevocationObserved, notifySeatDevicesRevoked, type SeatDeviceRevocationNotice } from "@/lib/seat-device/revocation-observer";
 import { revokeSeatDevicesInTx } from "@/lib/seat-device/store-tokens";
+import { isMemberMailEnabled } from "@/lib/feature-flags";
+import { disconnectMailboxesForDepartedMember } from "@/lib/mail/connect";
 import { buildMemberDefinitionDraft, type MemberDefinitionDraft } from "@/lib/definitions/member-definition";
 import {
   getWorkspaceRolePresetDefinition,
@@ -1405,6 +1407,17 @@ export async function updateOrganizationMembershipLifecycleAction(
         // Collected only for a registered observer: the pin read it may take
         // is then skipped for every deployment without one.
         onRevoked: isSeatDeviceRevocationObserved() ? (notice) => revoked.push(notice) : undefined,
+      });
+    }
+    // Leaving the workspace disconnects the member's personal mailbox in the
+    // same transaction (member mail design §5.9). Only while member mail is
+    // on, for the same reason as the seat devices: until then this process
+    // may hold no grant on the mail tables.
+    if (updated.status !== MembershipStatus.ACTIVE && isMemberMailEnabled()) {
+      await disconnectMailboxesForDepartedMember(tx, {
+        workspaceId: workspace.id,
+        userId: targetMembership.userId,
+        now: new Date(),
       });
     }
     return { updated, revokedDevices: revoked };
