@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { simpleParser, type AddressObject, type ParsedMail, type SimpleParserOptions } from "mailparser";
+import { simpleParser, type AddressObject, type Attachment, type ParsedMail, type SimpleParserOptions } from "mailparser";
 import type { MailAddress } from "./types";
 
 /**
@@ -53,17 +53,13 @@ function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function normalizeMessageId(raw: string): string {
-  return raw.trim().replace(/[<>]/g, "").trim().toLowerCase();
-}
-
-export function hashRfcMessageId(raw: string): string {
-  return sha256(normalizeMessageId(raw));
-}
-
-/** "<>" or blank is no id: hashing it would make unrelated messages collide on (mailbox, folder, hash). */
-function presentMessageId(raw: string | null | undefined): string | null {
-  return raw && normalizeMessageId(raw) ? raw : null;
+/**
+ * sha256 of the id without angle brackets and surrounding blanks, lower-cased. "<>" or blank is no id (null):
+ * hashing it would make unrelated messages collide on (mailbox, folder, hash).
+ */
+export function hashRfcMessageId(raw: string): string | null {
+  const id = raw.trim().replace(/[<>]/g, "").trim().toLowerCase();
+  return id ? sha256(id) : null;
 }
 
 function normalizeThreadSubject(subject: string): string {
@@ -81,8 +77,10 @@ export function deriveThreadKey(input: {
   subject: string;
   participants: string[];
 }): string {
-  const id = input.references.find((reference) => presentMessageId(reference)) ?? presentMessageId(input.inReplyTo) ?? presentMessageId(input.messageId);
-  if (id) return hashRfcMessageId(id);
+  for (const id of [...input.references, input.inReplyTo, input.messageId]) {
+    const key = id === null ? null : hashRfcMessageId(id);
+    if (key) return key;
+  }
   const participants = [...new Set(input.participants.map((participant) => participant.trim().toLowerCase()).filter(Boolean))].sort();
   return sha256(JSON.stringify(["subject+participants", normalizeThreadSubject(input.subject), participants]));
 }
@@ -148,6 +146,20 @@ async function htmlToText(html: string): Promise<string> {
   }
 }
 
+/** Content-IDs the HTML points at with cid: links (the same pattern mailparser uses to inline images). */
+function cidsReferencedBy(html: string | false): Set<string> {
+  return new Set(html ? Array.from(html.matchAll(/\bcid:([^'"\s]{1,256})/g), (match) => match[1]!) : []);
+}
+
+/**
+ * A part of a multipart/related that the HTML shows in place (a logo, a signature image) is not something the
+ * member sees as an attachment. mailparser's `related` only says the part has a Content-ID under multipart/related,
+ * so the HTML must also reference it; an unreferenced one is still listed.
+ */
+function isEmbeddedImage(attachment: Attachment, embeddedCids: Set<string>): boolean {
+  return attachment.related === true && attachment.cid !== undefined && embeddedCids.has(attachment.cid);
+}
+
 async function bodyTextOf(mail: ParsedMail): Promise<string> {
   if (mail.text?.trim()) return mail.text;
   if (mail.html) return htmlToText(mail.html);
@@ -164,16 +176,16 @@ export async function normalizeMailSource(
   const to = addressesOf(mail.to);
   const cc = addressesOf(mail.cc);
   const subject = cutToChars(mail.subject ?? "", MAIL_SUBJECT_MAX_CHARS);
-  const messageId = presentMessageId(mail.messageId);
   const references = typeof mail.references === "string" ? [mail.references] : (mail.references ?? []);
   const body = cutToBytes(await bodyTextOf(mail), options.bodyMaxBytes);
+  const embeddedCids = cidsReferencedBy(mail.html);
 
   return {
-    rfcMessageIdHash: messageId ? hashRfcMessageId(messageId) : null,
+    rfcMessageIdHash: mail.messageId === undefined ? null : hashRfcMessageId(mail.messageId),
     threadKey: deriveThreadKey({
       references,
       inReplyTo: mail.inReplyTo ?? null,
-      messageId,
+      messageId: mail.messageId ?? null,
       subject,
       participants: [from, ...to, ...cc].flatMap((participant) => (participant ? [participant.address] : [])),
     }),
@@ -187,10 +199,12 @@ export async function normalizeMailSource(
     textBody: body.text,
     bodyBytes: body.bytes,
     truncated: options.sourceTruncated || body.cut,
-    attachments: mail.attachments.map((attachment) => ({
-      filename: cutToChars(attachment.filename ?? "", ATTACHMENT_FILENAME_MAX_CHARS),
-      contentType: cutToChars(attachment.contentType || "application/octet-stream", ATTACHMENT_CONTENT_TYPE_MAX_CHARS),
-      sizeBytes: attachment.size,
-    })),
+    attachments: mail.attachments
+      .filter((attachment) => !isEmbeddedImage(attachment, embeddedCids))
+      .map((attachment) => ({
+        filename: cutToChars(attachment.filename ?? "", ATTACHMENT_FILENAME_MAX_CHARS),
+        contentType: cutToChars(attachment.contentType || "application/octet-stream", ATTACHMENT_CONTENT_TYPE_MAX_CHARS),
+        sizeBytes: attachment.size,
+      })),
   };
 }

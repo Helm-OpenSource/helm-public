@@ -89,8 +89,75 @@ describe("mail / normalize", () => {
       expect(mail.textBody).not.toContain("color:red");
       expect(mail.textBody).not.toContain("iVBORw0KGgo");
     }
-    // An inline image is recorded like any other attachment: metadata only, no name of its own.
-    expect((await normalizeMailSource(related, LIMITS)).attachments).toEqual([{ filename: "", contentType: "image/png", sizeBytes: 8 }]);
+    // The logo the HTML shows in place is part of the body, not an attachment.
+    expect((await normalizeMailSource(related, LIMITS)).attachments).toEqual([]);
+  });
+
+  it("an inline image the HTML does not reference is still listed as an attachment", async () => {
+    const html = "<p>正文</p><img src=\"cid:shown\">";
+    const mail = await normalizeMailSource(
+      message(
+        [...BASE, "Content-Type: multipart/related; boundary=B"],
+        [
+          "--B",
+          "Content-Type: text/html; charset=utf-8",
+          "",
+          html,
+          "--B",
+          "Content-Type: image/png",
+          "Content-ID: <shown>",
+          "Content-Transfer-Encoding: base64",
+          "",
+          "iVBORw0KGgo=",
+          "--B",
+          "Content-Type: image/jpeg; name=photo.jpg",
+          "Content-Disposition: inline; filename=photo.jpg",
+          "Content-ID: <not-shown>",
+          "Content-Transfer-Encoding: base64",
+          "",
+          "/9j/4AAQ",
+          "--B--",
+          "",
+        ].join("\r\n"),
+      ),
+      LIMITS,
+    );
+    expect(mail.attachments).toEqual([{ filename: "photo.jpg", contentType: "image/jpeg", sizeBytes: 6 }]);
+  });
+
+  it("an ordinary attachment next to an embedded image is listed", async () => {
+    const html = "<p>正文</p><img src=\"cid:logo\">";
+    const mail = await normalizeMailSource(
+      message(
+        [...BASE, "Content-Type: multipart/mixed; boundary=OUT"],
+        [
+          "--OUT",
+          "Content-Type: multipart/related; boundary=IN",
+          "",
+          "--IN",
+          "Content-Type: text/html; charset=utf-8",
+          "",
+          html,
+          "--IN",
+          "Content-Type: image/png",
+          "Content-ID: <logo>",
+          "Content-Transfer-Encoding: base64",
+          "",
+          "iVBORw0KGgo=",
+          "--IN--",
+          "--OUT",
+          "Content-Type: application/pdf",
+          "Content-Disposition: attachment; filename=report.pdf",
+          "Content-Transfer-Encoding: base64",
+          "",
+          Buffer.alloc(100, 1).toString("base64"),
+          "--OUT--",
+          "",
+        ].join("\r\n"),
+      ),
+      LIMITS,
+    );
+    expect(mail.attachments).toEqual([{ filename: "report.pdf", contentType: "application/pdf", sizeBytes: 100 }]);
   });
 
   it("a body over the limit is cut on a character boundary and marked truncated", async () => {
@@ -162,8 +229,8 @@ describe("mail / normalize", () => {
     expect(rootMessage.threadKey).toBe(rootMessage.rfcMessageIdHash);
     expect(withReferences.rfcMessageIdHash).toBe(hashRfcMessageId("self.3@example.com"));
 
-    expect(hashRfcMessageId("  <Root.1@Example.com> ")).toBe(hashRfcMessageId("root.1@example.com"));
     expect(hashRfcMessageId("root.1@example.com")).toMatch(SHA256_HEX);
+    expect(hashRfcMessageId("  <Root.1@Example.com> ")).toBe(hashRfcMessageId("root.1@example.com"));
 
     const fallback = { references: [], inReplyTo: null, messageId: null, subject: "s", participants: ["a@example.com"] };
     expect(deriveThreadKey({ ...fallback, references: ["<a@example.com>", "<b@example.com>"], inReplyTo: "<c@example.com>", messageId: "<d@example.com>" })).toBe(
@@ -171,6 +238,13 @@ describe("mail / normalize", () => {
     );
     expect(deriveThreadKey({ ...fallback, inReplyTo: "<c@example.com>", messageId: "<d@example.com>" })).toBe(hashRfcMessageId("c@example.com"));
     expect(deriveThreadKey({ ...fallback, messageId: "<d@example.com>" })).toBe(hashRfcMessageId("d@example.com"));
+  });
+
+  it("a blank or bracket-only message id hashes to null", () => {
+    for (const blank of ["", "   ", "<>", " < > ", "<<>>", "\r\n<>\t"]) {
+      expect(hashRfcMessageId(blank)).toBeNull();
+    }
+    expect(hashRfcMessageId("<a@example.com>")).toMatch(SHA256_HEX);
   });
 
   it("a message with no message id and no date is still normalized", async () => {
