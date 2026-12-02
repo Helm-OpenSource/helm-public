@@ -1410,7 +1410,7 @@ export async function updateOrganizationMembershipLifecycleAction(
       });
     }
     // Leaving the workspace disconnects the member's personal mailbox in the
-    // same transaction (member mail design §5.9). Only while member mail is
+    // same transaction, exactly as if they had disconnected it. Only while member mail is
     // on, for the same reason as the seat devices: until then this process
     // may hold no grant on the mail tables.
     if (updated.status !== MembershipStatus.ACTIVE && isMemberMailEnabled()) {

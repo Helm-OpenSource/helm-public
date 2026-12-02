@@ -13,7 +13,7 @@ export const metadata = { title: "我的邮箱", robots: { index: false, follow:
 
 // The member's own mailbox: connect with consent, reconnect, confirm a changed consent text, disconnect. With the
 // switch off (or the member outside the rollout list) a member who still has a mailbox sees only its state and the
-// disconnect button (R-H3); everyone else gets a 404.
+// disconnect button, because turning the switch off must not take away a member's way out; everyone else gets a 404.
 export default async function MailboxSettingsPage() {
   const session = await getCurrentWorkspaceSession();
   const english = session.workspace.defaultLocale === "en-US";

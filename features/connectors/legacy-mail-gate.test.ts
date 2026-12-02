@@ -1,7 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
 // While member mail is on, the old workspace-visible mail connector must not be connectable: its mail would bypass
-// the per-member access path (design §5.6). Only the session, the connector store and side effects are stubbed.
+// the per-member access path. Only the session, the connector store and side effects are stubbed.
 const mocks = vi.hoisted(() => ({
   configureAliyunMailConnector: vi.fn(),
   ensureWorkspaceProcessingAllowed: vi.fn(),

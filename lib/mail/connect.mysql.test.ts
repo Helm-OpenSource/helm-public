@@ -1,10 +1,24 @@
 import type { PrismaClient } from "@prisma/client";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Lets a test fail the audit write inside the reconnect transaction, to drive the path where that transaction throws.
+const audit = vi.hoisted(() => ({ failAction: null as string | null }));
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return {
+    ...actual,
+    writeAuditLog: async (...args: Parameters<typeof actual.writeAuditLog>) => {
+      if (args[0].actionType === audit.failAction) throw new Error("injected audit failure");
+      return actual.writeAuditLog(...args);
+    },
+  };
+});
 
 import { listReadableMailboxes } from "./access";
 import {
   connectPersonalMailbox,
   getMyMailboxConnection,
+  hasMailboxSettingsEntry,
   reconfirmMailConsent,
   requestMailboxDisconnect,
 } from "./connect";
@@ -16,8 +30,9 @@ import type { MailViewer } from "./types";
 /**
  * Connect, reconnect, consent and disconnect on a disposable MySQL (see lib/mail/testing/mysql-fixture.ts). The
  * functions under test run through the web identity with exactly its least-privilege grants; the admin client only
- * seeds and inspects rows. The vault is seal-only, as in production (R-H1): destroy throws, so any web-side destroy
- * fails the test.
+ * seeds and inspects rows. The vault is seal-only, as the web process's vault access may be write-only: destroy throws,
+ * so any web-side destroy fails the test. It keeps credentials outside the row (destroyRequired) unless a test says
+ * otherwise.
  */
 const describeMysql = mailMysqlConfigured() ? describe.sequential : describe.skip;
 
@@ -41,17 +56,19 @@ const vault = {
   sealed: [] as string[],
   destroyCalls: 0,
   failSeal: false,
+  destroyRequired: true,
   beforeSealReturns: null as null | (() => Promise<unknown>),
   reset() {
     this.sealed = [];
     this.destroyCalls = 0;
     this.failSeal = false;
+    this.destroyRequired = true;
     this.beforeSealReturns = null;
   },
 };
 const fakeVault: MailCredentialVault = {
   async seal(secret) {
-    // A plain Error, not MailVaultError: callers must treat any vault exception as vault_unavailable (R-M2).
+    // A plain Error, not MailVaultError: an implementation outside Core need not use Core's error class.
     if (vault.failSeal) throw new Error("kms endpoint unreachable");
     await vault.beforeSealReturns?.();
     vault.sealed.push(secret);
@@ -63,6 +80,9 @@ const fakeVault: MailCredentialVault = {
   async destroy() {
     vault.destroyCalls += 1;
     throw new Error("seal-only vault: destroy is not permitted from the web process");
+  },
+  get destroyRequired() {
+    return vault.destroyRequired;
   },
 };
 
@@ -108,12 +128,13 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
   beforeEach(async () => {
     Object.assign(process.env, MAIL_ENV, { HELM_MEMBER_MAIL_ALLOWED_USER_IDS: [users.alice, users.bob, users.owner].join(",") });
     vault.reset();
+    audit.failAction = null;
     for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
     await admin.auditLog.deleteMany({ where: { workspaceId } });
   });
 
   afterEach(() => {
-    // No path in the web process may destroy a credential (R-H1).
+    // No path in the web process may destroy a credential.
     expect(vault.destroyCalls).toBe(0);
   });
 
@@ -218,6 +239,14 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
     expect(vault.sealed).toEqual([]);
   });
 
+  it("a consent version other than the current one is refused before the vault is called", async () => {
+    for (const consentVersion of [OLD_CONSENT, "", "2099-01-v9"]) {
+      expect(await connect("alice", "alice@example.com", "app-pass-one", { consentVersion }), consentVersion).toEqual({ ok: false, code: "consent_outdated" });
+    }
+    expect(vault.sealed).toEqual([]);
+    expect(await mailboxOf("alice")).toBeNull();
+  });
+
   it("any vault failure is reported as vault_unavailable and nothing is written", async () => {
     vault.failSeal = true;
     expect(await connect("alice", "alice@example.com", "app-pass-one")).toEqual({ ok: false, code: "vault_unavailable" });
@@ -244,8 +273,8 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
   });
 
   it("a failed insert destroys the sealed credential", async () => {
-    // R-H1 replaces the destroy: the web process never destroys a credential, so the sealed reference is recorded as
-    // an orphan for the worker. The insert fails for real: a concurrent connect takes the address while sealing.
+    // The web process never destroys a credential, so the sealed reference is recorded as an orphan for the worker
+    // instead. The insert fails for real: a concurrent connect takes the address while sealing.
     vault.beforeSealReturns = () => admin.$executeRaw`INSERT INTO Mailbox
       (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion, consentAt, consentByUserId, updatedAt)
       VALUES ('mbx-racer', ${workspaceId}, 'PERSONAL', 'alice@example.com', ${users.bob}, 'PENDING_VERIFY', 'racer-ref',
@@ -306,6 +335,69 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
     expect(JSON.parse(orphan!.payload!)).toEqual({ ref: "fake-ref-3" });
   });
 
+  it("a reconnect whose transaction fails records the fresh reference as an orphan and rethrows", async () => {
+    const first = await connect("alice", "alice@example.com", "app-pass-one");
+    const mailboxId = (first as { mailboxId: string }).mailboxId;
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "AUTH_FAILED", authFailureCount: 1 } });
+
+    audit.failAction = "MAILBOX_RECONNECT_REQUESTED";
+    await expect(connect("alice", "alice@example.com", "app-pass-two", { now: T1 })).rejects.toThrow("injected audit failure");
+    // The update rolled back with the audit write; the fresh reference is the worker's to destroy.
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: mailboxId } })).toMatchObject({
+      status: "AUTH_FAILED",
+      credentialRef: "fake-ref-1",
+      retiredCredentialRef: null,
+      authFailureCount: 1,
+    });
+    const rows = await auditRows();
+    expect(rows.map((row) => row.actionType).sort()).toEqual(["MAILBOX_CONNECT_REQUESTED", "mail_credential_orphaned"]);
+    const orphan = rows.find((row) => row.actionType === "mail_credential_orphaned")!;
+    expect(orphan).toMatchObject({ targetType: "Mailbox", targetId: mailboxId, userId: users.alice });
+    expect(JSON.parse(orphan.payload!)).toEqual({ ref: "fake-ref-2" });
+  });
+
+  it("a vault whose reference is the ciphertext itself gets no orphan record", async () => {
+    vault.destroyRequired = false;
+    // A failed insert.
+    vault.beforeSealReturns = () => admin.$executeRaw`INSERT INTO Mailbox
+      (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion, consentAt, consentByUserId, updatedAt)
+      VALUES ('mbx-racer', ${workspaceId}, 'PERSONAL', 'alice@example.com', ${users.bob}, 'PENDING_VERIFY', 'racer-ref',
+       ${MAIL_CONSENT_VERSION}, NOW(3), ${users.bob}, NOW(3))`;
+    expect(await connect("alice", "alice@example.com", "app-pass-one")).toEqual({ ok: false, code: "address_unavailable" });
+    await admin.mailbox.delete({ where: { id: "mbx-racer" } });
+    vault.beforeSealReturns = null;
+
+    // A reconnect that loses the race, and one whose transaction throws.
+    const first = await connect("alice", "alice@example.com", "app-pass-two");
+    const mailboxId = (first as { mailboxId: string }).mailboxId;
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "AUTH_FAILED" } });
+    vault.beforeSealReturns = () => admin.mailbox.update({ where: { id: mailboxId }, data: { retiredCredentialRef: "raced-ref" } });
+    expect(await connect("alice", "alice@example.com", "app-pass-three")).toEqual({ ok: false, code: "reconnect_pending" });
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { retiredCredentialRef: null } });
+    vault.beforeSealReturns = null;
+    audit.failAction = "MAILBOX_RECONNECT_REQUESTED";
+    await expect(connect("alice", "alice@example.com", "app-pass-four")).rejects.toThrow("injected audit failure");
+
+    expect(vault.sealed).toHaveLength(4);
+    expect(await auditActions()).toEqual(["MAILBOX_CONNECT_REQUESTED"]);
+  });
+
+  it("the settings entry stays for a member who still has a mailbox after the switch is turned off", async () => {
+    await connect("alice", "alice@example.com", "app-pass-one");
+    process.env.HELM_MEMBER_MAIL_ENABLED = "false";
+    expect(await hasMailboxSettingsEntry(web, viewer("alice"))).toBe(true);
+    await requestMailboxDisconnect(web, { viewer: viewer("alice"), actorName: "alice", mailboxId: (await mailboxOf("alice"))!.id, now: T1 });
+    expect(await hasMailboxSettingsEntry(web, viewer("alice"))).toBe(true);
+  });
+
+  it("the settings entry is hidden with the switch off for a member without a mailbox", async () => {
+    await connect("alice", "alice@example.com", "app-pass-one");
+    expect(await hasMailboxSettingsEntry(web, viewer("bob"))).toBe(true);
+    expect(await hasMailboxSettingsEntry(web, viewer("carol"))).toBe(false);
+    process.env.HELM_MEMBER_MAIL_ENABLED = "false";
+    expect(await hasMailboxSettingsEntry(web, viewer("bob"))).toBe(false);
+  });
+
   it("disconnect makes the mailbox unreadable at once and is idempotent", async () => {
     const first = await connect("alice", "alice@example.com", "app-pass-one");
     const mailboxId = (first as { mailboxId: string }).mailboxId;
@@ -348,8 +440,9 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
   });
 
   it("no audit row carries the address or the password", async () => {
-    const first = await connect("alice", "Alice.Secret@Example.com", "app-pass-one", { consentVersion: OLD_CONSENT });
+    const first = await connect("alice", "Alice.Secret@Example.com", "app-pass-one");
     const mailboxId = (first as { mailboxId: string }).mailboxId;
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { consentVersion: OLD_CONSENT } });
     await reconfirmMailConsent(web, { viewer: viewer("alice"), actorName: "alice", consentVersion: MAIL_CONSENT_VERSION, now: T1 });
     await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "AUTH_FAILED" } });
     await connect("alice", "alice.secret@example.com", "app-pass-two");
@@ -375,8 +468,10 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
   });
 
   it("a changed consent version can be reconfirmed and is recorded", async () => {
-    const first = await connect("alice", "alice@example.com", "app-pass-one", { consentVersion: OLD_CONSENT });
+    const first = await connect("alice", "alice@example.com", "app-pass-one");
     const mailboxId = (first as { mailboxId: string }).mailboxId;
+    // The deployment's consent text changed after this member connected.
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { consentVersion: OLD_CONSENT } });
     expect(await getMyMailboxConnection(web, viewer("alice"))).toMatchObject({ consentVersion: OLD_CONSENT });
 
     // Only the current version can be confirmed, and only by the owner.

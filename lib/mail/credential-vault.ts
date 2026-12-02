@@ -11,6 +11,13 @@ export type MailCredentialVault = {
   open(credentialRef: string): Promise<string | null>;
   /** Idempotent: a missing entry is success. */
   destroy(credentialRef: string): Promise<void>;
+  /**
+   * True when a sealed credential lives outside the mailbox row (for example one secret-store entry per mailbox), so
+   * a reference sealed for a row that was never written must be handed to the worker for removal. False when the
+   * reference is the ciphertext itself: nothing outside memory needs cleaning up, and recording the reference would
+   * only copy the ciphertext into the audit trail.
+   */
+  readonly destroyRequired: boolean;
 };
 
 export class MailVaultError extends Error {
@@ -59,6 +66,7 @@ export const defaultMailCredentialVault: MailCredentialVault = {
     return secret;
   },
   async destroy() {},
+  destroyRequired: false,
 };
 
 const key = Symbol.for("helm.mail-credential-vault");
@@ -70,9 +78,10 @@ export function registerMailCredentialVault(vault: MailCredentialVault) {
     !vault ||
     typeof vault.seal !== "function" ||
     typeof vault.open !== "function" ||
-    typeof vault.destroy !== "function"
+    typeof vault.destroy !== "function" ||
+    typeof vault.destroyRequired !== "boolean"
   ) {
-    throw new Error("Mail credential vault must implement seal, open and destroy");
+    throw new Error("Mail credential vault must implement seal, open and destroy, and state destroyRequired");
   }
   if (store[key] && store[key] !== vault) throw new Error("Mail credential vault already registered");
   store[key] = vault;

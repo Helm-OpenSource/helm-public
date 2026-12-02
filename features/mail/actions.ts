@@ -20,7 +20,7 @@ const SETTINGS_PATH = "/settings/mailbox";
 const connectInput = z.object({ address: z.string(), appPassword: z.string(), consentVersion: z.string() });
 const disconnectInput = z.object({ mailboxId: z.string().min(1) });
 
-const CONNECT_ERRORS: Record<MailConnectErrorCode | "consent_outdated" | "not_active" | "invalid_input", { zh: string; en: string }> = {
+const CONNECT_ERRORS: Record<MailConnectErrorCode | "not_active" | "invalid_input", { zh: string; en: string }> = {
   feature_disabled: { zh: "你的账号还没有开通邮箱接入。", en: "Mailbox connection is not available for your account yet." },
   address_invalid: { zh: "请输入有效的邮箱地址。", en: "Enter a valid email address." },
   domain_not_allowed: { zh: "只能接入公司邮箱，这个地址的域名不在允许范围内。", en: "Only company mailboxes can be connected; this address's domain is not allowed." },
@@ -49,8 +49,6 @@ export async function connectMyMailboxAction(input: { address: string; appPasswo
   const parsed = connectInput.safeParse(input);
   if (!parsed.success) return connectError("invalid_input", english);
   if (session.membership.status !== "ACTIVE") return connectError("not_active", english);
-  // The page showed one version of the consent text; a member who agreed to an older one must read the new one.
-  if (parsed.data.consentVersion !== MAIL_CONSENT_VERSION) return connectError("consent_outdated", english);
 
   const result = await connectPersonalMailbox(db, {
     viewer: { workspaceId: session.workspace.id, userId: session.user.id },
@@ -63,7 +61,7 @@ export async function connectMyMailboxAction(input: { address: string; appPasswo
   return result.ok ? { ok: true } : connectError(result.code, english);
 }
 
-/** Not gated by the feature switch (R-H3): a member can always disconnect their own mailbox. */
+/** Not gated by the feature switch: turning it off never takes away a member's way to disconnect their own mailbox. */
 export async function disconnectMyMailboxAction(input: { mailboxId: string }): Promise<{ ok: boolean; error?: string }> {
   const session = await getCurrentWorkspaceSession();
   const english = session.workspace.defaultLocale === "en-US";

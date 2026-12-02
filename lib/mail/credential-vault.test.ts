@@ -111,7 +111,15 @@ describe("mail / credential vault", () => {
   });
 
   it("registration rejects a malformed vault and does not take the slot", () => {
-    for (const bad of [null, {}, { seal: async () => "x", open: async () => null }, { seal: 1, open: 2, destroy: 3 }]) {
+    const functions = { seal: async () => "x", open: async () => null, destroy: async () => undefined };
+    for (const bad of [
+      null,
+      {},
+      { seal: async () => "x", open: async () => null },
+      { seal: 1, open: 2, destroy: 3, destroyRequired: false },
+      functions,
+      { ...functions, destroyRequired: "yes" },
+    ]) {
       expect(() => registerMailCredentialVault(bad as unknown as MailCredentialVault)).toThrow();
     }
     expect(getMailCredentialVault()).toBe(defaultMailCredentialVault);
@@ -135,11 +143,16 @@ describe("mail / credential vault", () => {
     expect(getMailCredentialVault()).toBe(defaultMailCredentialVault);
   });
 
+  it("the default vault needs no destroy for an unused reference: the reference is the ciphertext itself", () => {
+    expect(defaultMailCredentialVault.destroyRequired).toBe(false);
+  });
+
   it("a second, different registration is refused; re-registering the same one is allowed", () => {
     const make = (): MailCredentialVault => ({
       seal: async () => "x",
       open: async () => null,
       destroy: async () => undefined,
+      destroyRequired: true,
     });
     const first = make();
     registerMailCredentialVault(first);

@@ -1,10 +1,11 @@
 // features/settings/membership-lifecycle-mail.mysql.test.ts
 // A member leaving ACTIVE has their personal mailbox put into disconnect in the
-// same transaction as the status change (design §5.9). Real action and real
+// same transaction as the status change. Real action and real
 // store on the disposable mail MySQL (lib/mail/testing/mysql-fixture.ts); only
 // the signed-in caller and Next's cache are stubbed. The action runs on the
 // app's own client; the hook itself is also run through the web identity's
-// transaction, which is the identity the web process holds in production (R-M8).
+// transaction, which is the identity the web process holds in a deployment
+// with per-table grants.
 
 import { MembershipStatus, WorkspaceRole, type PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
