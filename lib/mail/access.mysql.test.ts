@@ -176,6 +176,35 @@ describeMysql("member mail access module on MySQL", () => {
     expect(await readAll(viewer("alice"), "mbx-shared", key(3), "shared-msg")).toEqual(NOTHING);
   });
 
+  it("a roster row for someone other than the owner opens no personal mailbox", async () => {
+    await seedPersonal("mbx-alice", "alice", key(1));
+    // A stray roster row with canRead on Alice's personal mailbox, for Bob and for the workspace owner.
+    await grant("mbx-alice", "bob");
+    await grant("mbx-alice", "owner");
+    for (const who of ["bob", "owner"] as const) {
+      expect(await readAll(viewer(who), "mbx-alice", key(1), "mbx-alice-msg"), who).toEqual(NOTHING);
+    }
+    expect((await readAll(viewer("alice"), "mbx-alice", key(1), "mbx-alice-msg")).body?.text).toBe("body of mbx-alice");
+  });
+
+  it("a broken recipient list fails without echoing the stored value", async () => {
+    await insertMailbox("mbx-alice", { owner: users.alice });
+    await grant("mbx-alice", "alice");
+    await insertMessage({ id: "m-broken", mailboxId: "mbx-alice", threadKey: key(1), receivedAt: minutesBefore(1) });
+    for (const stored of ["broken leak@example.com", JSON.stringify({ leak: "leak@example.com" })]) {
+      await admin.$executeRaw`UPDATE MailMessage SET toJson = ${stored} WHERE id = 'm-broken'`;
+      const error = await getMailThread(web, viewer("alice"), { mailboxId: "mbx-alice", threadKey: key(1) }).then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      expect(error, stored).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(message, stored).toBe("MailMessage.toJson is not an address list");
+      expect(message, stored).not.toMatch(/leak|broken|example/);
+      expect((error as Error).cause, stored).toBeUndefined();
+    }
+  });
+
   it("an id alone finds nothing", async () => {
     await seedPersonal("mbx-alice", "alice", key(1));
     await seedPersonal("mbx-bob", "bob", key(2));

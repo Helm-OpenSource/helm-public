@@ -18,8 +18,9 @@ import type {
 
 /**
  * The only read path into member mail. Every statement joins the mailbox through READABLE, so a row is visible only
- * when the viewer's own MailboxAccess row has canRead, the mailbox belongs to the viewer's workspace and it is not
- * being disconnected. There is no role parameter and no other way in: a workspace OWNER or admin reads another
+ * when the viewer's own MailboxAccess row has canRead, the mailbox belongs to the viewer's workspace, it is not
+ * being disconnected and, for a personal mailbox, the viewer is its owner (a stray roster row on someone else's
+ * personal mailbox opens nothing). There is no role parameter and no other way in: a workspace OWNER or admin reads another
  * member's mailbox exactly like anyone else, which is not at all. Anything that fails the check comes back as null or
  * as a missing list entry, the same as an id that does not exist.
  *
@@ -28,7 +29,8 @@ import type {
  */
 const READABLE = (viewer: MailViewer) => Prisma.sql`Mailbox m
   JOIN MailboxAccess acc ON acc.mailboxId = m.id AND acc.userId = ${viewer.userId} AND acc.canRead = TRUE
-    AND m.workspaceId = ${viewer.workspaceId} AND m.status <> 'DISCONNECTING'`;
+    AND m.workspaceId = ${viewer.workspaceId} AND m.status <> 'DISCONNECTING'
+    AND (m.kind = 'SHARED' OR m.ownerUserId = acc.userId)`;
 
 const DEFAULT_THREAD_PAGE = 30;
 const MAX_THREAD_PAGE = 100;
@@ -115,7 +117,13 @@ export async function listMailThreads(
 
 /** toJson / ccJson hold a JSON array of { name, address } written by the sync; anything else is a broken row. */
 function parseAddressList(raw: string, column: string): MailAddress[] {
-  const value: unknown = JSON.parse(raw);
+  // JSON.parse quotes the start of its input in the SyntaxError; addresses must not reach an error message or log.
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    value = undefined;
+  }
   const isAddress = (item: unknown): item is MailAddress =>
     typeof item === "object" && item !== null &&
     typeof (item as MailAddress).address === "string" &&
