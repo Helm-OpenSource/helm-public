@@ -13,6 +13,7 @@ import {
   type MailImapConnector,
 } from "./imap";
 import { normalizeMailSource } from "./normalize";
+import { MAIL_NORMALIZE_SOURCE_MAX_BYTES } from "./sync";
 
 const INPUT = { host: "imap.example.com", port: 993, address: "alice@example.com", password: "app-secret-alice" };
 
@@ -103,6 +104,32 @@ describe("mail / imap port over imapflow (injected client)", () => {
     });
     expect(client().options.socketTimeout).toBeGreaterThan(0);
     expect(client().listenerCount("error")).toBeGreaterThan(0);
+  });
+
+  it("bounds what one server answer may hold: a literal just over the parser's limit, a line of a few MiB", async () => {
+    const { connector, client } = fakeConnector();
+    await connector(INPUT);
+    expect(client().options.maxLiteralSize).toBe(MAIL_NORMALIZE_SOURCE_MAX_BYTES + 64 * 1024);
+    expect(client().options.maxLineLength).toBe(8 * 1024 * 1024);
+  });
+
+  it("a server that sends more than was asked for is cut to the limit and marked truncated", async () => {
+    const header = Buffer.from("Subject: long\r\nContent-Type: text/plain\r\n\r\n");
+    const { connector } = fakeConnector((fake) => {
+      fake.fetchOneResults = [
+        // A partial fetch of 100 bytes answered with the whole 300-byte message.
+        { seq: 1, uid: 5, size: 300, source: Buffer.alloc(300, 0x61) },
+        { seq: 1, uid: 6, bodyStructure: { type: "text/plain", encoding: "8bit", size: 40 }, headers: header },
+        // The structure says 40 bytes, the part comes back far longer than the 100 asked for.
+        { seq: 1, uid: 6, bodyParts: new Map([["text", Buffer.from("line one\r\n".repeat(50))]]) },
+      ];
+    });
+    const session = await connector(INPUT);
+    expect(await session.fetchSource(5, 100)).toEqual({ source: Buffer.alloc(100, 0x61), truncated: true });
+    const parts = await session.fetchTextParts(6, 100);
+    expect(parts.truncated).toBe(true);
+    expect(parts.source.length).toBeLessThanOrEqual(100 + 200);
+    expect(parts.source.toString()).toMatch(/line one\r\n$/u);
   });
 
   it("opens folders read-only and addresses every message by UID", async () => {
@@ -333,8 +360,11 @@ describe("mail / imap port over imapflow (injected client)", () => {
  * A minimal IMAP server on loopback, enough for imapflow's real client to log in, list, EXAMINE, search and fetch.
  * It checks the wire protocol the sync relies on, which a fake client cannot.
  */
-/** stall: logs in and answers everything except a message source fetch, which it never answers. */
-type ServerMode = "ok" | "reject" | "drop" | "silent" | "stall";
+/**
+ * stall: logs in and answers everything except a message source fetch, which it never answers.
+ * huge: announces a message source far larger than the partial fetch asked for.
+ */
+type ServerMode = "ok" | "reject" | "drop" | "silent" | "stall" | "huge";
 const SOURCE = "Message-ID: <m3@example.com>\r\nSubject: hello\r\n\r\nbody\r\n";
 
 async function startServer(mode: ServerMode): Promise<{ port: number; commands: string[]; close: () => Promise<void> }> {
@@ -383,6 +413,10 @@ async function startServer(mode: ServerMode): Promise<{ port: number; commands: 
           reply(`${tag} OK done`);
         } else if (verb.startsWith("UID FETCH") && verb.includes("BODY.PEEK[]")) {
           if (mode === "stall") continue;
+          if (mode === "huge") {
+            reply(`* 1 FETCH (UID 3 RFC822.SIZE 50000000 BODY[]<0> {50000000}`);
+            continue;
+          }
           reply(`* 1 FETCH (UID 3 RFC822.SIZE ${SOURCE.length} BODY[]<0> {${SOURCE.length}}\r\n${SOURCE})`);
           reply(`${tag} OK done`);
         } else if (verb.startsWith("UID FETCH")) {
@@ -476,6 +510,17 @@ describe("mail / imap port against a loopback IMAP server", () => {
     await session.close();
     // Well inside the socket timeout: nothing waited for the server.
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it("a literal over the bound fails the fetch at once instead of being read into memory", { timeout: 10_000 }, async () => {
+    const server = await startServer("huge");
+    stop = server.close;
+    const session = await loopbackConnector(server.port)(INPUT);
+    await session.openReadOnly("INBOX");
+    const started = Date.now();
+    await expect(session.fetchSource(3, 1000)).rejects.toBeInstanceOf(MailImapError);
+    expect(Date.now() - started).toBeLessThan(2000);
+    await session.close();
   });
 
   it("the exported connector is built from the same factory", () => {

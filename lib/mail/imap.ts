@@ -169,6 +169,15 @@ function cutAtLineEnd(body: Buffer, encoding: string): Buffer {
   return encoding === "base64" ? body.subarray(0, body.length - (body.length % 4)) : body;
 }
 
+/**
+ * The part's type as a MIME header value. A BODYSTRUCTURE string can hold any byte, a line break included, so a type
+ * not shaped like type/subtype is not written into the header.
+ */
+function contentTypeOf(part: MessageStructureObject): string {
+  const type = part.type.toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u.test(type) ? type : "text/plain";
+}
+
 /** One message source of the kept headers and the text part, labelled with the part's own type, charset and encoding. */
 function textMessage(headerBlock: Buffer, part: MessageStructureObject | null, body: Buffer): Buffer {
   if (!part) return Buffer.concat([Buffer.from(headersWithoutMime(headerBlock), "latin1"), Buffer.from("MIME-Version: 1.0\r\n\r\n")]);
@@ -176,10 +185,24 @@ function textMessage(headerBlock: Buffer, part: MessageStructureObject | null, b
   const encoding = part.encoding?.toLowerCase() ?? "7bit";
   const mime = [
     "MIME-Version: 1.0",
-    `Content-Type: ${part.type.toLowerCase()}${charset && /^[A-Za-z0-9._:+-]{1,40}$/u.test(charset) ? `; charset="${charset}"` : ""}`,
+    `Content-Type: ${contentTypeOf(part)}${charset && /^[A-Za-z0-9._:+-]{1,40}$/u.test(charset) ? `; charset="${charset}"` : ""}`,
     `Content-Transfer-Encoding: ${TRANSFER_ENCODINGS.has(encoding) ? encoding : "8bit"}`,
   ];
   return Buffer.concat([Buffer.from(headersWithoutMime(headerBlock), "latin1"), Buffer.from(`${mime.join("\r\n")}\r\n\r\n`), body]);
+}
+
+/**
+ * The largest literal (a counted block of bytes) and the longest line one server answer may hold; imapflow's defaults
+ * are 1 GiB each. Every fetch asks for at most the sync's MAIL_NORMALIZE_SOURCE_MAX_BYTES (2 MiB), so a larger literal
+ * means the server ignored the limit. A line carries no message content but grows with a long SEARCH answer or a long
+ * address list in an ENVELOPE. An answer over either bound drops the connection and fails the call.
+ */
+const MAX_LITERAL_BYTES = 2 * 1024 * 1024 + 64 * 1024;
+const MAX_LINE_BYTES = 8 * 1024 * 1024;
+
+/** A server may ignore a partial fetch and send everything; what is over the limit is cut here. */
+function cutTo(bytes: Buffer, maxBytes: number): { bytes: Buffer; cut: boolean } {
+  return bytes.length > maxBytes ? { bytes: bytes.subarray(0, maxBytes), cut: true } : { bytes, cut: false };
 }
 
 const CONNECTION_TIMEOUT_MS = 30_000;
@@ -239,7 +262,8 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
       guard(async () => {
         const message = await fetchOne(uid, { uid: true, size: true, source: { maxLength: maxBytes } });
         if (!message.source) throw new MailImapError("protocol_error");
-        return { source: message.source, truncated: (message.size ?? 0) > message.source.length };
+        const source = cutTo(message.source, maxBytes);
+        return { source: source.bytes, truncated: source.cut || (message.size ?? 0) > source.bytes.length };
       }),
     fetchTextParts: (uid, maxBytes) =>
       guard(async () => {
@@ -250,11 +274,13 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
 
         // A message that is not multipart has no part number; its body is TEXT.
         const key = text.part ?? "TEXT";
-        const message = await fetchOne(uid, { uid: true, bodyParts: [{ key, maxLength: Math.max(1, maxBytes - meta.headers.length) }] });
-        const body = message.bodyParts?.get(key.toLowerCase());
-        if (!body) throw new MailImapError("protocol_error");
-        const truncated = (text.size ?? 0) > body.length;
-        const kept = truncated ? cutAtLineEnd(body, text.encoding?.toLowerCase() ?? "") : body;
+        const maxLength = Math.max(1, maxBytes - meta.headers.length);
+        const message = await fetchOne(uid, { uid: true, bodyParts: [{ key, maxLength }] });
+        const fetched = message.bodyParts?.get(key.toLowerCase());
+        if (!fetched) throw new MailImapError("protocol_error");
+        const body = cutTo(fetched, maxLength);
+        const truncated = body.cut || (text.size ?? 0) > body.bytes.length;
+        const kept = truncated ? cutAtLineEnd(body.bytes, text.encoding?.toLowerCase() ?? "") : body.bytes;
         return { source: textMessage(meta.headers, text, kept), truncated, attachments };
       }),
     // imapflow's close() destroys the socket and rejects the commands it was waiting on.
@@ -282,6 +308,8 @@ export function createImapflowConnector(createClient: (options: ImapFlowOptions)
       disableAutoIdle: true,
       connectionTimeout: CONNECTION_TIMEOUT_MS,
       socketTimeout: SOCKET_TIMEOUT_MS,
+      maxLiteralSize: MAX_LITERAL_BYTES,
+      maxLineLength: MAX_LINE_BYTES,
     });
     const state: { lastError: unknown } = { lastError: null };
     // Without a listener an error event after connecting would be thrown out of the event loop and end the process.
