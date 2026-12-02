@@ -37,6 +37,8 @@ export interface MailImapSession {
   fetchSource(uid: number, maxBytes: number): Promise<{ source: Buffer; truncated: boolean }>;
   /** The header block and the first readable text part, together at most `maxBytes`. */
   fetchTextParts(uid: number, maxBytes: number): Promise<MailImapTextParts>;
+  /** Drops the connection now, without a LOGOUT: the call in flight and every later one fail with a MailImapError. */
+  abort(): void;
   close(): Promise<void>;
 }
 
@@ -185,12 +187,17 @@ const CONNECTION_TIMEOUT_MS = 30_000;
 const SOCKET_TIMEOUT_MS = 60_000;
 
 function openSession(client: ImapflowClient, state: { lastError: unknown }): MailImapSession {
-  /** An error event (a socket timeout, say) explains the failure of the call that follows it better than that call's own error. */
+  /**
+   * An error event (a socket timeout, say) explains the failure of the call that follows it better than that call's own
+   * error. It explains that one failure only, so it is used up there.
+   */
   const guard = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
       return await operation();
     } catch (error) {
-      throw new MailImapError(classifyImapError(state.lastError ?? error));
+      const event = state.lastError;
+      state.lastError = null;
+      throw new MailImapError(classifyImapError(event ?? error));
     }
   };
   const fetchOne = async (uid: number, query: Parameters<ImapflowClient["fetchOne"]>[1]) => {
@@ -250,6 +257,8 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
         const kept = truncated ? cutAtLineEnd(body, text.encoding?.toLowerCase() ?? "") : body;
         return { source: textMessage(meta.headers, text, kept), truncated, attachments };
       }),
+    // imapflow's close() destroys the socket and rejects the commands it was waiting on.
+    abort: () => client.close(),
     close: async () => {
       try {
         await client.logout();

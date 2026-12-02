@@ -206,6 +206,17 @@ describe("mail / imap port over imapflow (injected client)", () => {
     client().emit("error", imapError({ code: "ETIMEOUT" }));
     client().failNext = imapError({ code: "NoConnection" });
     await expect(session.openReadOnly("INBOX")).rejects.toMatchObject({ code: "timeout" });
+    // The event explains that one failure only; a later failure is classified by its own error.
+    client().failNext = imapError({ code: "CERT_HAS_EXPIRED" });
+    await expect(session.listFolders()).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it("abort drops the connection at once, without a LOGOUT round trip", async () => {
+    const { connector, client } = fakeConnector();
+    const session = await connector(INPUT);
+    session.abort();
+    expect(client().calls.at(-1)).toEqual(["close"]);
+    expect(client().calls.some((call) => call[0] === "logout")).toBe(false);
   });
 
   describe("text parts of a message too large to fetch whole", () => {
@@ -322,7 +333,8 @@ describe("mail / imap port over imapflow (injected client)", () => {
  * A minimal IMAP server on loopback, enough for imapflow's real client to log in, list, EXAMINE, search and fetch.
  * It checks the wire protocol the sync relies on, which a fake client cannot.
  */
-type ServerMode = "ok" | "reject" | "drop" | "silent";
+/** stall: logs in and answers everything except a message source fetch, which it never answers. */
+type ServerMode = "ok" | "reject" | "drop" | "silent" | "stall";
 const SOURCE = "Message-ID: <m3@example.com>\r\nSubject: hello\r\n\r\nbody\r\n";
 
 async function startServer(mode: ServerMode): Promise<{ port: number; commands: string[]; close: () => Promise<void> }> {
@@ -370,6 +382,7 @@ async function startServer(mode: ServerMode): Promise<{ port: number; commands: 
           reply("* SEARCH 3");
           reply(`${tag} OK done`);
         } else if (verb.startsWith("UID FETCH") && verb.includes("BODY.PEEK[]")) {
+          if (mode === "stall") continue;
           reply(`* 1 FETCH (UID 3 RFC822.SIZE ${SOURCE.length} BODY[]<0> {${SOURCE.length}}\r\n${SOURCE})`);
           reply(`${tag} OK done`);
         } else if (verb.startsWith("UID FETCH")) {
@@ -441,6 +454,23 @@ describe("mail / imap port against a loopback IMAP server", () => {
     const closed = await startServer("ok");
     await closed.close();
     await expect(loopbackConnector(closed.port)(INPUT)).rejects.toMatchObject({ code: "unreachable" });
+  });
+
+  it("abort fails a fetch the server never answers at once, and close then returns", { timeout: 10_000 }, async () => {
+    const server = await startServer("stall");
+    stop = server.close;
+    const session = await loopbackConnector(server.port)(INPUT);
+    await session.openReadOnly("INBOX");
+    const fetching = session.fetchSource(3, 1000).catch((error: unknown) => error);
+    while (!server.commands.some((command) => command.includes("BODY.PEEK[]"))) await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const started = Date.now();
+    session.abort();
+    const error = await fetching;
+    expect(error).toBeInstanceOf(MailImapError);
+    await session.close();
+    // Well inside the socket timeout: nothing waited for the server.
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("the exported connector is built from the same factory", () => {

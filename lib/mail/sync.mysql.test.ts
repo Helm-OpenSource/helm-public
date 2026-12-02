@@ -16,6 +16,7 @@ import {
   MAIL_NORMALIZE_SOURCE_MAX_BYTES,
   MAIL_SYNC_LEASE_SECONDS,
   MAIL_SYNC_MAX_MESSAGES_PER_PASS,
+  MAIL_SYNC_PASS_DEADLINE_SECONDS,
   claimMailboxLease,
   disconnectMailboxesOfDepartedOwners,
   syncMailboxOnce,
@@ -35,7 +36,7 @@ const T0 = new Date("2026-12-03T08:00:00.000Z");
 const DAY_MS = 86_400_000;
 const ADDRESS = "alice@example.com";
 const SECRET = "app-secret-alice";
-const PORT_METHODS = new Set(["listFolders", "openReadOnly", "searchUidsSince", "fetchHeaders", "fetchSource", "fetchTextParts", "close"]);
+const PORT_METHODS = new Set(["listFolders", "openReadOnly", "searchUidsSince", "fetchHeaders", "fetchSource", "fetchTextParts", "abort", "close"]);
 
 const CONFIG: MailConfig = Object.freeze({
   imapHost: "imap.example.com",
@@ -106,6 +107,7 @@ class FakeImap {
   strayAccess: string[] = [];
   connectResults: Array<MailImapErrorCode | null> = [];
   onConnect: (() => Promise<void>) | null = null;
+  onOpen: ((path: string) => Promise<void>) | null = null;
   beforeFetch: ((uid: number) => Promise<void>) | null = null;
   fetchFailure: ((uid: number) => Error | null) | null = null;
 
@@ -136,18 +138,30 @@ class FakeImap {
       if (!message) throw new MailImapError("protocol_error");
       return message;
     };
+    // Like imapflow's close(): an aborted session rejects the command in flight and every later one.
+    let aborted = false;
+    let rejectInFlight!: (error: Error) => void;
+    const abortedSignal = new Promise<never>((_resolve, reject) => (rejectInFlight = reject));
+    abortedSignal.catch(() => {});
+    const live = () => {
+      if (aborted) throw new MailImapError("unreachable");
+    };
     const fetchStep = async (uid: number) => {
-      await this.beforeFetch?.(uid);
+      live();
+      await Promise.race([this.beforeFetch?.(uid), abortedSignal]);
       const failure = this.fetchFailure?.(uid);
       if (failure) throw failure;
     };
     const session: MailImapSession = {
       listFolders: async () => {
         this.calls.push("listFolders");
+        live();
         return [...this.folders].map(([path, folder]) => ({ path, specialUse: folder.specialUse }));
       },
       openReadOnly: async (path) => {
         this.calls.push(`openReadOnly:${path}`);
+        live();
+        await this.onOpen?.(path);
         const folder = this.folders.get(path);
         if (!folder) throw new MailImapError("protocol_error");
         open = folder;
@@ -155,10 +169,12 @@ class FakeImap {
       },
       searchUidsSince: async (since) => {
         this.calls.push("searchUidsSince");
+        live();
         const day = Date.UTC(since.getUTCFullYear(), since.getUTCMonth(), since.getUTCDate());
         return opened().messages.filter((m) => m.internalDate.getTime() >= day).map((m) => m.uid).sort((a, b) => a - b);
       },
       fetchHeaders: (range) => {
+        live();
         const messages = [...opened().messages].sort((a, b) => a.uid - b.uid);
         let selected: FakeMessage[];
         if ("fromUid" in range) {
@@ -184,6 +200,11 @@ class FakeImap {
         const message = find(uid);
         if (!message.textParts) throw new Error("test message has no text parts");
         return message.textParts;
+      },
+      abort: () => {
+        this.calls.push("abort");
+        aborted = true;
+        rejectInFlight(new MailImapError("unreachable"));
       },
       close: async () => {
         this.calls.push("close");
@@ -268,6 +289,26 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     admin.mailMessage.findMany({ where: { mailboxId, ...(folderRole ? { folderRole } : {}) }, orderBy: [{ folderRole: "asc" }, { uid: "asc" }] });
   const folderState = (mailboxId: string, folderRole: "INBOX" | "SENT") =>
     admin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId, folderRole } } });
+  const autoDisconnectAudits = async () =>
+    (
+      await admin.auditLog.findMany({
+        where: { workspaceId, actionType: "MAILBOX_AUTO_DISCONNECTED" },
+        select: { userId: true, actorType: true, targetType: true, targetId: true, summary: true, payload: true },
+        orderBy: { createdAt: "asc" },
+      })
+    ).map(({ payload, summary, ...row }) => {
+      // Neither the address nor the owner reaches the row.
+      expect(`${summary} ${payload}`).not.toMatch(/@|alice|bob/u);
+      return { ...row, payload: JSON.parse(payload ?? "null") as unknown };
+    });
+  // A system row naming the mailbox and the closed reason only.
+  const autoDisconnectAudit = (mailboxId: string) => ({
+    userId: null,
+    actorType: "SYSTEM",
+    targetType: "Mailbox",
+    targetId: mailboxId,
+    payload: { mailboxId, reason: "owner_departed" },
+  });
 
   beforeAll(async () => {
     ({ admin, web, worker } = mailTestClients());
@@ -330,7 +371,8 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(imap.calls).toContain("headers:6:*");
     expect(imap.fetched()).toEqual([]);
     expect((await messages(mailboxId, "INBOX")).map((row) => row.uid)).toEqual([1n, 2n, 3n, 4n, 5n]);
-    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncAt: T0, lastSyncErrorCode: null, leaseOwner: null, leaseExpiresAt: null });
+    // Releasing the lease is stamped with the pass's clock like every other write.
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncAt: T0, lastSyncErrorCode: null, leaseOwner: null, leaseToken: null, leaseExpiresAt: null, updatedAt: T0 });
   });
 
   it("a crash in the middle of a batch leaves no gap and no duplicate on the next pass", async () => {
@@ -556,16 +598,112 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   it("an expired lease can be taken over", async () => {
     const mailboxId = await seedMailbox();
-    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-x", leaseExpiresAt: new Date(T0.getTime() + 1) } });
-    expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: T0 })).toBe(false);
+    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-x", leaseToken: "token-x", leaseExpiresAt: new Date(T0.getTime() + 1) } });
+    expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: T0 })).toBeNull();
 
     const later = new Date(T0.getTime() + 1);
-    expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: later })).toBe(true);
+    const token = await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: later });
+    expect(token).toMatch(/^[0-9a-f-]{36}$/u);
     expect(await mailboxRow(mailboxId)).toMatchObject({
       leaseOwner: "worker-a",
+      leaseToken: token,
       leaseExpiresAt: new Date(later.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000),
       lastSyncAttemptAt: later,
     });
+    // Each claim is a new token, even for the same worker.
+    const again = new Date(later.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000);
+    const next = await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: again });
+    expect(next).not.toBeNull();
+    expect(next).not.toBe(token);
+  });
+
+  it("a pass whose lease was taken over by the same worker writes nothing more", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    inbox.push(mail(1, 2));
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(2, 0.5), mail(3, 0.25));
+    const auditBefore = await admin.auditLog.count({ where: { workspaceId } });
+
+    let takenOver!: () => void;
+    const secondInFetch = new Promise<void>((resolve) => (takenOver = resolve));
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => (releaseSecond = resolve));
+    let second: Promise<unknown> | null = null;
+    let secondEntered = false;
+    imap.beforeFetch = async () => {
+      if (second === null) {
+        // The first pass stalls on message 2 until its lease has run out, and a second pass of the same worker takes over.
+        await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime() - 1) } });
+        second = syncMailboxOnce(deps(), mailboxId);
+        await secondInFetch;
+        return;
+      }
+      if (secondEntered) return;
+      secondEntered = true;
+      takenOver();
+      await secondGate;
+    };
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active", inserted: 0 });
+    // Nothing from the stalled pass: no row, no watermark step, no error code, and the new holder keeps its lease.
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([1n]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 1n });
+    const held = await mailboxRow(mailboxId);
+    expect(held).toMatchObject({ leaseOwner: "worker-a", lastSyncErrorCode: null });
+    expect(held.leaseToken).not.toBeNull();
+    expect(await admin.auditLog.count({ where: { workspaceId } })).toBe(auditBefore);
+
+    releaseSecond();
+    expect(await second).toMatchObject({ outcome: "synced", inserted: 2 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([1n, 2n, 3n]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ leaseOwner: null, leaseToken: null });
+  });
+
+  it("a pass taken over after its last row does not record a finished sync", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1 });
+
+    // Nothing new: the second pass writes nothing until its finish, and loses its lease just before it.
+    clock = new Date(T0.getTime() + 1000);
+    let holder: string | null = null;
+    imap.onOpen = async (path) => {
+      if (path !== "Sent") return;
+      await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime()) } });
+      holder = await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: clock });
+    };
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
+    expect(holder).not.toBeNull();
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncAt: T0, leaseOwner: "worker-a", leaseToken: holder });
+  });
+
+  it("a fetch still running at the pass deadline is cut off and the pass ends as timed out", { timeout: 15_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 3), mail(2, 2), mail(3, 1));
+    imap.folder("Sent", "\\Sent");
+    // Back-fill takes 3, then hangs on 2 past the deadline, as a download that keeps trickling would.
+    imap.beforeFetch = async (uid) => {
+      if (uid !== 2) return;
+      clock = new Date(T0.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000);
+      await new Promise<never>(() => {});
+    };
+
+    const started = Date.now();
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "timeout", inserted: 1 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(imap.calls).toContain("abort");
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([3n]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 3n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "timeout", lastSyncAt: null, leaseToken: null });
+
+    // The next pass picks up where this one was cut off.
+    imap.beforeFetch = null;
+    clock = new Date(T0.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
   });
 
   it("first sync fetches newest first, at most 200 per pass, and nothing older than 180 days", { timeout: 180_000 }, async () => {
@@ -655,6 +793,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", disconnectRequestedAt: T0, leaseOwner: null });
     expect(imap.calls).toEqual([]);
     expect(vaultState.destroyed).toEqual([]);
+    expect(await autoDisconnectAudits()).toEqual([autoDisconnectAudit(mailboxId)]);
   });
 
   it("the departed-owner check disconnects only personal mailboxes whose owner is not active", async () => {
@@ -673,7 +812,10 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect((await mailboxRow(bob)).status).toBe("DISCONNECTING");
     expect((await mailboxRow(alice)).status).toBe("ACTIVE");
     expect((await mailboxRow(shared)).status).toBe("ACTIVE");
+    expect(await autoDisconnectAudits()).toEqual([autoDisconnectAudit(bob)]);
+    // A mailbox already being disconnected is not disconnected, nor audited, again.
     expect(await disconnectMailboxesOfDepartedOwners(worker, { now: T0 })).toBe(0);
+    expect(await autoDisconnectAudits()).toHaveLength(1);
   });
 
   it("folders are opened read-only", async () => {
