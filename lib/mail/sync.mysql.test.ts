@@ -794,7 +794,8 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   });
 
   it("a sync pass does not run the departed-owner check: the worker runs it once per pass, before the purge", async () => {
-    // Ruling T15-1. lib/mail/worker.mysql.test.ts shows such a mailbox disconnected and erased before any sync.
+    // The check belongs to the worker's pass, not to each mailbox's sync. lib/mail/worker.mysql.test.ts shows such a
+    // mailbox disconnected and erased before any sync.
     const mailboxId = await seedMailbox();
     imap.folder("INBOX").push(mail(1, 1));
     imap.folder("Sent", "\\Sent");

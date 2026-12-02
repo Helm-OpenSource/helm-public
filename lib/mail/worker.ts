@@ -79,11 +79,11 @@ function log(entry: Record<string, string | number>) {
 }
 
 /**
- * The mailboxes due for a sync pass (Ruling R-M1): PENDING_VERIFY or ACTIVE, and never tried or last tried earlier than
+ * The mailboxes due for a sync pass: PENDING_VERIFY or ACTIVE, and never tried or last tried earlier than
  * `intervalSeconds` ago. A connect or reconnect clears the attempt time, so a new password is tried on the next pass.
  * A personal mailbox whose owner is no longer an ACTIVE member is never due, whether or not the departure step has
- * disconnected it yet (Ruling T15-7); a shared mailbox has no owner and is due on its interval. Longest waiting first,
- * never tried before all others.
+ * disconnected it yet, so a failed departure step never lets such a mailbox be opened. A shared mailbox has no owner
+ * and is due on its interval. Longest waiting first, never tried before all others.
  */
 export async function listDueMailboxes(db: PrismaClient, input: { now: Date; intervalSeconds: number }): Promise<string[]> {
   const cutoff = new Date(input.now.getTime() - input.intervalSeconds * 1000);

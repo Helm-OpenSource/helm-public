@@ -129,9 +129,10 @@ function writeOrphanDestroyedAudit(db: PrismaClient, orphan: { id: string; works
 
 /**
  * Destroys the credentials lib/mail/connect sealed for a row it then failed to write, which it records as
- * `mail_credential_orphaned` audit rows (Ruling R-H1): the web process may only seal. Each record is closed by a
- * `mail_credential_orphan_destroyed` row with the same reference in the same workspace, matched by the parsed reference,
- * not by the payload text. Oldest first, at most MAIL_ORPHAN_BATCH destroy attempts a pass.
+ * `mail_credential_orphaned` audit rows: the web process may only seal, never destroy, so removal is left to the
+ * worker. Each record is closed by a `mail_credential_orphan_destroyed` row with the same reference in the same
+ * workspace, matched by the parsed reference, not by the payload text. Oldest first, at most MAIL_ORPHAN_BATCH destroy
+ * attempts a pass.
  *
  * A reference some mailbox column still holds (a connect that reported a failure but had committed) is not an orphan:
  * that mailbox's own retire or purge destroys it, and the record is closed on a pass after that. Nothing writes a

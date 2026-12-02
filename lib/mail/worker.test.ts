@@ -128,7 +128,8 @@ describe("mail worker pass", () => {
     const summary = await runMailWorkerPass(deps({ writeHeartbeat: undefined }));
 
     expect(order).toEqual(["orphans", "departed", "retired", "purge", "due", "sync:mb-1", "retention"]);
-    // The departed-owner check runs exactly once per pass, over every mailbox, before the purge (Ruling T15-1).
+    // The departed-owner check runs exactly once per pass, over every mailbox, before the purge, so a departed owner's
+    // mailbox is erased in the same pass.
     expect(disconnectMailboxesOfDepartedOwners).toHaveBeenCalledTimes(1);
     expect(vi.mocked(disconnectMailboxesOfDepartedOwners).mock.calls[0]).toEqual([db, { now: T0 }]);
     expect(summary).toEqual({
@@ -284,7 +285,7 @@ describe("mail worker pass", () => {
 
     await runMailWorkerPass(deps({ config: { ...CONFIG, syncConcurrency: 1 } }));
 
-    // After every mailbox purged or synced (Ruling R-M7), and once more at the end of the pass.
+    // After every mailbox purged or synced, so a long pass still shows signs of life, and once more at the end of the pass.
     expect(order).toEqual([
       "orphans", "departed", "retired",
       "purge", "heartbeat", "heartbeat",
@@ -366,7 +367,8 @@ describe("mail worker command line", () => {
     expect(await cli(["--once"])).toBe(0);
 
     expect(lines[0]).toBe('{"ok":true,"code":"disabled"}');
-    // Switched off, the worker stops syncing but still erases and applies retention (Ruling R-H3).
+    // Switched off, the worker stops syncing but still erases and applies retention: the 24-hour erase promise holds
+    // whether the switch is on or off.
     expect(syncMailboxOnce).not.toHaveBeenCalled();
     expect(order).toEqual(["orphans", "departed", "retired", "purge", "retention"]);
     expect(jsonLines()[1]).toMatchObject({ ok: true, synced: 0 });
@@ -462,6 +464,9 @@ describe("mail worker command line", () => {
 
   it("SIGTERM during the sleep between passes ends the loop at once", async () => {
     process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    // A signal follows every log line. Should a stopping worker ever log again, that second signal must show up here as
+    // a call, not end the test run.
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as typeof process.exit);
     vi.mocked(console.log).mockImplementation((...args: unknown[]) => {
       lines.push(args.map(String).join(" "));
       // The first summary line: the pass is over and the loop is about to sleep for an hour.
@@ -476,10 +481,14 @@ describe("mail worker command line", () => {
 
     expect(code).toBe(0);
     expect(jsonLines().filter((line) => "at" in line)).toHaveLength(1);
+    expect(exit).not.toHaveBeenCalled();
   });
 
   it("SIGINT stops the loop as SIGTERM does", async () => {
     process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    // A signal follows every log line. Should a stopping worker ever log again, that second signal must show up here as
+    // a call, not end the test run.
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as typeof process.exit);
     vi.mocked(console.log).mockImplementation((...args: unknown[]) => {
       lines.push(args.map(String).join(" "));
       setTimeout(() => process.emit("SIGINT"), 5);
@@ -493,6 +502,7 @@ describe("mail worker command line", () => {
 
     expect(code).toBe(0);
     expect(jsonLines().filter((line) => "at" in line)).toHaveLength(1);
+    expect(exit).not.toHaveBeenCalled();
   });
 
   it("a second signal exits 1 at once, without waiting for the mailbox in hand", async () => {

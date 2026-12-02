@@ -256,7 +256,8 @@ describeMysql("member mail worker on MySQL", () => {
     const neverTried = await seedMailbox(0);
     const justInside = await seedMailbox(1, { lastSyncAttemptAt: ago(INTERVAL_MS) });
     const justPast = await seedMailbox(2, { lastSyncAttemptAt: ago(INTERVAL_MS + 1) });
-    // PENDING_VERIFY waits out the same interval (Ruling R-M1); a fresh connect has no attempt yet and is due at once.
+    // PENDING_VERIFY waits out the same interval as ACTIVE, so a failing new password is not retried every pass; a
+    // fresh connect has no attempt yet and is due at once.
     const pendingRecent = await seedMailbox(3, { status: "PENDING_VERIFY", lastSyncAttemptAt: ago(INTERVAL_MS - 1000) });
     const pendingNew = await seedMailbox(4, { status: "PENDING_VERIFY" });
     const failed = await seedMailbox(5, { status: "AUTH_FAILED" });
@@ -320,7 +321,7 @@ describeMysql("member mail worker on MySQL", () => {
     imap.account("team@example.com", 2);
     const departed = await seedMailbox(0);
     const staying = await seedMailbox(1);
-    // A shared mailbox has no owner and stays due (Ruling R-M4).
+    // A shared mailbox has no owner, so no departure applies to it and it stays due.
     const { id: shared } = await admin.mailbox.create({
       data: { workspaceId, kind: "SHARED", address: "team@example.com", status: "ACTIVE", credentialRef: "ref-team", consentVersion: "v1", consentAt: T0, consentByUserId: users[1]! },
       select: { id: true },
