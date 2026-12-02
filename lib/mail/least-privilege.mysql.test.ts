@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+import { getMailMessageBody, getMailThread, listMailThreads, listReadableMailboxes } from "./access";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
 
 /**
@@ -165,9 +166,34 @@ describeMysql("member mail least-privilege matrix on MySQL", () => {
     for (const table of MAIL_TABLES) expect(await countRows(table), table).toBe(0);
   });
 
-  // Task 6 runs listReadableMailboxes, listMailThreads, getMailThread and getMailMessageBody through the web client
-  // here once lib/mail/access exists (Task 7 runs before Task 6, so there is nothing to import yet).
-  it.todo("access reads run under the web identity");
+  it("access reads run under the web identity", async () => {
+    await seedMailbox();
+    // A second member's mailbox with a message in the same thread key.
+    for (const statement of [
+      insertMailbox(admin, "mbx-2", "user-2"),
+      insertAccess(admin, "acc-2", "mbx-2", "user-2"),
+      worker.$executeRaw`INSERT INTO MailMessage
+        (id, workspaceId, mailboxId, folderRole, uidValidity, uid, threadKey, subject, toJson, ccJson, receivedAt,
+         direction, sizeBytes, bodyState)
+        VALUES ('msg-other', ${workspaceId}, 'mbx-2', 'INBOX', 1, 1, ${"0".repeat(64)}, 'other', '[]', '[]', NOW(3),
+         'INBOUND', 10, 'STORED')`,
+      insertBody(worker, "msg-other"),
+    ]) expect(await errnoOf(statement)).toBeNull();
+
+    // The access module through the web client, which holds exactly the rendered grants and nothing else.
+    const viewer = { workspaceId, userId: "user-1" };
+    const threadKey = "0".repeat(64);
+    expect((await listReadableMailboxes(web, viewer)).map((mailbox) => mailbox.id)).toEqual(["mbx-1"]);
+    expect((await listMailThreads(web, viewer, { mailboxId: "mbx-1" }))?.threads.map((thread) => thread.threadKey)).toEqual([threadKey]);
+    const thread = await getMailThread(web, viewer, { mailboxId: "mbx-1", threadKey });
+    expect(thread?.messages.map((message) => [message.id, message.attachments.map((attachment) => attachment.id)])).toEqual([["msg-1", ["att-1"]]]);
+    expect(await getMailMessageBody(web, viewer, { messageId: "msg-1" })).toEqual({ bodyState: "STORED", text: "text", truncated: false });
+
+    // The other member's mailbox, thread and message are invisible to the same viewer.
+    expect(await listMailThreads(web, viewer, { mailboxId: "mbx-2" })).toBeNull();
+    expect(await getMailThread(web, viewer, { mailboxId: "mbx-2", threadKey })).toBeNull();
+    expect(await getMailMessageBody(web, viewer, { messageId: "msg-other" })).toBeNull();
+  });
 
   it("the web identity can read what the access module reads", async () => {
     await seedMailbox();
