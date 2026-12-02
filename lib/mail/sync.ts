@@ -27,9 +27,9 @@ export const MAIL_SYNC_MAX_MESSAGES_PER_PASS = 200;
 export const MAIL_SENT_FOLDER_FALLBACK_NAMES: readonly string[] = Object.freeze(["Sent", "Sent Messages", "已发送"]);
 /**
  * The most bytes one message hands the parser. Parsing was measured at about 0.32 s per MiB, nearly all of it MIME
- * decoding (10 MiB of base64 HTML: 4.6 s; 50 MiB: 16 s), so one message costs at most about 0.64 s and a full pass of
- * 200 at most about 128 s. A larger message is fetched as its header block and one text part within this size, and
- * its attachments are listed from the message structure.
+ * decoding (10 MiB of base64 HTML: 4.6 s, about 0.46 s per MiB; 50 MiB: 16 s). Taking the slower rate, one message
+ * costs at most about 0.9 s and a full pass of 200 at most about 3 minutes. A larger message is fetched as its header
+ * block and one text part within this size, and its attachments are listed from the message structure.
  */
 export const MAIL_NORMALIZE_SOURCE_MAX_BYTES = 2 * 1024 * 1024;
 /**
