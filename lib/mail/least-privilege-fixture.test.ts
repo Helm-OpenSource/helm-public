@@ -11,7 +11,7 @@ describe("member mail least-privilege fixture", () => {
     expect(sql).toBe([
       grant("SELECT, INSERT, UPDATE", "Mailbox", "mail_web"),
       grant("SELECT, UPDATE, DELETE", "Mailbox", "mail_worker"),
-      grant("SELECT, INSERT, UPDATE", "MailboxAccess", "mail_web"),
+      grant("SELECT, INSERT", "MailboxAccess", "mail_web"),
       grant("SELECT, DELETE", "MailboxAccess", "mail_worker"),
       grant("SELECT, INSERT, UPDATE, DELETE", "MailboxFolderState", "mail_worker"),
       grant("SELECT", "MailMessage", "mail_web"),

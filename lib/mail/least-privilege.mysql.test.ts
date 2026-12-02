@@ -208,9 +208,36 @@ describeMysql("member mail least-privilege matrix on MySQL", () => {
       .toEqual([{ mailboxId: "mbx-1", messageId: "msg-1", textBody: "text", filename: "a.pdf" }]);
   });
 
-  it("only the worker reads membership", async () => {
-    expect(await errnoOf(worker.$queryRaw`SELECT COUNT(*) FROM Membership`)).toBeNull();
-    expect(await errnoOf(web.$queryRaw`SELECT COUNT(*) FROM Membership`)).toBe(TABLE_ACCESS_DENIED);
+  it("the web identity cannot change a roster entry", async () => {
+    await seedMailbox();
+    // Positive control: the web identity reads the roster row it may not change.
+    expect(await web.$queryRaw`SELECT id, canRead FROM MailboxAccess`).toEqual([{ id: "acc-1", canRead: 1 }]);
+    expect(await errnoOf(web.$executeRaw`UPDATE MailboxAccess SET canRead = 0 WHERE id = 'acc-1'`)).toBe(TABLE_ACCESS_DENIED);
+    expect(await admin.$queryRaw`SELECT id, canRead FROM MailboxAccess`).toEqual([{ id: "acc-1", canRead: 1 }]);
+  });
+
+  it("only the worker reads membership, and it cannot write it", async () => {
+    // Membership has database foreign keys to User and Workspace, so the rows the worker may not write are valid ones.
+    const suffix = Date.now().toString(36);
+    const [member, newcomer] = await Promise.all(["member", "newcomer"].map((name) =>
+      admin.user.create({ data: { email: `mail-lp-${name}-${suffix}@example.com`, name } })));
+    try {
+      const { id: membershipId } = await admin.membership.create({ data: { workspaceId, userId: member.id, role: "MEMBER" } });
+      expect(await worker.$queryRaw`SELECT id, role FROM Membership WHERE workspaceId = ${workspaceId}`)
+        .toEqual([{ id: membershipId, role: "MEMBER" }]);
+      expect(await errnoOf(web.$queryRaw`SELECT COUNT(*) FROM Membership`)).toBe(TABLE_ACCESS_DENIED);
+      expect(await errnoOf(worker.$executeRaw`INSERT INTO Membership (id, workspaceId, userId, role, updatedAt)
+        VALUES ('mem-2', ${workspaceId}, ${newcomer.id}, 'MEMBER', NOW(3))`), "Membership INSERT").toBe(TABLE_ACCESS_DENIED);
+      expect(await errnoOf(worker.$executeRaw`UPDATE Membership SET role = 'OWNER' WHERE id = ${membershipId}`), "Membership UPDATE")
+        .toBe(TABLE_ACCESS_DENIED);
+      expect(await errnoOf(worker.$executeRaw`DELETE FROM Membership WHERE id = ${membershipId}`), "Membership DELETE")
+        .toBe(TABLE_ACCESS_DENIED);
+      expect(await admin.$queryRaw`SELECT id, role FROM Membership WHERE workspaceId = ${workspaceId}`)
+        .toEqual([{ id: membershipId, role: "MEMBER" }]);
+    } finally {
+      await admin.membership.deleteMany({ where: { workspaceId } });
+      await admin.user.deleteMany({ where: { id: { in: [member.id, newcomer.id] } } });
+    }
   });
 
   it("the worker syncs, retires bodies and purges a disconnected mailbox completely, and the web never deletes one", async () => {

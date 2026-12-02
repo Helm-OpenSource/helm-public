@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
  * the grant matrix: this module renders it for an isolated MySQL test database, and deployments derive their own ACL
  * plans from the same file. Neither ever carries a credential.
  *
- *   mail_web    — the signed-in member's requests: connects and disconnects a mailbox, edits the roster, reads mail
+ *   mail_web    — the signed-in member's requests: connects and disconnects a mailbox, adds roster entries, reads mail
  *                 through the access module, records orphaned credentials as audit rows. Never writes a message.
  *   mail_worker — the sync process: writes messages, bodies, attachments and folder state, purges disconnected
  *                 mailboxes and expired bodies (also while the feature flag is off), destroys orphaned credentials
