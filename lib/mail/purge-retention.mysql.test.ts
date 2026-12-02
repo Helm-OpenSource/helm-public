@@ -312,6 +312,33 @@ describeMysql("member mail purge and retention on MySQL", () => {
     expect(vaultState.destroyed).toEqual(["ref-alice", "ref-bob"]);
   });
 
+  it("a mailbox reconnected between the sweep's query and its lease is left to the sync pass", async () => {
+    const mailboxId = await seedMailbox("alice", { status: "AUTH_FAILED", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
+    // Meanwhile another worker retired ref-alice and the member reconnected: ref-new is now retired, unverified.
+    const raced = new Proxy(worker, {
+      get(target, property) {
+        if (property === "$queryRaw") {
+          return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+            const rows: unknown = await target.$queryRaw(strings, ...values);
+            if (strings.join("?").includes("status NOT IN ('PENDING_VERIFY', 'ACTIVE')")) {
+              await admin.mailbox.update({
+                where: { id: mailboxId },
+                data: { status: "PENDING_VERIFY", credentialRef: "ref-newer", retiredCredentialRef: "ref-new" },
+              });
+            }
+            return rows;
+          };
+        }
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+
+    expect(await destroyRetiredCredentials({ db: raced, vault: fakeVault, now: T0, workerId: "worker-a" })).toBe(0);
+    expect(vaultState.destroyed).toEqual([]);
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: mailboxId } })).toMatchObject({ retiredCredentialRef: "ref-new", leaseToken: null });
+  });
+
   it("when the vault cannot delete, content is still removed and the mailbox row is kept for retry", async () => {
     const mailboxId = await seedMailbox("alice", { status: "DISCONNECTING", disconnectRequestedAt: ago(0, -60_000) });
     await seedContent(mailboxId, users.alice, [{ receivedAt: ago(1), attachments: 1 }, { receivedAt: ago(2) }]);

@@ -40,8 +40,8 @@ async function underLease<T>(deps: Deps, mailboxId: string, work: (token: string
 }
 
 async function readCredentials(db: PrismaClient, mailboxId: string) {
-  const [row] = await db.$queryRaw<Array<{ credentialRef: string | null; retiredCredentialRef: string | null }>>`
-    SELECT credentialRef, retiredCredentialRef FROM Mailbox WHERE id = ${mailboxId}`;
+  const [row] = await db.$queryRaw<Array<{ status: string; credentialRef: string | null; retiredCredentialRef: string | null }>>`
+    SELECT status, credentialRef, retiredCredentialRef FROM Mailbox WHERE id = ${mailboxId}`;
   return row ?? null;
 }
 
@@ -57,10 +57,12 @@ export async function destroyRetiredCredentials(deps: Deps): Promise<number> {
   const retireDeps = { db: deps.db, vault: deps.vault, now: () => deps.now };
   let cleared = 0;
   for (const { id } of candidates) {
-    // Read again under the lease. A reconnect needs the column empty first, so the mailbox cannot have become polled.
+    // Read again under the lease: another worker may have cleared the column since, and the member reconnected, which
+    // makes the mailbox (and its newly retired credential) the sync pass's again.
     const done = await underLease(deps, id, async (token) => {
-      const ref = (await readCredentials(deps.db, id))?.retiredCredentialRef ?? null;
-      return ref !== null && (await retireCredential(retireDeps, id, token, ref));
+      const row = await readCredentials(deps.db, id);
+      if (!row || row.retiredCredentialRef === null || row.status === "PENDING_VERIFY" || row.status === "ACTIVE") return false;
+      return retireCredential(retireDeps, id, token, row.retiredCredentialRef);
     });
     if (done) cleared += 1;
   }
