@@ -15,7 +15,9 @@
 # passwords.
 #
 # The EXIT trap stops only the mysqld this script started (its command line must name our datadir) and deletes
-# the directory. MAIL_MYSQL_MAX_SECONDS (default 900) caps the lifetime so a hung command cannot leave mysqld
+# the directory. If mysqld outlives TERM by 30 s it is SIGKILLed only after the PID is checked again (our user, our
+# datadir or socket, our pid file); on any mismatch nothing is killed, the directory stays and the exit status is
+# non-zero. MAIL_MYSQL_MAX_SECONDS (default 900) caps the lifetime so a hung command cannot leave mysqld
 # behind. MAIL_MYSQL_BIN_DIR selects the MySQL binaries; otherwise they come from PATH.
 set -euo pipefail
 
@@ -38,6 +40,24 @@ mysqld_pid=""
 watchdog_pid=""
 command_pid=""
 
+# Prints why ${mysqld_pid} is not the mysqld this script started, or nothing when it is: it runs as the current
+# user, its command line names our datadir or socket, and it is the PID mysqld wrote to our pid file (a missing or
+# empty pid file counts as a mismatch). A process that is gone meanwhile prints nothing.
+not_our_mysqld() {
+  local uid command recorded
+  uid="$(ps -p "${mysqld_pid}" -o uid= 2>/dev/null | tr -d ' ' || true)"
+  command="$(ps -ww -p "${mysqld_pid}" -o command= 2>/dev/null || true)"
+  recorded="$(tr -d '[:space:]' <"${workdir}/mysqld.pid" 2>/dev/null || true)"
+  kill -0 "${mysqld_pid}" 2>/dev/null || return 0
+  if [[ "${uid}" != "$(id -u)" ]]; then
+    echo "it runs as uid ${uid:-unknown}, not $(id -u)"
+  elif [[ "${command}" != *"--datadir=${workdir}/data"* && "${command}" != *"--socket=${workdir}/s.sock"* ]]; then
+    echo "its command line names neither ${workdir}/data nor ${workdir}/s.sock"
+  elif [[ "${recorded}" != "${mysqld_pid}" ]]; then
+    echo "${workdir}/mysqld.pid holds '${recorded}', not ${mysqld_pid}"
+  fi
+}
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -49,7 +69,17 @@ cleanup() {
       kill -0 "${mysqld_pid}" 2>/dev/null || break
       sleep 0.5
     done
-    kill -KILL "${mysqld_pid}" 2>/dev/null || true
+    if kill -0 "${mysqld_pid}" 2>/dev/null; then
+      # 30 s after TERM the PID may already belong to someone else; SIGKILL only our own mysqld.
+      local refusal
+      refusal="$(not_our_mysqld || true)"
+      if [[ -n "${refusal}" ]]; then
+        echo "member-mail-mysql-local: not killing PID ${mysqld_pid}: ${refusal}; leaving ${workdir} in place" >&2
+        [[ "${status}" -ne 0 ]] || status=1
+        exit "${status}"
+      fi
+      kill -KILL "${mysqld_pid}" 2>/dev/null || true
+    fi
   fi
   case "${workdir}" in
     */helm-mail.*) rm -rf "${workdir}" ;;
