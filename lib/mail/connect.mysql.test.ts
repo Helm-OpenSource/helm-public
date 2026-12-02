@@ -272,7 +272,7 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
     expect(await mailboxOf("bob")).toBeNull();
   });
 
-  it("a failed insert destroys the sealed credential", async () => {
+  it("a failed insert records the sealed credential as an orphan and never destroys it", async () => {
     // The web process never destroys a credential, so the sealed reference is recorded as an orphan for the worker
     // instead. The insert fails for real: a concurrent connect takes the address while sealing.
     vault.beforeSealReturns = () => admin.$executeRaw`INSERT INTO Mailbox
