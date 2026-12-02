@@ -96,6 +96,66 @@ describe("mail access boundary guard", () => {
     );
   });
 
+  it("MAIL-DELEGATE-OUTSIDE: sees through optional chaining, non-null assertions and backtick keys", () => {
+    withFixture(
+      {
+        "features/rogue/chained.ts": [
+          "export const run = async (db: any) => {",
+          "  await db.mailbox?.findMany({});",
+          "  await db.mailbox!.findMany({});",
+          '  await db.mailbox?.["count"]();',
+          "  await db.mailbox.findFirst?.({});",
+          "  await db[`mailbox`].findMany({});",
+          "  await db.mailbox[`deleteMany`]({});",
+          "};",
+          "",
+        ].join("\n"),
+      },
+      (root) => {
+        expect(checkMailAccessBoundary(root)).toEqual(
+          [2, 3, 4, 5, 6, 7].map((line) =>
+            expect.objectContaining({ rule: "MAIL-DELEGATE-OUTSIDE", file: "features/rogue/chained.ts", line }),
+          ),
+        );
+      },
+    );
+  });
+
+  it("MAIL-DELEGATE-OUTSIDE: reports any property access to the five unambiguous mail delegates", () => {
+    withFixture(
+      {
+        "features/rogue/hold.ts": [
+          "export const hold = (db: any, ctx: any) => {",
+          "  const store = db.mailMessage;",
+          "  const state = ctx?.mailboxFolderState;",
+          '  const body = db["mailMessageBody"];',
+          "  type Attachments = typeof db.mailAttachment;",
+          "  return [store, state, body, db.mailboxAccess.findMany({})];",
+          "};",
+          "",
+        ].join("\n"),
+        "features/rogue/fine.ts": [
+          "export const fine = (input: any) => [",
+          "  input.mailbox.handoffRef,",
+          "  input.mailMessageId,",
+          "  input.mailAttachmentCount,",
+          "];",
+          "",
+        ].join("\n"),
+        "prisma/inspect-mail.ts": "export const delegate = (db: any) => db.mailMessage;\n",
+        "lib/mail/sync/store.ts": "export const delegate = (db: any) => db.mailMessage;\n",
+        "features/rogue/hold.test.ts": "export const delegate = (db: any) => db.mailMessage;\n",
+      },
+      (root) => {
+        expect(checkMailAccessBoundary(root)).toEqual(
+          [2, 3, 4, 5, 6].map((line) =>
+            expect.objectContaining({ rule: "MAIL-DELEGATE-OUTSIDE", file: "features/rogue/hold.ts", line }),
+          ),
+        );
+      },
+    );
+  });
+
   it("MAIL-DELEGATE-OUTSIDE: allows lib/mail, test files and non-delegate properties named like a delegate", () => {
     withFixture(
       {

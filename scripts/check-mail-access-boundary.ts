@@ -27,6 +27,7 @@ const MAIL_DELEGATES = [
   "mailMessageBody",
   "mailAttachment",
 ] as const;
+const PROPERTY_GUARDED_DELEGATES = MAIL_DELEGATES.filter((delegate) => delegate !== "mailbox");
 const MAIL_TABLES = [
   "Mailbox",
   "MailboxAccess",
@@ -114,9 +115,22 @@ function listFiles(root: string): string[] {
   return output.sort();
 }
 
+const QUOTE = String.raw`["'\x60]`;
+
+// Delegate call, also through `?.`, `!`, bracket keys in any quote, and an
+// optional call `op?.(`.
 function delegateCallPattern(delegate: string, operation: string): RegExp {
   return new RegExp(
-    String.raw`(?:\b${delegate}\b|\[\s*["']${delegate}["']\s*\])\s*(?:\.|\[\s*["'])\s*${operation}(?:["']\s*\])?\s*\(`,
+    String.raw`(?:\b${delegate}\b|\[\s*${QUOTE}${delegate}${QUOTE}\s*\])\s*!?\s*(?:\??\.(?:\s*\[\s*${QUOTE})?|\[\s*${QUOTE})\s*${operation}(?:${QUOTE}\s*\])?\s*!?\s*(?:\?\.)?\s*\(`,
+    "gu",
+  );
+}
+
+// Any property access, for delegate names that nothing else in the repo uses,
+// so holding the delegate in a variable is caught too. Not `...spread`.
+function delegatePropertyPattern(delegate: string): RegExp {
+  return new RegExp(
+    String.raw`(?:(?:\?\.|(?<!\.)\.)\s*${delegate}(?![\w$])|\[\s*${QUOTE}${delegate}${QUOTE}\s*\])`,
     "gu",
   );
 }
@@ -148,13 +162,33 @@ function scanSourceFile(
     violations.push({ rule, file: relative, line: lineNumberAt(content, offset), detail });
 
   if (!insideMail) {
+    // One violation per delegate and line, whichever pattern finds it first.
+    const reported = new Set<string>();
+    const reportDelegate = (delegate: string, offset: number, detail: string) => {
+      const key = `${delegate}:${lineNumberAt(content, offset)}`;
+      if (reported.has(key)) return;
+      reported.add(key);
+      report("MAIL-DELEGATE-OUTSIDE", offset, detail);
+    };
     for (const delegate of MAIL_DELEGATES) {
       for (const operation of DELEGATE_OPERATIONS) {
         for (const match of content.matchAll(delegateCallPattern(delegate, operation))) {
-          report(
-            "MAIL-DELEGATE-OUTSIDE",
+          reportDelegate(
+            delegate,
             match.index ?? 0,
             `${delegate}.${operation} outside lib/mail; read mail through @/lib/mail/access`,
+          );
+        }
+      }
+    }
+    // `mailbox` is excluded: unrelated code has `input.mailbox.handoffRef`.
+    if (SOURCE_FILE.test(relative) && !relative.startsWith("prisma/")) {
+      for (const delegate of PROPERTY_GUARDED_DELEGATES) {
+        for (const match of content.matchAll(delegatePropertyPattern(delegate))) {
+          reportDelegate(
+            delegate,
+            match.index ?? 0,
+            `${delegate} is a mail delegate; outside lib/mail read mail through @/lib/mail/access`,
           );
         }
       }
