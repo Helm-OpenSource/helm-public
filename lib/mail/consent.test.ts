@@ -20,6 +20,13 @@ describe("mail / consent text", () => {
     }
   });
 
+  it("only syncing stops at once; the app password goes with the mail data within the deadline", () => {
+    // The web side only marks the mailbox for disconnect; the worker destroys
+    // the credential, so the text must not promise immediate deletion.
+    expect(text(BASE, "zh-CN")).toContain("立即停止同步，并在 24 小时内删除保存的专用密码");
+    expect(text(BASE, "en-US")).toContain("stops syncing at once, and within 24 hours deletes the stored app password");
+  });
+
   it("changing a configured number changes the text", () => {
     const changed: MailConfig = {
       ...BASE,
