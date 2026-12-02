@@ -22,10 +22,16 @@ export class MailVaultError extends Error {
 }
 
 const DEFAULT_REF_PREFIX = "ts:";
+// Same floor token-store enforces in production; applied here in every environment so a mail
+// credential is never stored as the reversible plain: fallback token-store allows outside production.
+const MIN_KEY_LENGTH = 32;
 
 /** Self-hosted default: the ciphertext lives in the mailbox row itself, so removing the row removes it. */
 export const defaultMailCredentialVault: MailCredentialVault = {
   async seal(secret) {
+    if ((process.env.CONNECTOR_TOKEN_SECRET?.trim().length ?? 0) < MIN_KEY_LENGTH) {
+      throw new MailVaultError("vault_unavailable");
+    }
     let stored: string | null;
     try {
       stored = storeConnectorToken(secret);
@@ -40,6 +46,7 @@ export const defaultMailCredentialVault: MailCredentialVault = {
       ? credentialRef.slice(DEFAULT_REF_PREFIX.length)
       : "";
     if (!stored) return null;
+    if (stored.startsWith("plain:")) throw new MailVaultError("vault_unavailable");
     let secret: string | null;
     try {
       secret = readConnectorToken(stored);
@@ -59,6 +66,14 @@ const store = globalThis as typeof globalThis & { [key]?: MailCredentialVault };
 
 /** Composition-root registration only; never populated by request input. */
 export function registerMailCredentialVault(vault: MailCredentialVault) {
+  if (
+    !vault ||
+    typeof vault.seal !== "function" ||
+    typeof vault.open !== "function" ||
+    typeof vault.destroy !== "function"
+  ) {
+    throw new Error("Mail credential vault must implement seal, open and destroy");
+  }
   if (store[key] && store[key] !== vault) throw new Error("Mail credential vault already registered");
   store[key] = vault;
 }
