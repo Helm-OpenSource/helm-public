@@ -24,6 +24,7 @@ import {
 } from "./connect";
 import { MAIL_CONSENT_VERSION } from "./consent";
 import { registerMailCredentialVault, type MailCredentialVault } from "./credential-vault";
+import { destroyOrphanedCredentials } from "./purge";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
 import type { MailViewer } from "./types";
 
@@ -287,6 +288,46 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
     expect(rows.map((row) => row.actionType)).toEqual(["mail_credential_orphaned"]);
     expect(JSON.parse(rows[0].payload!)).toEqual({ ref: "fake-ref-1" });
     expect(rows[0]).toMatchObject({ targetType: "Mailbox", userId: users.alice });
+  });
+
+  it("the orphan record a failed connect writes is the one the worker's cleanup destroys and closes", async () => {
+    vault.beforeSealReturns = () => admin.$executeRaw`INSERT INTO Mailbox
+      (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion, consentAt, consentByUserId, updatedAt)
+      VALUES ('mbx-racer', ${workspaceId}, 'PERSONAL', 'alice@example.com', ${users.bob}, 'PENDING_VERIFY', 'racer-ref',
+       ${MAIL_CONSENT_VERSION}, NOW(3), ${users.bob}, NOW(3))`;
+    expect(await connect("alice", "alice@example.com", "app-pass-one")).toEqual({ ok: false, code: "address_unavailable" });
+    const [orphan] = await auditRows();
+    expect(orphan).toMatchObject({ actionType: "mail_credential_orphaned" });
+
+    // The worker's side, through the worker identity and a vault that may delete. No fixture rewrites the record in
+    // between: whatever shape lib/mail/connect writes is what the cleanup has to read.
+    const destroyed: string[] = [];
+    const workerVault: MailCredentialVault = {
+      seal: async () => {
+        throw new Error("the worker never seals");
+      },
+      open: async () => {
+        throw new Error("the cleanup never opens");
+      },
+      destroy: async (ref) => {
+        destroyed.push(ref);
+      },
+      destroyRequired: true,
+    };
+    const cleanup = () => destroyOrphanedCredentials({ db: worker, vault: workerVault, now: () => T1, workerId: "worker-a" });
+
+    await cleanup();
+    expect(destroyed).toContain("fake-ref-1");
+    // The racing connect's reference is a mailbox's, never an orphan.
+    expect(destroyed).not.toContain("racer-ref");
+    const closing = (await auditRows()).filter((row) => row.actionType === "mail_credential_orphan_destroyed");
+    expect(closing).toHaveLength(1);
+    expect(closing[0]).toMatchObject({ targetType: "AuditLog", targetId: orphan!.id, actorType: "SYSTEM", userId: null });
+    expect(JSON.parse(closing[0]!.payload!)).toEqual({ ref: "fake-ref-1" });
+
+    destroyed.length = 0;
+    await cleanup();
+    expect(destroyed).not.toContain("fake-ref-1");
   });
 
   it("reconnecting after an authentication failure retires the old reference", async () => {

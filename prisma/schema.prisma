@@ -8534,8 +8534,9 @@ model Mailbox {
   lastSyncAt            DateTime?
   lastSyncErrorCode     String?   @db.VarChar(64)
   disconnectRequestedAt DateTime?
-  leaseOwner            String?   @db.VarChar(64)
+  leaseOwner            String?   @db.VarChar(64) // observation only; writes check leaseToken
   leaseExpiresAt        DateTime?
+  leaseToken            String?   @db.VarChar(36) // fresh per sync pass
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -8598,6 +8599,7 @@ model MailMessage {
   @@index([mailboxId, threadKey, receivedAt])
   @@index([mailboxId, receivedAt])
   @@index([bodyState, receivedAt])
+  @@index([receivedAt])
 }
 
 model MailMessageBody {
