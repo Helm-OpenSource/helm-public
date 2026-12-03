@@ -5,6 +5,8 @@ import { getSettingsData } from "@/features/settings/queries";
 import { SettingsClient } from "@/features/settings/settings-client";
 import { isDingTalkDirectorySyncConfigured, isDingTalkMcpConfigured, isDingTalkOauthConfigured } from "@/lib/connectors/dingtalk";
 import { isAliyunMailConfigured } from "@/lib/connectors/google";
+import { db } from "@/lib/db";
+import { hasMailboxSettingsEntry } from "@/lib/mail/connect";
 import { isSecureConnectorTokenStorageEnabled } from "@/lib/connectors/token-store";
 import {
   isFeishuBitableConfigured,
@@ -49,11 +51,15 @@ export default async function SettingsPage({
     viewerAccessState: session.accessState,
     searchParams,
   });
+  const showMailboxEntry =
+    session.membership.status === "ACTIVE" &&
+    (await hasMailboxSettingsEntry(db, { workspaceId: session.workspace.id, userId: session.user.id }));
 
   return <>
     {process.env.HELM_AUTH_MEMBER_ACTIVATION_ENABLED === "true" && session.membership.status === "ACTIVE" && ["OWNER", "ADMIN"].includes(session.membership.role) ? <a className="block px-6 pt-4 underline" href="/settings/member-activation">成员首次激活</a> : null}
     {process.env.HELM_SEAT_DEVICE_AUTH_ENABLED === "true" && session.membership.status === "ACTIVE" ? <a className="block px-6 pt-4 underline" href="/settings/seat-devices">坐席客户端设备（授权与撤销）</a> : null}
     {process.env.HELM_MEMBER_MCP_ENABLED === "true" && session.membership.status === "ACTIVE" ? <a className="block px-6 pt-4 underline" href="/settings/ai-access">AI 工具接入（用 Codex / QwenWork / Claude Code / WorkBuddy 连接 CAIO）</a> : null}
+    {showMailboxEntry ? <a className="block px-6 pt-4 underline" href="/settings/mailbox">{session.workspace.defaultLocale === "en-US" ? "My mailbox" : "我的邮箱"}</a> : null}
     <SettingsClient {...props} />
   </>;
 }
