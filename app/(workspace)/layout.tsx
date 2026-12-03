@@ -24,6 +24,7 @@ import {
 } from "@/lib/shell/shell-chrome";
 import { normalizeWorkspaceUiConfig } from "@/lib/workspace-ops";
 import { DatabaseConnectionBanner } from "@/components/shared/database-connection-banner";
+import { isMemberMailEnabledForUser } from "@/lib/feature-flags";
 import { canReviewWorkspaceGovernedActions } from "@/lib/auth/action-governance";
 import {
   resolveMemberRoleHome,
@@ -71,6 +72,7 @@ export default async function WorkspaceLayout({
     showCaioAttentionNavigation: boolean;
     canReviewGovernedActions: boolean;
     workstationHomeEntry: MemberRoleHomeWorkstation | null;
+    memberMailEnabled: boolean;
   } | null = null;
   let databaseErrorMessage: string | null = null;
   const requestLocale = await getRequestUiLocaleCandidate();
@@ -183,6 +185,7 @@ export default async function WorkspaceLayout({
         membership.role,
       ),
       workstationHomeEntry: roleHome.workstation,
+      memberMailEnabled: isMemberMailEnabledForUser(user.id),
     };
   } catch (error) {
     // 检查是否是数据库连接错误

@@ -110,6 +110,7 @@ function renderSidebar(input: {
   clusters: ReadonlyArray<WorkspaceNavExtensionCluster>;
   workstation?: MemberRoleHomeWorkstation | null;
   canReviewGovernedActions?: boolean;
+  memberMailEnabled?: boolean;
 }) {
   uiState.controlTowerHome = input.controlTowerHome;
   return render(
@@ -120,6 +121,7 @@ function renderSidebar(input: {
       showCaioPrimaryNavigation={false}
       canReviewGovernedActions={input.canReviewGovernedActions ?? false}
       workstationHomeEntry={input.workstation ?? null}
+      memberMailEnabled={input.memberMailEnabled ?? false}
     />,
   );
 }
@@ -224,6 +226,26 @@ describe("Sidebar extension placement", () => {
       CORE_CUSTOMER_ASSET_HREFS,
     );
     expect(screen.queryByTestId("workspace-nav-extensions")).toBeNull();
+  });
+
+  it("the company mail entry is absent unless the flag is on for the user", () => {
+    renderSidebar({ controlTowerHome: false, clusters: [customerAssetsCluster] });
+    expect(document.querySelector('a[href="/mail"]')).toBeNull();
+    cleanup();
+
+    renderSidebar({ controlTowerHome: false, clusters: [customerAssetsCluster], memberMailEnabled: true });
+    const section = customerAssetsSection();
+    expect(linkHrefs(section)).toEqual([
+      ...CORE_CUSTOMER_ASSET_HREFS,
+      "/mail",
+      ...extensionHrefs(customerAssetsCluster),
+    ]);
+    expect(within(section).getByRole("link", { name: "公司邮件" })).toHaveAttribute("href", "/mail");
+    cleanup();
+
+    // With a destination catalog the catalog alone decides the Core entries, and it has no mail destination.
+    renderSidebar({ controlTowerHome: true, clusters: [], memberMailEnabled: true });
+    expect(document.querySelector('a[href="/mail"]')).toBeNull();
   });
 
   it("routes customer-assets links into Customer assets and keeps other clusters in Extensions", () => {
