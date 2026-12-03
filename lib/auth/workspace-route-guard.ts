@@ -27,6 +27,7 @@ export const WORKSPACE_PAGE_PREFIXES = [
   "/getting-started",
   "/imports",
   "/inbox",
+  "/mail",
   "/meetings",
   "/memory",
   "/mobile",

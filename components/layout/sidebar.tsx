@@ -12,6 +12,7 @@ import {
   CheckSquare,
   Compass,
   Inbox,
+  Mail,
   MemoryStick,
   Mic,
   Orbit,
@@ -61,6 +62,7 @@ const CATALOG_ICON_BY_PREFIX: Array<[string, React.ReactNode]> = [
   ["/customer-success", <Activity key="i" className="h-4 w-4" />],
   ["/meetings", <CalendarDays key="i" className="h-4 w-4" />],
   ["/inbox", <Inbox key="i" className="h-4 w-4" />],
+  ["/mail", <Mail key="i" className="h-4 w-4" />],
   ["/memory", <MemoryStick key="i" className="h-4 w-4" />],
   ["/reports", <ReceiptText key="i" className="h-4 w-4" />],
   ["/companies", <BriefcaseBusiness key="i" className="h-4 w-4" />],
@@ -194,6 +196,7 @@ export function Sidebar({
   showCaioAttentionNavigation = false,
   canReviewGovernedActions,
   workstationHomeEntry = null,
+  memberMailEnabled = false,
 }: {
   workspaceName: string;
   /** 租户品牌行覆盖;null → messages.shell.brand。 */
@@ -206,6 +209,8 @@ export function Sidebar({
   showCaioAttentionNavigation?: boolean;
   canReviewGovernedActions: boolean;
   workstationHomeEntry?: MemberRoleHomeWorkstation | null;
+  /** Company mail entry: the member mail switch is on for this member; the /mail page checks it again. */
+  memberMailEnabled?: boolean;
 }) {
   const {
     locale,
@@ -353,6 +358,15 @@ export function Sidebar({
           icon: <Inbox className="h-4 w-4" />,
           label: messages.shell.nav.inbox,
         },
+        ...(memberMailEnabled
+          ? [
+              {
+                href: "/mail",
+                icon: <Mail className="h-4 w-4" />,
+                label: messages.shell.nav.mail,
+              },
+            ]
+          : []),
         ...(canAccessTenantHealth
           ? [
               {
