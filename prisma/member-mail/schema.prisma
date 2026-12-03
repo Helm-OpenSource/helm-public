@@ -1,0 +1,12 @@
+// Migrations only, for the member mail tables kept in their own MySQL database (HELM_MEMBER_MAIL_DATABASE). There is
+// no generator: the application reaches these tables through the client generated from prisma/schema.prisma, with
+// every statement naming the mail database (lib/mail/tables.ts). Run with DATABASE_URL pointing at the mail database:
+//
+//   prisma migrate deploy --schema prisma/member-mail/schema.prisma
+//
+// Every migration here is a byte-identical twin of one under prisma/migrations (check:mail-access-boundary).
+datasource db {
+  provider     = "mysql"
+  url          = env("DATABASE_URL")
+  relationMode = "prisma"
+}
