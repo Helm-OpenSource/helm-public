@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Runs one command against a throwaway local MySQL 8.4 for the member mail tests, then removes it.
 #
-#   scripts/member-mail-mysql-local.sh -- sh -c 'npx tsx prisma/setup-db.ts prepare && npm run test:mail:mysql'
+#   MAIL_MYSQL_LAYOUT=separate scripts/member-mail-mysql-local.sh -- sh -c 'npx tsx prisma/setup-db.ts prepare && npm run test:mail:mysql'
+#
+# MAIL_MYSQL_LAYOUT picks where the mail tables live, as HELM_MEMBER_MAIL_DATABASE does in a deployment: `separate`
+# (the default) creates a second database for them on the same server; `same` keeps them in the main database. Run it
+# once per layout: every test runs in both.
 #
 # Mirrors the bootstrap of the caio-goal-ledger-mysql CI job on a private mysqld instead of a container:
 # loopback only (127.0.0.1, a free port, X Protocol off), random passwords, datadir and socket under a fresh
 # mktemp directory, binary log off (older migrations create triggers; CI sets log_bin_trust_function_creators
-# instead). It creates a helm_member_mail_* database, a migration identity with all privileges on it, and the
-# fixture identities mail_web and mail_worker with no privilege at all (their grant matrix is applied later).
+# instead). It creates a helm_member_mail_* main database and, in the separate layout, a helm_member_mail_*_store
+# database for the mail tables; a migration identity with all privileges on both; the fixture identities mail_web and
+# mail_worker with no privilege at all (their grant matrix is applied later); and mail_bystander with SELECT on the
+# whole main database and nothing else, which must not reach the mail tables in the separate layout.
 #
-# The command sees DATABASE_URL = MAIL_DATABASE_URL (migration identity), MAIL_WEB_DATABASE_URL,
-# MAIL_WORKER_DATABASE_URL, DB_RESET_ALLOWLIST (the database name) and MAIL_MYSQL_ROOT_DEFAULTS_FILE (a 0600
+# The command sees DATABASE_URL = MAIL_DATABASE_URL (migration identity, main database), HELM_MEMBER_MAIL_DATABASE,
+# MAIL_MYSQL_LAYOUT, MAIL_MYSQL_MAIN_DATABASE, MAIL_WEB_DATABASE_URL, MAIL_WORKER_DATABASE_URL,
+# MAIL_BYSTANDER_DATABASE_URL, DB_RESET_ALLOWLIST (both database names) and MAIL_MYSQL_ROOT_DEFAULTS_FILE (a 0600
 # mysql option file for root over the socket, for applying fixture grants). Nothing is printed: the URLs carry
 # passwords.
 #
@@ -32,6 +39,11 @@ mysqld_bin="$(bin mysqld)"
 mysql_bin="$(bin mysql)"
 mysqladmin_bin="$(bin mysqladmin)"
 max_seconds="${MAIL_MYSQL_MAX_SECONDS:-900}"
+layout="${MAIL_MYSQL_LAYOUT:-separate}"
+if [[ "${layout}" != "same" && "${layout}" != "separate" ]]; then
+  echo "MAIL_MYSQL_LAYOUT must be same or separate" >&2
+  exit 2
+fi
 
 umask 077
 # Short root: a unix socket path must stay under ~104 bytes on macOS.
@@ -127,18 +139,28 @@ done
 }
 
 database="helm_member_mail_$(openssl rand -hex 4)"
+if [[ "${layout}" == "separate" ]]; then mail_database="${database}_store"; else mail_database="${database}"; fi
 migrator_password="$(openssl rand -hex 24)"
 web_password="$(openssl rand -hex 24)"
 worker_password="$(openssl rand -hex 24)"
+bystander_password="$(openssl rand -hex 24)"
 root_password="$(openssl rand -hex 24)"
 
 {
   printf "CREATE DATABASE \`%s\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" "${database}"
   printf "CREATE USER 'mail_migrator'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${migrator_password}"
   printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1';\n" "${database}"
+  if [[ "${layout}" == "separate" ]]; then
+    # Created here like a deployment's database administrator would; setup-db then only migrates it.
+    printf "CREATE DATABASE \`%s\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" "${mail_database}"
+    printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1';\n" "${mail_database}"
+  fi
   # Fixture identities start with no privilege; the mail grant matrix is applied after the migrations exist.
   printf "CREATE USER 'mail_web'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${web_password}"
   printf "CREATE USER 'mail_worker'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${worker_password}"
+  # An account that may read the whole main database, as reporting or support accounts often can.
+  printf "CREATE USER 'mail_bystander'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${bystander_password}"
+  printf "GRANT SELECT ON \`%s\`.* TO 'mail_bystander'@'127.0.0.1';\n" "${database}"
   printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "${root_password}"
 } | "${mysql_bin}" --no-defaults --socket="${socket}" --user=root --batch
 
@@ -150,11 +172,15 @@ DATABASE_URL="$(url mail_migrator "${migrator_password}")"
 MAIL_DATABASE_URL="${DATABASE_URL}"
 MAIL_WEB_DATABASE_URL="$(url mail_web "${web_password}")"
 MAIL_WORKER_DATABASE_URL="$(url mail_worker "${worker_password}")"
-DB_RESET_ALLOWLIST="${database}"
+MAIL_BYSTANDER_DATABASE_URL="$(url mail_bystander "${bystander_password}")"
+HELM_MEMBER_MAIL_DATABASE="${mail_database}"
+MAIL_MYSQL_LAYOUT="${layout}"
+MAIL_MYSQL_MAIN_DATABASE="${database}"
+DB_RESET_ALLOWLIST="${database},${mail_database}"
 MAIL_MYSQL_ROOT_DEFAULTS_FILE="${workdir}/root.cnf"
-export DATABASE_URL MAIL_DATABASE_URL MAIL_WEB_DATABASE_URL MAIL_WORKER_DATABASE_URL DB_RESET_ALLOWLIST \
-  MAIL_MYSQL_ROOT_DEFAULTS_FILE
-unset migrator_password web_password worker_password
+export DATABASE_URL MAIL_DATABASE_URL MAIL_WEB_DATABASE_URL MAIL_WORKER_DATABASE_URL MAIL_BYSTANDER_DATABASE_URL \
+  HELM_MEMBER_MAIL_DATABASE MAIL_MYSQL_LAYOUT MAIL_MYSQL_MAIN_DATABASE DB_RESET_ALLOWLIST MAIL_MYSQL_ROOT_DEFAULTS_FILE
+unset migrator_password web_password worker_password bystander_password
 
 # Own process group, so the cleanup can stop the whole command tree; wait returns early on a trapped signal.
 set -m

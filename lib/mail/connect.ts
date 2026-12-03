@@ -1,17 +1,20 @@
+import { randomUUID } from "node:crypto";
+
 import { ActorType, Prisma, type PrismaClient } from "@prisma/client";
 
 import { writeAuditLog } from "@/lib/audit";
 import { isMemberMailEnabledForUser } from "@/lib/feature-flags";
 
-import { MailConfigError, readMailConfig } from "./config";
+import { MailConfigError, readMailConfig, readMailDatabaseName } from "./config";
 import { MAIL_CONSENT_VERSION } from "./consent";
 import { getMailCredentialVault, type MailCredentialVault } from "./credential-vault";
+import { mailTables, type MailTables } from "./tables";
 import type { MailViewer } from "./types";
 
 /**
  * A member connecting, reconnecting, confirming consent for and disconnecting their own personal mailbox, plus the
  * disconnect that follows a member leaving the workspace. Runs in the web process under the web identity, which may
- * insert and update Mailbox, insert MailboxAccess and AuditLog, and nothing else here.
+ * insert and update the Mailbox table, insert MailboxAccess and AuditLog rows, and nothing else here.
  *
  * The web process only ever seals a credential and never destroys one: a deployment may give it write-only access to
  * the vault.
@@ -106,17 +109,17 @@ async function recordOrphanedCredential(
 
 type OwnMailbox = { id: string; address: string; status: string; hasRetiredCredential: boolean };
 
-async function findOwnMailbox(db: PrismaClient, viewer: MailViewer): Promise<OwnMailbox | null> {
+async function findOwnMailbox(db: PrismaClient, tables: MailTables, viewer: MailViewer): Promise<OwnMailbox | null> {
   const [row] = await db.$queryRaw<Array<{ id: string; address: string; status: string; hasRetiredCredential: number | bigint }>>`
     SELECT id, address, status, (retiredCredentialRef IS NOT NULL) AS hasRetiredCredential
-    FROM Mailbox
+    FROM ${tables.Mailbox}
     WHERE workspaceId = ${viewer.workspaceId} AND ownerUserId = ${viewer.userId} AND kind = ${PERSONAL}`;
   return row ? { ...row, hasRetiredCredential: Number(row.hasRetiredCredential) !== 0 } : null;
 }
 
-async function isAddressTaken(db: PrismaClient, viewer: MailViewer, address: string): Promise<boolean> {
+async function isAddressTaken(db: PrismaClient, tables: MailTables, viewer: MailViewer, address: string): Promise<boolean> {
   const rows = await db.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Mailbox WHERE workspaceId = ${viewer.workspaceId} AND address = ${address}`;
+    SELECT id FROM ${tables.Mailbox} WHERE workspaceId = ${viewer.workspaceId} AND address = ${address}`;
   return rows.length > 0;
 }
 
@@ -126,10 +129,11 @@ async function isAddressTaken(db: PrismaClient, viewer: MailViewer, address: str
  */
 async function classify(
   db: PrismaClient,
+  tables: MailTables,
   viewer: MailViewer,
   address: string,
 ): Promise<{ refuse: MailConnectErrorCode } | { reconnect: string } | null> {
-  const own = await findOwnMailbox(db, viewer);
+  const own = await findOwnMailbox(db, tables, viewer);
   if (own) {
     if (own.status === "DISCONNECTING") return { refuse: "disconnect_in_progress" };
     // A different address, or a mailbox that works, is a second mailbox: one personal mailbox per member.
@@ -137,7 +141,7 @@ async function classify(
     if (own.hasRetiredCredential) return { refuse: "reconnect_pending" };
     return { reconnect: own.id };
   }
-  return (await isAddressTaken(db, viewer, address)) ? { refuse: "address_unavailable" } : null;
+  return (await isAddressTaken(db, tables, viewer, address)) ? { refuse: "address_unavailable" } : null;
 }
 
 async function seal(vault: MailCredentialVault, secret: string): Promise<string | null> {
@@ -160,8 +164,11 @@ export async function connectPersonalMailbox(
   // The consent recorded with the mailbox must be the text the deployment shows now; a stale page agreed to another.
   if (consentVersion !== MAIL_CONSENT_VERSION) return { ok: false, code: "consent_outdated" };
   let allowedDomains: readonly string[];
+  let tables: MailTables;
   try {
     ({ allowedDomains } = readMailConfig());
+    // Before anything is sealed: without the mail database there is nowhere to write, and nothing may be left behind.
+    tables = mailTables();
   } catch (error) {
     if (error instanceof MailConfigError) return { ok: false, code: "config_invalid" };
     throw error;
@@ -174,7 +181,7 @@ export async function connectPersonalMailbox(
   const appPassword = input.appPassword.trim();
   if (appPassword.length === 0 || /\s/u.test(appPassword)) return { ok: false, code: "password_shape_invalid" };
 
-  const plan = await classify(db, viewer, address);
+  const plan = await classify(db, tables, viewer, address);
   if (plan && "refuse" in plan) return { ok: false, code: plan.refuse };
 
   const vault = getMailCredentialVault();
@@ -187,7 +194,7 @@ export async function connectPersonalMailbox(
     // new one replaces it. A cleared lastSyncAttemptAt makes the worker verify the new password on its next pass.
     const updated = await db.$transaction(async (tx) => {
       const rows = await tx.$executeRaw`
-        UPDATE Mailbox
+        UPDATE ${tables.Mailbox}
         SET retiredCredentialRef = credentialRef, credentialRef = ${ref}, status = 'PENDING_VERIFY',
             authFailureCount = 0, lastSyncErrorCode = NULL, lastSyncAttemptAt = NULL,
             consentVersion = ${consentVersion}, consentAt = ${now}, consentByUserId = ${viewer.userId}, updatedAt = ${now}
@@ -203,30 +210,23 @@ export async function connectPersonalMailbox(
     });
     if (updated) return { ok: true, mailboxId };
     await recordOrphanedCredential(db, vault, { viewer, actorName, ref, mailboxId });
-    const current = await classify(db, viewer, address);
+    const current = await classify(db, tables, viewer, address);
     return { ok: false, code: current && "refuse" in current ? current.refuse : "reconnect_pending" };
   }
 
   try {
     const mailboxId = await db.$transaction(async (tx) => {
-      const { id } = await tx.mailbox.create({
-        data: {
-          workspaceId: viewer.workspaceId,
-          kind: PERSONAL,
-          address,
-          ownerUserId: viewer.userId,
-          status: "PENDING_VERIFY",
-          credentialRef: ref,
-          consentVersion,
-          consentAt: now,
-          consentByUserId: viewer.userId,
-        },
-        select: { id: true },
-      });
-      await tx.mailboxAccess.create({
-        data: { mailboxId: id, userId: viewer.userId, canRead: true, canSend: true, grantedByUserId: viewer.userId },
-        select: { id: true },
-      });
+      // Ids are drawn here, as the Prisma client did for these models; the timestamps are this request's clock, sent as
+      // UTC values, never the column defaults (CURRENT_TIMESTAMP follows the session time zone).
+      const id = randomUUID();
+      await tx.$executeRaw`
+        INSERT INTO ${tables.Mailbox} (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion,
+          consentAt, consentByUserId, createdAt, updatedAt)
+        VALUES (${id}, ${viewer.workspaceId}, ${PERSONAL}, ${address}, ${viewer.userId}, 'PENDING_VERIFY', ${ref}, ${consentVersion},
+          ${now}, ${viewer.userId}, ${now}, ${now})`;
+      await tx.$executeRaw`
+        INSERT INTO ${tables.MailboxAccess} (id, mailboxId, userId, canRead, canSend, grantedByUserId, createdAt)
+        VALUES (${randomUUID()}, ${id}, ${viewer.userId}, true, true, ${viewer.userId}, ${now})`;
       await writeMailAudit(tx, { viewer, actorName, action: "MAILBOX_CONNECT_REQUESTED", mailboxId: id, consentVersion });
       return id;
     });
@@ -235,7 +235,7 @@ export async function connectPersonalMailbox(
     await recordOrphanedCredential(db, vault, { viewer, actorName, ref, mailboxId: null });
     // A concurrent connect took the address or gave the member a mailbox first (a double submit included): answer
     // as if it had come first. With no such row the failure is not a race, and it is not ours to hide.
-    const after = await classify(db, viewer, address);
+    const after = await classify(db, tables, viewer, address);
     if (after === null) throw error;
     return { ok: false, code: "refuse" in after ? after.refuse : "already_connected" };
   }
@@ -245,6 +245,7 @@ export async function requestMailboxDisconnect(
   db: PrismaClient,
   input: { viewer: MailViewer; actorName: string; mailboxId: string; now?: Date },
 ): Promise<{ ok: true } | { ok: false; code: "not_found" }> {
+  const tables = mailTables();
   const { viewer, actorName, mailboxId } = input;
   const now = input.now ?? new Date();
   // Not gated by the feature switch: switching it off stops new connections and syncing, never a member's way out,
@@ -252,7 +253,7 @@ export async function requestMailboxDisconnect(
   // at once; the worker stops syncing it and erases it.
   const changed = await db.$transaction(async (tx) => {
     const rows = await tx.$executeRaw`
-      UPDATE Mailbox SET status = 'DISCONNECTING', disconnectRequestedAt = ${now}, updatedAt = ${now}
+      UPDATE ${tables.Mailbox} SET status = 'DISCONNECTING', disconnectRequestedAt = ${now}, updatedAt = ${now}
       WHERE id = ${mailboxId} AND workspaceId = ${viewer.workspaceId} AND ownerUserId = ${viewer.userId}
         AND kind = ${PERSONAL} AND status <> 'DISCONNECTING'`;
     if (rows !== 1) return false;
@@ -261,7 +262,7 @@ export async function requestMailboxDisconnect(
   });
   if (changed) return { ok: true };
   // Nothing changed: either it is already being disconnected (a repeat is success) or it is not the viewer's.
-  const own = await findOwnMailbox(db, viewer);
+  const own = await findOwnMailbox(db, tables, viewer);
   return own?.id === mailboxId ? { ok: true } : { ok: false, code: "not_found" };
 }
 
@@ -269,14 +270,15 @@ export async function reconfirmMailConsent(
   db: PrismaClient,
   input: { viewer: MailViewer; actorName: string; consentVersion: string; now?: Date },
 ): Promise<{ ok: boolean }> {
+  const tables = mailTables();
   const { viewer, actorName, consentVersion } = input;
   const now = input.now ?? new Date();
   if (consentVersion !== MAIL_CONSENT_VERSION) return { ok: false };
-  const own = await findOwnMailbox(db, viewer);
+  const own = await findOwnMailbox(db, tables, viewer);
   if (!own || own.status === "DISCONNECTING") return { ok: false };
   const changed = await db.$transaction(async (tx) => {
     const rows = await tx.$executeRaw`
-      UPDATE Mailbox SET consentVersion = ${consentVersion}, consentAt = ${now}, consentByUserId = ${viewer.userId}, updatedAt = ${now}
+      UPDATE ${tables.Mailbox} SET consentVersion = ${consentVersion}, consentAt = ${now}, consentByUserId = ${viewer.userId}, updatedAt = ${now}
       WHERE id = ${own.id} AND ownerUserId = ${viewer.userId} AND status <> 'DISCONNECTING' AND consentVersion <> ${consentVersion}`;
     if (rows !== 1) return false;
     await writeMailAudit(tx, { viewer, actorName, action: "MAILBOX_CONSENT_RECONFIRMED", mailboxId: own.id, consentVersion });
@@ -285,7 +287,7 @@ export async function reconfirmMailConsent(
   if (changed) return { ok: true };
   // Already on this version is success; a disconnect that started meanwhile is not.
   const after = await db.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Mailbox WHERE id = ${own.id} AND status <> 'DISCONNECTING' AND consentVersion = ${consentVersion}`;
+    SELECT id FROM ${tables.Mailbox} WHERE id = ${own.id} AND status <> 'DISCONNECTING' AND consentVersion = ${consentVersion}`;
   return { ok: after.length === 1 };
 }
 
@@ -302,49 +304,58 @@ export async function getMyMailboxConnection(
   lastSyncErrorCode: string | null;
   disconnectRequestedAt: Date | null;
 } | null> {
+  const tables = mailTables();
   const [row] = await db.$queryRaw<Array<{
     id: string; address: string; status: string; consentVersion: string; lastSyncAt: Date | null;
     lastSyncErrorCode: string | null; disconnectRequestedAt: Date | null;
   }>>`
     SELECT id, address, status, consentVersion, lastSyncAt, lastSyncErrorCode, disconnectRequestedAt
-    FROM Mailbox
+    FROM ${tables.Mailbox}
     WHERE workspaceId = ${viewer.workspaceId} AND ownerUserId = ${viewer.userId} AND kind = ${PERSONAL}`;
   return row ?? null;
 }
 
-const TABLE_ACCESS_DENIED = "1142";
+/**
+ * MySQL errors that mean the web identity has no mailbox table to read: no grant on it, or a database that does not
+ * exist (1142 for both, measured on 8.0 and 8.4), and a table that is not there under a grant that outlived it (1146).
+ */
+const NO_MAILBOX_TABLE = new Set(["1142", "1146"]);
 
 /**
  * Whether the settings page links to the member's mailbox page. A member the switch is open for always gets the link,
  * without a query. Anyone else gets it only while they still have a personal mailbox, so that it can be disconnected
- * after the switch is turned off or they leave the rollout list. A deployment that never enabled member mail may not
- * have granted the web identity anything on Mailbox: MySQL then refuses the read (error 1142), which means no mailbox
- * can exist, and the settings page must keep working as it did before the feature.
+ * after the switch is turned off or they leave the rollout list. A deployment that never enabled member mail may have
+ * no mail database configured, or one the web identity holds no grant on, or none at all: then no mailbox can exist,
+ * and the settings page must keep working as it did before the feature. Without the key nothing is queried.
  */
 export async function hasMailboxSettingsEntry(db: PrismaClient, viewer: MailViewer): Promise<boolean> {
   if (isMemberMailEnabledForUser(viewer.userId)) return true;
+  if (readMailDatabaseName() === null) return false;
+  const tables = mailTables();
   try {
     const rows = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM Mailbox WHERE workspaceId = ${viewer.workspaceId} AND ownerUserId = ${viewer.userId} AND kind = ${PERSONAL}`;
+      SELECT id FROM ${tables.Mailbox} WHERE workspaceId = ${viewer.workspaceId} AND ownerUserId = ${viewer.userId} AND kind = ${PERSONAL}`;
     return rows.length > 0;
   } catch (error) {
     // Prisma reports the MySQL errno of a failed raw statement as meta.code on P2010.
     const errno = error instanceof Prisma.PrismaClientKnownRequestError ? (error.meta as { code?: unknown } | undefined)?.code : undefined;
-    if (String(errno) === TABLE_ACCESS_DENIED) return false;
+    if (NO_MAILBOX_TABLE.has(String(errno))) return false;
     throw error;
   }
 }
 
 /**
  * A member leaving ACTIVE: their personal mailbox in this workspace is put into disconnect inside the caller's
- * transaction, exactly as if they had disconnected it. Returns the number of mailboxes changed.
+ * transaction, exactly as if they had disconnected it. Returns the number of mailboxes changed. Called only while the
+ * feature is on; without the mail database key it throws MailConfigError, which rolls the caller's transaction back.
  */
 export async function disconnectMailboxesForDepartedMember(
   tx: Prisma.TransactionClient,
   input: { workspaceId: string; userId: string; now: Date },
 ): Promise<number> {
+  const tables = mailTables();
   return tx.$executeRaw`
-    UPDATE Mailbox SET status = 'DISCONNECTING', disconnectRequestedAt = ${input.now}, updatedAt = ${input.now}
+    UPDATE ${tables.Mailbox} SET status = 'DISCONNECTING', disconnectRequestedAt = ${input.now}, updatedAt = ${input.now}
     WHERE workspaceId = ${input.workspaceId} AND ownerUserId = ${input.userId} AND kind = ${PERSONAL}
       AND status <> 'DISCONNECTING'`;
 }

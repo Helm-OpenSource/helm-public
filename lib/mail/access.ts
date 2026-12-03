@@ -1,5 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 
+import { mailTables, type MailTables } from "./tables";
 import type {
   MailAddress,
   MailAttachmentView,
@@ -27,8 +28,8 @@ import type {
  * The mail tables have no Prisma relations, so the reads are raw SQL; closed-set columns are guarded by CHECK
  * constraints in the migration and are typed here, not re-validated. Credential columns are never selected.
  */
-const READABLE = (viewer: MailViewer) => Prisma.sql`Mailbox m
-  JOIN MailboxAccess acc ON acc.mailboxId = m.id AND acc.userId = ${viewer.userId} AND acc.canRead = TRUE
+const READABLE = (tables: MailTables, viewer: MailViewer) => Prisma.sql`${tables.Mailbox} m
+  JOIN ${tables.MailboxAccess} acc ON acc.mailboxId = m.id AND acc.userId = ${viewer.userId} AND acc.canRead = TRUE
     AND m.workspaceId = ${viewer.workspaceId} AND m.status <> 'DISCONNECTING'
     AND (m.kind = 'SHARED' OR m.ownerUserId = acc.userId)`;
 
@@ -39,12 +40,13 @@ const MAX_THREAD_PAGE = 100;
 const flag = (value: number | bigint | boolean) => Number(value) !== 0;
 
 export async function listReadableMailboxes(db: PrismaClient, viewer: MailViewer): Promise<MailboxView[]> {
+  const tables = mailTables();
   const rows = await db.$queryRaw<Array<{
     id: string; kind: MailboxKind; address: string; ownerUserId: string | null; status: MailboxReadableStatus;
     lastSyncAt: Date | null; lastSyncErrorCode: string | null;
   }>>`
     SELECT m.id, m.kind, m.address, m.ownerUserId, m.status, m.lastSyncAt, m.lastSyncErrorCode
-    FROM ${READABLE(viewer)}
+    FROM ${READABLE(tables, viewer)}
     ORDER BY m.kind = 'PERSONAL' DESC, m.address, m.id`;
   return rows.map(({ ownerUserId, ...row }) => ({ ...row, isOwner: ownerUserId === viewer.userId }));
 }
@@ -68,6 +70,7 @@ export async function listMailThreads(
   viewer: MailViewer,
   input: { mailboxId: string; cursor?: string | null; limit?: number },
 ): Promise<{ threads: MailThreadSummary[]; nextCursor: string | null } | null> {
+  const tables = mailTables();
   const limit = input.limit ?? DEFAULT_THREAD_PAGE;
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError("listMailThreads: limit must be a positive integer");
   const pageSize = Math.min(limit, MAX_THREAD_PAGE);
@@ -76,7 +79,7 @@ export async function listMailThreads(
 
   // Separates "not readable" (null) from "readable and empty"; the thread query below carries the same check.
   const readable = await db.$queryRaw<Array<{ id: string }>>`
-    SELECT m.id FROM ${READABLE(viewer)} WHERE m.id = ${input.mailboxId}`;
+    SELECT m.id FROM ${READABLE(tables, viewer)} WHERE m.id = ${input.mailboxId}`;
   if (readable.length === 0) return null;
 
   const afterCursor = after
@@ -91,16 +94,16 @@ export async function listMailThreads(
     FROM (
       SELECT msg.threadKey, MAX(msg.receivedAt) AS lastReceivedAt, COUNT(*) AS messageCount,
              MAX(msg.hasAttachments) AS hasAttachments
-      FROM ${READABLE(viewer)}
-      JOIN MailMessage msg ON msg.mailboxId = m.id
+      FROM ${READABLE(tables, viewer)}
+      JOIN ${tables.MailMessage} msg ON msg.mailboxId = m.id
       WHERE m.id = ${input.mailboxId}
       GROUP BY msg.threadKey
       ${afterCursor}
       ORDER BY lastReceivedAt DESC, msg.threadKey DESC
       LIMIT ${pageSize + 1}
     ) t
-    JOIN MailMessage latest ON latest.id = (
-      SELECT x.id FROM MailMessage x
+    JOIN ${tables.MailMessage} latest ON latest.id = (
+      SELECT x.id FROM ${tables.MailMessage} x
       WHERE x.mailboxId = ${input.mailboxId} AND x.threadKey = t.threadKey
       ORDER BY x.receivedAt DESC, x.id DESC
       LIMIT 1)
@@ -137,23 +140,24 @@ export async function getMailThread(
   viewer: MailViewer,
   input: { mailboxId: string; threadKey: string },
 ): Promise<MailThreadView | null> {
+  const tables = mailTables();
   const messages = await db.$queryRaw<Array<{
     id: string; folderRole: MailFolderRole; direction: MailDirection; subject: string; fromName: string | null;
     fromAddress: string | null; toJson: string; ccJson: string; sentAt: Date | null; receivedAt: Date; bodyState: MailBodyState;
   }>>`
     SELECT msg.id, msg.folderRole, msg.direction, msg.subject, msg.fromName, msg.fromAddress, msg.toJson, msg.ccJson,
            msg.sentAt, msg.receivedAt, msg.bodyState
-    FROM ${READABLE(viewer)}
-    JOIN MailMessage msg ON msg.mailboxId = m.id
+    FROM ${READABLE(tables, viewer)}
+    JOIN ${tables.MailMessage} msg ON msg.mailboxId = m.id
     WHERE m.id = ${input.mailboxId} AND msg.threadKey = ${input.threadKey}
     ORDER BY msg.receivedAt, msg.id`;
   if (messages.length === 0) return null;
 
   const attachments = await db.$queryRaw<Array<MailAttachmentView & { messageId: string }>>`
     SELECT a.id, a.messageId, a.filename, a.contentType, a.sizeBytes
-    FROM ${READABLE(viewer)}
-    JOIN MailMessage msg ON msg.mailboxId = m.id
-    JOIN MailAttachment a ON a.messageId = msg.id
+    FROM ${READABLE(tables, viewer)}
+    JOIN ${tables.MailMessage} msg ON msg.mailboxId = m.id
+    JOIN ${tables.MailAttachment} a ON a.messageId = msg.id
     WHERE m.id = ${input.mailboxId} AND msg.threadKey = ${input.threadKey}
     ORDER BY a.id`;
 
@@ -173,11 +177,12 @@ export async function getMailMessageBody(
   viewer: MailViewer,
   input: { messageId: string },
 ): Promise<MailMessageBodyView | null> {
+  const tables = mailTables();
   const [row] = await db.$queryRaw<Array<{ bodyState: MailBodyState; textBody: string | null; truncated: number | null }>>`
     SELECT msg.bodyState, b.textBody, b.truncated
-    FROM ${READABLE(viewer)}
-    JOIN MailMessage msg ON msg.mailboxId = m.id
-    LEFT JOIN MailMessageBody b ON b.messageId = msg.id
+    FROM ${READABLE(tables, viewer)}
+    JOIN ${tables.MailMessage} msg ON msg.mailboxId = m.id
+    LEFT JOIN ${tables.MailMessageBody} b ON b.messageId = msg.id
     WHERE msg.id = ${input.messageId}`;
   if (!row) return null;
   if (row.bodyState === "STORED" && row.textBody !== null && row.truncated !== null) {

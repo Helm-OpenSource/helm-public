@@ -4,6 +4,7 @@ import { writeAuditLog } from "@/lib/audit";
 
 import type { MailCredentialVault } from "./credential-vault";
 import { deleteMessages } from "./retention";
+import { mailTables, type MailTables } from "./tables";
 import {
   MAIL_WORKER_ACTOR,
   claimMailboxLease,
@@ -56,9 +57,9 @@ async function underLease<T>(deps: MailCleanupDeps, mailboxId: string, work: (to
   }
 }
 
-async function readCredentials(db: PrismaClient, mailboxId: string) {
+async function readCredentials(db: PrismaClient, tables: MailTables, mailboxId: string) {
   const [row] = await db.$queryRaw<Array<{ status: string; credentialRef: string | null; retiredCredentialRef: string | null }>>`
-    SELECT status, credentialRef, retiredCredentialRef FROM Mailbox WHERE id = ${mailboxId}`;
+    SELECT status, credentialRef, retiredCredentialRef FROM ${tables.Mailbox} WHERE id = ${mailboxId}`;
   return row ?? null;
 }
 
@@ -70,8 +71,9 @@ async function readCredentials(db: PrismaClient, mailboxId: string) {
  * when a reference may be destroyed. Returns the number of columns cleared.
  */
 export async function destroyRetiredCredentials(deps: MailCleanupDeps): Promise<number> {
+  const tables = mailTables();
   const candidates = await deps.db.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Mailbox WHERE retiredCredentialRef IS NOT NULL AND status NOT IN ('PENDING_VERIFY', 'ACTIVE', 'DISCONNECTING')`;
+    SELECT id FROM ${tables.Mailbox} WHERE retiredCredentialRef IS NOT NULL AND status NOT IN ('PENDING_VERIFY', 'ACTIVE', 'DISCONNECTING')`;
   let cleared = 0;
   for (const { id } of candidates) {
     if (deps.shouldStop?.()) break;
@@ -79,7 +81,7 @@ export async function destroyRetiredCredentials(deps: MailCleanupDeps): Promise<
       // Read again under the lease: another worker may have cleared the column since, and the member reconnected, which
       // makes the mailbox (and its newly retired credential) the sync pass's again.
       const done = await underLease(deps, id, async (token) => {
-        const row = await readCredentials(deps.db, id);
+        const row = await readCredentials(deps.db, tables, id);
         if (!row || row.retiredCredentialRef === null || ["PENDING_VERIFY", "ACTIVE", "DISCONNECTING"].includes(row.status)) return false;
         return retireCredential(deps, id, token, row.retiredCredentialRef);
       });
@@ -176,6 +178,7 @@ async function openOrphans(db: PrismaClient): Promise<OpenOrphan[]> {
  * vault. Returns the number destroyed.
  */
 export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise<number> {
+  const tables = mailTables();
   const open = await openOrphans(deps.db);
   if (!deps.vault.destroyRequired) {
     if (open.length > 0) console.info(JSON.stringify({ event: "mail_credential_orphan", code: "vault_unavailable", open: open.length }));
@@ -187,7 +190,7 @@ export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise
   for (const orphan of open) {
     if (attempts >= MAIL_ORPHAN_BATCH || deps.shouldStop?.()) break;
     const [{ holders }] = await deps.db.$queryRaw<Array<{ holders: bigint }>>`
-      SELECT COUNT(*) AS holders FROM Mailbox WHERE credentialRef = ${orphan.ref} OR retiredCredentialRef = ${orphan.ref}`;
+      SELECT COUNT(*) AS holders FROM ${tables.Mailbox} WHERE credentialRef = ${orphan.ref} OR retiredCredentialRef = ${orphan.ref}`;
     if (Number(holders) > 0) continue;
     attempts += 1;
     // The record's id says which one is stuck; neither the reference nor the error text is logged. Either way the record
@@ -229,9 +232,14 @@ function writePurgeAudit(client: Prisma.TransactionClient, mailbox: { id: string
   );
 }
 
-async function purgeMailbox(deps: MailCleanupDeps, mailbox: { id: string; workspaceId: string }, token: string): Promise<boolean> {
+async function purgeMailbox(
+  deps: MailCleanupDeps,
+  tables: MailTables,
+  mailbox: { id: string; workspaceId: string },
+  token: string,
+): Promise<boolean> {
   const { db } = deps;
-  const credentials = await readCredentials(db, mailbox.id);
+  const credentials = await readCredentials(db, tables, mailbox.id);
   if (!credentials) return false;
 
   // Each column is cleared only once its vault entry is gone. The current credential goes through the retired column
@@ -239,7 +247,7 @@ async function purgeMailbox(deps: MailCleanupDeps, mailbox: { id: string; worksp
   if (credentials.retiredCredentialRef !== null) await retireCredential(deps, mailbox.id, token, credentials.retiredCredentialRef);
   if (credentials.credentialRef !== null) {
     const moved = await db.$executeRaw`
-      UPDATE Mailbox SET retiredCredentialRef = credentialRef, credentialRef = NULL, updatedAt = ${deps.now()}
+      UPDATE ${tables.Mailbox} SET retiredCredentialRef = credentialRef, credentialRef = NULL, updatedAt = ${deps.now()}
       WHERE id = ${mailbox.id} AND leaseToken = ${token} AND credentialRef = ${credentials.credentialRef} AND retiredCredentialRef IS NULL`;
     if (moved === 1) await retireCredential(deps, mailbox.id, token, credentials.credentialRef);
   }
@@ -248,19 +256,19 @@ async function purgeMailbox(deps: MailCleanupDeps, mailbox: { id: string; worksp
   const removed: Removed = { messages: 0, bodies: 0, attachments: 0 };
   for (;;) {
     const batch = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM MailMessage WHERE mailboxId = ${mailbox.id} LIMIT ${MAIL_PURGE_BATCH}`;
+      SELECT id FROM ${tables.MailMessage} WHERE mailboxId = ${mailbox.id} LIMIT ${MAIL_PURGE_BATCH}`;
     if (batch.length === 0) break;
     const step = await deleteMessages(db, batch.map((row) => row.id));
     removed.messages += step.messages;
     removed.bodies += step.bodies;
     removed.attachments += step.attachments;
   }
-  await db.$executeRaw`DELETE FROM MailboxFolderState WHERE mailboxId = ${mailbox.id}`;
-  await db.$executeRaw`DELETE FROM MailboxAccess WHERE mailboxId = ${mailbox.id}`;
+  await db.$executeRaw`DELETE FROM ${tables.MailboxFolderState} WHERE mailboxId = ${mailbox.id}`;
+  await db.$executeRaw`DELETE FROM ${tables.MailboxAccess} WHERE mailboxId = ${mailbox.id}`;
 
   return db.$transaction(async (tx) => {
     const rows = await tx.$executeRaw`
-      DELETE FROM Mailbox
+      DELETE FROM ${tables.Mailbox}
       WHERE id = ${mailbox.id} AND leaseToken = ${token} AND status = 'DISCONNECTING'
         AND credentialRef IS NULL AND retiredCredentialRef IS NULL`;
     if (rows !== 1) return false;
@@ -277,13 +285,14 @@ async function purgeMailbox(deps: MailCleanupDeps, mailbox: { id: string; worksp
 export async function purgeDisconnectingMailboxes(
   deps: MailCleanupDeps,
 ): Promise<{ purged: number; pending: number; oldestPendingSeconds: number | null }> {
+  const tables = mailTables();
   const candidates = await deps.db.$queryRaw<Array<{ id: string; workspaceId: string }>>`
-    SELECT id, workspaceId FROM Mailbox WHERE status = 'DISCONNECTING' ORDER BY disconnectRequestedAt, id`;
+    SELECT id, workspaceId FROM ${tables.Mailbox} WHERE status = 'DISCONNECTING' ORDER BY disconnectRequestedAt, id`;
   let purged = 0;
   for (const mailbox of candidates) {
     if (deps.shouldStop?.()) break;
     try {
-      if (await underLease(deps, mailbox.id, (token) => purgeMailbox(deps, mailbox, token))) purged += 1;
+      if (await underLease(deps, mailbox.id, (token) => purgeMailbox(deps, tables, mailbox, token))) purged += 1;
     } catch {
       // One mailbox's failure must not hold back the others' 24-hour deadline. It keeps its row and is tried again on
       // the next pass; the error text may name the database or the vault and is not logged.
@@ -292,7 +301,7 @@ export async function purgeDisconnectingMailboxes(
     await deps.afterMailbox?.();
   }
   const [{ pending, oldest }] = await deps.db.$queryRaw<Array<{ pending: bigint; oldest: Date | null }>>`
-    SELECT COUNT(*) AS pending, MIN(disconnectRequestedAt) AS oldest FROM Mailbox WHERE status = 'DISCONNECTING'`;
+    SELECT COUNT(*) AS pending, MIN(disconnectRequestedAt) AS oldest FROM ${tables.Mailbox} WHERE status = 'DISCONNECTING'`;
   return {
     purged,
     pending: Number(pending),

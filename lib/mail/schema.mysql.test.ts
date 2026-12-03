@@ -1,7 +1,7 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+import { closeMailTestClients, mailMysqlConfigured, mailTestClients, type MailTestClients } from "./testing/mysql-fixture";
 
 /**
  * Member mail tables on a disposable MySQL database (see lib/mail/testing/mysql-fixture.ts). test:mail:mysql also
@@ -9,7 +9,7 @@ import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
  *
  *   scripts/member-mail-mysql-local.sh -- bash -c 'set -euo pipefail
  *     npx tsx prisma/setup-db.ts prepare
- *     npx tsx scripts/mail-grant-fixture.ts "$DB_RESET_ALLOWLIST" 127.0.0.1 |
+ *     npx tsx scripts/mail-grant-fixture.ts "$MAIL_MYSQL_MAIN_DATABASE" "$HELM_MEMBER_MAIL_DATABASE" 127.0.0.1 |
  *       mysql --defaults-extra-file="$MAIL_MYSQL_ROOT_DEFAULTS_FILE" --batch
  *     npm run test:mail:mysql'
  */
@@ -35,20 +35,19 @@ const CHECK_VIOLATION = "3819";
 const DUPLICATE_KEY = "1062";
 
 describeMysql("member mail tables on MySQL", () => {
-  let admin: PrismaClient;
-  let web: PrismaClient;
-  let worker: PrismaClient;
+  let clients: MailTestClients | undefined;
+  let mailAdmin: PrismaClient;
 
   beforeAll(() => {
-    ({ admin, web, worker } = mailTestClients());
+    ({ mailAdmin } = clients = mailTestClients());
   });
 
   beforeEach(async () => {
-    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
   });
 
   afterAll(async () => {
-    await Promise.all([admin, web, worker].map((client) => client?.$disconnect()));
+    await closeMailTestClients(clients ?? {});
   });
 
   type MailboxRow = { id: string; kind: string; address: string; ownerUserId: string | null; status: string };
@@ -57,14 +56,14 @@ describeMysql("member mail tables on MySQL", () => {
   });
 
   function insertMailbox(row: MailboxRow) {
-    return admin.$executeRaw`INSERT INTO Mailbox
+    return mailAdmin.$executeRaw`INSERT INTO Mailbox
       (id, workspaceId, kind, address, ownerUserId, status, consentVersion, consentAt, consentByUserId, updatedAt)
       VALUES (${row.id}, 'ws-1', ${row.kind}, ${row.address}, ${row.ownerUserId}, ${row.status}, 'v1', NOW(3), 'user-1', NOW(3))`;
   }
 
   type FolderRow = { id: string; folderRole: string };
   function insertFolderState(row: FolderRow) {
-    return admin.$executeRaw`INSERT INTO MailboxFolderState (id, mailboxId, folderRole, folderPath, uidValidity, updatedAt)
+    return mailAdmin.$executeRaw`INSERT INTO MailboxFolderState (id, mailboxId, folderRole, folderPath, uidValidity, updatedAt)
       VALUES (${row.id}, 'mbx-1', ${row.folderRole}, 'INBOX', 1, NOW(3))`;
   }
 
@@ -73,7 +72,7 @@ describeMysql("member mail tables on MySQL", () => {
     id: "msg-1", uid: 1, folderRole: "INBOX", direction: "INBOUND", bodyState: "STORED", ...over,
   });
   function insertMessage(row: MessageRow) {
-    return admin.$executeRaw`INSERT INTO MailMessage
+    return mailAdmin.$executeRaw`INSERT INTO MailMessage
       (id, workspaceId, mailboxId, folderRole, uidValidity, uid, threadKey, subject, toJson, ccJson, receivedAt,
        direction, sizeBytes, bodyState)
       VALUES (${row.id}, 'ws-1', 'mbx-1', ${row.folderRole}, 1, ${row.uid}, ${"0".repeat(64)}, 'subject', '[]', '[]', NOW(3),
@@ -81,7 +80,7 @@ describeMysql("member mail tables on MySQL", () => {
   }
 
   it("stores bodies and recipient lists in long text columns", async () => {
-    const rows = await admin.$queryRaw<Array<{ tableName: string; columnName: string; dataType: string }>>`
+    const rows = await mailAdmin.$queryRaw<Array<{ tableName: string; columnName: string; dataType: string }>>`
       SELECT TABLE_NAME AS tableName, COLUMN_NAME AS columnName, DATA_TYPE AS dataType
       FROM information_schema.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE()
@@ -119,7 +118,7 @@ describeMysql("member mail tables on MySQL", () => {
     const ownedShared = await errnoOf(insertMailbox(personal({ id: "mbx-4", address: "d@example.com", kind: "SHARED", ownerUserId: "user-4" })));
     expect([orphan, ownedShared]).toEqual([CHECK_VIOLATION, CHECK_VIOLATION]);
 
-    const [{ name }] = await admin.$queryRaw<Array<{ name: string }>>`
+    const [{ name }] = await mailAdmin.$queryRaw<Array<{ name: string }>>`
       SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS
       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'Mailbox' AND CONSTRAINT_NAME = 'Mailbox_owner_shape_chk'`;
     expect(name).toBe("Mailbox_owner_shape_chk");

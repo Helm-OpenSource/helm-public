@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { getMailMessageBody, getMailThread, listMailThreads, listReadableMailboxes } from "./access";
-import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+import { closeMailTestClients, mailMysqlConfigured, mailTestClients, type MailTestClients } from "./testing/mysql-fixture";
 import type { MailViewer } from "./types";
 
 /**
@@ -12,7 +12,7 @@ import type { MailViewer } from "./types";
  *
  *   scripts/member-mail-mysql-local.sh -- bash -c 'set -euo pipefail
  *     npx tsx prisma/setup-db.ts prepare
- *     npx tsx scripts/mail-grant-fixture.ts "$DB_RESET_ALLOWLIST" 127.0.0.1 |
+ *     npx tsx scripts/mail-grant-fixture.ts "$MAIL_MYSQL_MAIN_DATABASE" "$HELM_MEMBER_MAIL_DATABASE" 127.0.0.1 |
  *       mysql --defaults-extra-file="$MAIL_MYSQL_ROOT_DEFAULTS_FILE" --batch
  *     npm run test:mail:mysql'
  */
@@ -26,16 +26,18 @@ const key = (n: number) => n.toString(16).padStart(64, "0");
 const minutesBefore = (minutes: number) => new Date(BASE_TIME - minutes * 60_000);
 
 describeMysql("member mail access module on MySQL", () => {
+  let clients: MailTestClients | undefined;
   let admin: PrismaClient;
+  let mailAdmin: PrismaClient;
+  let tables: MailTestClients["tables"];
   let web: PrismaClient;
-  let worker: PrismaClient;
   let workspaceId: string;
   let otherWorkspaceId: string;
   const users: Record<"alice" | "bob" | "owner" | "admin", string> = { alice: "", bob: "", owner: "", admin: "" };
   const viewer = (user: keyof typeof users, workspace = workspaceId): MailViewer => ({ workspaceId: workspace, userId: users[user] });
 
   beforeAll(async () => {
-    ({ admin, web, worker } = mailTestClients());
+    ({ admin, web, mailAdmin, tables } = clients = mailTestClients());
     const suffix = Date.now().toString(36);
     ({ id: workspaceId } = await admin.workspace.create({ data: { name: "Mail access fixture", slug: `mail-access-${suffix}` } }));
     ({ id: otherWorkspaceId } = await admin.workspace.create({ data: { name: "Mail access other", slug: `mail-access-other-${suffix}` } }));
@@ -49,30 +51,30 @@ describeMysql("member mail access module on MySQL", () => {
   });
 
   beforeEach(async () => {
-    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
   });
 
   afterAll(async () => {
     if (admin) {
-      for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+      for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
       const ids = Object.values(users).filter(Boolean);
       await admin.membership.deleteMany({ where: { userId: { in: ids } } });
       await admin.user.deleteMany({ where: { id: { in: ids } } });
       await admin.workspace.deleteMany({ where: { id: { in: [workspaceId, otherWorkspaceId].filter(Boolean) } } });
     }
-    await Promise.all([admin, web, worker].map((client) => client?.$disconnect()));
+    await closeMailTestClients(clients ?? {});
   });
 
   function insertMailbox(id: string, options: { owner?: string; kind?: "PERSONAL" | "SHARED"; workspace?: string; status?: string }) {
     const kind = options.kind ?? "PERSONAL";
     const owner = kind === "PERSONAL" ? options.owner! : null;
-    return admin.$executeRaw`INSERT INTO Mailbox
+    return mailAdmin.$executeRaw`INSERT INTO Mailbox
       (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion, consentAt, consentByUserId,
        lastSyncAt, updatedAt)
       VALUES (${id}, ${options.workspace ?? workspaceId}, ${kind}, ${`${id}@example.com`}, ${owner},
        ${options.status ?? "ACTIVE"}, 'fixture-ref', 'v1', NOW(3), ${owner ?? users.owner}, ${new Date(BASE_TIME)}, NOW(3))`;
   }
-  const grant = (mailboxId: string, user: keyof typeof users, canRead = true) => admin.$executeRaw`
+  const grant = (mailboxId: string, user: keyof typeof users, canRead = true) => mailAdmin.$executeRaw`
     INSERT INTO MailboxAccess (id, mailboxId, userId, canRead, grantedByUserId)
     VALUES (${`acc-${mailboxId}-${user}`}, ${mailboxId}, ${users[user]}, ${canRead}, ${users[user]})`;
 
@@ -83,7 +85,7 @@ describeMysql("member mail access module on MySQL", () => {
   let nextUid = 1;
   function insertMessage(seed: MessageSeed) {
     const outbound = seed.folderRole === "SENT";
-    return admin.$executeRaw`INSERT INTO MailMessage
+    return mailAdmin.$executeRaw`INSERT INTO MailMessage
       (id, workspaceId, mailboxId, folderRole, uidValidity, uid, rfcMessageIdHash, threadKey, subject, fromName,
        fromAddress, toJson, ccJson, sentAt, receivedAt, direction, hasAttachments, sizeBytes, bodyState)
       VALUES (${seed.id}, ${seed.workspace ?? workspaceId}, ${seed.mailboxId}, ${seed.folderRole ?? "INBOX"}, 1, ${nextUid++},
@@ -92,9 +94,9 @@ describeMysql("member mail access module on MySQL", () => {
        ${JSON.stringify([{ name: "Copy", address: "cc@example.com" }])}, ${seed.receivedAt}, ${seed.receivedAt},
        ${outbound ? "OUTBOUND" : "INBOUND"}, ${seed.hasAttachments ?? false}, 100, ${seed.bodyState ?? "STORED"})`;
   }
-  const insertBody = (messageId: string, text: string, truncated = false) => admin.$executeRaw`
+  const insertBody = (messageId: string, text: string, truncated = false) => mailAdmin.$executeRaw`
     INSERT INTO MailMessageBody (messageId, textBody, truncated, bytes) VALUES (${messageId}, ${text}, ${truncated}, ${text.length})`;
-  const insertAttachment = (id: string, messageId: string) => admin.$executeRaw`
+  const insertAttachment = (id: string, messageId: string) => mailAdmin.$executeRaw`
     INSERT INTO MailAttachment (id, messageId, filename, contentType, sizeBytes) VALUES (${id}, ${messageId}, 'a.pdf', 'application/pdf', 7)`;
 
   /** A personal mailbox for `user` with one thread of one message, its body and one attachment. */
@@ -167,12 +169,12 @@ describeMysql("member mail access module on MySQL", () => {
     await insertBody("shared-msg", "shared body");
     expect((await readAll(viewer("alice"), "mbx-shared", key(3), "shared-msg")).body?.text).toBe("shared body");
 
-    await admin.$executeRaw`UPDATE MailboxAccess SET canRead = FALSE WHERE mailboxId = 'mbx-shared'`;
+    await mailAdmin.$executeRaw`UPDATE MailboxAccess SET canRead = FALSE WHERE mailboxId = 'mbx-shared'`;
     expect(await readAll(viewer("alice"), "mbx-shared", key(3), "shared-msg")).toEqual(NOTHING);
 
-    await admin.$executeRaw`UPDATE MailboxAccess SET canRead = TRUE WHERE mailboxId = 'mbx-shared'`;
+    await mailAdmin.$executeRaw`UPDATE MailboxAccess SET canRead = TRUE WHERE mailboxId = 'mbx-shared'`;
     expect((await readAll(viewer("alice"), "mbx-shared", key(3), "shared-msg")).body?.text).toBe("shared body");
-    await admin.$executeRaw`DELETE FROM MailboxAccess WHERE mailboxId = 'mbx-shared'`;
+    await mailAdmin.$executeRaw`DELETE FROM MailboxAccess WHERE mailboxId = 'mbx-shared'`;
     expect(await readAll(viewer("alice"), "mbx-shared", key(3), "shared-msg")).toEqual(NOTHING);
   });
 
@@ -192,7 +194,7 @@ describeMysql("member mail access module on MySQL", () => {
     await grant("mbx-alice", "alice");
     await insertMessage({ id: "m-broken", mailboxId: "mbx-alice", threadKey: key(1), receivedAt: minutesBefore(1) });
     for (const stored of ["broken leak@example.com", JSON.stringify({ leak: "leak@example.com" })]) {
-      await admin.$executeRaw`UPDATE MailMessage SET toJson = ${stored} WHERE id = 'm-broken'`;
+      await mailAdmin.$executeRaw`UPDATE MailMessage SET toJson = ${stored} WHERE id = 'm-broken'`;
       const error = await getMailThread(web, viewer("alice"), { mailboxId: "mbx-alice", threadKey: key(1) }).then(
         () => null,
         (caught: unknown) => caught,
@@ -223,7 +225,7 @@ describeMysql("member mail access module on MySQL", () => {
       await insertMessage({ id: `${mailboxId}-msg`, mailboxId, threadKey: key(7), receivedAt: minutesBefore(1), rfcMessageIdHash: hash });
       await insertBody(`${mailboxId}-msg`, `copy in ${mailboxId}`);
     }
-    expect(await admin.$queryRaw`SELECT COUNT(*) AS n FROM MailMessage WHERE rfcMessageIdHash = ${hash}`).toEqual([{ n: 2n }]);
+    expect(await mailAdmin.$queryRaw`SELECT COUNT(*) AS n FROM MailMessage WHERE rfcMessageIdHash = ${hash}`).toEqual([{ n: 2n }]);
 
     for (const [mailboxId, user, other] of [["mbx-alice", "alice", "mbx-bob"], ["mbx-bob", "bob", "mbx-alice"]] as const) {
       const thread = await getMailThread(web, viewer(user), { mailboxId, threadKey: key(7) });
@@ -239,7 +241,7 @@ describeMysql("member mail access module on MySQL", () => {
     await seedPersonal("mbx-alice", "alice", key(1));
     expect((await readAll(viewer("alice"), "mbx-alice", key(1), "mbx-alice-msg")).body?.text).toBe("body of mbx-alice");
     // The web identity itself marks the mailbox, as the disconnect request does.
-    expect(await web.$executeRaw`UPDATE Mailbox SET status = 'DISCONNECTING', disconnectRequestedAt = NOW(3), updatedAt = NOW(3)
+    expect(await web.$executeRaw`UPDATE ${tables.Mailbox} SET status = 'DISCONNECTING', disconnectRequestedAt = NOW(3), updatedAt = NOW(3)
       WHERE id = 'mbx-alice'`).toBe(1);
     expect(await readAll(viewer("alice"), "mbx-alice", key(1), "mbx-alice-msg")).toEqual(NOTHING);
   });
@@ -260,7 +262,7 @@ describeMysql("member mail access module on MySQL", () => {
     await seedPersonal("mbx-alice", "alice", key(1));
     await insertMailbox("mbx-shared", { kind: "SHARED", status: "AUTH_FAILED" });
     await grant("mbx-shared", "alice");
-    await admin.$executeRaw`UPDATE Mailbox SET lastSyncErrorCode = 'auth_failed', lastSyncAt = NULL WHERE id = 'mbx-shared'`;
+    await mailAdmin.$executeRaw`UPDATE Mailbox SET lastSyncErrorCode = 'auth_failed', lastSyncAt = NULL WHERE id = 'mbx-shared'`;
     expect(await listReadableMailboxes(web, viewer("alice"))).toEqual([
       { id: "mbx-alice", kind: "PERSONAL", address: "mbx-alice@example.com", status: "ACTIVE", lastSyncAt: new Date(BASE_TIME), lastSyncErrorCode: null, isOwner: true },
       { id: "mbx-shared", kind: "SHARED", address: "mbx-shared@example.com", status: "AUTH_FAILED", lastSyncAt: null, lastSyncErrorCode: "auth_failed", isOwner: false },

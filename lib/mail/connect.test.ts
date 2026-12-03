@@ -9,7 +9,7 @@ import { hasMailboxSettingsEntry } from "./connect";
  * gives an identity holding no grant on Mailbox.
  */
 const viewer = { workspaceId: "workspace-1", userId: "user-1" };
-const ENV_KEYS = ["HELM_MEMBER_MAIL_ENABLED", "HELM_MEMBER_MAIL_ALLOWED_USER_IDS"] as const;
+const ENV_KEYS = ["HELM_MEMBER_MAIL_ENABLED", "HELM_MEMBER_MAIL_ALLOWED_USER_IDS", "HELM_MEMBER_MAIL_DATABASE"] as const;
 
 function clientAnswering(answer: () => Promise<unknown>) {
   const queryRaw = vi.fn(answer);
@@ -30,6 +30,7 @@ describe("mailbox settings entry", () => {
     for (const key of ENV_KEYS) previous[key] = process.env[key];
     process.env.HELM_MEMBER_MAIL_ENABLED = "false";
     process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS = "*";
+    process.env.HELM_MEMBER_MAIL_DATABASE = "helm_member_mail";
   });
 
   afterEach(() => {
@@ -62,6 +63,31 @@ describe("mailbox settings entry", () => {
   it("a deployment that never granted the mail tables keeps its settings page: no entry, no error", async () => {
     const { db } = clientAnswering(async () => {
       throw tableAccessDenied();
+    });
+    await expect(hasMailboxSettingsEntry(db, viewer)).resolves.toBe(false);
+  });
+
+  it("reads the mailbox from the configured mail database", async () => {
+    const { db, queryRaw } = clientAnswering(async () => []);
+    await hasMailboxSettingsEntry(db, viewer);
+    // The table goes in as an interpolated fragment of the tagged template, never as text the call site wrote.
+    const values = (queryRaw.mock.calls[0] as unknown[]).slice(1);
+    const fragments = values.filter((value): value is Prisma.Sql => typeof (value as Prisma.Sql | null)?.sql === "string");
+    expect(fragments.map((fragment) => fragment.sql)).toEqual([
+      "`helm_member_mail`.`Mailbox`",
+    ]);
+  });
+
+  it("without the mail database key and with the switch off: no entry and no query", async () => {
+    delete process.env.HELM_MEMBER_MAIL_DATABASE;
+    const { db, queryRaw } = clientAnswering(async () => [{ id: "mbx-1" }]);
+    await expect(hasMailboxSettingsEntry(db, viewer)).resolves.toBe(false);
+    expect(queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("a mail database that is gone under a grant that outlived it (1146) also means no mailbox", async () => {
+    const { db } = clientAnswering(async () => {
+      throw new Prisma.PrismaClientKnownRequestError("Raw query failed. Code: `1146`.", { code: "P2010", clientVersion: "test", meta: { code: "1146" } });
     });
     await expect(hasMailboxSettingsEntry(db, viewer)).resolves.toBe(false);
   });

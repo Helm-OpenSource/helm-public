@@ -4,15 +4,17 @@ import path from "node:path";
 
 import { PrismaClient } from "@prisma/client";
 
+import { getDatabaseNameFromUrl } from "@/lib/db-url";
 import { isMemberMailEnabled } from "@/lib/feature-flags";
 import { readEnvVarFromRootFiles } from "@/lib/root-env";
 
-import { MailConfigError, readMailConfig } from "./config";
+import { MailConfigError, readMailConfig, readMailDatabaseName } from "./config";
 import { getMailCredentialVault } from "./credential-vault";
 import { connectImapflow } from "./imap";
 import { destroyOrphanedCredentials, destroyRetiredCredentials, purgeDisconnectingMailboxes, type MailCleanupDeps } from "./purge";
 import { MAIL_RETENTION_BATCH, applyMailRetention } from "./retention";
 import { MAILBOX_OWNER_IS_ACTIVE_MEMBER, disconnectMailboxesOfDepartedOwners, syncMailboxOnce, type MailSyncDeps } from "./sync";
+import { mailDatabaseLayout, mailTables } from "./tables";
 
 /**
  * The mail worker: one long-running process under the worker identity, the only one that opens member credentials and
@@ -90,9 +92,10 @@ function log(entry: Record<string, string | number>) {
  * and is due on its interval. Longest waiting first, never tried before all others.
  */
 export async function listDueMailboxes(db: PrismaClient, input: { now: Date; intervalSeconds: number }): Promise<string[]> {
+  const tables = mailTables();
   const cutoff = new Date(input.now.getTime() - input.intervalSeconds * 1000);
   const rows = await db.$queryRaw<Array<{ id: string }>>`
-    SELECT m.id FROM Mailbox m
+    SELECT m.id FROM ${tables.Mailbox} m
     WHERE m.status IN ('PENDING_VERIFY', 'ACTIVE') AND (m.lastSyncAttemptAt IS NULL OR m.lastSyncAttemptAt < ${cutoff})
       AND (m.kind = 'SHARED' OR ${MAILBOX_OWNER_IS_ACTIVE_MEMBER})
     ORDER BY m.lastSyncAttemptAt, m.id`;
@@ -104,9 +107,11 @@ export async function listDueMailboxes(db: PrismaClient, input: { now: Date; int
  * and a failed insert's message can quote the values it was given: a subject, an address, a piece of the body. The
  * worker reports such a failure by closed code instead. The connection string is found as lib/db finds it.
  */
-export function createMailWorkerDatabase(
-  url: string | undefined = process.env.DATABASE_URL ?? readEnvVarFromRootFiles("DATABASE_URL", { fileNames: [".env.local", ".env"] }),
-): PrismaClient {
+function workerDatabaseUrl(): string | undefined {
+  return process.env.DATABASE_URL ?? readEnvVarFromRootFiles("DATABASE_URL", { fileNames: [".env.local", ".env"] });
+}
+
+export function createMailWorkerDatabase(url: string | undefined = workerDatabaseUrl()): PrismaClient {
   return new PrismaClient({ ...(url ? { datasources: { db: { url } } } : {}), log: [] });
 }
 
@@ -164,6 +169,8 @@ async function runRetention(deps: MailWorkerDeps, stopping: () => boolean) {
 }
 
 export async function runMailWorkerPass(deps: MailWorkerDeps): Promise<MailWorkerPassSummary> {
+  // Every step reaches the mail tables; without the mail database the pass is refused as a whole, not step by step.
+  mailTables();
   const started = deps.now();
   const stopping = () => deps.stopRequested?.() ?? false;
   const budgetEnds = started.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000;
@@ -274,14 +281,21 @@ export async function runMailWorkerCli(argv: readonly string[], overrides: Parti
   const syncEnabled = overrides.syncEnabled ?? isMemberMailEnabled();
   if (!syncEnabled) console.log(JSON.stringify({ ok: true, code: "disabled" }));
   let config: MailSyncDeps["config"];
+  let mailDatabase: string | null;
   try {
     config = overrides.config ?? readMailConfig();
+    // Required whether the feature is on or off: the erasure the worker owes runs either way.
+    mailDatabase = readMailDatabaseName();
+    if (mailDatabase === null) throw new MailConfigError("HELM_MEMBER_MAIL_DATABASE is required");
   } catch (error) {
     if (!(error instanceof MailConfigError)) throw error;
     // The message names the key and never echoes its value.
     console.error(JSON.stringify({ ok: false, code: "config_invalid", reason: error.message }));
     return 1;
   }
+  // Whether the mail tables share the main database, read from the connection string this process would use; neither
+  // name is logged.
+  log({ event: "mail_worker_start", layout: mailDatabaseLayout(mailDatabase, getDatabaseNameFromUrl(workerDatabaseUrl())) });
 
   let stopping = false;
   let wake: (() => void) | null = null;

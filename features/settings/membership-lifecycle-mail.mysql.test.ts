@@ -42,17 +42,19 @@ vi.mock("@/lib/auth/session", async (importOriginal) => ({
 
 import { updateOrganizationMembershipLifecycleAction } from "@/features/settings/actions";
 import { db } from "@/lib/db";
+import { MailConfigError } from "@/lib/mail/config";
 import { disconnectMailboxesForDepartedMember } from "@/lib/mail/connect";
-import { mailMysqlConfigured, mailTestClients } from "@/lib/mail/testing/mysql-fixture";
+import { closeMailTestClients, mailMysqlConfigured, mailTestClients, type MailTestClients } from "@/lib/mail/testing/mysql-fixture";
 
 const describeMysql = mailMysqlConfigured() ? describe.sequential : describe.skip;
 const MAIL_TABLES = ["MailAttachment", "MailMessageBody", "MailMessage", "MailboxFolderState", "MailboxAccess", "Mailbox"];
 const SEEDED_AT = new Date("2026-11-01T00:00:00.000Z");
 
 describeMysql("membership lifecycle disconnects the member's personal mailbox on MySQL", () => {
+  let clients: MailTestClients | undefined;
   let admin: PrismaClient;
+  let mailAdmin: PrismaClient;
   let web: PrismaClient;
-  let worker: PrismaClient;
   let workspaceId = "";
   let count = 0;
   const previousFlag = process.env.HELM_MEMBER_MAIL_ENABLED;
@@ -67,16 +69,16 @@ describeMysql("membership lifecycle disconnects the member's personal mailbox on
 
   async function personalMailbox(userId: string, status = "ACTIVE") {
     const id = `mbx-${userId}`;
-    await admin.$executeRaw`INSERT INTO Mailbox
+    await mailAdmin.$executeRaw`INSERT INTO Mailbox
       (id, workspaceId, kind, address, ownerUserId, status, credentialRef, consentVersion, consentAt, consentByUserId, updatedAt)
       VALUES (${id}, ${workspaceId}, 'PERSONAL', ${`${id}@example.com`}, ${userId}, ${status}, 'fixture-ref', 'v1',
        ${SEEDED_AT}, ${userId}, ${SEEDED_AT})`;
     return id;
   }
-  const mailbox = (id: string) => admin.mailbox.findUniqueOrThrow({ where: { id } });
+  const mailbox = (id: string) => mailAdmin.mailbox.findUniqueOrThrow({ where: { id } });
 
   beforeAll(async () => {
-    ({ admin, web, worker } = mailTestClients());
+    ({ admin, web, mailAdmin } = clients = mailTestClients());
     const workspace = await admin.workspace.create({ data: { name: `邮箱成员状态 ${suffix}`, slug: `mail-lifecycle-${suffix}` } });
     workspaceId = workspace.id;
     const owner = await member(WorkspaceRole.OWNER);
@@ -89,20 +91,21 @@ describeMysql("membership lifecycle disconnects the member's personal mailbox on
     process.env.HELM_MEMBER_MAIL_ENABLED = "true";
     caller.failAfterDisconnect = false;
     caller.disconnectCalls = 0;
-    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
   });
 
   afterAll(async () => {
     if (previousFlag === undefined) delete process.env.HELM_MEMBER_MAIL_ENABLED;
     else process.env.HELM_MEMBER_MAIL_ENABLED = previousFlag;
     if (admin) {
-      for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+      for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
       const memberships = await admin.membership.findMany({ where: { workspaceId }, select: { userId: true } });
       await admin.workspace.deleteMany({ where: { id: workspaceId } });
       await admin.membership.deleteMany({ where: { userId: { in: memberships.map((row) => row.userId) } } });
       await admin.user.deleteMany({ where: { id: { in: memberships.map((row) => row.userId) } } });
     }
-    await Promise.all([admin, web, worker, db].map((client) => client?.$disconnect()));
+    await db?.$disconnect();
+    await closeMailTestClients(clients ?? {});
   });
 
   it("a member leaving ACTIVE has their personal mailbox put into disconnect in the same transaction", async () => {
@@ -129,6 +132,22 @@ describeMysql("membership lifecycle disconnects the member's personal mailbox on
     expect(disconnected.disconnectRequestedAt).toBeInstanceOf(Date);
     expect(disconnected.updatedAt.getTime()).toBe(disconnected.disconnectRequestedAt!.getTime());
     expect(await mailbox(bystanderMailbox)).toMatchObject({ status: "ACTIVE", disconnectRequestedAt: null });
+  });
+
+  it("with member mail on but no mail database configured, leaving ACTIVE fails as a whole and changes nothing", async () => {
+    const leaving = await member();
+    const leavingMailbox = await personalMailbox(leaving.userId);
+    const previous = process.env.HELM_MEMBER_MAIL_DATABASE;
+    process.env.HELM_MEMBER_MAIL_DATABASE = "";
+    try {
+      await expect(
+        updateOrganizationMembershipLifecycleAction({ membershipId: leaving.membershipId, nextStatus: MembershipStatus.INACTIVE }),
+      ).rejects.toBeInstanceOf(MailConfigError);
+    } finally {
+      process.env.HELM_MEMBER_MAIL_DATABASE = previous;
+    }
+    expect(await admin.membership.findUniqueOrThrow({ where: { id: leaving.membershipId } })).toMatchObject({ status: MembershipStatus.ACTIVE });
+    expect(await mailbox(leavingMailbox)).toMatchObject({ status: "ACTIVE", disconnectRequestedAt: null });
   });
 
   it("the departure hook runs in a transaction of the web identity and leaves a disconnecting mailbox as it is", async () => {
