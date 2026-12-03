@@ -702,9 +702,14 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     inbox.push(mail(1, 0.5), mail(2, 0.25));
 
     const clientVersion = Prisma.prismaVersion.client;
+    const known = (code: string, meta?: Record<string, unknown>) => () => new Prisma.PrismaClientKnownRequestError("database error", { code, clientVersion, meta });
     const transient = [
-      // A write conflict or deadlock, no pooled connection in time, connection errors.
-      ...["P2034", "P2024", "P1001", "P1017"].map((code) => () => new Prisma.PrismaClientKnownRequestError("transient", { code, clientVersion })),
+      // A write conflict or deadlock, no pooled connection in time, a transaction that could not start or ran out of
+      // time, connection errors.
+      ...["P2034", "P2024", "P2028", "P1001", "P1017"].map((code) => known(code)),
+      // A raw statement's lock wait timeout and deadlock, as MySQL reports them.
+      known("P2010", { code: "1205" }),
+      known("P2010", { code: "1213" }),
       () => new Prisma.PrismaClientInitializationError("cannot reach the database", clientVersion, "P1001"),
     ];
     for (const failure of transient) {
@@ -720,15 +725,57 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
     }
 
-    // Any other error still stores the placeholder; once the database is back, the next pass stores the message.
-    const other = () => new Prisma.PrismaClientKnownRequestError("refused", { code: "P2000", clientVersion });
-    expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", other) }), mailboxId)).toMatchObject({
-      outcome: "synced",
-      placeholders: 1,
-    });
-    await admin.mailMessage.deleteMany({ where: { mailboxId } });
-    await admin.mailboxFolderState.updateMany({ where: { mailboxId, folderRole: "INBOX" }, data: { lastUid: 0n } });
+    // Any other error, a raw statement's other MySQL errors included, still stores the placeholder.
+    for (const other of [known("P2000"), known("P2010", { code: "3819" })]) {
+      expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", other) }), mailboxId)).toMatchObject({
+        outcome: "synced",
+        placeholders: 1,
+      });
+      await admin.mailMessage.deleteMany({ where: { mailboxId } });
+      await admin.mailboxFolderState.updateMany({ where: { mailboxId, folderRole: "INBOX" }, data: { lastUid: 0n } });
+    }
+    // Once the database is back, the next pass stores the message.
     expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
+  });
+
+  it("a real lock wait on the folder's watermark stops the pass with store_failed; the next pass stores the message", { timeout: 20_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5));
+
+    // One pooled connection whose lock wait gives up after a second.
+    const url = new URL(process.env.MAIL_WORKER_DATABASE_URL!);
+    url.searchParams.set("connection_limit", "1");
+    const db = createMailWorkerDatabase(url.toString());
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    try {
+      await db.$executeRawUnsafe("SET SESSION innodb_lock_wait_timeout = 1");
+      // Another connection holds the watermark row. It lets go half a second after the first wait has given up, so a
+      // second write (a placeholder, say) would go through.
+      const holding = admin.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT id FROM MailboxFolderState WHERE mailboxId = ${mailboxId} AND folderRole = 'INBOX' FOR UPDATE`;
+          await released;
+        },
+        { timeout: 15_000 },
+      );
+      const passing = syncMailboxOnce(deps({ db }), mailboxId);
+      setTimeout(release, 1500);
+      expect(await passing).toEqual({ outcome: "store_failed", inserted: 0, placeholders: 0, duplicates: 0 });
+      await holding;
+    } finally {
+      release();
+      await db.$disconnect();
+    }
+    expect(await messages(mailboxId)).toEqual([]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+    expect((await messages(mailboxId)).map((row) => row.bodyState)).toEqual(["STORED"]);
   });
 
   it("a per-message fetch failure other than an answer over the client's bounds stores nothing and keeps the cursor", async () => {

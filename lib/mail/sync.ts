@@ -414,12 +414,20 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
+/** MySQL's lock wait timeout and deadlock, as a raw statement (P2010) reports them in `meta.code`. */
+const TRANSIENT_MYSQL_CODES = new Set(["1205", "1213"]);
+
 /**
  * The database could not take the write just now, as opposed to refusing the values: a write conflict or deadlock
- * (P2034), no pooled connection in time (P2024), or a connection error (P1xxx).
+ * (P2034), no pooled connection in time (P2024), a transaction that could not start or ran out of time (P2028), a raw
+ * statement's lock wait timeout or deadlock (P2010 with MySQL code 1205 or 1213; any other P2010 is not), or a
+ * connection error (P1xxx).
  */
 function isTransientDatabaseError(error: unknown): boolean {
-  if (error instanceof Prisma.PrismaClientKnownRequestError) return error.code === "P2034" || error.code === "P2024" || error.code.startsWith("P1");
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (error.code === "P2010") return TRANSIENT_MYSQL_CODES.has(String((error.meta as { code?: unknown } | undefined)?.code));
+    return error.code === "P2034" || error.code === "P2024" || error.code === "P2028" || error.code.startsWith("P1");
+  }
   return error instanceof Prisma.PrismaClientInitializationError && (error.errorCode?.startsWith("P1") ?? false);
 }
 
