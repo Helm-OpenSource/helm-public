@@ -543,33 +543,13 @@ async function createFolderState(pass: Pass, role: MailFolderRole, path: string,
 }
 
 /**
- * The folder's UIDs were renumbered (UIDVALIDITY changed) or the role now points at another folder. Rows already
- * stored are moved to their new UIDs by Message-ID, nothing is deleted, and the folder starts over as on first sight:
- * back-fill walks the window again and fetches only messages that have no row. The Message-IDs are read for the whole
- * folder in one command, each from a bounded head of its header block.
+ * The folder's UIDs were renumbered (UIDVALIDITY changed) or the role now points at another folder. The folder starts
+ * over as on first sight and nothing stored is touched: back-fill walks the window again, and a message stored under
+ * its old UID is skipped by its Message-ID before it is downloaded. The cursor moves with every message, so a walk cut
+ * short resumes on the next pass. Nothing reads a stored UID except the skip check in syncMessage.
  */
-async function realignFolder(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }, samePath: boolean) {
-  const { db } = pass.deps;
-  const known = await db.$queryRaw<Array<{ rfcMessageIdHash: string }>>`
-    SELECT DISTINCT rfcMessageIdHash FROM MailMessage
-    WHERE mailboxId = ${pass.mailbox.id} AND folderRole = ${role} AND rfcMessageIdHash IS NOT NULL
-      ${samePath ? Prisma.sql`AND uidValidity <> ${opened.uidValidity}` : Prisma.empty}`;
-  const wanted = new Set(known.map((row) => row.rfcMessageIdHash));
-  const moves = new Map<string, number>();
-  if (wanted.size > 0) {
-    for (const read of await collect(pass.session.fetchMessageIds({ fromUid: 1 }))) {
-      const hash = read.rfcMessageId === null ? null : hashRfcMessageId(read.rfcMessageId);
-      if (hash !== null && wanted.has(hash) && !moves.has(hash)) moves.set(hash, read.uid);
-    }
-  }
-  for (const [hash, uid] of moves) {
-    await db.$executeRaw`
-      UPDATE MailMessage m JOIN Mailbox b ON b.id = m.mailboxId
-      SET m.uidValidity = ${opened.uidValidity}, m.uid = ${uid}
-      WHERE m.mailboxId = ${pass.mailbox.id} AND m.folderRole = ${role} AND m.rfcMessageIdHash = ${hash}
-        AND b.status IN ('PENDING_VERIFY', 'ACTIVE') AND b.leaseToken = ${pass.token}`;
-  }
-  const rows = await db.$executeRaw`
+async function resetFolderState(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }) {
+  const rows = await pass.deps.db.$executeRaw`
     UPDATE MailboxFolderState s JOIN Mailbox b ON b.id = s.mailboxId
     SET s.uidValidity = ${opened.uidValidity}, s.folderPath = ${path}, s.lastUid = ${opened.uidNext - 1},
         s.backfillCursorUid = ${opened.uidNext}, s.backfillDone = false, s.updatedAt = ${pass.deps.now()}
@@ -600,9 +580,7 @@ async function syncNewMail(pass: Pass, role: MailFolderRole, path: string): Prom
   const opened = await pass.session.openReadOnly(path);
   const previous = await readFolderState(pass, role);
   if (!previous) await createFolderState(pass, role, path, opened);
-  else if (previous.uidValidity !== opened.uidValidity || previous.path !== path) {
-    await realignFolder(pass, role, path, opened, previous.path === path);
-  }
+  else if (previous.uidValidity !== opened.uidValidity || previous.path !== path) await resetFolderState(pass, role, path, opened);
   const folder = (await readFolderState(pass, role))!;
 
   // `n:*` returns the last message even when it is below n, so anything at or under the watermark is dropped.

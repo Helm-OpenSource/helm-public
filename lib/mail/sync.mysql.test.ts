@@ -511,7 +511,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await messages(mailboxId)).toHaveLength(5);
   });
 
-  it("a UIDVALIDITY change realigns existing rows by message id and fetches only unseen sources", async () => {
+  it("after a UIDVALIDITY change, stored messages are skipped by Message-ID and only new ones are fetched", async () => {
     const mailboxId = await seedMailbox();
     const inbox = imap.folder("INBOX", null, 7n);
     inbox.push(mail(1, 3), mail(2, 2), mail(3, 1));
@@ -526,12 +526,40 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1, duplicates: 3 });
     expect(imap.fetched()).toEqual([14]);
+    // Message by message within the back-fill, never a read of the whole folder.
+    expect(imap.calls.filter((call) => call.startsWith("messageIds:"))).toEqual(["messageIds:14", "messageIds:13", "messageIds:12", "messageIds:11"]);
     const after = await messages(mailboxId, "INBOX");
-    expect(after.map((row) => [row.uidValidity, row.uid])).toEqual([[8n, 11n], [8n, 12n], [8n, 13n], [8n, 14n]]);
-    // Realigned in place: same rows, same bodies, nothing deleted.
+    // Stored rows stay as they were, under their old UIDs; nothing is stored twice.
+    expect(after.map((row) => [row.uidValidity, row.uid])).toEqual([[7n, 1n], [7n, 2n], [7n, 3n], [8n, 14n]]);
     expect(after.slice(0, 3).map((row) => row.id)).toEqual(before.map((row) => row.id));
-    expect(await admin.mailMessageBody.count({ where: { messageId: { in: before.map((row) => row.id) } } })).toBe(3);
-    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ uidValidity: 8n, lastUid: 14n });
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ uidValidity: 8n, lastUid: 14n, backfillDone: true });
+  });
+
+  it("the back-fill after a UIDVALIDITY change keeps its progress across a pass cut off at the deadline", { timeout: 15_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX", null, 7n);
+    inbox.push(mail(1, 3), mail(2, 2), mail(3, 1));
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+
+    // Renumbered as 12–14, with an older message 11 not stored yet. Back-fill skips 14, 13 and 12, then hangs on 11.
+    const renumbered = inbox.map((message) => ({ ...message, uid: message.uid + 11 }));
+    imap.folders.set("INBOX", { specialUse: null, uidValidity: 8n, messages: [mail(11, 4), ...renumbered] });
+    imap.beforeFetch = async (uid) => {
+      if (uid !== 11) return;
+      clock = new Date(T0.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000);
+      await new Promise<never>(() => {});
+    };
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "timeout", inserted: 0, duplicates: 3 });
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ uidValidity: 8n, backfillCursorUid: 12n, backfillDone: false });
+
+    imap.beforeFetch = null;
+    imap.calls = [];
+    clock = new Date(T0.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+    // Picked up below the cursor: the messages skipped before are not looked at again.
+    expect(imap.calls.filter((call) => call.startsWith("messageIds:"))).toEqual(["messageIds:11"]);
+    expect((await messages(mailboxId, "INBOX")).map((row) => [row.uidValidity, row.uid])).toEqual([[7n, 1n], [7n, 2n], [7n, 3n], [8n, 11n]]);
   });
 
   it("an unparseable message becomes a placeholder and does not block the next one", async () => {
