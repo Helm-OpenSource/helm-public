@@ -28,7 +28,7 @@ There are six new tables. The migrations only add tables and indexes. Rolling ba
 | `Mailbox` | One row per mailbox: address, owner, status, credential references (`credentialRef`, `retiredCredentialRef`), consent version, sync times and error code, lease columns |
 | `MailboxAccess` | Who may read the mailbox. A personal mailbox has one entry, its owner |
 | `MailboxFolderState` | Per folder (inbox, sent): UIDVALIDITY, watermark and back-fill cursor |
-| `MailMessage` | Headers: subject, sender, recipients, times, direction, `bodyState` |
+| `MailMessage` | Headers: subject, sender, recipients, times, direction, `bodyState`. Direction follows the folder alone: a message in the sent folder is outbound, one in the inbox is always inbound, whatever its sender address (which anyone can forge) |
 | `MailMessageBody` | Plain-text body and whether it was truncated |
 | `MailAttachment` | Attachment file name, type and size; never the content |
 

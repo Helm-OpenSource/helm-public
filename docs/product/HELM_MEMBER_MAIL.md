@@ -28,7 +28,7 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 | `Mailbox` | 一行一个邮箱：地址、归属人、状态、凭据引用（`credentialRef`、`retiredCredentialRef`）、同意版本、同步时间与错误码、租约列 |
 | `MailboxAccess` | 谁能读这个邮箱。个人邮箱只有归属人一条 |
 | `MailboxFolderState` | 每个文件夹（收件箱、已发送）的 UIDVALIDITY、水位和回填游标 |
-| `MailMessage` | 信头：主题、发件人、收件人、时间、方向、`bodyState` |
+| `MailMessage` | 信头：主题、发件人、收件人、时间、方向、`bodyState`。方向只看文件夹：「已发送」里的信记为发出，收件箱里的一律记为收到，不看发件人地址（发件人地址可以伪造） |
 | `MailMessageBody` | 纯文本正文，以及是否截断 |
 | `MailAttachment` | 附件的文件名、类型和大小，不存附件内容 |
 

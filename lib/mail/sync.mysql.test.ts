@@ -615,7 +615,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "中文中", truncated: true, bytes: 9 });
   });
 
-  it("a self-addressed message appears once in inbox and once in sent with one thread key", async () => {
+  it("a self-addressed message appears once in inbox and once in sent with one thread key; the folder decides its direction", async () => {
     const mailboxId = await seedMailbox();
     const self = { messageId: "<note-to-self@example.com>", from: `Alice <${ADDRESS}>`, to: ADDRESS, subject: "reminder" };
     imap.folder("INBOX").push(mail(1, 1, self));
@@ -623,7 +623,8 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 2 });
     const rows = await messages(mailboxId);
-    expect(rows.map((row) => [row.folderRole, row.direction])).toEqual([["INBOX", "OUTBOUND"], ["SENT", "OUTBOUND"]]);
+    // The From header is the sender's to write, so a message in the inbox claiming the member's own address is inbound.
+    expect(rows.map((row) => [row.folderRole, row.direction])).toEqual([["INBOX", "INBOUND"], ["SENT", "OUTBOUND"]]);
     expect(rows[0]!.threadKey).toBe(rows[1]!.threadKey);
     expect(await folderState(mailboxId, "SENT")).toMatchObject({ folderPath: "已发送" });
   });

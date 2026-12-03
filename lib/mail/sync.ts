@@ -417,7 +417,6 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
   const { mailbox } = pass;
   const mail = fetched?.mail ?? null;
   const attachments = fetched?.attachments ?? [];
-  const outbound = folder.role === "SENT" || (mail !== null && mail.fromAddress === mailbox.address);
   try {
     await pass.deps.db.$transaction(async (tx) => {
       if ((await advance(tx, pass, folder, step)) !== 1) throw new PassStopped();
@@ -438,7 +437,8 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
           ccJson: JSON.stringify(mail?.cc ?? []),
           sentAt: mail?.sentAt ?? null,
           receivedAt: header.internalDate,
-          direction: outbound ? "OUTBOUND" : "INBOUND",
+          // By folder only: the From header is the sender's to write, and anyone can put the member's address in it.
+          direction: folder.role === "SENT" ? "OUTBOUND" : "INBOUND",
           hasAttachments: attachments.length > 0,
           sizeBytes: Math.min(header.sizeBytes, MAX_INT),
           bodyState: mail ? "STORED" : "PARSE_FAILED",
