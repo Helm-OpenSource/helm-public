@@ -414,6 +414,15 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
 }
 
+/**
+ * The database could not take the write just now, as opposed to refusing the values: a write conflict or deadlock
+ * (P2034), no pooled connection in time (P2024), or a connection error (P1xxx).
+ */
+function isTransientDatabaseError(error: unknown): boolean {
+  if (error instanceof Prisma.PrismaClientKnownRequestError) return error.code === "P2034" || error.code === "P2024" || error.code.startsWith("P1");
+  return error instanceof Prisma.PrismaClientInitializationError && (error.errorCode?.startsWith("P1") ?? false);
+}
+
 /** The message's rows and its watermark step in one transaction. A message stored under another UID is a duplicate. */
 async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step, headerHash: string | null, fetched: Fetched) {
   const { mailbox } = pass;
@@ -467,9 +476,9 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
  * One message: skipped if already stored under its UID or its Message-ID, otherwise fetched, parsed and committed
  * together with the watermark step. The Message-ID is read on its own, within a bound, before the message is fetched.
  * A message the database refuses (a value the sender shaped that got past the parser, say) is stored as a placeholder
- * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, the pass stops
- * here with `store_failed` and the next pass tries the message again. The database's error is never logged: it can
- * quote the values.
+ * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, or the database
+ * could not take the write just now, the pass stops here with `store_failed` and the next pass tries the message again.
+ * The database's error is never logged: it can quote the values.
  *
  * A message whose answer is over the client's bounds (a name in its structure longer than the bound, say) is stored as
  * a placeholder too. The client has dropped the connection by then, so the pass ends after it and the next pass goes on.
@@ -504,7 +513,7 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
     stored = await storeMessage(pass, folder, header, step, headerHash, fetched);
   } catch (error) {
     if (error instanceof PassStopped) throw error;
-    if (fetched === null) throw new StoreFailed();
+    if (fetched === null || isTransientDatabaseError(error)) throw new StoreFailed();
     log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "stored_as_placeholder" });
     fetched = null;
     try {

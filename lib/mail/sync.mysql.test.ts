@@ -1,6 +1,6 @@
 import net from "node:net";
 
-import type { PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient } from "@prisma/client";
 import { ImapFlow } from "imapflow";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -592,7 +592,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   });
 
   /** Fails the message insert inside the store transaction while `fails` says so; everything else goes to the database. */
-  const failingInsert = (fails: (data: { uid: bigint; bodyState: string }) => boolean) =>
+  const failingInsert = (fails: (data: { uid: bigint; bodyState: string }) => boolean, failure: () => Error = () => new Error("lock wait timeout storing the message")) =>
     new Proxy(worker, {
       get(target, property) {
         if (property === "$transaction") {
@@ -604,7 +604,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
                     if (key === "mailMessage") {
                       return {
                         create: (args: { data: { uid: bigint; bodyState: string } }) =>
-                          fails(args.data) ? Promise.reject(new Error("lock wait timeout storing the message")) : inner.mailMessage.create(args as never),
+                          fails(args.data) ? Promise.reject(failure()) : inner.mailMessage.create(args as never),
                       };
                     }
                     const value = Reflect.get(inner, key, inner) as unknown;
@@ -664,6 +664,43 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     clock = new Date(T0.getTime() + 600_000);
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
     expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+  });
+
+  it("a database that cannot take the write just now stops the pass with store_failed, without a placeholder", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5), mail(2, 0.25));
+
+    const clientVersion = Prisma.prismaVersion.client;
+    const transient = [
+      // A write conflict or deadlock, no pooled connection in time, connection errors.
+      ...["P2034", "P2024", "P1001", "P1017"].map((code) => () => new Prisma.PrismaClientKnownRequestError("transient", { code, clientVersion })),
+      () => new Prisma.PrismaClientInitializationError("cannot reach the database", clientVersion, "P1001"),
+    ];
+    for (const failure of transient) {
+      // Only the message itself fails: the placeholder would go in, and must not.
+      expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", failure) }), mailboxId)).toEqual({
+        outcome: "store_failed",
+        inserted: 0,
+        placeholders: 0,
+        duplicates: 0,
+      });
+      expect(await messages(mailboxId)).toEqual([]);
+      expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+      expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
+    }
+
+    // Any other error still stores the placeholder; once the database is back, the next pass stores the message.
+    const other = () => new Prisma.PrismaClientKnownRequestError("refused", { code: "P2000", clientVersion });
+    expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", other) }), mailboxId)).toMatchObject({
+      outcome: "synced",
+      placeholders: 1,
+    });
+    await admin.mailMessage.deleteMany({ where: { mailboxId } });
+    await admin.mailboxFolderState.updateMany({ where: { mailboxId, folderRole: "INBOX" }, data: { lastUid: 0n } });
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
   });
 
   it("a per-message fetch failure other than an answer over the client's bounds stores nothing and keeps the cursor", async () => {
