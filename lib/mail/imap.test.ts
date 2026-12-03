@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MailImapAnswerTooLarge,
   MailImapError,
+  MailImapMessageUnreadable,
   classifyImapError,
   connectImapflow,
   createImapflowConnector,
@@ -243,12 +244,17 @@ describe("mail / imap port over imapflow (injected client)", () => {
     await expect(session.searchUidsSince(new Date())).rejects.toMatchObject({ code: "protocol_error" });
   });
 
-  it("a message gone before its source is fetched is a protocol error", async () => {
+  it("a message the server gives no data for is unreadable, recorded as a protocol error", async () => {
     const { connector } = fakeConnector((fake) => {
-      fake.fetchOneResults = [false];
+      // Expunged since it was listed, or an answer the client dropped; then a source fetch answered without the source.
+      fake.fetchOneResults = [false, { seq: 1, uid: 7, size: 120 }];
     });
     const session = await connector(INPUT);
-    await expect(session.fetchSource(7, 100)).rejects.toMatchObject({ code: "protocol_error" });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await session.fetchSource(7, 100).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(MailImapMessageUnreadable);
+      expect(error).toMatchObject({ code: "protocol_error", message: "protocol_error" });
+    }
   });
 
   it("only a server's NO to the login is an authentication failure", () => {
@@ -389,6 +395,33 @@ describe("mail / imap port over imapflow (injected client)", () => {
       const mail = await normalizeMailSource(parts.source, { bodyMaxBytes: 1_048_576, sourceTruncated: true });
       expect(mail.textBody).toBe("first line\nsecond line\n");
       expect(mail.subject).toBe("long");
+    });
+
+    it("a body part the server answers empty is an empty body; a structure, header or part not answered at all is unreadable", async () => {
+      const plain: MessageStructureObject = { type: "text/plain", parameters: { charset: "utf-8" }, encoding: "7bit", size: 0 };
+      const header = Buffer.from("Subject: empty\r\n\r\n");
+      const { connector } = fakeConnector((fake) => {
+        fake.fetchOneResults = [
+          // imapflow keeps the part's key for "", {0} and NIL, with no buffer as its value.
+          { seq: 1, uid: 12, bodyStructure: plain, headers: header },
+          { seq: 1, uid: 12, bodyParts: new Map([["text", undefined]]) },
+          { seq: 1, uid: 13, bodyStructure: plain, headers: header },
+          { seq: 1, uid: 13, bodyParts: new Map([["text", false]]) },
+          { seq: 1, uid: 14, headers: header },
+          { seq: 1, uid: 15, bodyStructure: plain },
+          { seq: 1, uid: 16, bodyStructure: plain, headers: header },
+          { seq: 1, uid: 16, bodyParts: new Map() },
+        ];
+      });
+      const session = await connector(INPUT);
+      for (const uid of [12, 13]) {
+        const parts = await session.fetchTextParts(uid, 10_000);
+        expect(parts.truncated).toBe(false);
+        expect((await normalizeMailSource(parts.source, { bodyMaxBytes: 1000, sourceTruncated: false })).textBody).toBe("");
+      }
+      for (const uid of [14, 15, 16]) {
+        await expect(session.fetchTextParts(uid, 10_000)).rejects.toBeInstanceOf(MailImapMessageUnreadable);
+      }
     });
 
     it("attachment names and types from the structure are well-formed text", async () => {

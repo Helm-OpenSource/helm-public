@@ -247,9 +247,10 @@ class FakeImap {
 /**
  * A loopback IMAP server for imapflow's real client, holding one inbox the test can add to and an empty sent folder.
  * UID FETCH answers exactly the items asked for, partial fetches included, so a request for an item carrying the
- * sender's text gets that text in full.
+ * sender's text gets that text in full. `bodyStructure: null` leaves the structure out of the answer; `partAnswer` is
+ * sent as is for a body part, in place of its bytes.
  */
-type LoopbackMessage = { uid: number; source: string; internalDate: string; bodyStructure?: string };
+type LoopbackMessage = { uid: number; source: string; internalDate: string; bodyStructure?: string | null; partAnswer?: string };
 
 async function startLoopbackMailbox(inbox: LoopbackMessage[]): Promise<{ port: number; commands: string[]; close: () => Promise<void> }> {
   const commands: string[] = [];
@@ -297,11 +298,14 @@ async function startLoopbackMailbox(inbox: LoopbackMessage[]): Promise<{ port: n
               const subject = /^Subject: (.*)$/mu.exec(headerOf(m.source))?.[1] ?? "";
               answer.push(`ENVELOPE ("${m.internalDate}" ${literal(subject)} NIL NIL NIL NIL NIL NIL NIL NIL)`);
             }
-            if (items.includes("BODYSTRUCTURE")) answer.push(`BODYSTRUCTURE ${m.bodyStructure ?? '("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 1 1)'}`);
+            if (items.includes("BODYSTRUCTURE") && m.bodyStructure !== null) {
+              answer.push(`BODYSTRUCTURE ${m.bodyStructure ?? '("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 1 1)'}`);
+            }
             for (const [, section = "", max = "0"] of items.matchAll(/BODY\.PEEK\[([^\]]*)\]<0\.(\d+)>/gu)) {
               const header = headerOf(m.source);
+              const part = section !== "" && section !== "HEADER";
               const data = section === "" ? m.source : section === "HEADER" ? header : m.source.slice(header.length);
-              answer.push(`BODY[${section}]<0> ${literal(data.slice(0, Number(max)))}`);
+              answer.push(`BODY[${section}]<0> ${part && m.partAnswer !== undefined ? m.partAnswer : literal(data.slice(0, Number(max)))}`);
             }
             send(`* ${open.indexOf(m) + 1} FETCH (${answer.join(" ")})`);
           }
@@ -716,6 +720,83 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       expect(server.commands.some((command) => command.includes("ENVELOPE"))).toBe(false);
     } finally {
       await server.close();
+    }
+  });
+
+  describe("a large message fetched by parts that comes back without data", () => {
+    const loopbackSource = (uid: number, body: string) =>
+      `Message-ID: <m${uid}@example.com>\r\nFrom: sender@example.com\r\nTo: ${ADDRESS}\r\nSubject: message ${uid}\r\n\r\n${body}\r\n`;
+    // Over the parser limit, so it is fetched by parts.
+    const large = (uid: number, fields: Pick<LoopbackMessage, "bodyStructure" | "partAnswer">): LoopbackMessage => ({
+      uid,
+      source: loopbackSource(uid, "a".repeat(2_200_000)),
+      internalDate: `03-Dec-2026 0${uid}:00:00 +0000`,
+      ...fields,
+    });
+    const small = (uid: number): LoopbackMessage => ({ uid, source: loopbackSource(uid, `body ${uid}`), internalDate: `03-Dec-2026 0${uid}:00:00 +0000` });
+
+    /** Syncs once with an empty inbox, so that what the test adds afterwards is new mail, then hands over. */
+    async function onLoopback(run: (input: { mailboxId: string; inbox: LoopbackMessage[]; pass: () => ReturnType<typeof syncMailboxOnce> }) => Promise<void>) {
+      const inbox: LoopbackMessage[] = [];
+      const server = await startLoopbackMailbox(inbox);
+      const connectImap = createImapflowConnector((options) => new ImapFlow({ ...options, host: "127.0.0.1", port: server.port, secure: false }));
+      try {
+        const mailboxId = await seedMailbox();
+        const pass = () => syncMailboxOnce(deps({ connectImap }), mailboxId);
+        expect(await pass()).toMatchObject({ outcome: "synced", inserted: 0 });
+        await run({ mailboxId, inbox, pass });
+      } finally {
+        await server.close();
+      }
+    }
+
+    it("an empty body part, in each of the three forms a server may send it, is stored as an empty body", { timeout: 30_000 }, async () => {
+      const structure = '(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 0 0)("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 4000) "MIXED")';
+      await onLoopback(async ({ mailboxId, inbox, pass }) => {
+        inbox.push(
+          large(1, { bodyStructure: structure, partAnswer: '""' }),
+          large(2, { bodyStructure: structure, partAnswer: "{0}\r\n" }),
+          large(3, { bodyStructure: structure, partAnswer: "NIL" }),
+          small(4),
+        );
+        expect(await pass()).toEqual({ outcome: "synced", inserted: 4, placeholders: 0, duplicates: 0 });
+        const rows = await messages(mailboxId, "INBOX");
+        expect(rows.map((row) => [row.uid, row.bodyState, row.hasAttachments])).toEqual([
+          [1n, "STORED", true],
+          [2n, "STORED", true],
+          [3n, "STORED", true],
+          [4n, "STORED", false],
+        ]);
+        const bodies = await admin.mailMessageBody.findMany({ where: { messageId: { in: rows.slice(0, 3).map((row) => row.id) } } });
+        expect(bodies.map((body) => [body.textBody, body.bytes, body.truncated])).toEqual([
+          ["", 0, false],
+          ["", 0, false],
+          ["", 0, false],
+        ]);
+        expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 4n });
+      });
+    });
+
+    // imapflow drops a whole FETCH answer nested deeper than its parser allows, as if the server had sent nothing.
+    const nested = Array.from({ length: 30 }).reduce<string>((inner) => `(${inner} "MIXED")`, '("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 4 1)');
+    for (const [name, fields] of [
+      ["a structure nested deeper than the client reads", { bodyStructure: nested }],
+      ["an answer without the structure", { bodyStructure: null }],
+    ] as const) {
+      it(`${name} makes a placeholder; the folder moves past it and the pass goes on`, { timeout: 30_000 }, async () => {
+        await onLoopback(async ({ mailboxId, inbox, pass }) => {
+          inbox.push(large(1, fields), small(2));
+          expect(await pass()).toEqual({ outcome: "synced", inserted: 1, placeholders: 1, duplicates: 0 });
+          const rows = await messages(mailboxId, "INBOX");
+          expect(rows.map((row) => [row.uid, row.bodyState])).toEqual([
+            [1n, "PARSE_FAILED"],
+            [2n, "STORED"],
+          ]);
+          expect(rows[0]!.rfcMessageIdHash).toBe(hashRfcMessageId("<m1@example.com>"));
+          expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 2n });
+          expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+        });
+      });
     }
   });
 

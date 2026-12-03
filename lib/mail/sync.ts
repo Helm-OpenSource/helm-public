@@ -6,7 +6,7 @@ import { writeAuditLog } from "@/lib/audit";
 
 import { MAIL_AUTH_FAILURE_LIMIT, type MailConfig } from "./config";
 import { defaultMailCredentialVault, type MailCredentialVault } from "./credential-vault";
-import { MailImapAnswerTooLarge, MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
+import { MailImapAnswerTooLarge, MailImapError, MailImapMessageUnreadable, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
 import { MailParseError, hashRfcMessageId, isStorableDateTime, normalizeMailSource, type NormalizedMail } from "./normalize";
 import type { MailFolderRole } from "./types";
 
@@ -473,6 +473,8 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
  *
  * A message whose answer is over the client's bounds (a name in its structure longer than the bound, say) is stored as
  * a placeholder too. The client has dropped the connection by then, so the pass ends after it and the next pass goes on.
+ * So is a message the server gives no data for (an answer the client drops, say); the session is still usable then,
+ * and the pass goes on.
  */
 async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
   if (await messageExists(pass, folder, header.uid, null)) return skipDuplicate(pass, folder, step);
@@ -487,9 +489,14 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
     if (headerHash !== null && (await messageExists(pass, folder, header.uid, headerHash))) return skipDuplicate(pass, folder, step);
     fetched = await fetchMail(pass, header);
   } catch (error) {
-    if (!(error instanceof MailImapAnswerTooLarge)) throw error;
-    log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "answer_too_large" });
-    pass.sessionLost = true;
+    if (error instanceof MailImapAnswerTooLarge) {
+      log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "answer_too_large" });
+      pass.sessionLost = true;
+    } else if (error instanceof MailImapMessageUnreadable) {
+      log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "message_unreadable" });
+    } else {
+      throw error;
+    }
     fetched = null;
   }
   let stored: "stored" | "duplicate";

@@ -28,6 +28,18 @@ export class MailImapAnswerTooLarge extends MailImapError {
   }
 }
 
+/**
+ * The server gave no data for a message it listed: the message was expunged meanwhile, or the answer was one the client
+ * drops (imapflow discards a whole FETCH answer nested deeper than its parser allows, as a crafted BODYSTRUCTURE can
+ * be). Recorded as `protocol_error`; the session is still usable.
+ */
+export class MailImapMessageUnreadable extends MailImapError {
+  constructor() {
+    super("protocol_error");
+    this.name = "MailImapMessageUnreadable";
+  }
+}
+
 /** What the server itself records for a message; nothing in it is written by the sender. */
 export type MailImapHeader = { uid: number; sizeBytes: number; internalDate: Date };
 export type MailImapAttachment = { filename: string; contentType: string; sizeBytes: number };
@@ -269,6 +281,7 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
       const event = state.lastError;
       state.lastError = null;
       if ([event, error].some((cause) => OVER_BOUND_CODES.has((cause as { code?: unknown } | null)?.code as string))) throw new MailImapAnswerTooLarge();
+      if (event === null && error instanceof MailImapMessageUnreadable) throw error;
       throw new MailImapError(classifyImapError(event ?? error));
     }
   };
@@ -285,8 +298,8 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
     })();
   const fetchOne = async (uid: number, query: Parameters<ImapflowClient["fetchOne"]>[1]) => {
     const message = await client.fetchOne(String(uid), query, { uid: true });
-    // false: the message was expunged since its header was read.
-    if (!message) throw new MailImapError("protocol_error");
+    // false: no FETCH answer for the message.
+    if (!message) throw new MailImapMessageUnreadable();
     return message;
   };
 
@@ -322,14 +335,14 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
     fetchSource: (uid, maxBytes) =>
       guard(async () => {
         const message = await fetchOne(uid, { uid: true, size: true, source: { maxLength: maxBytes } });
-        if (!message.source) throw new MailImapError("protocol_error");
+        if (!message.source) throw new MailImapMessageUnreadable();
         const source = cutTo(message.source, maxBytes);
         return { source: source.bytes, truncated: source.cut || (message.size ?? 0) > source.bytes.length };
       }),
     fetchTextParts: (uid, maxBytes) =>
       guard(async () => {
         const meta = await fetchOne(uid, { uid: true, bodyStructure: true, bodyParts: [{ key: "HEADER", maxLength: HEADER_FETCH_MAX_BYTES }] });
-        if (!meta.bodyStructure || !meta.headers) throw new MailImapError("protocol_error");
+        if (!meta.bodyStructure || !meta.headers) throw new MailImapMessageUnreadable();
         const { text, attachments } = planTextParts(meta.bodyStructure);
         if (!text) return { source: textMessage(meta.headers, null, Buffer.alloc(0)), truncated: false, attachments };
 
@@ -337,8 +350,9 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
         const key = text.part ?? "TEXT";
         const maxLength = Math.max(1, maxBytes - meta.headers.length);
         const message = await fetchOne(uid, { uid: true, bodyParts: [{ key, maxLength }] });
-        const fetched = message.bodyParts?.get(key.toLowerCase());
-        if (!fetched) throw new MailImapError("protocol_error");
+        // An empty part ("", a zero-length literal or NIL) keeps its key with no buffer; a part not answered has no key.
+        if (!message.bodyParts?.has(key.toLowerCase())) throw new MailImapMessageUnreadable();
+        const fetched = message.bodyParts.get(key.toLowerCase()) || Buffer.alloc(0);
         const body = cutTo(fetched, maxLength);
         const truncated = body.cut || (text.size ?? 0) > body.bytes.length;
         const kept = truncated ? cutAtLineEnd(body.bytes, text.encoding?.toLowerCase() ?? "") : body.bytes;
