@@ -52,6 +52,13 @@ export const MAIL_SYNC_PASS_BUDGET_SECONDS = MAIL_SYNC_LEASE_SECONDS - 120;
  */
 export const MAIL_SYNC_PASS_DEADLINE_SECONDS = MAIL_SYNC_LEASE_SECONDS - 60;
 /**
+ * The most attachment rows stored for one message; a message listing more keeps the first ones and is marked truncated.
+ * A message's rows go in with its watermark step in one transaction, and a transaction that runs out of time is retried
+ * on the next pass rather than stored as a placeholder; without this bound, a sender could list enough parts in one
+ * message's structure to make that transaction run out of time on every pass and hold the folder there.
+ */
+export const MAIL_MAX_ATTACHMENTS_PER_MESSAGE = 500;
+/**
  * The most messages one pass stores as placeholders because the server gave no data for them. One such message is the
  * message's fault; this many in a row points at the server or the client, so the pass stops as `protocol_error`, which
  * the mailbox shows, keeping what it stored.
@@ -388,6 +395,7 @@ type Fetched = { mail: NormalizedMail; attachments: MailImapAttachment[] } | nul
 /**
  * Up to the parser limit a message is fetched whole. Beyond it only the header block and one text part are fetched
  * (attachments come from the structure), and a message over the deployment's fetch limit is always marked truncated.
+ * So is one listing more attachments than MAIL_MAX_ATTACHMENTS_PER_MESSAGE, of which only the first are kept.
  * null: the source could not be parsed.
  */
 async function fetchMail(pass: Pass, header: MailImapHeader): Promise<Fetched> {
@@ -415,7 +423,9 @@ async function fetchMail(pass: Pass, header: MailImapHeader): Promise<Fetched> {
     const textBody = mail.textBody.replace(/�+\s*$/u, "");
     mail = { ...mail, textBody, bodyBytes: Buffer.byteLength(textBody, "utf8") };
   }
-  return { mail, attachments: attachments ?? mail.attachments };
+  const listed = attachments ?? mail.attachments;
+  if (listed.length > MAIL_MAX_ATTACHMENTS_PER_MESSAGE) mail = { ...mail, truncated: true };
+  return { mail, attachments: listed.slice(0, MAIL_MAX_ATTACHMENTS_PER_MESSAGE) };
 }
 
 function isUniqueViolation(error: unknown): boolean {

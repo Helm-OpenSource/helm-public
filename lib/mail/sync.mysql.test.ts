@@ -18,6 +18,7 @@ import {
 } from "./imap";
 import { hashRfcMessageId } from "./normalize";
 import {
+  MAIL_MAX_ATTACHMENTS_PER_MESSAGE,
   MAIL_NORMALIZE_SOURCE_MAX_BYTES,
   MAIL_SYNC_LEASE_SECONDS,
   MAIL_SYNC_MAX_MESSAGES_PER_PASS,
@@ -868,7 +869,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     }
   });
 
-  describe("a large message fetched by parts that comes back without data", () => {
+  describe("a large message fetched by parts from a loopback server", () => {
     const loopbackSource = (uid: number, body: string) =>
       `Message-ID: <m${uid}@example.com>\r\nFrom: sender@example.com\r\nTo: ${ADDRESS}\r\nSubject: message ${uid}\r\n\r\n${body}\r\n`;
     // Over the parser limit, so it is fetched by parts.
@@ -943,6 +944,26 @@ describeMysql("member mail IMAP sync on MySQL", () => {
         });
       });
     }
+
+    it("a message listing more attachments than one message may store keeps the first ones, is marked truncated and the folder moves past it", { timeout: 30_000 }, async () => {
+      // A flat structure a sender can make as long as the server lets them; each part is listed as an attachment.
+      const count = MAIL_MAX_ATTACHMENTS_PER_MESSAGE + 100;
+      const parts = Array.from({ length: count }, (_, index) => `("APPLICATION" "OCTET-STREAM" ("NAME" "a${index + 1}.bin") NIL NIL "BASE64" 4)`);
+      const structure = `(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 6 1)${parts.join("")} "MIXED")`;
+      await onLoopback(async ({ mailboxId, inbox, pass }) => {
+        inbox.push(large(1, { bodyStructure: structure, partAnswer: "{6}\r\nbody 1" }), small(2));
+        expect(await pass()).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
+        const [row] = await messages(mailboxId, "INBOX");
+        expect(row).toMatchObject({ uid: 1n, bodyState: "STORED", hasAttachments: true });
+        expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "body 1", truncated: true });
+        const stored = await admin.mailAttachment.findMany({ where: { messageId: row!.id }, select: { filename: true } });
+        expect(stored.map((attachment) => attachment.filename).sort()).toEqual(
+          Array.from({ length: MAIL_MAX_ATTACHMENTS_PER_MESSAGE }, (_, index) => `a${index + 1}.bin`).sort(),
+        );
+        expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 2n });
+        expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+      });
+    });
   });
 
   it("an oversized message stores only its text part, takes attachment metadata from the structure and is marked truncated", async () => {
