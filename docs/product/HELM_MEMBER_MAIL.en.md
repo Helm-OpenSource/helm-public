@@ -21,7 +21,7 @@ Status: draft. This page describes phase 1 of member mail sync in Core: the tabl
 
 ## Tables and states
 
-There are six new tables. The migrations add these tables and their indexes, and one nullable column, `leaseToken`, on `Mailbox` (the sync lease's token; see "Leases and stopping" below). Rolling back means rolling back the code and keeping the tables and the `leaseToken` column; neither is dropped, and code from before the column never reads or writes it.
+There are six new tables. The migrations add these tables and their indexes, and one nullable column, `leaseToken`, on `Mailbox` (the sync lease's token; see "Leases and stopping" below). Rolling back means rolling back the code and keeping the tables and the `leaseToken` column; neither is dropped, and code from before the column never reads or writes it. With the mail tables in a database of their own, rolling back has a further limit; see "The mail database" below.
 
 | Table | Holds |
 |---|---|
@@ -47,6 +47,7 @@ All keys are listed in `.env.example`. An empty or whitespace-only value counts 
 
 | Key | Default | Meaning |
 |---|---|---|
+| `HELM_MEMBER_MAIL_DATABASE` | none; the worker requires it | MySQL database that holds the mail tables; see "The mail database" below |
 | `HELM_MEMBER_MAIL_ENABLED` | `false` | Master switch |
 | `HELM_MEMBER_MAIL_ALLOWED_USER_IDS` | empty | User ids it is open to; `*` for everyone; empty for no one |
 | `HELM_MEMBER_MAIL_IMAP_HOST` | none, required | IMAP host name only, without scheme, port or path. Fixed by the deployment; users cannot enter it |
@@ -70,6 +71,33 @@ With the switch off:
 The worker reads the switch once, when it starts. After changing the switch, restart the worker; until then it keeps syncing, or not, as the switch stood at start.
 
 With the switch on, the older workspace mail connector (`features/connectors`) refuses new connections even when the deployment sets `CONNECTOR_TOKEN_SECRET`: mail synced that way is visible to the whole workspace.
+
+## The mail database
+
+The six mail tables live in the MySQL database named by `HELM_MEMBER_MAIL_DATABASE`, on the same server as `DATABASE_URL`. Every SQL statement on a mail table names it through `lib/mail/tables` as `database.table`; every other table (`Membership`, `AuditLog` and the rest) stays unqualified and resolves to the connection's own main database. One connection reaches both, so changing a mailbox and writing its audit row is still one transaction, and a failure part-way rolls back both sides.
+
+| Layout | Value of the key | Meaning |
+|---|---|---|
+| Same | The main database's own name | The mail tables are in the main database |
+| Separate | Another database, for example `helm_member_mail` | The mail tables are in a database of their own. The six tables of the same names that the main migrations create stay empty, and the runtime identities hold no grant on them |
+
+What the separate layout buys: an account with database-wide read access to the main database (reporting, troubleshooting) reads none of the mail tables.
+
+The value may only contain letters, digits and underscores, 1 to 64 characters; anything else is a configuration error whose message does not echo the value. A missing key never falls back to the main database:
+
+- The worker does not start: it prints `{"ok":false,"code":"config_invalid",...}` and exits with 1. On a normal start it first prints `{"event":"mail_worker_start","layout":...}`, where `layout` is `same` or `separate`, or `unknown` when no database name can be read from the worker's database URL. The log never carries a database name.
+- With the switch on, connecting answers `config_invalid`, and reading mail, disconnecting and the other operations throw a configuration error; the transaction in which a member leaves the workspace fails as a whole and the member's status is unchanged.
+- With the switch off, the settings entry is treated as "no mailbox" without a query. When the key is set but the web identity cannot reach that database (it does not exist, or there is no grant), the entry is also treated as "no mailbox".
+
+**Migrations:** the mail database has its own migrations directory, `prisma/member-mail/migrations`, with `prisma/member-mail/schema.prisma` holding only the datasource. Every migration that touches a mail table goes in both `prisma/migrations` and `prisma/member-mail/migrations`, under the same directory name and byte for byte the same; `npm run check:mail-access-boundary` checks this. `prisma/setup-db.ts` migrate and prepare run `migrate deploy` on the mail database after the main migrations (skipped when the key is empty or names the main database); reset requires both database names in `DB_RESET_ALLOWLIST`.
+
+**Grants:** the grant matrix is unchanged. Rendered from it, the mail tables' grants land on the mail database, and those on `Membership` and `AuditLog` on the main database. A runtime identity needs at least one grant on the main database to connect; both identities already hold one on `AuditLog` or `Membership`. Creating the database and granting on it in production is the deployment's job.
+
+**Removing the key and rolling back:**
+
+- Before removing the key, have every mailbox disconnected and erased (the `Mailbox` table empty), then remove the key. The other way round, the worker no longer starts and disconnecting mailboxes are never erased.
+- To roll back, turn only the switch off (`HELM_MEMBER_MAIL_ENABLED=false`) and keep the key; the worker keeps erasing and applying retention.
+- While the switch is on, do not roll Core back to a version from before this key. Such a version only knows the tables in the main database: in the separate layout it sees empty tables, and the mailboxes in the mail database are never disconnected or erased again.
 
 ## Grants of the two database identities
 
@@ -103,7 +131,7 @@ Exit codes:
 
 - `0`: finished normally, or stopped on a signal.
 - `2`: usage error. The message names the argument at fault and never echoes its value.
-- `1`: configuration error, a failed step under `--once`, or a second stop signal.
+- `1`: configuration error (a missing `HELM_MEMBER_MAIL_DATABASE` included), a failed step under `--once`, or a second stop signal.
 
 With the switch off, the worker first prints `{"ok":true,"code":"disabled"}` and then keeps running the erasure and retention steps without syncing. Each pass prints one JSON summary line with the fields `ok`, `at`, `failed`, `orphansDestroyed`, `departed`, `retiredCleared`, `purged`, `purgePending`, `oldestPendingSeconds`, `synced`, `skipped`, `authFailed` and `retention`.
 

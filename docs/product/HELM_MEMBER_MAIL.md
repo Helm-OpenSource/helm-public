@@ -21,7 +21,7 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 
 ## 表和状态
 
-六张新表。迁移新增这六张表和它们的索引，另外给 `Mailbox` 加了一列可空的 `leaseToken`（同步租约的令牌，见下文「租约和停止」）。回滚时回退代码，表和 `leaseToken` 列都保留，不删表也不删列：之前的代码不读写这一列。
+六张新表。迁移新增这六张表和它们的索引，另外给 `Mailbox` 加了一列可空的 `leaseToken`（同步租约的令牌，见下文「租约和停止」）。回滚时回退代码，表和 `leaseToken` 列都保留，不删表也不删列：之前的代码不读写这一列。邮件表放在独立库时，回滚另有限制，见下文「邮件数据库」。
 
 | 表 | 内容 |
 |---|---|
@@ -47,6 +47,7 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 
 | 键 | 缺省 | 说明 |
 |---|---|---|
+| `HELM_MEMBER_MAIL_DATABASE` | 无，工作进程必填 | 邮件表所在的 MySQL 库名，见下文「邮件数据库」 |
 | `HELM_MEMBER_MAIL_ENABLED` | `false` | 总开关 |
 | `HELM_MEMBER_MAIL_ALLOWED_USER_IDS` | 空 | 开放给哪些用户 id；`*` 表示所有人；空表示谁都不开放 |
 | `HELM_MEMBER_MAIL_IMAP_HOST` | 无，必填 | IMAP 主机名，只写主机名，不带协议、端口或路径。由部署固定，用户不能填 |
@@ -70,6 +71,33 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 工作进程只在启动时读一次开关。改开关后要重启工作进程才生效；在那之前，它按启动时的开关继续同步或不同步。
 
 开关打开后，旧的工作区邮箱连接器（`features/connectors`）拒绝新的接入，即使部署配置了 `CONNECTOR_TOKEN_SECRET`：那条路径同步的邮件整个工作区可见。
+
+## 邮件数据库
+
+六张邮件表放在 `HELM_MEMBER_MAIL_DATABASE` 指定的 MySQL 库里，这个库和 `DATABASE_URL` 在同一台服务器上。邮件表的 SQL 一律经 `lib/mail/tables` 写成「库名.表名」；其他表（`Membership`、`AuditLog` 等）不带库名，落在连接自己的主库。一条连接能同时访问两个库，所以「改邮箱、写审计」仍在同一个事务里，中途失败时两边一起回滚。
+
+| 布局 | 键的值 | 说明 |
+|---|---|---|
+| 同库 | 主库自己的库名 | 邮件表就在主库里 |
+| 独立库 | 另一个库名，例如 `helm_member_mail` | 邮件表在自己的库里。主库迁移建出的六张同名表保持为空，运行身份对它们没有任何授权 |
+
+独立库的用处：对主库有库级读权限的账号（报表、排障等）读不到任何一张邮件表。
+
+键的值只能由字母、数字和下划线组成，长度 1 到 64；不合格按配置错误处理，错误信息不回显键值。缺键时不会退回主库：
+
+- 工作进程不启动，打印 `{"ok":false,"code":"config_invalid",...}`，退出码 1。正常启动时先打印一行 `{"event":"mail_worker_start","layout":...}`：`layout` 为 `same` 或 `separate`；从工作进程的数据库地址读不出库名时为 `unknown`。日志不写库名。
+- 开关打开时，接入返回 `config_invalid`，读信、断开等操作抛配置错误；成员离开工作区的那个事务整体失败，成员状态不变。
+- 开关关闭时，设置页入口按「没有邮箱」处理，不查库。键有值、但网页身份访问不到那个库时（库不存在或没有授权），也按没有邮箱处理。
+
+**迁移：** 邮件库有自己的迁移目录 `prisma/member-mail/migrations`，对应的 `prisma/member-mail/schema.prisma` 只有 datasource。每一份涉及邮件表的迁移都要在 `prisma/migrations` 和 `prisma/member-mail/migrations` 各放一份，目录名相同、内容逐字节相同，`npm run check:mail-access-boundary` 会检查。`prisma/setup-db.ts` 的 migrate 和 prepare 在主库迁移之后对邮件库执行 `migrate deploy`（键为空或等于主库名时跳过）；reset 要求两个库名都在 `DB_RESET_ALLOWLIST` 里。
+
+**授权：** 授权矩阵不变。按矩阵渲染时，邮件表的授权落在邮件库，`Membership` 和 `AuditLog` 的授权落在主库。运行身份在主库上至少要有一项授权才能连上；两个身份本来就有 `AuditLog` 或 `Membership` 的授权。生产上建库和授权由部署方完成。
+
+**撤键和回滚：**
+
+- 撤键之前，先让所有邮箱断开并清除完（`Mailbox` 表为空），再撤键。顺序反过来，工作进程就起不来，断开中的邮箱不会被清除。
+- 回滚只关开关（`HELM_MEMBER_MAIL_ENABLED=false`），键保留，工作进程照常清除和执行保留期清理。
+- 开关开着时，不得把 Core 回退到支持本键之前的版本。之前的版本只认主库里的表：独立库布局下它看到的是空表，邮件库里的邮箱不会再被断开或清除。
 
 ## 两个数据库身份的授权
 
@@ -103,7 +131,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 
 - `0`：正常结束，或收到停止信号后结束。
 - `2`：用法错误。错误信息只说是哪个参数有问题，不回显参数值。
-- `1`：配置错误，或 `--once` 下有步骤失败，或第二次收到停止信号。
+- `1`：配置错误（包括缺 `HELM_MEMBER_MAIL_DATABASE`），或 `--once` 下有步骤失败，或第二次收到停止信号。
 
 开关关闭时，工作进程先打印一行 `{"ok":true,"code":"disabled"}`，然后继续运行清除和保留期清理，只是不同步。每轮打印一行 JSON 摘要，字段包括 `ok`、`at`、`failed`、`orphansDestroyed`、`departed`、`retiredCleared`、`purged`、`purgePending`、`oldestPendingSeconds`、`synced`、`skipped`、`authFailed`、`retention`。
 
