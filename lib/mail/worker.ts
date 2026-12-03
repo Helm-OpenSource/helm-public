@@ -17,15 +17,18 @@ import { MAILBOX_OWNER_IS_ACTIVE_MEMBER, disconnectMailboxesOfDepartedOwners, sy
  * The mail worker: one long-running process under the worker identity, the only one that opens member credentials and
  * connects to the mail server. Each pass, in order:
  *
- *   1. destroy orphaned credentials (sealed for a row that was never written);
- *   2. put into disconnect the personal mailboxes whose owner is no longer an active member: once per pass, over every
+ *   1. put into disconnect the personal mailboxes whose owner is no longer an active member: once per pass, over every
  *      mailbox, before the purge, so a departed member's mailbox is normally erased in the same pass;
- *   3. destroy the retired credentials no sync pass will reach;
- *   4. erase disconnecting mailboxes;
+ *   2. erase disconnecting mailboxes;
+ *   3. destroy orphaned credentials (sealed for a row that was never written);
+ *   4. destroy the retired credentials no sync pass will reach;
  *   5. sync the due mailboxes, at most `syncConcurrency` at a time. The due query itself leaves out personal mailboxes
- *      whose owner is no longer an active member, so a failed step 2 never lets one be synced;
+ *      whose owner is no longer an active member, so a failed step 1 never lets one be synced;
  *   6. apply retention, at most once a day per process and on its first pass;
  *   7. write the heartbeat, which is also written after every mailbox purged or synced.
+ *
+ * The erasure comes before steps 3 and 4, which wait on the vault for credentials no mailbox holds any more, so a slow
+ * vault does not hold an erasure back behind them under the shared budget.
  *
  * With HELM_MEMBER_MAIL_ENABLED off, step 5 is skipped and everything else runs: a disconnected mailbox is erased within
  * its deadline whether the feature is on or not. A failing step is logged by name and the later steps still run.
@@ -187,14 +190,14 @@ export async function runMailWorkerPass(deps: MailWorkerDeps): Promise<MailWorke
     }
   };
 
-  await step("orphans", () => destroyOrphanedCredentials(cleanup), (n) => (summary.orphansDestroyed = n));
   await step("departed", () => disconnectMailboxesOfDepartedOwners(deps.db, { now: deps.now() }), (n) => (summary.departed = n));
-  await step("retired", () => destroyRetiredCredentials(cleanup), (n) => (summary.retiredCleared = n));
   await step("purge", () => purgeDisconnectingMailboxes(cleanup), (result) => {
     summary.purged = result.purged;
     summary.purgePending = result.pending;
     summary.oldestPendingSeconds = result.oldestPendingSeconds;
   });
+  await step("orphans", () => destroyOrphanedCredentials(cleanup), (n) => (summary.orphansDestroyed = n));
+  await step("retired", () => destroyRetiredCredentials(cleanup), (n) => (summary.retiredCleared = n));
   if (deps.syncEnabled) {
     await step("sync", () => syncDueMailboxes(deps, stopping), (counts) => Object.assign(summary, counts));
   }

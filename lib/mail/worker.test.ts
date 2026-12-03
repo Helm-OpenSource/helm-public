@@ -127,9 +127,10 @@ describe("mail worker pass", () => {
 
     const summary = await runMailWorkerPass(deps({ writeHeartbeat: undefined }));
 
-    expect(order).toEqual(["orphans", "departed", "retired", "purge", "due", "sync:mb-1", "retention"]);
     // The departed-owner check runs exactly once per pass, over every mailbox, before the purge, so a departed owner's
-    // mailbox is erased in the same pass.
+    // mailbox is erased in the same pass. Both come before the steps that wait on the vault for credentials no mailbox
+    // holds any more, so a slow vault cannot hold up an erasure behind them.
+    expect(order).toEqual(["departed", "purge", "orphans", "retired", "due", "sync:mb-1", "retention"]);
     expect(disconnectMailboxesOfDepartedOwners).toHaveBeenCalledTimes(1);
     expect(vi.mocked(disconnectMailboxesOfDepartedOwners).mock.calls[0]).toEqual([db, { now: T0 }]);
     expect(summary).toEqual({
@@ -152,16 +153,19 @@ describe("mail worker pass", () => {
   it("each step reads the clock afresh and the cleanup steps share one budget from the start of the pass", async () => {
     const seen: Array<{ step: string; now: number; stop: boolean }> = [];
     const record = (step: string, cleanup: MailCleanupDeps) => seen.push({ step, now: cleanup.now().getTime(), stop: cleanup.shouldStop!() });
-    vi.mocked(destroyOrphanedCredentials).mockImplementation(async (cleanup) => (record("orphans", cleanup), 0));
-    vi.mocked(destroyRetiredCredentials).mockImplementation(async (cleanup) => {
-      clock = new Date(T0.getTime() + (MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000 - 1));
-      record("retired", cleanup);
-      return 0;
-    });
     vi.mocked(purgeDisconnectingMailboxes).mockImplementation(async (cleanup) => {
-      clock = new Date(T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000);
       record("purge", cleanup);
       return { purged: 0, pending: 3, oldestPendingSeconds: 10 };
+    });
+    vi.mocked(destroyOrphanedCredentials).mockImplementation(async (cleanup) => {
+      clock = new Date(T0.getTime() + (MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000 - 1));
+      record("orphans", cleanup);
+      return 0;
+    });
+    vi.mocked(destroyRetiredCredentials).mockImplementation(async (cleanup) => {
+      clock = new Date(T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000);
+      record("retired", cleanup);
+      return 0;
     });
     vi.mocked(applyMailRetention).mockImplementation(async (input) => {
       order.push(`retention@${input.now.getTime() - T0.getTime()}`);
@@ -172,9 +176,9 @@ describe("mail worker pass", () => {
     const summary = await runMailWorkerPass(deps());
 
     expect(seen).toEqual([
-      { step: "orphans", now: T0.getTime(), stop: false },
-      { step: "retired", now: T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000 - 1, stop: false },
-      { step: "purge", now: T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000, stop: true },
+      { step: "purge", now: T0.getTime(), stop: false },
+      { step: "orphans", now: T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000 - 1, stop: false },
+      { step: "retired", now: T0.getTime() + MAIL_WORKER_CLEANUP_BUDGET_SECONDS * 1000, stop: true },
     ]);
     expect(MAIL_WORKER_CLEANUP_BUDGET_SECONDS).toBeLessThan(600);
     // The budget holds back only the cleanup; the due mailbox is still synced, and retention gets the current time.
@@ -287,8 +291,9 @@ describe("mail worker pass", () => {
 
     // After every mailbox purged or synced, so a long pass still shows signs of life, and once more at the end of the pass.
     expect(order).toEqual([
-      "orphans", "departed", "retired",
+      "departed",
       "purge", "heartbeat", "heartbeat",
+      "orphans", "retired",
       "due", "sync:mb-1", "heartbeat", "sync:mb-2", "heartbeat",
       "retention", "heartbeat",
     ]);
@@ -323,7 +328,7 @@ describe("mail worker pass", () => {
 
     const summary = await runMailWorkerPass(deps({ writeHeartbeat: undefined }));
 
-    expect(order).toEqual(["orphans", "departed", "purge", "due", "sync:mb-1", "retention"]);
+    expect(order).toEqual(["departed", "purge", "orphans", "due", "sync:mb-1", "retention"]);
     expect(summary).toMatchObject({ ok: false, failed: ["retired"], synced: 0, skipped: 1 });
     expect(jsonLines()).toEqual([
       { event: "mail_worker_step", step: "retired", code: "step_failed" },
@@ -337,7 +342,7 @@ describe("mail worker pass", () => {
 
     const summary = await runMailWorkerPass(deps({ syncEnabled: false }));
 
-    expect(order).toEqual(["orphans", "departed", "retired", "purge", "retention", "heartbeat"]);
+    expect(order).toEqual(["departed", "purge", "orphans", "retired", "retention", "heartbeat"]);
     expect(syncMailboxOnce).not.toHaveBeenCalled();
     expect(summary).toMatchObject({ ok: true, synced: 0 });
   });
@@ -353,7 +358,7 @@ describe("mail worker pass", () => {
 
     await runMailWorkerPass(deps({ config: { ...CONFIG, syncConcurrency: 1 }, stopRequested: () => stop }));
 
-    expect(order).toEqual(["orphans", "departed", "retired", "purge", "due", "sync:mb-1", "heartbeat", "heartbeat"]);
+    expect(order).toEqual(["departed", "purge", "orphans", "retired", "due", "sync:mb-1", "heartbeat", "heartbeat"]);
   });
 });
 
@@ -370,7 +375,7 @@ describe("mail worker command line", () => {
     // Switched off, the worker stops syncing but still erases and applies retention: the 24-hour erase promise holds
     // whether the switch is on or off.
     expect(syncMailboxOnce).not.toHaveBeenCalled();
-    expect(order).toEqual(["orphans", "departed", "retired", "purge", "retention"]);
+    expect(order).toEqual(["departed", "purge", "orphans", "retired", "retention"]);
     expect(jsonLines()[1]).toMatchObject({ ok: true, synced: 0 });
   });
 

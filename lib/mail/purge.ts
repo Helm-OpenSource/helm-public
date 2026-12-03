@@ -27,7 +27,7 @@ import {
 export const MAIL_PURGE_BATCH = 500;
 /**
  * The most orphaned credentials one pass tries to destroy. An orphan comes from a connect that sealed a credential and
- * then failed to write its row, so there are few; the cap keeps a vault that answers slowly from holding up the purge
+ * then failed to write its row, so there are few; the cap keeps a vault that answers slowly from holding up the steps
  * behind it, and the rest go on the next pass.
  */
 export const MAIL_ORPHAN_BATCH = 50;
