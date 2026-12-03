@@ -13,6 +13,8 @@ export type MailBoundaryViolation = {
 const MAIL_ROOT = "lib/mail/";
 const MAIL_FEATURE_ROOT = "features/mail/";
 const CI_WORKFLOW = ".github/workflows/ci.yml";
+const MAIN_MIGRATIONS = "prisma/migrations";
+const MAIL_MIGRATIONS = "prisma/member-mail/migrations";
 const SELF = "scripts/check-mail-access-boundary.ts";
 // Same test-file exemption as the other boundary guards (check-model-egress-governance).
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
@@ -75,12 +77,72 @@ const INTERNAL_IMPORT_ALLOWED_FILES = new Set([
 // and backtick-quoted, so type names, identifiers and `from "./mailbox"` imports
 // do not match. Case-insensitive like the precedent: a server with
 // lower_case_table_names resolves `mailbox` to the same table.
-const MAIL_TABLE_IN_SQL = new RegExp(
-  String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE)\s+(?:\x60?\w+\x60?\.)?\x60?(?:${MAIL_TABLES.join("|")})\x60?(?![\w-])`,
-  "giu",
+// A backtick may be escaped (\`) inside a TypeScript template.
+const QUOTE_MARK = String.raw`(?:\\?\x60)?`;
+const MAIL_TABLE_NAME = String.raw`(?:${QUOTE_MARK}\w+${QUOTE_MARK}\.)?${QUOTE_MARK}(?:${MAIL_TABLES.join("|")})${QUOTE_MARK}(?![\w-])`;
+const MAIL_TABLE_IN_SQL = new RegExp(String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE)\s+${MAIL_TABLE_NAME}`, "giu");
+// A table joined by a comma further along the same FROM list: `FROM a x, Mailbox m`.
+const MAIL_TABLE_IN_FROM_LIST = new RegExp(String.raw`\bFROM\b[^;\n]*?,\s*${MAIL_TABLE_NAME}`, "giu");
+// lib/mail names the mail tables only through lib/mail/tables; anywhere else there, outside comments and quoted
+// strings (audit target types, say), a bare table name as a word is SQL text or code that bypasses it.
+const MAIL_TABLE_WORD = new RegExp(String.raw`(?<![\w$])(?:${MAIL_TABLES.join("|")})(?![\w$])`, "gu");
+const MAIL_TABLE_WORD_EXEMPT = new Set(["lib/mail/tables.ts"]);
+const CI_LAYOUTS = ["same", "separate"] as const;
+// For migrations, which also name a table after ON (an index) or REFERENCES.
+const MAIL_TABLE_IN_MIGRATION = new RegExp(
+  String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE|ON|REFERENCES)\s+\x60?(?:${MAIL_TABLES.join("|")})\x60?(?![\w-])`,
+  "iu",
 );
 const MODULE_SPECIFIER =
   /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(["'\x60])([^"'\x60\n]+)\1/gu;
+
+/** Mail table names in SQL text: after a SQL keyword, or joined by a comma in a FROM list. One per line. */
+function mailTablesInSql(content: string): number[] {
+  const offsets = new Map<number, number>();
+  for (const pattern of [MAIL_TABLE_IN_SQL, MAIL_TABLE_IN_FROM_LIST]) {
+    for (const match of content.matchAll(pattern)) {
+      const line = lineNumberAt(content, match.index ?? 0);
+      if (!offsets.has(line)) offsets.set(line, match.index ?? 0);
+    }
+  }
+  return [...offsets.values()].sort((a, b) => a - b);
+}
+
+/**
+ * The source with comments and single- or double-quoted strings blanked out, keeping every offset. Template literals
+ * are kept: SQL is written in them. A quoted string ends at a line break at the latest, so an apostrophe in template
+ * text blanks no more than the rest of its line.
+ */
+function blankCommentsAndQuotedStrings(content: string): string {
+  let output = "";
+  let index = 0;
+  const blank = (text: string) => text.replace(/[^\n]/gu, " ");
+  while (index < content.length) {
+    const rest = content.slice(index, index + 2);
+    let end = -1;
+    if (rest === "//") {
+      end = content.indexOf("\n", index);
+      if (end < 0) end = content.length;
+    } else if (rest === "/*") {
+      end = content.indexOf("*/", index + 2);
+      end = end < 0 ? content.length : end + 2;
+    } else if (content[index] === '"' || content[index] === "'") {
+      end = index + 1;
+      while (end < content.length && content[end] !== content[index] && content[end] !== "\n") {
+        end += content[end] === "\\" ? 2 : 1;
+      }
+      end = Math.min(end + 1, content.length);
+    }
+    if (end < 0) {
+      output += content[index];
+      index += 1;
+    } else {
+      output += blank(content.slice(index, end));
+      index = end;
+    }
+  }
+  return output;
+}
 
 function toPosix(value: string): string {
   return value.split(path.sep).join("/");
@@ -161,23 +223,24 @@ function scanSourceFile(
   const report = (rule: string, offset: number, detail: string) =>
     violations.push({ rule, file: relative, line: lineNumberAt(content, offset), detail });
 
-  if (!insideMail) {
-    // One violation per delegate and line, whichever pattern finds it first.
+  {
+    // One violation per delegate and line, whichever pattern finds it first. In lib/mail as well: the delegates
+    // address the main database, and the mail tables may be in a database of their own (lib/mail/tables).
     const reported = new Set<string>();
     const reportDelegate = (delegate: string, offset: number, detail: string) => {
       const key = `${delegate}:${lineNumberAt(content, offset)}`;
       if (reported.has(key)) return;
       reported.add(key);
-      report("MAIL-DELEGATE-OUTSIDE", offset, detail);
+      report(insideMail ? "MAIL-DELEGATE-INSIDE" : "MAIL-DELEGATE-OUTSIDE", offset, detail);
     };
+    const where = (delegate: string, use: string) =>
+      insideMail
+        ? `${use} in lib/mail; reach the mail tables by SQL through lib/mail/tables`
+        : `${use} outside lib/mail; read mail through @/lib/mail/access`;
     for (const delegate of MAIL_DELEGATES) {
       for (const operation of DELEGATE_OPERATIONS) {
         for (const match of content.matchAll(delegateCallPattern(delegate, operation))) {
-          reportDelegate(
-            delegate,
-            match.index ?? 0,
-            `${delegate}.${operation} outside lib/mail; read mail through @/lib/mail/access`,
-          );
+          reportDelegate(delegate, match.index ?? 0, where(delegate, `${delegate}.${operation}`));
         }
       }
     }
@@ -185,21 +248,39 @@ function scanSourceFile(
     if (SOURCE_FILE.test(relative) && !relative.startsWith("prisma/")) {
       for (const delegate of PROPERTY_GUARDED_DELEGATES) {
         for (const match of content.matchAll(delegatePropertyPattern(delegate))) {
-          reportDelegate(
-            delegate,
-            match.index ?? 0,
-            `${delegate} is a mail delegate; outside lib/mail read mail through @/lib/mail/access`,
-          );
+          reportDelegate(delegate, match.index ?? 0, where(delegate, `the mail delegate ${delegate}`));
         }
       }
     }
   }
 
-  if (!insideMail && !relative.startsWith("prisma/")) {
-    for (const match of content.matchAll(MAIL_TABLE_IN_SQL)) {
+  if (insideMail) {
+    const unqualified = new Set<number>();
+    for (const offset of mailTablesInSql(content)) {
+      unqualified.add(lineNumberAt(content, offset));
+      report(
+        "MAIL-TABLE-UNQUALIFIED",
+        offset,
+        "mail table named in SQL text; name it through lib/mail/tables so it carries HELM_MEMBER_MAIL_DATABASE",
+      );
+    }
+    if (SOURCE_FILE.test(relative) && !MAIL_TABLE_WORD_EXEMPT.has(relative)) {
+      const code = blankCommentsAndQuotedStrings(content);
+      const reportedLines = new Set(unqualified);
+      for (const match of code.matchAll(MAIL_TABLE_WORD)) {
+        const offset = match.index ?? 0;
+        const line = lineNumberAt(content, offset);
+        // `tables.Mailbox` is the qualified name itself.
+        if (reportedLines.has(line) || code.slice(Math.max(0, offset - 7), offset) === "tables.") continue;
+        reportedLines.add(line);
+        report("MAIL-TABLE-WORD", offset, `${match[0]} named outside lib/mail/tables; use the qualified name it gives`);
+      }
+    }
+  } else if (!relative.startsWith("prisma/")) {
+    for (const offset of mailTablesInSql(content)) {
       report(
         "MAIL-RAW-SQL-OUTSIDE",
-        match.index ?? 0,
+        offset,
         "mail table named in SQL outside lib/mail; read mail through @/lib/mail/access",
       );
     }
@@ -232,6 +313,39 @@ function scanSourceFile(
     for (const match of content.matchAll(/\bdangerouslySetInnerHTML\b/gu)) {
       report("MAIL-NO-HTML", match.index ?? 0, "mail is rendered as plain text; no raw HTML injection");
     }
+  }
+  return violations;
+}
+
+function migrationSql(repoRoot: string, directory: string): Map<string, Buffer> {
+  const root = path.join(repoRoot, directory);
+  const output = new Map<string, Buffer>();
+  if (!existsSync(root)) return output;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const file = path.join(root, entry.name, "migration.sql");
+    if (entry.isDirectory() && existsSync(file)) output.set(entry.name, readFileSync(file));
+  }
+  return output;
+}
+
+// The mail database is migrated from its own directory, so every main migration that touches a mail table must be
+// there too, byte for byte: then both layouts end with the same mail tables, and a deployment can move between them.
+function checkMigrationTwins(repoRoot: string): MailBoundaryViolation[] {
+  const main = migrationSql(repoRoot, MAIN_MIGRATIONS);
+  const mail = migrationSql(repoRoot, MAIL_MIGRATIONS);
+  const violations: MailBoundaryViolation[] = [];
+  const twin = (directory: string, name: string, detail: string) =>
+    violations.push({ rule: "MAIL-MIGRATION-TWIN", file: `${directory}/${name}/migration.sql`, line: 1, detail });
+  for (const [name, sql] of main) {
+    const copy = mail.get(name);
+    if (copy === undefined && MAIL_TABLE_IN_MIGRATION.test(sql.toString("utf8"))) {
+      twin(MAIN_MIGRATIONS, name, `touches a mail table but has no copy in ${MAIL_MIGRATIONS}`);
+    }
+  }
+  for (const [name, sql] of mail) {
+    const original = main.get(name);
+    if (original === undefined) twin(MAIL_MIGRATIONS, name, `has no original in ${MAIN_MIGRATIONS}`);
+    else if (!original.equals(sql)) twin(MAIL_MIGRATIONS, name, `differs from ${MAIN_MIGRATIONS}/${name}/migration.sql`);
   }
   return violations;
 }
@@ -288,6 +402,17 @@ function checkCiWiring(repoRoot: string): MailBoundaryViolation[] {
 
   const workflowPath = path.join(repoRoot, CI_WORKFLOW);
   const workflow = existsSync(workflowPath) ? readFileSync(workflowPath, "utf8") : "";
+  // Both layouts, or a run that only ever saw one database would pass the separate layout's tests by skipping them.
+  const job = /^ {2}member-mail-mysql:[ \t]*\n((?:(?: {3}.*|[ \t]*)(?:\n|$))*)/mu.exec(workflow)?.[1] ?? "";
+  const layouts = (/^\s+layout:\s*\[([^\]\n]*)\]/mu.exec(job)?.[1] ?? "").split(",").map((layout) => layout.trim());
+  if (!CI_LAYOUTS.every((layout) => layouts.includes(layout))) {
+    violations.push({
+      rule: "MAIL-CI-WIRING",
+      file: CI_WORKFLOW,
+      line: 1,
+      detail: "the member-mail-mysql job must run the layouts same and separate in its matrix",
+    });
+  }
   if (!/^\s*(?:-\s+)?run:\s*npm run test:mail:mysql\s*$/mu.test(workflow)) {
     violations.push({
       rule: "MAIL-CI-WIRING",
@@ -314,6 +439,7 @@ export function checkMailAccessBoundary(
     }
     violations.push(...scanSourceFile(relative, readFileSync(absolute, "utf8")));
   }
+  violations.push(...checkMigrationTwins(repoRoot));
   violations.push(...checkCiWiring(repoRoot));
   return violations.sort(
     (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule),
@@ -324,7 +450,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const violations = checkMailAccessBoundary();
   if (violations.length === 0) {
     console.log(
-      "mail-access-boundary: PASS - mail tables are reached only through lib/mail, imports stay on the public surface, and the MySQL suite is wired into CI",
+      "mail-access-boundary: PASS - mail tables are reached only through lib/mail by qualified SQL, imports stay on the public surface, mail migrations have their twins, and the MySQL suite is wired into CI",
     );
   } else {
     console.error(`mail-access-boundary: FAIL - ${violations.length} violation(s)`);

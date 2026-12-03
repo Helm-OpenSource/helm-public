@@ -8,7 +8,7 @@ import type { MailCredentialVault } from "./credential-vault";
 import type { MailImapConnector, MailImapSession } from "./imap";
 import { MAIL_ORPHAN_BATCH, destroyOrphanedCredentials, type MailCleanupDeps } from "./purge";
 import { MAIL_SYNC_MAX_MESSAGES_PER_PASS, MAIL_SYNC_PASS_DEADLINE_SECONDS } from "./sync";
-import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+import { closeMailTestClients, mailMysqlConfigured, mailTestClients, type MailTestClients } from "./testing/mysql-fixture";
 import { listDueMailboxes, runMailWorkerCli, runMailWorkerPass, type MailWorkerDeps } from "./worker";
 
 /**
@@ -145,7 +145,9 @@ async function withOwnSigterm<T>(work: () => Promise<T>): Promise<T> {
 }
 
 describeMysql("member mail worker on MySQL", () => {
+  let clients: MailTestClients | undefined;
   let admin: PrismaClient;
+  let mailAdmin: PrismaClient;
   let web: PrismaClient;
   let worker: PrismaClient;
   let workspaceId: string;
@@ -171,7 +173,7 @@ describeMysql("member mail worker on MySQL", () => {
     member: number,
     data: Partial<{ status: string; lastSyncAttemptAt: Date | null; credentialRef: string | null; disconnectRequestedAt: Date }> = {},
   ) {
-    const { id } = await admin.mailbox.create({
+    const { id } = await mailAdmin.mailbox.create({
       data: {
         workspaceId,
         kind: "PERSONAL",
@@ -195,8 +197,8 @@ describeMysql("member mail worker on MySQL", () => {
     workerId: "worker-a",
     ...overrides,
   });
-  const mailboxRow = (id: string) => admin.mailbox.findUnique({ where: { id } });
-  const messageCount = (mailboxId: string) => admin.mailMessage.count({ where: { mailboxId } });
+  const mailboxRow = (id: string) => mailAdmin.mailbox.findUnique({ where: { id } });
+  const messageCount = (mailboxId: string) => mailAdmin.mailMessage.count({ where: { mailboxId } });
   const jsonLines = () => lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line) as Record<string, unknown>);
 
   /** As lib/mail/connect records a sealed reference no row holds: through the web identity, payload the reference only. */
@@ -225,7 +227,7 @@ describeMysql("member mail worker on MySQL", () => {
     ).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
 
   beforeAll(async () => {
-    ({ admin, web, worker } = mailTestClients());
+    ({ admin, web, worker, mailAdmin } = clients = mailTestClients());
     const suffix = Date.now().toString(36);
     ({ id: workspaceId } = await admin.workspace.create({ data: { name: "Mail worker fixture", slug: `mail-worker-${suffix}` } }));
     users = [];
@@ -245,7 +247,7 @@ describeMysql("member mail worker on MySQL", () => {
     vaultState.destroyFails = false;
     vaultState.destroyRequired = true;
     vaultState.beforeOpen = null;
-    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
     await admin.membership.updateMany({ where: { workspaceId }, data: { status: "ACTIVE" } });
     await admin.auditLog.deleteMany({ where: { OR: [{ workspaceId }, { actionType: { in: ORPHAN_ACTIONS } }] } });
     for (const level of ["log", "info", "warn", "error", "debug"] as const) {
@@ -262,13 +264,13 @@ describeMysql("member mail worker on MySQL", () => {
 
   afterAll(async () => {
     if (admin) {
-      for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+      for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
       await admin.auditLog.deleteMany({ where: { OR: [{ workspaceId }, { actionType: { in: ORPHAN_ACTIONS } }] } });
       await admin.workspace.deleteMany({ where: { id: workspaceId } });
       await admin.membership.deleteMany({ where: { userId: { in: users } } });
       await admin.user.deleteMany({ where: { id: { in: users } } });
     }
-    await Promise.all([admin, web, worker].map((client) => client?.$disconnect()));
+    await closeMailTestClients(clients ?? {});
   });
 
   it("only due mailboxes are synced; failed and disconnecting ones are left alone", async () => {
@@ -314,7 +316,7 @@ describeMysql("member mail worker on MySQL", () => {
     expect(await messageCount(large)).toBe(MAIL_SYNC_MAX_MESSAGES_PER_PASS);
     expect(await messageCount(small)).toBe(3);
     // The rest of the back-fill waits for the large mailbox's next turn.
-    expect(await admin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId: large, folderRole: "INBOX" } } }))
+    expect(await mailAdmin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId: large, folderRole: "INBOX" } } }))
       .toMatchObject({ backfillDone: false });
   });
 
@@ -382,7 +384,7 @@ describeMysql("member mail worker on MySQL", () => {
     const departed = await seedMailbox(0);
     const staying = await seedMailbox(1);
     // A shared mailbox has no owner, so no departure applies to it and it stays due.
-    const { id: shared } = await admin.mailbox.create({
+    const { id: shared } = await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "SHARED", address: "team@example.com", status: "ACTIVE", credentialRef: "ref-team", consentVersion: "v1", consentAt: T0, consentByUserId: users[1]! },
       select: { id: true },
     });
@@ -392,7 +394,7 @@ describeMysql("member mail worker on MySQL", () => {
       get(target, property) {
         if (property === "$queryRaw") {
           return async (strings: TemplateStringsArray, ...values: unknown[]) => {
-            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM Mailbox m")) throw new Error("lock wait timeout on member0@example.com");
+            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM ? m")) throw new Error("lock wait timeout on member0@example.com");
             return target.$queryRaw(strings, ...values);
           };
         }

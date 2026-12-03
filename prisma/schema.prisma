@@ -8517,6 +8517,9 @@ model CaioGoalLedgerHead {
 
 // Member mail (read-only company mailbox sync). Closed sets are VarChar plus CHECK constraints in
 // prisma/migrations/20261203100000_member_mail_tables; no relations (relationMode = "prisma").
+// The six mail tables are read and written only by SQL through lib/mail/tables, in the database named by
+// HELM_MEMBER_MAIL_DATABASE, never through these models' delegates. Their migrations are twinned byte for byte in
+// prisma/member-mail/migrations (see docs/product/HELM_MEMBER_MAIL.md).
 model Mailbox {
   id                    String    @id @default(cuid())
   workspaceId           String

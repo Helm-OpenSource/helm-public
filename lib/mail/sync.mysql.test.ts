@@ -29,7 +29,7 @@ import {
   syncMailboxOnce,
   type MailSyncDeps,
 } from "./sync";
-import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+import { closeMailTestClients, mailMysqlConfigured, mailTestClients, type MailTestClients } from "./testing/mysql-fixture";
 import { createMailWorkerDatabase } from "./worker";
 
 /**
@@ -41,6 +41,7 @@ const describeMysql = mailMysqlConfigured() ? describe.sequential : describe.ski
 
 const MAIL_TABLES = ["MailAttachment", "MailMessageBody", "MailMessage", "MailboxFolderState", "MailboxAccess", "Mailbox"];
 const T0 = new Date("2026-12-03T08:00:00.000Z");
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const DAY_MS = 86_400_000;
 const ADDRESS = "alice@example.com";
 const SECRET = "app-secret-alice";
@@ -364,7 +365,10 @@ const fakeVault: MailCredentialVault = {
 };
 
 describeMysql("member mail IMAP sync on MySQL", () => {
+  let clients: MailTestClients | undefined;
   let admin: PrismaClient;
+  let mailAdmin: PrismaClient;
+  let tables: MailTestClients["tables"];
   let web: PrismaClient;
   let worker: PrismaClient;
   let workspaceId: string;
@@ -383,7 +387,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   });
 
   async function seedMailbox(data: Partial<{ status: string; credentialRef: string | null; retiredCredentialRef: string | null; authFailureCount: number }> = {}) {
-    const { id } = await admin.mailbox.create({
+    const { id } = await mailAdmin.mailbox.create({
       data: {
         workspaceId,
         kind: "PERSONAL",
@@ -401,11 +405,11 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     return id;
   }
 
-  const mailboxRow = (id: string) => admin.mailbox.findUniqueOrThrow({ where: { id } });
+  const mailboxRow = (id: string) => mailAdmin.mailbox.findUniqueOrThrow({ where: { id } });
   const messages = (mailboxId: string, folderRole?: string) =>
-    admin.mailMessage.findMany({ where: { mailboxId, ...(folderRole ? { folderRole } : {}) }, orderBy: [{ folderRole: "asc" }, { uid: "asc" }] });
+    mailAdmin.mailMessage.findMany({ where: { mailboxId, ...(folderRole ? { folderRole } : {}) }, orderBy: [{ folderRole: "asc" }, { uid: "asc" }] });
   const folderState = (mailboxId: string, folderRole: "INBOX" | "SENT") =>
-    admin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId, folderRole } } });
+    mailAdmin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId, folderRole } } });
   const autoDisconnectAudits = async () =>
     (
       await admin.auditLog.findMany({
@@ -428,7 +432,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   });
 
   beforeAll(async () => {
-    ({ admin, web, worker } = mailTestClients());
+    ({ admin, web, worker, mailAdmin, tables } = clients = mailTestClients());
     const suffix = Date.now().toString(36);
     ({ id: workspaceId } = await admin.workspace.create({ data: { name: "Mail sync fixture", slug: `mail-sync-${suffix}` } }));
     for (const name of Object.keys(users) as Array<keyof typeof users>) {
@@ -446,7 +450,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     vaultState.destroyed = [];
     vaultState.destroyFails = false;
     vaultState.destroyRequired = true;
-    for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+    for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
     await admin.membership.updateMany({ where: { workspaceId }, data: { status: "ACTIVE" } });
     await admin.auditLog.deleteMany({ where: { workspaceId } });
   });
@@ -459,14 +463,14 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   afterAll(async () => {
     if (admin) {
-      for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
+      for (const table of MAIL_TABLES) await mailAdmin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
       const ids = Object.values(users).filter(Boolean);
       await admin.auditLog.deleteMany({ where: { workspaceId } });
       await admin.workspace.deleteMany({ where: { id: workspaceId } });
       await admin.membership.deleteMany({ where: { userId: { in: ids } } });
       await admin.user.deleteMany({ where: { id: { in: ids } } });
     }
-    await Promise.all([admin, web, worker].map((client) => client?.$disconnect()));
+    await closeMailTestClients(clients ?? {});
   });
 
   it("new messages advance the watermark and a pass with nothing new inserts nothing", async () => {
@@ -505,7 +509,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 4n });
 
     // A crashed process leaves its lease behind; another worker takes over once it has expired.
-    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-a", leaseExpiresAt: new Date(T0.getTime() + 1000) } });
+    await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-a", leaseExpiresAt: new Date(T0.getTime() + 1000) } });
     imap.fetchFailure = null;
     clock = new Date(T0.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000 + 1000);
     expect(await syncMailboxOnce(deps({ workerId: "worker-b" }), mailboxId)).toMatchObject({ outcome: "synced", inserted: 3, duplicates: 0 });
@@ -576,7 +580,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     const placeholder = rows[1]!;
     expect(placeholder).toMatchObject({ subject: "", fromAddress: null, toJson: "[]", ccJson: "[]", direction: "INBOUND" });
     expect(placeholder.rfcMessageIdHash).toBe(hashRfcMessageId(imap.folders.get("INBOX")!.messages[1]!.messageId!));
-    expect(await admin.mailMessageBody.findUnique({ where: { messageId: placeholder.id } })).toBeNull();
+    expect(await mailAdmin.mailMessageBody.findUnique({ where: { messageId: placeholder.id } })).toBeNull();
     expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 1n });
   });
 
@@ -632,10 +636,16 @@ describeMysql("member mail IMAP sync on MySQL", () => {
               work(
                 new Proxy(tx, {
                   get(inner, key) {
-                    if (key === "mailMessage") {
-                      return {
-                        create: (args: { data: { uid: bigint; bodyState: string } }) =>
-                          fails(args.data) ? Promise.reject(failure()) : inner.mailMessage.create(args as never),
+                    if (key === "$executeRaw") {
+                      return async (strings: TemplateStringsArray, ...values: unknown[]) => {
+                        const query = Prisma.sql(strings, ...values);
+                        if (query.sql.includes(`INSERT INTO ${tables.MailMessage.sql}`)) {
+                          // The message row as the statement writes it, column by column.
+                          const columns = /\(([^)]*)\)\s*VALUES/u.exec(query.sql)![1].split(",").map((column) => column.trim());
+                          const row = Object.fromEntries(columns.map((column, index) => [column, query.values[index]]));
+                          if (fails({ uid: row.uid as bigint, bodyState: row.bodyState as string })) throw failure();
+                        }
+                        return inner.$executeRaw(strings, ...values);
                       };
                     }
                     const value = Reflect.get(inner, key, inner) as unknown;
@@ -728,17 +738,56 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
     }
 
+    // A grant, database or table the deployment has not set up is no fault of the message: no placeholder either.
+    for (const misconfigured of ["1142", "1146", "1044"].map((code) => known("P2010", { code }))) {
+      expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", misconfigured) }), mailboxId)).toEqual({
+        outcome: "store_failed",
+        inserted: 0,
+        placeholders: 0,
+        duplicates: 0,
+      });
+      expect(await messages(mailboxId)).toEqual([]);
+      expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    }
+
     // Any other error, a raw statement's other MySQL errors included, still stores the placeholder.
     for (const other of [known("P2000"), known("P2010", { code: "3819" })]) {
       expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", other) }), mailboxId)).toMatchObject({
         outcome: "synced",
         placeholders: 1,
       });
-      await admin.mailMessage.deleteMany({ where: { mailboxId } });
-      await admin.mailboxFolderState.updateMany({ where: { mailboxId, folderRole: "INBOX" }, data: { lastUid: 0n } });
+      await mailAdmin.mailMessage.deleteMany({ where: { mailboxId } });
+      await mailAdmin.mailboxFolderState.updateMany({ where: { mailboxId, folderRole: "INBOX" }, data: { lastUid: 0n } });
     }
     // Once the database is back, the next pass stores the message.
     expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
+  });
+
+  it("a worker that lost one table's grant stores nothing, not even a placeholder, until the grant is back", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5));
+    const [{ account }] = await worker.$queryRaw<Array<{ account: string }>>`SELECT CURRENT_USER() AS account`;
+    const [user, host] = account.split("@");
+    const grantee = `'${user}'@'${host}'`;
+
+    // The message's header row could go in; its body cannot. A partial grant is the deployment's to fix, not the
+    // message's fault, so the message must not be stored as a placeholder for good.
+    await mailAdmin.$executeRawUnsafe(`REVOKE INSERT ON ${tables.MailMessageBody.sql} FROM ${grantee}`);
+    try {
+      expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "store_failed", inserted: 0, placeholders: 0, duplicates: 0 });
+    } finally {
+      await mailAdmin.$executeRawUnsafe(`GRANT INSERT ON ${tables.MailMessageBody.sql} TO ${grantee}`);
+    }
+    expect(await messages(mailboxId)).toEqual([]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
+
+    clock = new Date(T0.getTime() + 600_000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+    expect((await messages(mailboxId)).map((row) => [row.uid, row.bodyState])).toEqual([[1n, "STORED"]]);
   });
 
   it("a real lock wait on the folder's watermark stops the pass with store_failed; the next pass stores the message", { timeout: 20_000 }, async () => {
@@ -757,7 +806,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
     // Another connection holds the watermark row until the pass's first transaction has failed.
-    const holding = admin.$transaction(
+    const holding = mailAdmin.$transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM MailboxFolderState WHERE mailboxId = ${mailboxId} AND folderRole = 'INBOX' FOR UPDATE`;
         locked();
@@ -931,7 +980,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
           [3n, "STORED", true],
           [4n, "STORED", false],
         ]);
-        const bodies = await admin.mailMessageBody.findMany({ where: { messageId: { in: rows.slice(0, 3).map((row) => row.id) } } });
+        const bodies = await mailAdmin.mailMessageBody.findMany({ where: { messageId: { in: rows.slice(0, 3).map((row) => row.id) } } });
         expect(bodies.map((body) => [body.textBody, body.bytes, body.truncated])).toEqual([
           ["", 0, false],
           ["", 0, false],
@@ -973,8 +1022,8 @@ describeMysql("member mail IMAP sync on MySQL", () => {
         expect(await pass()).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
         const [row] = await messages(mailboxId, "INBOX");
         expect(row).toMatchObject({ uid: 1n, bodyState: "STORED", hasAttachments: true });
-        expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "body 1", truncated: true });
-        const stored = await admin.mailAttachment.findMany({ where: { messageId: row!.id }, select: { filename: true } });
+        expect(await mailAdmin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "body 1", truncated: true });
+        const stored = await mailAdmin.mailAttachment.findMany({ where: { messageId: row!.id }, select: { filename: true } });
         expect(stored.map((attachment) => attachment.filename).sort()).toEqual(
           Array.from({ length: MAIL_MAX_ATTACHMENTS_PER_MESSAGE }, (_, index) => `a${index + 1}.bin`).sort(),
         );
@@ -1017,13 +1066,13 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     const [big, mid] = await messages(mailboxId, "INBOX");
     expect(big).toMatchObject({ sizeBytes: 141_970_149, hasAttachments: true, bodyState: "STORED" });
-    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: big!.id } })).toMatchObject({ textBody: "see the archive\n", truncated: true });
-    expect(await admin.mailAttachment.findMany({ where: { messageId: big!.id }, select: { filename: true, contentType: true, sizeBytes: true } })).toEqual([
+    expect(await mailAdmin.mailMessageBody.findUniqueOrThrow({ where: { messageId: big!.id } })).toMatchObject({ textBody: "see the archive\n", truncated: true });
+    expect(await mailAdmin.mailAttachment.findMany({ where: { messageId: big!.id }, select: { filename: true, contentType: true, sizeBytes: true } })).toEqual([
       { filename: "archive.zip", contentType: "application/zip", sizeBytes: 141_000_000 },
     ]);
     // Within the fetch limit and with its whole text part, nothing was cut.
-    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: mid!.id } })).toMatchObject({ truncated: false });
-    expect(await admin.mailAttachment.count({ where: { messageId: mid!.id } })).toBe(1);
+    expect(await mailAdmin.mailMessageBody.findUniqueOrThrow({ where: { messageId: mid!.id } })).toMatchObject({ truncated: false });
+    expect(await mailAdmin.mailAttachment.count({ where: { messageId: mid!.id } })).toBe(1);
   });
 
   it("a text part cut at the fetch limit is marked truncated without a broken character at the end", async () => {
@@ -1038,7 +1087,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     await syncMailboxOnce(deps(), mailboxId);
     const [row] = await messages(mailboxId);
-    expect(await admin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "中文中", truncated: true, bytes: 9 });
+    expect(await mailAdmin.mailMessageBody.findUniqueOrThrow({ where: { messageId: row!.id } })).toMatchObject({ textBody: "中文中", truncated: true, bytes: 9 });
   });
 
   it("a self-addressed message appears once in inbox and once in sent with one thread key; the folder decides its direction", async () => {
@@ -1109,7 +1158,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await syncMailboxOnce(deps(), active)).toMatchObject({ outcome: "timeout", inserted: 1 });
     expect(await mailboxRow(active)).toMatchObject({ status: "ACTIVE", authFailureCount: 0, lastSyncErrorCode: "timeout" });
 
-    await admin.mailbox.delete({ where: { id: active } });
+    await mailAdmin.mailbox.delete({ where: { id: active } });
     const pending = await seedMailbox({ status: "PENDING_VERIFY" });
     imap.connectResults = ["timeout"];
     expect(await syncMailboxOnce(deps(), pending)).toMatchObject({ outcome: "timeout" });
@@ -1157,7 +1206,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   it("an expired lease can be taken over", async () => {
     const mailboxId = await seedMailbox();
-    await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-x", leaseToken: "token-x", leaseExpiresAt: new Date(T0.getTime() + 1) } });
+    await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { leaseOwner: "worker-x", leaseToken: "token-x", leaseExpiresAt: new Date(T0.getTime() + 1) } });
     expect(await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: T0 })).toBeNull();
 
     const later = new Date(T0.getTime() + 1);
@@ -1194,7 +1243,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.beforeFetch = async () => {
       if (second === null) {
         // The first pass stalls on message 2 until its lease has run out, and a second pass of the same worker takes over.
-        await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime() - 1) } });
+        await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime() - 1) } });
         second = syncMailboxOnce(deps(), mailboxId);
         await secondInFetch;
         return;
@@ -1231,7 +1280,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     let holder: string | null = null;
     imap.onOpen = async (path) => {
       if (path !== "Sent") return;
-      await admin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime()) } });
+      await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { leaseExpiresAt: new Date(T0.getTime()) } });
       holder = await claimMailboxLease(worker, { mailboxId, workerId: "worker-a", now: clock });
     };
 
@@ -1322,7 +1371,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     }
     expect(inserted).toEqual([200, 200, 200, 200, 200]);
     expect(MAIL_SYNC_MAX_MESSAGES_PER_PASS).toBe(200);
-    const rows = await admin.mailMessage.findMany({ where: { mailboxId }, select: { uid: true, receivedAt: true } });
+    const rows = await mailAdmin.mailMessage.findMany({ where: { mailboxId }, select: { uid: true, receivedAt: true } });
     expect(rows).toHaveLength(1000);
     expect(Math.min(...rows.map((row) => Number(row.uid)))).toBe(42);
     const cutoff = T0.getTime() - 180 * DAY_MS;
@@ -1330,7 +1379,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 0 });
     expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillDone: true });
-    expect(await admin.mailMessage.count({ where: { mailboxId } })).toBe(1000);
+    expect(await mailAdmin.mailMessage.count({ where: { mailboxId } })).toBe(1000);
   });
 
   it("new mail in both folders is taken before back-fill uses the rest of the pass", async () => {
@@ -1345,7 +1394,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.calls = [];
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ inserted: 52 });
     expect(imap.fetched().slice(0, 2)).toEqual([251, 1]);
-    expect(await admin.mailMessage.count({ where: { mailboxId, folderRole: "SENT" } })).toBe(1);
+    expect(await mailAdmin.mailMessage.count({ where: { mailboxId, folderRole: "SENT" } })).toBe(1);
   });
 
   it("a missing sent folder syncs the inbox and records sent_folder_not_found", async () => {
@@ -1396,11 +1445,11 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   it("the departed-owner check disconnects only personal mailboxes whose owner is not active", async () => {
     const alice = await seedMailbox();
-    const { id: bob } = await admin.mailbox.create({
+    const { id: bob } = await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "AUTH_FAILED", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
       select: { id: true },
     });
-    const { id: shared } = await admin.mailbox.create({
+    const { id: shared } = await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "SHARED", address: "team@example.com", status: "ACTIVE", credentialRef: "ref-team", consentVersion: "v1", consentAt: T0, consentByUserId: users.alice },
       select: { id: true },
     });
@@ -1418,7 +1467,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   it("a mailbox that stops being a departed owner's between the check and its update is neither changed nor audited", async () => {
     const alice = await seedMailbox();
-    const { id: bob } = await admin.mailbox.create({
+    const { id: bob } = await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
       select: { id: true },
     });
@@ -1431,10 +1480,10 @@ describeMysql("member mail IMAP sync on MySQL", () => {
         if (property === "$queryRaw") {
           return async (strings: TemplateStringsArray, ...values: unknown[]) => {
             const rows = await target.$queryRaw(strings, ...values);
-            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM Mailbox m")) {
+            if (strings.join("?").includes("SELECT m.id, m.workspaceId FROM ? m")) {
               expect((rows as Array<{ id: string }>).map((row) => row.id).sort()).toEqual([alice, bob].sort());
               await admin.membership.update({ where: { workspaceId_userId: { workspaceId, userId: users.alice } }, data: { status: "ACTIVE" } });
-              await admin.mailbox.update({ where: { id: bob }, data: { status: "DISCONNECTING", disconnectRequestedAt: elsewhere } });
+              await mailAdmin.mailbox.update({ where: { id: bob }, data: { status: "DISCONNECTING", disconnectRequestedAt: elsewhere } });
             }
             return rows;
           };
@@ -1459,7 +1508,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       });
     }
     const alice = await seedMailbox();
-    const { id: bob } = await admin.mailbox.create({
+    const { id: bob } = await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
       select: { id: true },
     });
@@ -1521,7 +1570,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.folder("INBOX").push(mail(1, 1));
     imap.folder("Sent", "\\Sent");
     const reconnect = async () => {
-      await admin.$executeRaw`
+      await mailAdmin.$executeRaw`
         UPDATE Mailbox SET retiredCredentialRef = credentialRef, credentialRef = 'ref-new', status = 'PENDING_VERIFY',
           authFailureCount = 0, lastSyncErrorCode = NULL, lastSyncAttemptAt = NULL, updatedAt = ${T0}
         WHERE id = ${mailboxId}`;
@@ -1534,7 +1583,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(await mailboxRow(mailboxId)).toMatchObject({ status: "PENDING_VERIFY", authFailureCount: 0, credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
 
     // The old password still works while the new one is being saved: the new one stays unverified and the old one is not destroyed.
-    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "ACTIVE", credentialRef: "ref-alice", retiredCredentialRef: null } });
+    await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { status: "ACTIVE", credentialRef: "ref-alice", retiredCredentialRef: null } });
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active", inserted: 0 });
     expect(await mailboxRow(mailboxId)).toMatchObject({ status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-alice" });
     expect(vaultState.destroyed).toEqual([]);
@@ -1550,6 +1599,31 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "not_active" });
     expect(await mailboxRow(mailboxId)).toMatchObject({ status: "DISCONNECTING", authFailureCount: 0, lastSyncErrorCode: null });
+  });
+
+  it("a stored message, its body and its attachments get random UUIDs, and the header the pass's clock as UTC", async () => {
+    const mailboxId = await seedMailbox();
+    // Over the parser limit, so its attachments come from the structure: two rows in one INSERT.
+    imap.folder("INBOX").push(mail(1, 1, {
+      sizeBytes: 3_000_000,
+      textParts: {
+        source: Buffer.from(`Message-ID: <two@example.com>\r\nFrom: sender@example.com\r\nTo: ${ADDRESS}\r\nSubject: two\r\n\r\ntwo attachments\r\n`),
+        truncated: false,
+        attachments: [{ filename: "a.pdf", contentType: "application/pdf", sizeBytes: 10 }, { filename: "b.txt", contentType: "text/plain", sizeBytes: 20 }],
+      },
+    }));
+    imap.folder("Sent", "\\Sent");
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 1 });
+    const [message] = await mailAdmin.$queryRaw<Array<{ id: string; createdAt: string }>>`
+      SELECT id, DATE_FORMAT(createdAt, '%Y-%m-%d %H:%i:%s.%f') AS createdAt FROM MailMessage WHERE mailboxId = ${mailboxId}`;
+    // DATE_FORMAT reads the stored value as it is, with no time zone applied on the way out.
+    expect(message).toEqual({ id: expect.stringMatching(UUID), createdAt: T0.toISOString().replace("T", " ").replace("Z", "000") });
+    expect(await mailAdmin.mailMessageBody.findMany({ where: { messageId: message.id }, select: { messageId: true } })).toEqual([{ messageId: message.id }]);
+    const attachments = await mailAdmin.mailAttachment.findMany({ where: { messageId: message.id }, orderBy: { filename: "asc" } });
+    expect(attachments.map(({ filename, contentType }) => [filename, contentType])).toEqual([["a.pdf", "application/pdf"], ["b.txt", "text/plain"]]);
+    expect(attachments.every((attachment) => UUID.test(attachment.id))).toBe(true);
+    expect(new Set([message.id, ...attachments.map((attachment) => attachment.id)]).size).toBe(3);
   });
 
   it("a second copy of a message under another UID is stored once", async () => {
@@ -1584,7 +1658,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     expect(imap.passwords).toEqual(["app-secret-new", "app-secret-new"]);
 
     // A vault whose reference is the ciphertext itself has nothing to delete: the column is just cleared.
-    await admin.mailbox.update({ where: { id: failing }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-alice" } });
+    await mailAdmin.mailbox.update({ where: { id: failing }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-alice" } });
     vaultState.destroyRequired = false;
     vaultState.destroyed = [];
     await syncMailboxOnce(deps(), failing);
@@ -1597,7 +1671,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.folder("INBOX");
     imap.folder("Sent", "\\Sent");
     const mailboxId = await seedMailbox({ status: "PENDING_VERIFY", credentialRef: "ref-new", retiredCredentialRef: "ref-shared" });
-    await admin.mailbox.create({
+    await mailAdmin.mailbox.create({
       data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "ACTIVE", credentialRef: "ref-shared", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
     });
 
@@ -1624,7 +1698,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
   it("the worker's database client prints nothing when the database refuses a message or finds it stored already", async () => {
     // A database that refuses one marked message.
-    await admin.$executeRawUnsafe("ALTER TABLE MailMessage ADD CONSTRAINT mail_test_refuse_marked CHECK (subject NOT LIKE '%refuse-me%')");
+    await mailAdmin.$executeRawUnsafe("ALTER TABLE MailMessage ADD CONSTRAINT mail_test_refuse_marked CHECK (subject NOT LIKE '%refuse-me%')");
     const db = createMailWorkerDatabase(process.env.MAIL_WORKER_DATABASE_URL);
     const output: string[] = [];
     const capture = (chunk: unknown) => output.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8"));
@@ -1656,7 +1730,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     } finally {
       vi.restoreAllMocks();
       await db.$disconnect();
-      await admin.$executeRawUnsafe("ALTER TABLE MailMessage DROP CHECK mail_test_refuse_marked");
+      await mailAdmin.$executeRawUnsafe("ALTER TABLE MailMessage DROP CHECK mail_test_refuse_marked");
     }
   });
 
@@ -1676,7 +1750,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.connectResults = ["auth_failed"];
     await syncMailboxOnce(deps(), mailboxId);
     vaultState.destroyFails = true;
-    await admin.mailbox.update({ where: { id: mailboxId }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-old" } });
+    await mailAdmin.mailbox.update({ where: { id: mailboxId }, data: { status: "PENDING_VERIFY", retiredCredentialRef: "ref-old" } });
     await syncMailboxOnce(deps(), mailboxId);
 
     expect(lines.length).toBeGreaterThan(0);

@@ -96,6 +96,26 @@ function readNoticeUrl(env: Env): string | null {
   return raw;
 }
 
+// A plain lower-case MySQL identifier: it is spliced into SQL as a quoted name (lib/mail/tables), so nothing else may
+// pass. Lower case only: on a server that folds database names to lower case, a case variant of the main database's
+// name would be the main database itself while every comparison here took it for another one.
+const DATABASE_NAME = /^[a-z0-9_]{1,64}$/u;
+
+/**
+ * HELM_MEMBER_MAIL_DATABASE: the MySQL database holding the mail tables, on the same server as DATABASE_URL. It may name
+ * the main database itself. null when unset; there is no fallback to the main database, so every caller decides what a
+ * missing key means. Read on its own rather than in readMailConfig, because paths that run with the feature off need it
+ * without the IMAP settings.
+ */
+export function readMailDatabaseName(env: Env = process.env): string | null {
+  const raw = readValue(env, "DATABASE");
+  if (raw === null) return null;
+  if (!DATABASE_NAME.test(raw)) {
+    throw new MailConfigError(`${KEY_PREFIX}DATABASE must be 1 to 64 lower-case letters, digits or underscores`);
+  }
+  return raw;
+}
+
 export function readMailConfig(env: Env = process.env): MailConfig {
   const bodyRetentionDays = readPositiveInteger(env, "BODY_RETENTION_DAYS", 365);
   const headerRetentionDays = readPositiveInteger(env, "HEADER_RETENTION_DAYS", 1095);

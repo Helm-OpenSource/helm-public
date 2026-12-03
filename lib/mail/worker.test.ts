@@ -113,6 +113,7 @@ const jsonLines = () => lines.filter((line) => line.startsWith("{")).map((line) 
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv("HELM_MEMBER_MAIL_DATABASE", "helm_member_mail");
   clock = T0;
   order = [];
   due = [];
@@ -136,6 +137,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   delete process.env.HELM_MEMBER_MAIL_ENABLED;
 });
 
@@ -390,11 +392,12 @@ describe("mail worker command line", () => {
     expect(await cli(["--once"])).toBe(0);
 
     expect(lines[0]).toBe('{"ok":true,"code":"disabled"}');
+    expect(jsonLines()[1]).toMatchObject({ event: "mail_worker_start" });
     // Switched off, the worker stops syncing but still erases and applies retention: the 24-hour erase promise holds
     // whether the switch is on or off.
     expect(syncMailboxOnce).not.toHaveBeenCalled();
     expect(order).toEqual(["departed", "purge", "orphans", "retired", "retention"]);
-    expect(jsonLines()[1]).toMatchObject({ ok: true, synced: 0 });
+    expect(jsonLines()[2]).toMatchObject({ ok: true, synced: 0 });
   });
 
   it("an unknown argument exits 2", async () => {
@@ -446,9 +449,56 @@ describe("mail worker command line", () => {
     expect(await cli(["--once"])).toBe(1);
 
     expect(jsonLines()).toEqual([
+      { event: "mail_worker_start", layout: expect.any(String) },
       { event: "mail_worker_step", step: "purge", code: "step_failed" },
       expect.objectContaining({ ok: false, failed: ["purge"] }),
     ]);
+  });
+
+  it("without the mail database key it exits 1 before any step or client, naming the key", async () => {
+    process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    vi.stubEnv("HELM_MEMBER_MAIL_DATABASE", "");
+    prismaClients.length = 0;
+
+    expect(await runMailWorkerCli(["--once"], { now: () => clock, connectImap, vault, config: CONFIG, workerId: "worker-a" })).toBe(1);
+
+    expect(jsonLines()).toEqual([{ ok: false, code: "config_invalid", reason: expect.stringContaining("HELM_MEMBER_MAIL_DATABASE") }]);
+    expect(prismaClients).toEqual([]);
+    expect(order).toEqual([]);
+  });
+
+  it("with the switch off too: the erasure needs the mail tables just the same", async () => {
+    vi.stubEnv("HELM_MEMBER_MAIL_DATABASE", "");
+
+    expect(await cli(["--once"])).toBe(1);
+
+    expect(jsonLines()).toEqual([
+      { ok: true, code: "disabled" },
+      { ok: false, code: "config_invalid", reason: expect.stringContaining("HELM_MEMBER_MAIL_DATABASE") },
+    ]);
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    expect(order).toEqual([]);
+  });
+
+  it("an invalid mail database name exits 1 without echoing it", async () => {
+    vi.stubEnv("HELM_MEMBER_MAIL_DATABASE", "mail;drop");
+
+    expect(await cli(["--once"])).toBe(1);
+
+    expect(lines.join("\n")).not.toContain("mail;drop");
+    expect(order).toEqual([]);
+  });
+
+  it.each([
+    ["helm_member_mail", "same"],
+    ["helm", "separate"],
+  ])("with the main database %s the start-up line says %s and names neither database", async (main, layout) => {
+    vi.stubEnv("DATABASE_URL", `mysql://worker@db.example.com:3306/${main}`);
+
+    expect(await runMailWorkerCli(["--once"], { now: () => clock, connectImap, vault, config: CONFIG, workerId: "worker-a", syncEnabled: false })).toBe(0);
+
+    expect(jsonLines()[1]).toEqual({ event: "mail_worker_start", layout });
+    expect(lines.filter((line) => line.includes("mail_worker_start")).join("\n")).not.toMatch(/helm/u);
   });
 
   it("the heartbeat file is replaced whole with the time of each write", async () => {
