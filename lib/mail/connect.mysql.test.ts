@@ -463,9 +463,12 @@ describeMysql("member mail connect, consent and disconnect on MySQL", () => {
     const configured = process.env.HELM_MEMBER_MAIL_DATABASE;
     // A database that does not exist: MySQL answers 1142, as for one the identity holds no grant on.
     process.env.HELM_MEMBER_MAIL_DATABASE = `${configured}_absent`;
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
     try {
       expect(await hasMailboxSettingsEntry(web, viewer("alice"))).toBe(false);
+      expect(info.mock.calls).toEqual([[JSON.stringify({ event: "mail_settings_entry", code: "mail_table_denied" })]]);
     } finally {
+      info.mockRestore();
       process.env.HELM_MEMBER_MAIL_DATABASE = configured;
     }
     expect(await hasMailboxSettingsEntry(web, viewer("alice"))).toBe(true);

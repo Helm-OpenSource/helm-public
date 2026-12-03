@@ -149,18 +149,20 @@ root_password="$(openssl rand -hex 24)"
 {
   printf "CREATE DATABASE \`%s\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" "${database}"
   printf "CREATE USER 'mail_migrator'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${migrator_password}"
-  printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1';\n" "${database}"
+  # WITH GRANT OPTION so a test can take one table grant from a fixture identity and give it back.
+  printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1' WITH GRANT OPTION;\n" "${database}"
   if [[ "${layout}" == "separate" ]]; then
     # Created here like a deployment's database administrator would; setup-db then only migrates it.
     printf "CREATE DATABASE \`%s\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" "${mail_database}"
-    printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1';\n" "${mail_database}"
+    printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO 'mail_migrator'@'127.0.0.1' WITH GRANT OPTION;\n" "${mail_database}"
   fi
   # Fixture identities start with no privilege; the mail grant matrix is applied after the migrations exist.
   printf "CREATE USER 'mail_web'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${web_password}"
   printf "CREATE USER 'mail_worker'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${worker_password}"
-  # An account that may read the whole main database, as reporting or support accounts often can.
+  # An account that may read the whole main database, as reporting or support accounts often can. Its `_` are
+  # escaped: unescaped, each matches any one character in a database-level grant.
   printf "CREATE USER 'mail_bystander'@'127.0.0.1' IDENTIFIED BY '%s';\n" "${bystander_password}"
-  printf "GRANT SELECT ON \`%s\`.* TO 'mail_bystander'@'127.0.0.1';\n" "${database}"
+  printf "GRANT SELECT ON \`%s\`.* TO 'mail_bystander'@'127.0.0.1';\n" "${database//_/\\_}"
   printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "${root_password}"
 } | "${mysql_bin}" --no-defaults --socket="${socket}" --user=root --batch
 

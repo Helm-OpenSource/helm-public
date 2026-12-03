@@ -92,6 +92,27 @@ describe("mailbox settings entry", () => {
     await expect(hasMailboxSettingsEntry(db, viewer)).resolves.toBe(false);
   });
 
+  it("a configured mail database the web identity cannot reach is logged once per check by closed code, never by name", async () => {
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      for (const [errno, code] of [["1142", "mail_table_denied"], ["1146", "mail_table_missing"]] as const) {
+        info.mockClear();
+        const { db } = clientAnswering(async () => {
+          throw new Prisma.PrismaClientKnownRequestError(`Raw query failed. Code: \`${errno}\`.`, { code: "P2010", clientVersion: "test", meta: { code: errno } });
+        });
+        await expect(hasMailboxSettingsEntry(db, viewer)).resolves.toBe(false);
+        expect(info.mock.calls).toEqual([[JSON.stringify({ event: "mail_settings_entry", code })]]);
+      }
+      // Without the key there is nothing to reach and nothing to log.
+      info.mockClear();
+      process.env.HELM_MEMBER_MAIL_DATABASE = "";
+      await hasMailboxSettingsEntry(clientAnswering(async () => []).db, viewer);
+      expect(info).not.toHaveBeenCalled();
+    } finally {
+      info.mockRestore();
+    }
+  });
+
   it("any other database failure is not hidden", async () => {
     const lost = new Prisma.PrismaClientKnownRequestError("Server has closed the connection.", { code: "P1017", clientVersion: "test" });
     const { db } = clientAnswering(async () => {

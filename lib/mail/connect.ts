@@ -319,7 +319,7 @@ export async function getMyMailboxConnection(
  * MySQL errors that mean the web identity has no mailbox table to read: no grant on it, or a database that does not
  * exist (1142 for both, measured on 8.0 and 8.4), and a table that is not there under a grant that outlived it (1146).
  */
-const NO_MAILBOX_TABLE = new Set(["1142", "1146"]);
+const NO_MAILBOX_TABLE = new Map([["1142", "mail_table_denied"], ["1146", "mail_table_missing"]]);
 
 /**
  * Whether the settings page links to the member's mailbox page. A member the switch is open for always gets the link,
@@ -339,8 +339,11 @@ export async function hasMailboxSettingsEntry(db: PrismaClient, viewer: MailView
   } catch (error) {
     // Prisma reports the MySQL errno of a failed raw statement as meta.code on P2010.
     const errno = error instanceof Prisma.PrismaClientKnownRequestError ? (error.meta as { code?: unknown } | undefined)?.code : undefined;
-    if (NO_MAILBOX_TABLE.has(String(errno))) return false;
-    throw error;
+    const code = NO_MAILBOX_TABLE.get(String(errno));
+    if (code === undefined) throw error;
+    // The key is set, so a deployment meant something by it: leave a trace, by closed code and never the name.
+    console.info(JSON.stringify({ event: "mail_settings_entry", code }));
+    return false;
   }
 }
 

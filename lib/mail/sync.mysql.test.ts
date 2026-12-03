@@ -738,6 +738,18 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
     }
 
+    // A grant, database or table the deployment has not set up is no fault of the message: no placeholder either.
+    for (const misconfigured of ["1142", "1146", "1044"].map((code) => known("P2010", { code }))) {
+      expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", misconfigured) }), mailboxId)).toEqual({
+        outcome: "store_failed",
+        inserted: 0,
+        placeholders: 0,
+        duplicates: 0,
+      });
+      expect(await messages(mailboxId)).toEqual([]);
+      expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    }
+
     // Any other error, a raw statement's other MySQL errors included, still stores the placeholder.
     for (const other of [known("P2000"), known("P2010", { code: "3819" })]) {
       expect(await syncMailboxOnce(deps({ db: failingInsert((data) => data.uid === 1n && data.bodyState === "STORED", other) }), mailboxId)).toMatchObject({
@@ -749,6 +761,33 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     }
     // Once the database is back, the next pass stores the message.
     expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 2, placeholders: 0, duplicates: 0 });
+  });
+
+  it("a worker that lost one table's grant stores nothing, not even a placeholder, until the grant is back", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    inbox.push(mail(1, 0.5));
+    const [{ account }] = await worker.$queryRaw<Array<{ account: string }>>`SELECT CURRENT_USER() AS account`;
+    const [user, host] = account.split("@");
+    const grantee = `'${user}'@'${host}'`;
+
+    // The message's header row could go in; its body cannot. A partial grant is the deployment's to fix, not the
+    // message's fault, so the message must not be stored as a placeholder for good.
+    await mailAdmin.$executeRawUnsafe(`REVOKE INSERT ON ${tables.MailMessageBody.sql} FROM ${grantee}`);
+    try {
+      expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "store_failed", inserted: 0, placeholders: 0, duplicates: 0 });
+    } finally {
+      await mailAdmin.$executeRawUnsafe(`GRANT INSERT ON ${tables.MailMessageBody.sql} TO ${grantee}`);
+    }
+    expect(await messages(mailboxId)).toEqual([]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 0n });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "store_failed" });
+
+    clock = new Date(T0.getTime() + 600_000);
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+    expect((await messages(mailboxId)).map((row) => [row.uid, row.bodyState])).toEqual([[1n, "STORED"]]);
   });
 
   it("a real lock wait on the folder's watermark stops the pass with store_failed; the next pass stores the message", { timeout: 20_000 }, async () => {

@@ -131,7 +131,7 @@ function parseAddressList(raw: string, column: string): MailAddress[] {
     typeof item === "object" && item !== null &&
     typeof (item as MailAddress).address === "string" &&
     ((item as MailAddress).name === null || typeof (item as MailAddress).name === "string");
-  if (!Array.isArray(value) || !value.every(isAddress)) throw new Error(`MailMessage.${column} is not an address list`);
+  if (!Array.isArray(value) || !value.every(isAddress)) throw new Error(`mail message ${column} is not an address list`);
   return value.map(({ name, address }) => ({ name, address }));
 }
 
@@ -159,7 +159,7 @@ export async function getMailThread(
     JOIN ${tables.MailMessage} msg ON msg.mailboxId = m.id
     JOIN ${tables.MailAttachment} a ON a.messageId = msg.id
     WHERE m.id = ${input.mailboxId} AND msg.threadKey = ${input.threadKey}
-    ORDER BY a.id`;
+    ORDER BY a.filename, a.id`;
 
   const views: MailMessageView[] = messages.map(({ toJson, ccJson, ...message }) => ({
     ...message,

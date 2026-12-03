@@ -35,10 +35,12 @@ describe("mail / tables", () => {
     }
   });
 
-  it("only a plain MySQL identifier of at most 64 characters is accepted, and the message never echoes it", () => {
-    expect(readMailDatabaseName({ [KEY]: " Helm_Member_Mail_2 " })).toBe("Helm_Member_Mail_2");
+  it("only a lower-case MySQL identifier of at most 64 characters is accepted, and the message never echoes it", () => {
+    expect(readMailDatabaseName({ [KEY]: " helm_member_mail_2 " })).toBe("helm_member_mail_2");
     expect(readMailDatabaseName({ [KEY]: "a".repeat(64) })).toBe("a".repeat(64));
-    for (const value of ["a".repeat(65), "helm-mail", "helm.mail", "helm`mail", "helm mail", "helm_mail;DROP", "mail%", "邮件"]) {
+    // Upper case is refused: on a server that folds database names to lower case, a case variant of the main
+    // database's name would be the main database while every comparison here called it a separate one.
+    for (const value of ["a".repeat(65), "Helm_Member_Mail", "MAILSTORE", "helm_Mail", "helm-mail", "helm.mail", "helm`mail", "helm mail", "helm_mail;DROP", "mail%", "邮件"]) {
       const error = configError(() => readMailDatabaseName({ [KEY]: value }));
       expect(error.message).toContain(KEY);
       expect(error.message).not.toContain(value);

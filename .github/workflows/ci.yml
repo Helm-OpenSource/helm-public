@@ -1471,11 +1471,13 @@ jobs:
           {
             printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s';\n" \
               "${HELM_CI_MYSQL_USER}" "${app_password}"
-            printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+            # WITH GRANT OPTION so a test can take one table grant from a
+            # fixture identity and give it back.
+            printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%' WITH GRANT OPTION;\n" \
               "${HELM_CI_MYSQL_DATABASE}" "${HELM_CI_MYSQL_USER}"
             if [[ "${HELM_MEMBER_MAIL_DATABASE}" != "${HELM_CI_MYSQL_DATABASE}" ]]; then
               printf "CREATE DATABASE \`%s\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n" "${HELM_MEMBER_MAIL_DATABASE}"
-              printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+              printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%' WITH GRANT OPTION;\n" \
                 "${HELM_MEMBER_MAIL_DATABASE}" "${HELM_CI_MYSQL_USER}"
             fi
             # Fixture identities start with no privilege; the grant step below
@@ -1484,9 +1486,10 @@ jobs:
             printf "CREATE USER 'mail_web'@'%%' IDENTIFIED BY '%s';\n" "${web_password}"
             printf "CREATE USER 'mail_worker'@'%%' IDENTIFIED BY '%s';\n" "${worker_password}"
             # May read the whole main database and nothing else: in the
-            # separate layout it must not reach a single mail table.
+            # separate layout it must not reach a single mail table. Its `_`
+            # are escaped: unescaped, each matches any one character.
             printf "CREATE USER 'mail_bystander'@'%%' IDENTIFIED BY '%s';\n" "${bystander_password}"
-            printf "GRANT SELECT ON \`%s\`.* TO 'mail_bystander'@'%%';\n" "${HELM_CI_MYSQL_DATABASE}"
+            printf "GRANT SELECT ON \`%s\`.* TO 'mail_bystander'@'%%';\n" "${HELM_CI_MYSQL_DATABASE//_/\\_}"
             # Same ephemeral-container-only exception as the jobs above: older
             # migrations create triggers under binary logging (error 1419).
             printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"

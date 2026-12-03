@@ -96,8 +96,8 @@ describeMysql("member mail access module on MySQL", () => {
   }
   const insertBody = (messageId: string, text: string, truncated = false) => mailAdmin.$executeRaw`
     INSERT INTO MailMessageBody (messageId, textBody, truncated, bytes) VALUES (${messageId}, ${text}, ${truncated}, ${text.length})`;
-  const insertAttachment = (id: string, messageId: string) => mailAdmin.$executeRaw`
-    INSERT INTO MailAttachment (id, messageId, filename, contentType, sizeBytes) VALUES (${id}, ${messageId}, 'a.pdf', 'application/pdf', 7)`;
+  const insertAttachment = (id: string, messageId: string, filename = "a.pdf") => mailAdmin.$executeRaw`
+    INSERT INTO MailAttachment (id, messageId, filename, contentType, sizeBytes) VALUES (${id}, ${messageId}, ${filename}, 'application/pdf', 7)`;
 
   /** A personal mailbox for `user` with one thread of one message, its body and one attachment. */
   async function seedPersonal(mailboxId: string, user: keyof typeof users, threadKey: string) {
@@ -201,7 +201,7 @@ describeMysql("member mail access module on MySQL", () => {
       );
       expect(error, stored).toBeInstanceOf(Error);
       const message = (error as Error).message;
-      expect(message, stored).toBe("MailMessage.toJson is not an address list");
+      expect(message, stored).toBe("mail message toJson is not an address list");
       expect(message, stored).not.toMatch(/leak|broken|example/);
       expect((error as Error).cause, stored).toBeUndefined();
     }
@@ -301,6 +301,25 @@ describeMysql("member mail access module on MySQL", () => {
         expect.objectContaining({ id: "m-new", folderRole: "SENT", direction: "OUTBOUND", attachments: [] }),
       ],
     });
+  });
+
+  it("a message's attachments come in the order of their names, ties broken by id, whatever ids they were given", async () => {
+    await insertMailbox("mbx-alice", { owner: users.alice });
+    await grant("mbx-alice", "alice");
+    await insertMessage({ id: "m-1", mailboxId: "mbx-alice", threadKey: key(1), receivedAt: minutesBefore(1), hasAttachments: true });
+    // Ids are random UUIDs: their order says nothing about the message.
+    await insertAttachment("att-a", "m-1", "notes.txt");
+    await insertAttachment("att-z", "m-1", "agenda.pdf");
+    await insertAttachment("att-m", "m-1", "agenda.pdf");
+    await insertAttachment("att-b", "m-1", "budget.xlsx");
+
+    const thread = await getMailThread(web, viewer("alice"), { mailboxId: "mbx-alice", threadKey: key(1) });
+    expect(thread!.messages[0].attachments.map(({ id, filename }) => [filename, id])).toEqual([
+      ["agenda.pdf", "att-m"],
+      ["agenda.pdf", "att-z"],
+      ["budget.xlsx", "att-b"],
+      ["notes.txt", "att-a"],
+    ]);
   });
 
   it("a body reports purged and unparseable states without text", async () => {

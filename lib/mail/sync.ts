@@ -449,6 +449,16 @@ function isUniqueViolation(error: unknown): boolean {
 const TRANSIENT_MYSQL_CODES = new Set(["1205", "1213"]);
 
 /**
+ * A grant (1142), table (1146) or database (1044) the deployment has not set up for this identity. No fault of the
+ * message: storing it as a placeholder would lose its body for good, so the pass stops as for a transient error.
+ */
+const MISCONFIGURED_MYSQL_CODES = new Set(["1142", "1146", "1044"]);
+
+function isMisconfiguredDatabaseError(error: unknown): boolean {
+  return MISCONFIGURED_MYSQL_CODES.has(rawStatementErrno(error) ?? "");
+}
+
+/**
  * The database could not take the write just now, as opposed to refusing the values: a write conflict or deadlock
  * (P2034), no pooled connection in time (P2024), a transaction that could not start or ran out of time (P2028), a raw
  * statement's lock wait timeout or deadlock (P2010 with MySQL code 1205 or 1213; any other P2010 is not), or a
@@ -512,8 +522,9 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
  * One message: skipped if already stored under its UID or its Message-ID, otherwise fetched, parsed and committed
  * together with the watermark step. The Message-ID is read on its own, within a bound, before the message is fetched.
  * A message the database refuses (a value the sender shaped that got past the parser, say) is stored as a placeholder
- * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, or the database
- * could not take the write just now, the pass stops here with `store_failed` and the next pass tries the message again.
+ * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, the database
+ * could not take the write just now, or this identity lacks a grant, table or database the deployment should have set
+ * up, the pass stops here with `store_failed` and the next pass tries the message again.
  * The database's error is never logged: it can quote the values.
  *
  * A message whose answer is over the client's bounds (a name in its structure longer than the bound, say) is stored as
@@ -551,7 +562,7 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
     stored = await storeMessage(pass, folder, header, step, headerHash, fetched);
   } catch (error) {
     if (error instanceof PassStopped) throw error;
-    if (fetched === null || isTransientDatabaseError(error)) throw new StoreFailed();
+    if (fetched === null || isTransientDatabaseError(error) || isMisconfiguredDatabaseError(error)) throw new StoreFailed();
     log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "stored_as_placeholder" });
     fetched = null;
     try {
