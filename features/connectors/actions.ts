@@ -7,6 +7,7 @@ import { writeAuditLog } from "@/lib/audit";
 import {
   getAliyunFounderDefaultCredentialsMissingMessage,
   getDingTalkAgentIdMissingMessage,
+  getLegacyMailConnectRefusedMessage,
 } from "@/features/connectors/action-copy";
 import {
   canManageWorkspaceConnectors,
@@ -15,6 +16,7 @@ import {
 import { ensureWorkspaceProcessingAllowed, recordUsageLedgerEntry } from "@/lib/billing/foundation";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
+import { isMemberMailEnabled } from "@/lib/feature-flags";
 import {
   DINGTALK_READONLY_INGEST_AUDIT_ACTIONS,
   fetchDingTalkAppAccessToken,
@@ -243,6 +245,16 @@ export async function connectAliyunMailConnectorAction(input: {
     return {
       ok: false,
       error: getConnectorManagementDeniedMessage(english),
+    };
+  }
+
+  // Mail synced by this connector is visible to the whole workspace. While
+  // member mail is on, each member connects their own mailbox instead, and
+  // this path stays shut even if a token secret is configured.
+  if (isMemberMailEnabled()) {
+    return {
+      ok: false,
+      error: getLegacyMailConnectRefusedMessage(english),
     };
   }
 

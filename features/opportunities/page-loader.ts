@@ -9,6 +9,9 @@ import {
 import { findMembershipsWithExistingUsers } from "@/lib/auth/membership-with-user";
 import { getWorkspaceBusinessLoopGapReadout } from "@/lib/helm-v2/runtime-upgrade";
 import type { BusinessLoopGapSummary } from "@/lib/operating-system";
+import { getRegisteredCustomerIntakeSources } from "@/lib/extensions/registry-contract";
+import { resolveWorkspaceUiLocaleForRequest } from "@/lib/i18n/request-locale.server";
+import { loadCustomerIntakeEntries, type CustomerIntakeEntry } from "./customer-intake";
 
 type OpportunityPreset = "all" | "overdue" | "high-risk";
 type OpportunityRisk = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
@@ -40,6 +43,7 @@ export async function loadOpportunitiesPageData(
   companies: Array<{ id: string; name: string }>;
   memberships: Array<{ user: { id: string; name: string } }>;
   currentUserId: string;
+  customerIntakeEntries: CustomerIntakeEntry[];
   initialOpportunityId: string | null;
   initialFilters: OpportunitiesInitialFilters;
   workspaceDingTalkWorkProgress: Awaited<
@@ -51,12 +55,14 @@ export async function loadOpportunitiesPageData(
   const user = await requireCurrentUser();
   const { opportunityId, preset, risk, sort, mine, overdue, action } =
     await searchParams;
+  const intakeSources = getRegisteredCustomerIntakeSources();
   const [
     opportunities,
     companies,
     memberships,
     workspaceDingTalkWorkProgress,
     businessLoopGapReadout,
+    customerIntakeEntries,
   ] = await Promise.all([
     getOpportunitiesData(workspace.id),
     db.company.findMany({
@@ -70,6 +76,11 @@ export async function loadOpportunitiesPageData(
     }),
     getWorkspaceDingTalkWorkProgress(workspace.id),
     getWorkspaceBusinessLoopGapReadout(workspace.id),
+    intakeSources.length === 0 ? [] : resolveWorkspaceUiLocaleForRequest({ workspaceDefaultLocale: workspace.defaultLocale }).then(locale =>
+      loadCustomerIntakeEntries(intakeSources, {
+        workspaceId: workspace.id, userId: user.id, english: locale === "en-US",
+      }),
+    ),
   ]);
 
   return {
@@ -82,6 +93,7 @@ export async function loadOpportunitiesPageData(
     })),
     businessLoopGapSummary: businessLoopGapReadout.businessLoopGapSummary,
     currentUserId: user.id,
+    customerIntakeEntries,
     workspaceDingTalkWorkProgress,
     initialOpportunityId: opportunityId ?? null,
     initialFilters: {

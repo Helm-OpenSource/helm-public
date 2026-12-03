@@ -25,6 +25,7 @@ import type { IndustryDemoPack } from "@/lib/demo/industry-fixtures/types";
 import type { SignalCollectionJob } from "@/lib/signal-collection/types";
 import { PUBLIC_PAGE_PREFIXES, WORKSPACE_PAGE_PREFIXES } from "@/lib/auth/workspace-route-guard";
 import type { SeatDeviceAudienceOptionsContribution } from "@/lib/seat-device/contract";
+import type { CustomerIntakeSource } from "@/features/opportunities/customer-intake";
 
 import {
   registerExtensionApiRoutes,
@@ -165,6 +166,7 @@ export type PackContributions = {
    * the Core default routing.
    */
   roleHomeRoutingProviders?: ReadonlyArray<RoleHomeRoutingProviderContribution>;
+  customerIntakeSources?: ReadonlyArray<CustomerIntakeSource>;
   /**
    * Workstation sources (blueprint Phase 3, experimental, **concat**). Merged by
    * `resolveShellWorkstations` under the §4.4 budget.
@@ -233,6 +235,7 @@ type MutableStore = {
   attentionSources: AttentionSourceContribution[];
   operationSuggestionSources: OperationSuggestionSourceContribution[];
   roleHomeRoutingProviders: RoleHomeRoutingProviderContribution[];
+  customerIntakeSources: CustomerIntakeSource[];
   workstationSources: WorkstationSourceContribution[];
   agentRunAuditSources: AgentRunAuditSourceContribution[];
   biReportP0ProcessService: BiReportP0ProcessService | null;
@@ -263,6 +266,7 @@ function emptyStore(): MutableStore {
     attentionSources: [],
     operationSuggestionSources: [],
     roleHomeRoutingProviders: [],
+    customerIntakeSources: [],
     workstationSources: [],
     agentRunAuditSources: [],
     biReportP0ProcessService: null,
@@ -333,6 +337,8 @@ export function registerPackContributions(
     s.operationSuggestionSources.push(...contributions.operationSuggestionSources);
   if (contributions.roleHomeRoutingProviders)
     s.roleHomeRoutingProviders.push(...contributions.roleHomeRoutingProviders);
+  if (contributions.customerIntakeSources)
+    s.customerIntakeSources.push(...contributions.customerIntakeSources);
   if (contributions.workstationSources)
     s.workstationSources.push(...contributions.workstationSources);
   if (contributions.agentRunAuditSources)
@@ -476,6 +482,9 @@ export function getRegisteredOperationSuggestionSources(): ReadonlyArray<Operati
 }
 export function getRegisteredRoleHomeRoutingProviders(): ReadonlyArray<RoleHomeRoutingProviderContribution> {
   return store().roleHomeRoutingProviders;
+}
+export function getRegisteredCustomerIntakeSources(): ReadonlyArray<CustomerIntakeSource> {
+  return store().customerIntakeSources;
 }
 export function getRegisteredWorkstationSources(): ReadonlyArray<WorkstationSourceContribution> {
   return store().workstationSources;
