@@ -60,8 +60,8 @@ export const MAIL_SYNC_PASS_DEADLINE_SECONDS = MAIL_SYNC_LEASE_SECONDS - 60;
 export const MAIL_MAX_ATTACHMENTS_PER_MESSAGE = 500;
 /**
  * The most messages one pass stores as placeholders because the server gave no data for them. One such message is the
- * message's fault; this many in a row points at the server or the client, so the pass stops as `protocol_error`, which
- * the mailbox shows, keeping what it stored.
+ * message's fault; this many in one pass, counted together whether or not they come one after another, points at the
+ * server or the client, so the pass stops as `protocol_error`, which the mailbox shows, keeping what it stored.
  */
 export const MAIL_SYNC_MAX_UNREADABLE_PER_PASS = 20;
 /** How often a running pass compares its clock with the deadline. */
