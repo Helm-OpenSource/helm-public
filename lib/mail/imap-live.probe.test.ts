@@ -12,8 +12,9 @@ import { connectImapflow } from "./imap";
  * HELM_MEMBER_MAIL_IMAP_PORT) name the server. Every other run, `npm run test` included, skips it; no CI command sets
  * the variable. Reaching a real server is an external action: run it only with the mailbox owner's consent.
  *
- * It lists folders, opens the inbox read-only, searches the last day and reads at most one envelope. Assertions are
- * on shapes only and nothing is printed: no address, subject or password reaches the output.
+ * It lists folders, opens the inbox read-only, searches the last day and reads at most one message's server-side
+ * attributes and Message-ID. Assertions are on shapes only and nothing is printed: no address, subject or password
+ * reaches the output.
  */
 const credentialFile = process.env.MAIL_LIVE_PROBE_CREDENTIAL_FILE?.trim();
 
@@ -56,6 +57,10 @@ describe.skipIf(!credentialFile)("mail / live IMAP probe (manual)", () => {
         expect(headers).toHaveLength(1);
         expect(headers[0]!.sizeBytes).toBeGreaterThan(0);
         expect(Number.isNaN(headers[0]!.internalDate.getTime())).toBe(false);
+        const ids = [];
+        for await (const read of session.fetchMessageIds({ uids: [newest] })) ids.push(read);
+        expect(ids).toHaveLength(1);
+        expect(ids[0]!.rfcMessageId === null || typeof ids[0]!.rfcMessageId === "string").toBe(true);
       }
     } finally {
       await session.close();

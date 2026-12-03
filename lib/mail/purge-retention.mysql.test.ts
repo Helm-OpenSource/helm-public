@@ -69,6 +69,7 @@ const emptyImap: MailImapConnector = async () => ({
   openReadOnly: async () => ({ uidValidity: 1n, uidNext: 1 }),
   searchUidsSince: async () => [],
   fetchHeaders: () => (async function* () {})(),
+  fetchMessageIds: () => (async function* () {})(),
   fetchSource: async () => {
     throw new Error("the account is empty");
   },

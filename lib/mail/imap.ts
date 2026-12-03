@@ -17,7 +17,19 @@ export class MailImapError extends Error {
   }
 }
 
-export type MailImapHeader = { uid: number; rfcMessageId: string | null; sizeBytes: number; internalDate: Date };
+/**
+ * A server answer over the client's bounds (MAX_LITERAL_BYTES, MAX_LINE_BYTES below). It is recorded like any garbled
+ * answer, as `protocol_error`; the client has dropped the connection, so every later call on the session fails too.
+ */
+export class MailImapAnswerTooLarge extends MailImapError {
+  constructor() {
+    super("protocol_error");
+    this.name = "MailImapAnswerTooLarge";
+  }
+}
+
+/** What the server itself records for a message; nothing in it is written by the sender. */
+export type MailImapHeader = { uid: number; sizeBytes: number; internalDate: Date };
 export type MailImapAttachment = { filename: string; contentType: string; sizeBytes: number };
 /**
  * A message too large to fetch whole, reduced to its header block and one text part, as a message source the parser
@@ -33,6 +45,11 @@ export interface MailImapSession {
   searchUidsSince(since: Date): Promise<number[]>;
   /** Drain this before the next call on the same session: IMAP runs one command at a time. */
   fetchHeaders(range: { fromUid: number } | { uids: readonly number[] }): AsyncIterable<MailImapHeader>;
+  /**
+   * Each message's Message-ID, read from at most the first MESSAGE_ID_HEADER_MAX_BYTES of its header block; null when
+   * it has none there. Drain it like fetchHeaders.
+   */
+  fetchMessageIds(range: { fromUid: number } | { uids: readonly number[] }): AsyncIterable<{ uid: number; rfcMessageId: string | null }>;
   /** The whole message, at most `maxBytes` of it. */
   fetchSource(uid: number, maxBytes: number): Promise<{ source: Buffer; truncated: boolean }>;
   /** The header block and the first readable text part, together at most `maxBytes`. */
@@ -56,7 +73,11 @@ export type ImapflowClient = Pick<ImapFlow, "connect" | "logout" | "close" | "li
 
 /** Room for the header block of a message fetched by parts; anything longer is cut at a line end. */
 const HEADER_FETCH_MAX_BYTES = 256 * 1024;
+/** Room for the header block a Message-ID is read from; a Message-ID further down is not found. */
+const MESSAGE_ID_HEADER_MAX_BYTES = 64 * 1024;
 
+// imapflow's stream errors for an answer over maxLiteralSize or maxLineLength (handler/imap-stream.js).
+const OVER_BOUND_CODES = new Set(["LiteralTooLarge", "LineTooLarge"]);
 // imapflow error codes (imap-flow.js) and Node socket errors.
 const TIMEOUT_CODES = new Set(["CONNECT_TIMEOUT", "GREETING_TIMEOUT", "UPGRADE_TIMEOUT", "ETIMEOUT", "ETIMEDOUT"]);
 const UNREACHABLE_CODES = new Set([
@@ -97,9 +118,27 @@ export function classifyImapError(error: unknown): MailImapErrorCode {
 }
 
 function internalDateOf(message: FetchMessageObject): Date {
-  const date = message.internalDate instanceof Date ? message.internalDate : new Date(message.internalDate ?? message.envelope?.date ?? Number.NaN);
+  const date = message.internalDate instanceof Date ? message.internalDate : new Date(message.internalDate ?? Number.NaN);
   if (Number.isNaN(date.getTime())) throw new MailImapError("protocol_error");
   return date;
+}
+
+/**
+ * The first Message-ID field of a header block, unfolded, or null. A block cut at the fetch limit is read up to its last
+ * complete line, and a field on that line may be folded on past the cut, so it is not taken.
+ */
+function messageIdOf(block: Buffer): string | null {
+  const text = block.toString("utf8");
+  const blank = text.search(/\r?\n\r?\n/u);
+  const whole = blank >= 0 ? text.slice(0, blank) : text.slice(0, Math.max(0, text.lastIndexOf("\n")));
+  const lines = whole.split(/\r?\n/u);
+  const start = lines.findIndex((line) => /^message-id[ \t]*:/iu.test(line));
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && /^[ \t]/u.test(lines[end]!)) end += 1;
+  if (blank < 0 && end === lines.length) return null;
+  const value = [lines[start]!.slice(lines[start]!.indexOf(":") + 1), ...lines.slice(start + 1, end)].join("").trim();
+  return value || null;
 }
 
 type Leaf = { node: MessageStructureObject; related: boolean };
@@ -201,9 +240,10 @@ function textMessage(headerBlock: Buffer, part: MessageStructureObject | null, b
 
 /**
  * The largest literal (a counted block of bytes) and the longest line one server answer may hold; imapflow's defaults
- * are 1 GiB each. Every fetch asks for at most the sync's MAIL_NORMALIZE_SOURCE_MAX_BYTES (2 MiB), so a larger literal
- * means the server ignored the limit. A line carries no message content but grows with a long SEARCH answer or a long
- * address list in an ENVELOPE. An answer over either bound drops the connection and fails the call.
+ * are 1 GiB each. Every partial fetch asks for at most the sync's MAIL_NORMALIZE_SOURCE_MAX_BYTES (2 MiB), so a larger
+ * literal there means the server ignored the limit. BODYSTRUCTURE cannot be fetched in part: a name the sender wrote
+ * into it can exceed either bound. A line also grows with a long SEARCH answer. An answer over either bound drops the
+ * connection and fails the call with MailImapAnswerTooLarge.
  */
 const MAX_LITERAL_BYTES = 2 * 1024 * 1024 + 64 * 1024;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
@@ -228,9 +268,21 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
     } catch (error) {
       const event = state.lastError;
       state.lastError = null;
+      if ([event, error].some((cause) => OVER_BOUND_CODES.has((cause as { code?: unknown } | null)?.code as string))) throw new MailImapAnswerTooLarge();
       throw new MailImapError(classifyImapError(event ?? error));
     }
   };
+  /** Every message of the range, collected inside the guard so a failure part way through is classified too. */
+  const fetchEach = <T>(range: { fromUid: number } | { uids: readonly number[] }, query: Parameters<ImapflowClient["fetch"]>[1], row: (message: FetchMessageObject) => T) =>
+    (async function* () {
+      const target = "fromUid" in range ? `${range.fromUid}:*` : range.uids.join(",");
+      if (!target) return;
+      const rows: T[] = [];
+      await guard(async () => {
+        for await (const message of client.fetch(target, query, { uid: true })) rows.push(row(message));
+      });
+      yield* rows;
+    })();
   const fetchOne = async (uid: number, query: Parameters<ImapflowClient["fetchOne"]>[1]) => {
     const message = await client.fetchOne(String(uid), query, { uid: true });
     // false: the message was expunged since its header was read.
@@ -254,18 +306,19 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
         if (!Array.isArray(uids)) throw new MailImapError("protocol_error");
         return uids;
       }),
+    // Server-side attributes only. The envelope is left out: the sender writes it, and it cannot be fetched in part.
     fetchHeaders: (range) =>
-      (async function* () {
-        const target = "fromUid" in range ? `${range.fromUid}:*` : range.uids.join(",");
-        if (!target) return;
-        const rows: MailImapHeader[] = [];
-        await guard(async () => {
-          for await (const message of client.fetch(target, { uid: true, envelope: true, size: true, internalDate: true }, { uid: true })) {
-            rows.push({ uid: message.uid, rfcMessageId: message.envelope?.messageId ?? null, sizeBytes: message.size ?? 0, internalDate: internalDateOf(message) });
-          }
-        });
-        yield* rows;
-      })(),
+      fetchEach(range, { uid: true, size: true, internalDate: true }, (message) => ({
+        uid: message.uid,
+        sizeBytes: message.size ?? 0,
+        internalDate: internalDateOf(message),
+      })),
+    fetchMessageIds: (range) =>
+      fetchEach(range, { uid: true, bodyParts: [{ key: "HEADER", maxLength: MESSAGE_ID_HEADER_MAX_BYTES }] }, (message) => ({
+        uid: message.uid,
+        // A server that ignores the partial fetch sends more; only the bound is read.
+        rfcMessageId: message.headers ? messageIdOf(cutTo(message.headers, MESSAGE_ID_HEADER_MAX_BYTES).bytes) : null,
+      })),
     fetchSource: (uid, maxBytes) =>
       guard(async () => {
         const message = await fetchOne(uid, { uid: true, size: true, source: { maxLength: maxBytes } });

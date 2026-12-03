@@ -5,6 +5,7 @@ import { ImapFlow, type ImapFlowOptions, type MessageStructureObject } from "ima
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MailImapAnswerTooLarge,
   MailImapError,
   classifyImapError,
   connectImapflow,
@@ -12,7 +13,7 @@ import {
   type ImapflowClient,
   type MailImapConnector,
 } from "./imap";
-import { normalizeMailSource } from "./normalize";
+import { hashRfcMessageId, normalizeMailSource } from "./normalize";
 import { MAIL_NORMALIZE_SOURCE_MAX_BYTES } from "./sync";
 
 const INPUT = { host: "imap.example.com", port: 993, address: "alice@example.com", password: "app-secret-alice" };
@@ -135,8 +136,8 @@ describe("mail / imap port over imapflow (injected client)", () => {
   it("opens folders read-only and addresses every message by UID", async () => {
     const { connector, client } = fakeConnector((fake) => {
       fake.fetchRows = [
-        { seq: 1, uid: 5, size: 300, internalDate: new Date("2026-12-01T00:00:00Z"), envelope: { messageId: "<a@example.com>" } },
-        { seq: 2, uid: 6, size: 400, internalDate: "01-Dec-2026 01:00:00 +0000", envelope: {} },
+        { seq: 1, uid: 5, size: 300, internalDate: new Date("2026-12-01T00:00:00Z") },
+        { seq: 2, uid: 6, size: 400, internalDate: "01-Dec-2026 01:00:00 +0000" },
       ];
       fake.searchResult = [3, 9];
       fake.fetchOneResults = [{ seq: 1, uid: 7, size: 120, source: Buffer.from("abc") }];
@@ -152,8 +153,8 @@ describe("mail / imap port over imapflow (injected client)", () => {
     const since = new Date("2026-06-06T08:00:00Z");
     expect(await session.searchUidsSince(since)).toEqual([3, 9]);
     expect(await collect(session.fetchHeaders({ fromUid: 5 }))).toEqual([
-      { uid: 5, rfcMessageId: "<a@example.com>", sizeBytes: 300, internalDate: new Date("2026-12-01T00:00:00Z") },
-      { uid: 6, rfcMessageId: null, sizeBytes: 400, internalDate: new Date("2026-12-01T01:00:00Z") },
+      { uid: 5, sizeBytes: 300, internalDate: new Date("2026-12-01T00:00:00Z") },
+      { uid: 6, sizeBytes: 400, internalDate: new Date("2026-12-01T01:00:00Z") },
     ]);
     await collect(session.fetchHeaders({ uids: [3, 9] }));
     expect(await collect(session.fetchHeaders({ uids: [] }))).toEqual([]);
@@ -163,13 +164,75 @@ describe("mail / imap port over imapflow (injected client)", () => {
     const calls = client().calls;
     expect(calls).toContainEqual(["mailboxOpen", "已发送", { readOnly: true }]);
     expect(calls).toContainEqual(["search", { since }, { uid: true }]);
-    const headerQuery = { uid: true, envelope: true, size: true, internalDate: true };
+    // Server-side attributes only: nothing the sender wrote, so no message can make the listing fail.
+    const headerQuery = { uid: true, size: true, internalDate: true };
     expect(calls).toContainEqual(["fetch", "5:*", headerQuery, { uid: true }]);
     expect(calls).toContainEqual(["fetch", "3,9", headerQuery, { uid: true }]);
     expect(calls.filter((call) => call[0] === "fetch")).toHaveLength(2);
     expect(calls).toContainEqual(["fetchOne", "7", { uid: true, size: true, source: { maxLength: 100 } }, { uid: true }]);
     expect(calls.at(-1)).toEqual(["logout"]);
     expect(calls.some((call) => typeof call[0] === "string" && /store|flag|move|delete|expunge|append|copy/iu.test(call[0]))).toBe(false);
+  });
+
+  it("a listed message without the server's own date is a protocol error; the sender's Date header does not stand in", async () => {
+    const { connector } = fakeConnector((fake) => {
+      fake.fetchRows = [{ seq: 1, uid: 5, size: 300, envelope: { date: new Date("2026-12-01T00:00:00Z") } }];
+    });
+    const session = await connector(INPUT);
+    await expect(collect(session.fetchHeaders({ fromUid: 5 }))).rejects.toMatchObject({ code: "protocol_error" });
+  });
+
+  it("reads each Message-ID from the header block within a bound, unfolded, and only from a field known to be whole", async () => {
+    const folded = "Received: from relay\r\nmessage-ID:\r\n <folded@example.com>\r\nSubject: s\r\n\r\n";
+    const { connector, client } = fakeConnector();
+    const session = await connector(INPUT);
+    client().fetchRows = [
+      { seq: 1, uid: 5, headers: Buffer.from(folded) },
+      // No Message-ID field: the server sends the blank line only.
+      { seq: 2, uid: 6, headers: Buffer.from("\r\n") },
+      // Cut at the bound: the last complete line may be folded on past the cut, a partial line is never read.
+      { seq: 3, uid: 7, headers: Buffer.from("Subject: s\r\nMessage-ID: <cut@example.com>\r\n") },
+      { seq: 4, uid: 8, headers: Buffer.from("Subject: s\r\nMessage-ID: <partial@exam") },
+      // Cut further down: the field is followed by another, so it is whole.
+      { seq: 5, uid: 9, headers: Buffer.from("Message-ID: <whole@example.com>\r\nSubject: s\r\nX-Long: aaa") },
+      { seq: 6, uid: 10, headers: Buffer.from("Message-ID: <first@example.com>\r\nMessage-ID: <second@example.com>\r\n\r\n") },
+    ];
+    expect(await collect(session.fetchMessageIds({ fromUid: 5 }))).toEqual([
+      { uid: 5, rfcMessageId: "<folded@example.com>" },
+      { uid: 6, rfcMessageId: null },
+      { uid: 7, rfcMessageId: null },
+      { uid: 8, rfcMessageId: null },
+      { uid: 9, rfcMessageId: "<whole@example.com>" },
+      { uid: 10, rfcMessageId: "<first@example.com>" },
+    ]);
+    client().fetchRows = [];
+    expect(await collect(session.fetchMessageIds({ uids: [] }))).toEqual([]);
+    await collect(session.fetchMessageIds({ uids: [7] }));
+    const query = { uid: true, bodyParts: [{ key: "HEADER", maxLength: 65_536 }] };
+    expect(client().calls.filter((call) => call[0] === "fetch")).toEqual([
+      ["fetch", "5:*", query, { uid: true }],
+      ["fetch", "7", query, { uid: true }],
+    ]);
+    // The same key the parser derives from the whole message.
+    const parsed = await normalizeMailSource(Buffer.from(`${folded}body\r\n`), { bodyMaxBytes: 1000, sourceTruncated: false });
+    expect(hashRfcMessageId("<folded@example.com>")).toBe(parsed.rfcMessageIdHash);
+  });
+
+  it("an answer over either bound is told apart from other failures, and still reports protocol_error", async () => {
+    const { connector, client } = fakeConnector();
+    const session = await connector(INPUT);
+    for (const code of ["LiteralTooLarge", "LineTooLarge"]) {
+      // imapflow emits the stream's error, then the command in flight fails on the closed connection.
+      client().emit("error", imapError({ code }));
+      client().failNext = imapError({ code: "NoConnection" });
+      const error = await session.fetchSource(7, 100).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(MailImapAnswerTooLarge);
+      expect(error).toMatchObject({ code: "protocol_error", message: "protocol_error" });
+    }
+    client().failNext = imapError({ code: "CERT_HAS_EXPIRED" });
+    const other = await session.fetchSource(7, 100).catch((caught: unknown) => caught);
+    expect(other).toMatchObject({ code: "protocol_error" });
+    expect(other).not.toBeInstanceOf(MailImapAnswerTooLarge);
   });
 
   it("a failed search is an error, never an empty result", async () => {
@@ -433,8 +496,14 @@ async function startServer(mode: ServerMode): Promise<{ port: number; commands: 
           }
           reply(`* 1 FETCH (UID 3 RFC822.SIZE ${SOURCE.length} BODY[]<0> {${SOURCE.length}}\r\n${SOURCE})`);
           reply(`${tag} OK done`);
+        } else if (verb.startsWith("UID FETCH") && verb.includes("BODY.PEEK[HEADER]")) {
+          const header = SOURCE.slice(0, SOURCE.indexOf("\r\n\r\n") + 4);
+          reply(`* 1 FETCH (UID 3 BODY[HEADER]<0> {${header.length}}\r\n${header})`);
+          reply(`${tag} OK done`);
         } else if (verb.startsWith("UID FETCH")) {
-          reply(`* 1 FETCH (UID 3 RFC822.SIZE ${SOURCE.length} INTERNALDATE "03-Dec-2026 08:00:00 +0000" ENVELOPE ("Thu, 03 Dec 2026 08:00:00 +0000" "hello" NIL NIL NIL NIL NIL NIL NIL "<m3@example.com>"))`);
+          // Answers what was asked: the envelope only when it is requested.
+          const envelope = verb.includes("ENVELOPE") ? ' ENVELOPE ("Thu, 03 Dec 2026 08:00:00 +0000" "hello" NIL NIL NIL NIL NIL NIL NIL "<m3@example.com>")' : "";
+          reply(`* 1 FETCH (UID 3 RFC822.SIZE ${SOURCE.length} INTERNALDATE "03-Dec-2026 08:00:00 +0000"${envelope})`);
           reply(`${tag} OK done`);
         } else if (verb.startsWith("LOGOUT")) {
           reply("* BYE bye");
@@ -478,9 +547,8 @@ describe("mail / imap port against a loopback IMAP server", () => {
     expect((await session.listFolders()).find((folder) => folder.path === "Sent")?.specialUse).toBe("\\Sent");
     expect(await session.openReadOnly("INBOX")).toEqual({ uidValidity: 77n, uidNext: 4 });
     expect(await session.searchUidsSince(new Date("2026-06-06T08:00:00Z"))).toEqual([3]);
-    expect(await collect(session.fetchHeaders({ fromUid: 3 }))).toEqual([
-      { uid: 3, rfcMessageId: "<m3@example.com>", sizeBytes: SOURCE.length, internalDate: new Date("2026-12-03T08:00:00Z") },
-    ]);
+    expect(await collect(session.fetchHeaders({ fromUid: 3 }))).toEqual([{ uid: 3, sizeBytes: SOURCE.length, internalDate: new Date("2026-12-03T08:00:00Z") }]);
+    expect(await collect(session.fetchMessageIds({ uids: [3] }))).toEqual([{ uid: 3, rfcMessageId: "<m3@example.com>" }]);
     const fetched = await session.fetchSource(3, 1000);
     expect(fetched).toEqual({ source: Buffer.from(SOURCE), truncated: false });
     await session.close();
@@ -488,6 +556,8 @@ describe("mail / imap port against a loopback IMAP server", () => {
     expect(server.commands).toContainEqual("EXAMINE INBOX");
     expect(server.commands.some((command) => /^SELECT\b/iu.test(command))).toBe(false);
     expect(server.commands).toContainEqual("UID SEARCH SINCE 06-Jun-2026");
+    expect(server.commands).toContainEqual("UID FETCH 3:* (UID INTERNALDATE RFC822.SIZE)");
+    expect(server.commands).toContainEqual("UID FETCH 3 (UID BODY.PEEK[HEADER]<0.65536>)");
     expect(server.commands.find((command) => command.includes("BODY.PEEK[]"))).toMatch(/^UID FETCH 3 .*BODY\.PEEK\[\]<0\.1000>/u);
     expect(server.commands.some((command) => /\b(STORE|COPY|MOVE|EXPUNGE|APPEND)\b/u.test(command))).toBe(false);
   });
@@ -533,8 +603,12 @@ describe("mail / imap port against a loopback IMAP server", () => {
     const session = await loopbackConnector(server.port)(INPUT);
     await session.openReadOnly("INBOX");
     const started = Date.now();
-    await expect(session.fetchSource(3, 1000)).rejects.toBeInstanceOf(MailImapError);
+    await expect(session.fetchSource(3, 1000)).rejects.toBeInstanceOf(MailImapAnswerTooLarge);
     expect(Date.now() - started).toBeLessThan(2000);
+    // The client dropped the connection: the next call fails as well, for that reason and not as another answer too large.
+    const next = await session.openReadOnly("INBOX").catch((caught: unknown) => caught);
+    expect(next).toBeInstanceOf(MailImapError);
+    expect(next).not.toBeInstanceOf(MailImapAnswerTooLarge);
     await session.close();
   });
 

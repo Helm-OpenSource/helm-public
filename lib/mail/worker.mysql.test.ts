@@ -65,6 +65,11 @@ class FakeImap {
     await this.beforeConnect?.(address);
     const inbox = this.accounts.get(address) ?? [];
     let open: FakeMessage[] = [];
+    const select = (range: { fromUid: number } | { uids: readonly number[] }) => {
+      if (!("fromUid" in range)) return open.filter((m) => range.uids.includes(m.uid));
+      const selected = open.filter((m) => m.uid >= range.fromUid);
+      return selected.length === 0 && open.length > 0 ? [open[open.length - 1]!] : selected;
+    };
     const session: MailImapSession = {
       listFolders: async () => [{ path: "INBOX", specialUse: null }, { path: "Sent", specialUse: "\\Sent" }],
       openReadOnly: async (path) => {
@@ -76,10 +81,15 @@ class FakeImap {
         return open.filter((m) => m.internalDate.getTime() >= day).map((m) => m.uid);
       },
       fetchHeaders: (range) => {
-        let selected = "fromUid" in range ? open.filter((m) => m.uid >= range.fromUid) : open.filter((m) => range.uids.includes(m.uid));
-        if ("fromUid" in range && selected.length === 0 && open.length > 0) selected = [open[open.length - 1]!];
+        const selected = select(range);
         return (async function* () {
-          for (const m of selected) yield { uid: m.uid, rfcMessageId: `<${address}.${m.uid}@example.com>`, sizeBytes: m.source.length, internalDate: m.internalDate };
+          for (const m of selected) yield { uid: m.uid, sizeBytes: m.source.length, internalDate: m.internalDate };
+        })();
+      },
+      fetchMessageIds: (range) => {
+        const selected = select(range);
+        return (async function* () {
+          for (const m of selected) yield { uid: m.uid, rfcMessageId: `<${address}.${m.uid}@example.com>` };
         })();
       },
       fetchSource: async (uid, maxBytes) => {

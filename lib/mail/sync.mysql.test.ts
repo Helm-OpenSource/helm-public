@@ -1,4 +1,7 @@
+import net from "node:net";
+
 import type { PrismaClient } from "@prisma/client";
+import { ImapFlow } from "imapflow";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MailConfig } from "./config";
@@ -6,6 +9,7 @@ import { requestMailboxDisconnect } from "./connect";
 import type { MailCredentialVault } from "./credential-vault";
 import {
   MailImapError,
+  createImapflowConnector,
   type MailImapConnector,
   type MailImapErrorCode,
   type MailImapSession,
@@ -37,7 +41,17 @@ const T0 = new Date("2026-12-03T08:00:00.000Z");
 const DAY_MS = 86_400_000;
 const ADDRESS = "alice@example.com";
 const SECRET = "app-secret-alice";
-const PORT_METHODS = new Set(["listFolders", "openReadOnly", "searchUidsSince", "fetchHeaders", "fetchSource", "fetchTextParts", "abort", "close"]);
+const PORT_METHODS = new Set([
+  "listFolders",
+  "openReadOnly",
+  "searchUidsSince",
+  "fetchHeaders",
+  "fetchMessageIds",
+  "fetchSource",
+  "fetchTextParts",
+  "abort",
+  "close",
+]);
 
 const CONFIG: MailConfig = Object.freeze({
   imapHost: "imap.example.com",
@@ -149,6 +163,13 @@ class FakeImap {
     const live = () => {
       if (aborted) throw new MailImapError("unreachable");
     };
+    const select = (range: { fromUid: number } | { uids: readonly number[] }) => {
+      live();
+      const messages = [...opened().messages].sort((a, b) => a.uid - b.uid);
+      if (!("fromUid" in range)) return messages.filter((m) => range.uids.includes(m.uid));
+      const selected = messages.filter((m) => m.uid >= range.fromUid);
+      return selected.length === 0 && messages.length > 0 ? [messages[messages.length - 1]!] : selected;
+    };
     const fetchStep = async (uid: number) => {
       live();
       await Promise.race([this.beforeFetch?.(uid), abortedSignal]);
@@ -177,18 +198,18 @@ class FakeImap {
         return opened().messages.filter((m) => m.internalDate.getTime() >= day).map((m) => m.uid).sort((a, b) => a - b);
       },
       fetchHeaders: (range) => {
-        live();
-        const messages = [...opened().messages].sort((a, b) => a.uid - b.uid);
-        let selected: FakeMessage[];
-        if ("fromUid" in range) {
-          selected = messages.filter((m) => m.uid >= range.fromUid);
-          if (selected.length === 0 && messages.length > 0) selected = [messages[messages.length - 1]!];
-        } else {
-          selected = messages.filter((m) => range.uids.includes(m.uid));
-        }
         this.calls.push(`headers:${"fromUid" in range ? `${range.fromUid}:*` : range.uids.length}`);
+        const selected = select(range);
         return (async function* () {
-          for (const m of selected) yield { uid: m.uid, rfcMessageId: m.messageId, sizeBytes: m.sizeBytes, internalDate: m.internalDate };
+          for (const m of selected) yield { uid: m.uid, sizeBytes: m.sizeBytes, internalDate: m.internalDate };
+        })();
+      },
+      // The Message-ID as the server reads it from the header, which a test can set apart from the source's.
+      fetchMessageIds: (range) => {
+        this.calls.push(`messageIds:${"fromUid" in range ? `${range.fromUid}:*` : range.uids.join(",")}`);
+        const selected = select(range);
+        return (async function* () {
+          for (const m of selected) yield { uid: m.uid, rfcMessageId: m.messageId };
         })();
       },
       fetchSource: async (uid, maxBytes) => {
@@ -220,6 +241,89 @@ class FakeImap {
         return Reflect.get(target, property, receiver);
       },
     });
+  };
+}
+
+/**
+ * A loopback IMAP server for imapflow's real client, holding one inbox the test can add to and an empty sent folder.
+ * UID FETCH answers exactly the items asked for, partial fetches included, so a request for an item carrying the
+ * sender's text gets that text in full.
+ */
+type LoopbackMessage = { uid: number; source: string; internalDate: string; bodyStructure?: string };
+
+async function startLoopbackMailbox(inbox: LoopbackMessage[]): Promise<{ port: number; commands: string[]; close: () => Promise<void> }> {
+  const commands: string[] = [];
+  const sockets = new Set<net.Socket>();
+  const literal = (text: string) => `{${text.length}}\r\n${text}`;
+  const headerOf = (source: string) => source.slice(0, source.indexOf("\r\n\r\n") + 4);
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    const send = (text: string) => socket.write(`${text}\r\n`, "latin1");
+    send("* OK [CAPABILITY IMAP4rev1] ready");
+    let open: LoopbackMessage[] = [];
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("latin1");
+      for (let end = buffer.indexOf("\r\n"); end >= 0; end = buffer.indexOf("\r\n")) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const [tag, ...rest] = line.split(" ");
+        const command = rest.join(" ");
+        commands.push(command.startsWith("LOGIN") ? "LOGIN" : command);
+        if (command.startsWith("CAPABILITY")) send("* CAPABILITY IMAP4rev1");
+        else if (command === 'LIST "" ""') send('* LIST (\\Noselect) "/" ""');
+        else if (command.startsWith("LIST")) {
+          send('* LIST (\\HasNoChildren) "/" INBOX');
+          send('* LIST (\\HasNoChildren \\Sent) "/" Sent');
+        } else if (command.startsWith("EXAMINE")) {
+          open = command.includes("INBOX") ? inbox : [];
+          send(`* ${open.length} EXISTS`);
+          send("* OK [UIDVALIDITY 5] ok");
+          send(`* OK [UIDNEXT ${Math.max(0, ...open.map((m) => m.uid)) + 1}] ok`);
+        } else if (command.startsWith("UID SEARCH")) send(`* SEARCH ${open.map((m) => m.uid).join(" ")}`.trimEnd());
+        else if (command.startsWith("UID FETCH")) {
+          const [, , set = "", ...asked] = command.split(" ");
+          const items = asked.join(" ");
+          const from = set.endsWith(":*") ? Number(set.slice(0, -2)) : null;
+          let selected = from === null ? open.filter((m) => set.split(",").includes(String(m.uid))) : open.filter((m) => m.uid >= from);
+          if (from !== null && selected.length === 0 && open.length > 0) selected = [open[open.length - 1]!];
+          for (const m of selected) {
+            const answer = [`UID ${m.uid}`];
+            if (items.includes("RFC822.SIZE")) answer.push(`RFC822.SIZE ${m.source.length}`);
+            if (items.includes("INTERNALDATE")) answer.push(`INTERNALDATE "${m.internalDate}"`);
+            if (items.includes("ENVELOPE")) {
+              const subject = /^Subject: (.*)$/mu.exec(headerOf(m.source))?.[1] ?? "";
+              answer.push(`ENVELOPE ("${m.internalDate}" ${literal(subject)} NIL NIL NIL NIL NIL NIL NIL NIL)`);
+            }
+            if (items.includes("BODYSTRUCTURE")) answer.push(`BODYSTRUCTURE ${m.bodyStructure ?? '("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 1 1)'}`);
+            for (const [, section = "", max = "0"] of items.matchAll(/BODY\.PEEK\[([^\]]*)\]<0\.(\d+)>/gu)) {
+              const header = headerOf(m.source);
+              const data = section === "" ? m.source : section === "HEADER" ? header : m.source.slice(header.length);
+              answer.push(`BODY[${section}]<0> ${literal(data.slice(0, Number(max)))}`);
+            }
+            send(`* ${open.indexOf(m) + 1} FETCH (${answer.join(" ")})`);
+          }
+        } else if (command.startsWith("LOGOUT")) {
+          send("* BYE bye");
+          send(`${tag} OK done`);
+          socket.end();
+          continue;
+        }
+        send(`${tag} OK done`);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    port: (server.address() as net.AddressInfo).port,
+    commands,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resolve());
+      }),
   };
 }
 
@@ -556,6 +660,63 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     clock = new Date(T0.getTime() + 600_000);
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
     expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+  });
+
+  it("a per-message fetch failure other than an answer over the client's bounds stores nothing and keeps the cursor", async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 3), mail(2, 2), mail(3, 1));
+    imap.folder("Sent", "\\Sent");
+    imap.fetchFailure = (uid) => (uid === 2 ? new MailImapError("protocol_error") : null);
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "protocol_error", inserted: 1, placeholders: 0, duplicates: 0 });
+    expect((await messages(mailboxId)).map((row) => row.uid)).toEqual([3n]);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ backfillCursorUid: 3n });
+  });
+
+  it("a message whose answer is over the client's bounds becomes a placeholder; the pass ends there and the next one goes on", { timeout: 30_000 }, async () => {
+    // Over the client's bound for one counted block: listed with its envelope, this subject would fail every listing.
+    const subject = "x".repeat(2_200_000);
+    const source = (uid: number, subjectLine = `message ${uid}`) =>
+      `Message-ID: <m${uid}@example.com>\r\nFrom: sender@example.com\r\nTo: ${ADDRESS}\r\nSubject: ${subjectLine}\r\n\r\nbody ${uid}\r\n`;
+    const inbox: LoopbackMessage[] = [];
+    const server = await startLoopbackMailbox(inbox);
+    const connectImap = createImapflowConnector((options) => new ImapFlow({ ...options, host: "127.0.0.1", port: server.port, secure: false }));
+    try {
+      const mailboxId = await seedMailbox();
+      expect(await syncMailboxOnce(deps({ connectImap }), mailboxId)).toMatchObject({ outcome: "synced", inserted: 0 });
+
+      inbox.push(
+        { uid: 1, source: source(1), internalDate: "03-Dec-2026 06:00:00 +0000" },
+        {
+          uid: 2,
+          source: source(2, subject),
+          internalDate: "03-Dec-2026 07:00:00 +0000",
+          // Too large to fetch whole, and its structure names an attachment longer than the bound.
+          bodyStructure: `(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 8 1)("APPLICATION" "PDF" ("NAME" ${`{${subject.length}}\r\n${subject}`}) NIL NIL "BASE64" 100) "MIXED")`,
+        },
+        { uid: 3, source: source(3), internalDate: "03-Dec-2026 07:30:00 +0000" },
+      );
+      expect(await syncMailboxOnce(deps({ connectImap }), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 1, duplicates: 0 });
+      expect((await messages(mailboxId, "INBOX")).map((row) => [row.uid, row.bodyState])).toEqual([
+        [1n, "STORED"],
+        [2n, "PARSE_FAILED"],
+      ]);
+      // The placeholder keeps the Message-ID read from the head of its header, so a copy elsewhere is still found.
+      expect((await messages(mailboxId, "INBOX"))[1]!.rfcMessageIdHash).toBe(hashRfcMessageId("<m2@example.com>"));
+      expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 2n });
+      expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+
+      expect(await syncMailboxOnce(deps({ connectImap }), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+      expect((await messages(mailboxId, "INBOX")).map((row) => [row.uid, row.bodyState])).toEqual([
+        [1n, "STORED"],
+        [2n, "PARSE_FAILED"],
+        [3n, "STORED"],
+      ]);
+      expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 3n });
+      expect(server.commands.some((command) => command.includes("ENVELOPE"))).toBe(false);
+    } finally {
+      await server.close();
+    }
   });
 
   it("an oversized message stores only its text part, takes attachment metadata from the structure and is marked truncated", async () => {
@@ -1129,8 +1290,8 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   it("a second copy of a message under another UID is stored once", async () => {
     const mailboxId = await seedMailbox();
     const original = mail(2, 1, { messageId: "<copy@example.com>" });
-    // Back-fill takes 2 first. The server's envelope for the older copy has no Message-ID, so only the insert finds it
-    // already stored.
+    // Back-fill takes 2 first. The older copy's header as the server reads it has no Message-ID, so only the insert finds
+    // it already stored.
     imap.folder("INBOX").push({ ...original, uid: 1, messageId: null }, original);
     imap.folder("Sent", "\\Sent");
 
@@ -1213,7 +1374,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       const copy = mail(3, 1, { messageId: "<copy-secret@example.com>", subject: "Board minutes copy", from: "Erin Board <erin.board@example.com>" });
       imap.folder("INBOX").push(
         mail(1, 2, { subject: "Salary refuse-me review", from: "Frank Salary <frank.salary@example.com>", body: "figure 4242" }),
-        // The server's envelope for this copy has no Message-ID, so only the insert finds it stored already.
+        // This copy's header as the server reads it has no Message-ID, so only the insert finds it stored already.
         { ...copy, uid: 2, messageId: null },
         copy,
       );

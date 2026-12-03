@@ -6,7 +6,7 @@ import { writeAuditLog } from "@/lib/audit";
 
 import { MAIL_AUTH_FAILURE_LIMIT, type MailConfig } from "./config";
 import { defaultMailCredentialVault, type MailCredentialVault } from "./credential-vault";
-import { MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
+import { MailImapAnswerTooLarge, MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
 import { MailParseError, hashRfcMessageId, isStorableDateTime, normalizeMailSource, type NormalizedMail } from "./normalize";
 import type { MailFolderRole } from "./types";
 
@@ -180,6 +180,8 @@ type Pass = {
   token: string;
   started: number;
   remaining: number;
+  /** The client dropped the connection over an answer too large: the pass opens and fetches nothing more. */
+  sessionLost: boolean;
   counts: Omit<MailSyncResult, "outcome">;
 };
 type Step = { lastUid: number } | { cursor: number };
@@ -462,23 +464,34 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
 }
 
 /**
- * One message: skipped if already stored, otherwise fetched, parsed and committed together with the watermark step.
+ * One message: skipped if already stored under its UID or its Message-ID, otherwise fetched, parsed and committed
+ * together with the watermark step. The Message-ID is read on its own, within a bound, before the message is fetched.
  * A message the database refuses (a value the sender shaped that got past the parser, say) is stored as a placeholder
  * instead, so one message cannot hold the folder back for good. When even the placeholder is refused, the pass stops
  * here with `store_failed` and the next pass tries the message again. The database's error is never logged: it can
  * quote the values.
+ *
+ * A message whose answer is over the client's bounds (a name in its structure longer than the bound, say) is stored as
+ * a placeholder too. The client has dropped the connection by then, so the pass ends after it and the next pass goes on.
  */
 async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
-  const headerHash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
-  if (await messageExists(pass, folder, header.uid, headerHash)) {
-    await advanceOnly(pass, folder, step);
-    pass.counts.duplicates += 1;
-    return;
-  }
+  if (await messageExists(pass, folder, header.uid, null)) return skipDuplicate(pass, folder, step);
   // The server's own date for the message; one the column cannot hold is a garbled answer.
   if (!isStorableDateTime(header.internalDate)) throw new MailImapError("protocol_error");
 
-  let fetched = await fetchMail(pass, header);
+  let headerHash: string | null = null;
+  let fetched: Fetched;
+  try {
+    const [read] = await collect(pass.session.fetchMessageIds({ uids: [header.uid] }));
+    headerHash = read?.uid === header.uid && read.rfcMessageId !== null ? hashRfcMessageId(read.rfcMessageId) : null;
+    if (headerHash !== null && (await messageExists(pass, folder, header.uid, headerHash))) return skipDuplicate(pass, folder, step);
+    fetched = await fetchMail(pass, header);
+  } catch (error) {
+    if (!(error instanceof MailImapAnswerTooLarge)) throw error;
+    log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "answer_too_large" });
+    pass.sessionLost = true;
+    fetched = null;
+  }
   let stored: "stored" | "duplicate";
   try {
     stored = await storeMessage(pass, folder, header, step, headerHash, fetched);
@@ -499,6 +512,11 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
   else pass.counts.placeholders += 1;
 }
 
+async function skipDuplicate(pass: Pass, folder: FolderState, step: Step): Promise<void> {
+  await advanceOnly(pass, folder, step);
+  pass.counts.duplicates += 1;
+}
+
 /** First sight of a folder: everything already in it is back-fill, newest first; only later arrivals are new mail. */
 async function createFolderState(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }) {
   const rows = await pass.deps.db.$executeRaw`
@@ -511,7 +529,8 @@ async function createFolderState(pass: Pass, role: MailFolderRole, path: string,
 /**
  * The folder's UIDs were renumbered (UIDVALIDITY changed) or the role now points at another folder. Rows already
  * stored are moved to their new UIDs by Message-ID, nothing is deleted, and the folder starts over as on first sight:
- * back-fill walks the window again and fetches only messages that have no row.
+ * back-fill walks the window again and fetches only messages that have no row. The Message-IDs are read for the whole
+ * folder in one command, each from a bounded head of its header block.
  */
 async function realignFolder(pass: Pass, role: MailFolderRole, path: string, opened: { uidValidity: bigint; uidNext: number }, samePath: boolean) {
   const { db } = pass.deps;
@@ -522,9 +541,9 @@ async function realignFolder(pass: Pass, role: MailFolderRole, path: string, ope
   const wanted = new Set(known.map((row) => row.rfcMessageIdHash));
   const moves = new Map<string, number>();
   if (wanted.size > 0) {
-    for (const header of await collect(pass.session.fetchHeaders({ fromUid: 1 }))) {
-      const hash = header.rfcMessageId === null ? null : hashRfcMessageId(header.rfcMessageId);
-      if (hash !== null && wanted.has(hash) && !moves.has(hash)) moves.set(hash, header.uid);
+    for (const read of await collect(pass.session.fetchMessageIds({ fromUid: 1 }))) {
+      const hash = read.rfcMessageId === null ? null : hashRfcMessageId(read.rfcMessageId);
+      if (hash !== null && wanted.has(hash) && !moves.has(hash)) moves.set(hash, read.uid);
     }
   }
   for (const [hash, uid] of moves) {
@@ -575,7 +594,7 @@ async function syncNewMail(pass: Pass, role: MailFolderRole, path: string): Prom
     .filter((header) => header.uid > folder.lastUid)
     .sort((a, b) => a.uid - b.uid);
   for (const header of fresh) {
-    if (!takeOne(pass)) break;
+    if (pass.sessionLost || !takeOne(pass)) break;
     await syncMessage(pass, folder, header, { lastUid: header.uid });
   }
   return folder;
@@ -583,7 +602,7 @@ async function syncNewMail(pass: Pass, role: MailFolderRole, path: string): Prom
 
 /** Older mail inside the look-back window, newest first, below the back-fill cursor. */
 async function backfill(pass: Pass, folder: FolderState): Promise<void> {
-  if (folder.backfillDone || pass.remaining <= 0) return;
+  if (folder.backfillDone || pass.remaining <= 0 || pass.sessionLost) return;
   const opened = await pass.session.openReadOnly(folder.path);
   // Renumbered since the start of this pass: realigned on the next one.
   if (opened.uidValidity !== folder.uidValidity) return;
@@ -596,7 +615,7 @@ async function backfill(pass: Pass, folder: FolderState): Promise<void> {
   const headers = new Map((await collect(pass.session.fetchHeaders({ uids: chosen }))).map((header) => [header.uid, header]));
   let handled = 0;
   for (const uid of chosen) {
-    if (!takeOne(pass)) break;
+    if (pass.sessionLost || !takeOne(pass)) break;
     const header = headers.get(uid);
     // SEARCH SINCE compares whole days, so the cutoff day can bring messages a few hours too old; an expunged message
     // has no header. Either way the cursor moves past it.
@@ -622,7 +641,10 @@ async function syncFolders(pass: Pass): Promise<boolean> {
     null;
   const targets: Array<[MailFolderRole, string]> = sentPath === null ? [["INBOX", "INBOX"]] : [["INBOX", "INBOX"], ["SENT", sentPath]];
   const states: FolderState[] = [];
-  for (const [role, path] of targets) states.push(await syncNewMail(pass, role, path));
+  for (const [role, path] of targets) {
+    if (pass.sessionLost) break;
+    states.push(await syncNewMail(pass, role, path));
+  }
   for (const folder of states) await backfill(pass, folder);
   return sentPath !== null;
 }
@@ -678,7 +700,7 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
       if (!(await markConnected(deps, mailboxId, token, credentialRef))) return "not_active";
       if (mailbox.retiredCredentialRef !== null) await retireCredential(deps, mailboxId, token, mailbox.retiredCredentialRef);
 
-      const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, counts };
+      const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, sessionLost: false, counts };
       const sentFound = await syncFolders(pass);
       // A missing sent folder stays reported; any other earlier error is cleared by a complete pass.
       const finished = await deps.db.$executeRaw`
