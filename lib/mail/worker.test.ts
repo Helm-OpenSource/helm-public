@@ -15,6 +15,24 @@ import { MAIL_WORKER_CLEANUP_BUDGET_SECONDS, runMailWorkerCli, runMailWorkerPass
  * selects, is tested against MySQL in lib/mail/worker.mysql.test.ts and the steps' own test files.
  */
 
+/** Stands in for the client the command line opens when none is passed in. */
+const prismaClients = vi.hoisted(() => [] as Array<{ options: unknown; disconnected: boolean }>);
+vi.mock("@prisma/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@prisma/client")>()),
+  PrismaClient: class {
+    readonly record: { options: unknown; disconnected: boolean };
+    constructor(options: unknown) {
+      this.record = { options, disconnected: false };
+      prismaClients.push(this.record);
+    }
+    async $queryRaw() {
+      return [];
+    }
+    async $disconnect() {
+      this.record.disconnected = true;
+    }
+  },
+}));
 vi.mock("./purge", () => ({
   destroyOrphanedCredentials: vi.fn(),
   destroyRetiredCredentials: vi.fn(),
@@ -396,6 +414,17 @@ describe("mail worker command line", () => {
   ])("%s is a usage error", async (arg) => {
     expect(await cli(["--once", arg])).toBe(2);
     expect(order).toEqual([]);
+  });
+
+  it("without a client passed in, the command line opens its own with Prisma's logging off and closes it on return", async () => {
+    prismaClients.length = 0;
+    vi.stubEnv("DATABASE_URL", "mysql://worker@db.example.com:3306/helm");
+    try {
+      expect(await runMailWorkerCli(["--once"], { now: () => clock, connectImap, vault, config: CONFIG, workerId: "worker-a", syncEnabled: true })).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(prismaClients).toEqual([{ options: { datasources: { db: { url: "mysql://worker@db.example.com:3306/helm" } }, log: [] }, disconnected: true }]);
   });
 
   it("a configuration error exits 1 before any step, naming the key but no value", async () => {

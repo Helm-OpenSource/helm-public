@@ -149,7 +149,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 
 1. 实现上述端口，`destroyRequired` 设为 `true`。
 2. 网页进程和工作进程各自在组合根里调用一次 `registerMailCredentialVault(vault)`。网页进程只需要写入权限。
-3. 工作进程需要读取和删除权限。部署用自己的入口先注册凭据库，再调用 `runMailWorkerCli(process.argv.slice(2))`，并以返回值作为退出码。Core 自带的 `scripts/mail-worker.ts` 不做注册，只能配合缺省实现使用。
+3. 工作进程需要读取和删除权限。部署用自己的入口先注册凭据库，再调用 `runMailWorkerCli(process.argv.slice(2))`，并以返回值作为退出码。Core 自带的 `scripts/mail-worker.ts` 不做注册，只能配合缺省实现使用。`runMailWorkerCli` 自己建立数据库连接，并在返回前关闭。这个连接关闭了 Prisma 自带的日志：查询失败时 Prisma 打印的错误文本可能引用写入的值（主题、地址、正文片段），工作进程只记闭集码。
 
 ## 保留与断开
 

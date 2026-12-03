@@ -13,17 +13,13 @@
  * Prints one JSON summary line per pass. Exit codes: 0 ok / stopped, 2 usage, 1 failure.
  */
 
-import { db } from "@/lib/db";
 import { runMailWorkerCli } from "@/lib/mail/worker";
 
+// runMailWorkerCli opens and closes its own database client, with Prisma's logging off.
 runMailWorkerCli(process.argv.slice(2))
-  .then(async (code) => {
-    await db.$disconnect();
-    process.exit(code);
-  })
-  .catch(async () => {
+  .then((code) => process.exit(code))
+  .catch(() => {
     // The error text may name the database; the worker logs closed codes only.
     console.error(JSON.stringify({ ok: false, code: "failed" }));
-    await db.$disconnect();
     process.exit(1);
   });

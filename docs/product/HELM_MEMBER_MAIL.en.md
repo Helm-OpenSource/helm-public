@@ -149,7 +149,7 @@ Callers treat any exception from an implementation as `vault_unavailable`, so im
 
 1. Implement the port above with `destroyRequired` set to `true`.
 2. Call `registerMailCredentialVault(vault)` once in the composition root of both the web process and the worker. The web process needs write access only.
-3. The worker needs read and delete access. The deployment's own entry point registers the vault, then calls `runMailWorkerCli(process.argv.slice(2))` and exits with its return value. Core's `scripts/mail-worker.ts` registers nothing and works with the default implementation only.
+3. The worker needs read and delete access. The deployment's own entry point registers the vault, then calls `runMailWorkerCli(process.argv.slice(2))` and exits with its return value. Core's `scripts/mail-worker.ts` registers nothing and works with the default implementation only. `runMailWorkerCli` opens its own database connection and closes it before it returns. That connection has Prisma's own logging off: the error text Prisma prints for a failed query can quote the values written (a subject, an address, a piece of a body), and the worker logs closed codes only.
 
 ## Retention and disconnect
 

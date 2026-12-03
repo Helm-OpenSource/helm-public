@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { PrismaClient } from "@prisma/client";
+import { PrismaClient } from "@prisma/client";
 
 import { isMemberMailEnabled } from "@/lib/feature-flags";
+import { readEnvVarFromRootFiles } from "@/lib/root-env";
 
 import { MailConfigError, readMailConfig } from "./config";
 import { getMailCredentialVault } from "./credential-vault";
@@ -96,6 +97,17 @@ export async function listDueMailboxes(db: PrismaClient, input: { now: Date; int
       AND (m.kind = 'SHARED' OR ${MAILBOX_OWNER_IS_ACTIVE_MEMBER})
     ORDER BY m.lastSyncAttemptAt, m.id`;
   return rows.map((row) => row.id);
+}
+
+/**
+ * The worker's own database client, with Prisma's logging off. The shared client (lib/db) logs every failed query,
+ * and a failed insert's message can quote the values it was given: a subject, an address, a piece of the body. The
+ * worker reports such a failure by closed code instead. The connection string is found as lib/db finds it.
+ */
+export function createMailWorkerDatabase(
+  url: string | undefined = process.env.DATABASE_URL ?? readEnvVarFromRootFiles("DATABASE_URL", { fileNames: [".env.local", ".env"] }),
+): PrismaClient {
+  return new PrismaClient({ ...(url ? { datasources: { db: { url } } } : {}), log: [] });
 }
 
 /** A heartbeat that cannot be written is the monitor's to notice; it must not stop an erasure. */
@@ -248,7 +260,7 @@ function parseArgs(argv: readonly string[]): CliArgs | { error: string } {
 
 /**
  * The worker's command line, also called by a deployment's own entry point after it has registered its credential
- * vault. Returns the exit code: 0 done or stopped, 2 usage error, 1 failure (configuration, or a step that failed
+ * vault. Unless one is passed in, it opens its own database client (createMailWorkerDatabase) and closes it on return. Returns the exit code: 0 done or stopped, 2 usage error, 1 failure (configuration, or a step that failed
  * under --once). Prints one JSON line per pass. With the feature off it prints {"ok":true,"code":"disabled"} first and
  * goes on erasing. SIGTERM or SIGINT lets the mailboxes in hand finish and give back their leases, then returns; a
  * second one exits 1 at once.
@@ -281,8 +293,10 @@ export async function runMailWorkerCli(argv: readonly string[], overrides: Parti
     wake?.();
   };
   const heartbeatFile = args.heartbeatFile;
+  // A client the command line made itself is its own to close.
+  const ownDb = overrides.db ? null : createMailWorkerDatabase();
   const deps: MailWorkerDeps = {
-    db: overrides.db ?? (await import("@/lib/db")).db,
+    db: overrides.db ?? ownDb!,
     now: overrides.now ?? (() => new Date()),
     connectImap: overrides.connectImap ?? connectImapflow,
     vault: overrides.vault ?? getMailCredentialVault(),
@@ -322,5 +336,6 @@ export async function runMailWorkerCli(argv: readonly string[], overrides: Parti
   } finally {
     process.off("SIGTERM", onSignal);
     process.off("SIGINT", onSignal);
+    await ownDb?.$disconnect();
   }
 }

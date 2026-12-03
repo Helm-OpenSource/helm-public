@@ -23,6 +23,7 @@ import {
   type MailSyncDeps,
 } from "./sync";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
+import { createMailWorkerDatabase } from "./worker";
 
 /**
  * The IMAP sync on a disposable MySQL (see lib/mail/testing/mysql-fixture.ts). The sync runs through the worker
@@ -1192,6 +1193,44 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.beforeFetch = null;
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
     expect(await messages(mailboxId)).toHaveLength(4);
+  });
+
+  it("the worker's database client prints nothing when the database refuses a message or finds it stored already", async () => {
+    // A database that refuses one marked message.
+    await admin.$executeRawUnsafe("ALTER TABLE MailMessage ADD CONSTRAINT mail_test_refuse_marked CHECK (subject NOT LIKE '%refuse-me%')");
+    const db = createMailWorkerDatabase(process.env.MAIL_WORKER_DATABASE_URL);
+    const output: string[] = [];
+    const capture = (chunk: unknown) => output.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8"));
+    for (const stream of [process.stdout, process.stderr]) {
+      vi.spyOn(stream, "write").mockImplementation(((chunk: unknown) => (capture(chunk), true)) as typeof stream.write);
+    }
+    for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => capture(args.map(String).join(" ")));
+    }
+    try {
+      const mailboxId = await seedMailbox();
+      const copy = mail(3, 1, { messageId: "<copy-secret@example.com>", subject: "Board minutes copy", from: "Erin Board <erin.board@example.com>" });
+      imap.folder("INBOX").push(
+        mail(1, 2, { subject: "Salary refuse-me review", from: "Frank Salary <frank.salary@example.com>", body: "figure 4242" }),
+        // The server's envelope for this copy has no Message-ID, so only the insert finds it stored already.
+        { ...copy, uid: 2, messageId: null },
+        copy,
+      );
+      imap.folder("Sent", "\\Sent");
+
+      expect(await syncMailboxOnce(deps({ db }), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 1, duplicates: 1 });
+      const printed = output.join("\n");
+      expect(printed).toContain("stored_as_placeholder");
+      // Nothing from Prisma at all: its error text can quote what it was given.
+      expect(printed).not.toMatch(/prisma|invocation|constraint/iu);
+      for (const forbidden of ["Salary", "refuse-me", "frank", "4242", "Board", "erin", "copy-secret", "@example.com", "Message-ID"]) {
+        expect(printed).not.toContain(forbidden);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      await db.$disconnect();
+      await admin.$executeRawUnsafe("ALTER TABLE MailMessage DROP CHECK mail_test_refuse_marked");
+    }
   });
 
   it("no log line carries a subject, an address or body text", async () => {
