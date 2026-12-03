@@ -414,9 +414,11 @@ describe("mail / normalize", () => {
       (caught: unknown) => caught,
     );
     expect(Date.now() - started).toBeLessThan(3000);
-    // Even cut, nesting this deep is more than the converter takes: the message is unreadable, and is stored as a
-    // placeholder, instead of holding up the worker for a minute.
-    expect(outcome).toBeInstanceOf(MailParseError);
+    // Whether the converter gets through 256 KiB of nesting depends on the runtime's stack size: with Node's default it
+    // runs out of stack and the message is unreadable (stored as a placeholder); with a larger stack it is converted and
+    // marked truncated. Either way it no longer holds up the worker for a minute.
+    if (outcome instanceof MailParseError) return;
+    expect(outcome).toMatchObject({ truncated: true });
   });
 
   it("HTML longer than the converter's limit is cut and the body marked truncated", async () => {

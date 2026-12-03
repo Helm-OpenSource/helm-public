@@ -328,6 +328,18 @@ describe("mail / imap port over imapflow (injected client)", () => {
       expect(mail.subject).toBe("long");
     });
 
+    it("attachment names and types from the structure are well-formed text", async () => {
+      const lone: MessageStructureObject = {
+        type: "multipart/mixed",
+        childNodes: [{ part: "1", type: "application/x-\uD800", encoding: "base64", size: 8, disposition: "attachment", dispositionParameters: { filename: "\uD800A.pdf" } }],
+      };
+      const { connector } = fakeConnector((fake) => {
+        fake.fetchOneResults = [{ seq: 1, uid: 11, bodyStructure: lone, headers: Buffer.from("Subject: s\r\n\r\n") }];
+      });
+      const session = await connector(INPUT);
+      expect((await session.fetchTextParts(11, 10_000)).attachments).toEqual([{ filename: "\uFFFDA.pdf", contentType: "application/x-\uFFFD", sizeBytes: 6 }]);
+    });
+
     it("uses the HTML part when there is no plain text, and still lists a message with no text at all", async () => {
       const htmlOnly: MessageStructureObject = {
         type: "multipart/mixed",

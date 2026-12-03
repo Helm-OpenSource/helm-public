@@ -137,9 +137,10 @@ function planTextParts(structure: MessageStructureObject): { text: MessageStruct
       return !(related && node.id);
     })
     .map(({ node }) => ({
-      // The same column widths the parser's values are cut to.
-      filename: cutChars(node.dispositionParameters?.filename ?? node.parameters?.name ?? "", 255),
-      contentType: cutChars(node.type || "application/octet-stream", 127),
+      // The same column widths the parser's values are cut to, and well-formed like them (a decoded name can carry a
+      // lone surrogate).
+      filename: cutChars((node.dispositionParameters?.filename ?? node.parameters?.name ?? "").toWellFormed(), 255),
+      contentType: cutChars((node.type || "application/octet-stream").toWellFormed(), 127),
       // BODYSTRUCTURE gives the encoded size; base64 carries three bytes in four.
       sizeBytes: node.encoding?.toLowerCase() === "base64" ? Math.floor(((node.size ?? 0) * 3) / 4) : (node.size ?? 0),
     }));

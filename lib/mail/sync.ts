@@ -637,7 +637,8 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
     return "credential_missing";
   }
 
-  // From here on, whatever does not return by the deadline is given up: the vault, the connection, any IMAP call.
+  // From here on, the credential, the connection and every IMAP call are given up at the deadline. Database calls and
+  // the vault's destroy are not raced; they are bounded by their own clients.
   const expired = new AbortController();
   let session: MailImapSession | null = null;
   const deadline = started.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000;
