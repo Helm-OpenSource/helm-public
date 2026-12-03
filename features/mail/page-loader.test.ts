@@ -1,6 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MailConfigError } from "@/lib/mail/config";
 import type { MailboxView, MailMessageView, MailThreadView, MailViewer } from "@/lib/mail/types";
@@ -31,7 +31,7 @@ vi.mock("@/lib/auth/session", () => ({
 vi.mock("@/lib/feature-flags", () => ({ isMemberMailEnabledForUser: () => page.enabled }));
 vi.mock("@/lib/db", () => ({ db: untouchableDb() }));
 
-import { loadMailPage, MAX_THREAD_BODIES } from "./page-loader";
+import { loadMailPage, MAX_THREAD_BODIES, MAX_THREAD_BODY_BYTES } from "./page-loader";
 
 /**
  * Any direct use of the client fails the test: a raw query, a transaction or a model delegate. The loader may only hand
@@ -110,6 +110,7 @@ describe("loadMailPage", () => {
       selectedMailbox: null,
       threads: [],
       nextCursor: null,
+      cursorRejected: false,
       thread: null,
     });
     expect(mail.listReadableMailboxes).toHaveBeenCalledWith(db, viewer);
@@ -125,6 +126,7 @@ describe("loadMailPage", () => {
     expect(raced.selectedMailbox).toEqual(mailbox());
     expect(raced.threads).toEqual([]);
     expect(raced.nextCursor).toBeNull();
+    expect(raced.cursorRejected).toBe(false);
     expect(raced.thread).toBeNull();
     expect(mail.getMailThread).toHaveBeenCalledWith(db, viewer, { mailboxId: "mb-own", threadKey: "thread-1" });
     expect(mail.getMailMessageBody).not.toHaveBeenCalled();
@@ -145,6 +147,7 @@ describe("loadMailPage", () => {
     expect(mail.listMailThreads).toHaveBeenLastCalledWith(db, viewer, { mailboxId: "mb-own", cursor: null });
     expect(first.threads).toEqual([summary]);
     expect(first.nextCursor).toBe("next-1");
+    expect(first.cursorRejected).toBe(false);
     expect(first.thread).toBeNull();
 
     const second = await loadMailPage(db, viewer, { mailboxId: "mb-shared", cursor: "next-1" });
@@ -162,7 +165,7 @@ describe("loadMailPage", () => {
     const data = await loadMailPage(db, viewer, { threadKey: "thread-1" });
 
     const newest = long.messages.slice(-MAX_THREAD_BODIES).map((entry) => entry.id);
-    expect(mail.getMailMessageBody.mock.calls.map(([, , input]) => input.messageId)).toEqual(newest);
+    expect(mail.getMailMessageBody.mock.calls.map(([, , input]) => input.messageId)).toEqual([...newest].reverse());
     for (const [calledDb, calledViewer] of mail.getMailMessageBody.mock.calls) {
       expect(calledDb).toBe(db);
       expect(calledViewer).toBe(viewer);
@@ -172,9 +175,69 @@ describe("loadMailPage", () => {
     expect(Object.keys(data.thread?.bodies ?? {}).sort()).toEqual(newest.filter((id) => id !== "msg-24").sort());
     expect(data.thread?.bodies["msg-23"]).toEqual({ bodyState: "STORED", text: "body of msg-23", truncated: false });
   });
+
+  it("stops loading bodies once their UTF-8 size would pass the page budget", async () => {
+    const db = untouchableDb();
+    mail.getMailThread.mockResolvedValue(threadOf(5));
+    // Three bytes per character: each body is under half the budget in characters but over half of it in bytes.
+    const large = "中".repeat(Math.floor(MAX_THREAD_BODY_BYTES / 6) + 1);
+    mail.getMailMessageBody.mockImplementation(async (_db: unknown, _viewer: unknown, input: { messageId: string }) =>
+      ({ bodyState: "STORED", text: input.messageId === "msg-2" ? "small" : large, truncated: false }));
+
+    const data = await loadMailPage(db, viewer, { threadKey: "thread-1" });
+
+    // Newest first: msg-4 fits, msg-3 would pass the budget, and nothing older is read after that.
+    expect(mail.getMailMessageBody.mock.calls.map(([, , input]) => input.messageId)).toEqual(["msg-4", "msg-3"]);
+    expect(Object.keys(data.thread?.bodies ?? {})).toEqual(["msg-4"]);
+  });
+
+  it("opens one more body on request when it belongs to the open thread", async () => {
+    const db = untouchableDb();
+    const long = threadOf(MAX_THREAD_BODIES + 5);
+    mail.getMailThread.mockResolvedValue(long);
+
+    const data = await loadMailPage(db, viewer, { threadKey: "thread-1", messageId: "msg-0" });
+
+    expect(mail.getMailMessageBody).toHaveBeenLastCalledWith(db, viewer, { messageId: "msg-0" });
+    expect(mail.getMailMessageBody).toHaveBeenCalledTimes(MAX_THREAD_BODIES + 1);
+    expect(data.thread?.bodies["msg-0"]).toEqual({ bodyState: "STORED", text: "body of msg-0", truncated: false });
+  });
+
+  it("ignores a requested message that is not in the open thread", async () => {
+    const db = untouchableDb();
+    mail.getMailThread.mockResolvedValue(threadOf(3));
+
+    const data = await loadMailPage(db, viewer, { threadKey: "thread-1", messageId: "msg-in-another-thread" });
+
+    expect(mail.getMailMessageBody.mock.calls.map(([, , input]) => input.messageId)).toEqual(["msg-2", "msg-1", "msg-0"]);
+    expect(Object.keys(data.thread?.bodies ?? {}).sort()).toEqual(["msg-0", "msg-1", "msg-2"]);
+
+    mail.getMailMessageBody.mockClear();
+    const withoutThread = await loadMailPage(db, viewer, { messageId: "msg-0" });
+    expect(withoutThread.thread).toBeNull();
+    expect(mail.getMailMessageBody).not.toHaveBeenCalled();
+  });
+
+  it("marks a cursor the access module rejects, and only when one was passed", async () => {
+    const db = untouchableDb();
+    mail.listMailThreads.mockResolvedValue(null);
+
+    expect((await loadMailPage(db, viewer, { cursor: "stale" })).cursorRejected).toBe(true);
+    expect((await loadMailPage(db, viewer, {})).cursorRejected).toBe(false);
+  });
 });
 
 describe("/mail page", () => {
+  const logged = { warn: vi.spyOn(console, "warn"), error: vi.spyOn(console, "error") };
+  beforeEach(() => {
+    logged.warn.mockReset().mockImplementation(() => undefined);
+    logged.error.mockReset().mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    logged.warn.mockReset();
+    logged.error.mockReset();
+  });
+
   async function renderPage(searchParams: Record<string, string | string[] | undefined> = {}) {
     const { default: Page } = await import("@/app/(workspace)/mail/page");
     return renderToStaticMarkup(await Page({ searchParams: Promise.resolve(searchParams) }));
@@ -197,18 +260,42 @@ describe("/mail page", () => {
     expect(html).toContain("公司邮件暂时不可用");
     expect(html).not.toContain("HELM_MEMBER_MAIL");
     expect(html).not.toContain("lower-case");
+    expect(logged.warn.mock.calls).toEqual([[JSON.stringify({ event: "mail_page_unavailable", code: "mail_config_invalid" })]]);
+    expect(logged.error).not.toHaveBeenCalled();
   });
 
-  it("lets any other failure reach the error page", async () => {
-    mail.listReadableMailboxes.mockRejectedValue(new Error("connection lost"));
+  it("sends any other failure to the error page without its message, and logs a closed code only", async () => {
+    const detail = "Raw query failed. Code: `1142`. Message: `SELECT command denied to user 'web'@'host' for table 'Mailbox'`";
+    mail.listReadableMailboxes.mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError(detail, { code: "P2010", clientVersion: "test", meta: { code: "1142" } }),
+    );
 
-    await expect(renderPage()).rejects.toThrow("connection lost");
+    const failure = await renderPage().then(() => null, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe("mail page failed");
+    expect((failure as Error).cause).toBeUndefined();
+    expect(logged.error.mock.calls).toEqual([[JSON.stringify({ event: "mail_page_failed", code: "P2010" })]]);
+
+    logged.error.mockClear();
+    mail.listReadableMailboxes.mockRejectedValue(new Error("connection lost to member@example.com"));
+    await expect(renderPage()).rejects.toThrow(/^mail page failed$/);
+    expect(logged.error.mock.calls).toEqual([[JSON.stringify({ event: "mail_page_failed", code: "unknown" })]]);
+    expect(logged.warn).not.toHaveBeenCalled();
   });
 
   it("takes only single string parameters from the address", async () => {
-    await renderPage({ mailboxId: ["mb-own", "mb-other"], threadKey: "thread-1", cursor: ["a", "b"] });
+    // msg-0 is outside the batch, so only a taken messageId would read it.
+    mail.getMailThread.mockResolvedValue(threadOf(MAX_THREAD_BODIES + 1));
+    await renderPage({ mailboxId: ["mb-own", "mb-other"], threadKey: "thread-1", cursor: ["a", "b"], messageId: ["msg-0", "msg-x"] });
+    expect(mail.getMailMessageBody).toHaveBeenCalledTimes(MAX_THREAD_BODIES);
 
     expect(mail.listMailThreads).toHaveBeenCalledWith(expect.anything(), viewer, { mailboxId: "mb-own", cursor: null });
     expect(mail.getMailThread).toHaveBeenCalledWith(expect.anything(), viewer, { mailboxId: "mb-own", threadKey: "thread-1" });
+
+    mail.getMailMessageBody.mockClear();
+    await renderPage({ threadKey: "thread-1", messageId: "msg-0" });
+    expect(mail.getMailMessageBody).toHaveBeenCalledTimes(MAX_THREAD_BODIES + 1);
+    expect(mail.getMailMessageBody).toHaveBeenLastCalledWith(expect.anything(), viewer, { messageId: "msg-0" });
   });
 });

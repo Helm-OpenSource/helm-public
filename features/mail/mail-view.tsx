@@ -1,7 +1,11 @@
+// Rendered on the server only: as a client component it would ship the whole MailPageData, every loaded body
+// included, to the browser a second time.
+import "server-only";
+
 import Link from "next/link";
 
-import type { MailAddress, MailboxView, MailMessageBodyView, MailMessageView } from "@/lib/mail/types";
-import { cn, formatDateTime } from "@/lib/utils";
+import type { MailboxView, MailMessageBodyView, MailMessageView } from "@/lib/mail/types";
+import { cn } from "@/lib/utils";
 
 import type { MailPageData, MailPageThread } from "./page-loader";
 
@@ -9,9 +13,16 @@ const SETTINGS_HREF = "/settings/mailbox";
 // Mail text is outside content: a long address, subject or unbroken line must break anywhere rather than widen the page.
 const WRAP = "[overflow-wrap:anywhere]";
 const MUTED = "text-[color:var(--muted-foreground)]";
+// Same fixed display zone as the other server-rendered Core times (features/caio/inference-review-section.tsx); the
+// server process's own zone is not configured anywhere.
+const TIME_ZONE = "Asia/Shanghai";
+// Directional embeddings, overrides and isolates plus the LRM/RLM marks: in a sender-controlled name, subject or file
+// name they can make the text read differently from what it is (a reversed extension, a name that looks like another).
+const BIDI_CONTROLS = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
 
 const COPY = {
   zh: {
+    locale: "zh-CN",
     title: "公司邮件",
     unavailable: "公司邮件暂时不可用，请联系管理员。",
     noMailbox: "你还没有接入自己的邮箱。",
@@ -35,13 +46,16 @@ const COPY = {
     cc: "抄送",
     sent: "已发送",
     attachments: "附件",
-    bodyNotLoaded: "这封较早的信正文未在本页加载。",
+    bodyNotLoaded: "这封信的正文未在本页加载。",
+    openBody: "打开正文",
+    cursorRejected: "翻页位置已失效。",
     bodyPurged: "正文已超过保留期，已删除。",
     bodyParseFailed: "这封信的正文无法解析。",
     truncated: "正文过长，后面的内容已截断。",
     unknownSender: "未知发件人",
   },
   en: {
+    locale: "en-US",
     title: "Company mail",
     unavailable: "Company mail is unavailable right now. Contact your administrator.",
     noMailbox: "You have not connected your mailbox yet.",
@@ -65,7 +79,9 @@ const COPY = {
     cc: "Cc",
     sent: "Sent",
     attachments: "Attachments",
-    bodyNotLoaded: "The body of this older message is not loaded on this page.",
+    bodyNotLoaded: "The body of this message is not loaded on this page.",
+    openBody: "Open the body",
+    cursorRejected: "This page position is no longer valid.",
     bodyPurged: "The body was deleted after its retention period.",
     bodyParseFailed: "The body of this message could not be read.",
     truncated: "The body was too long; the rest of it was cut off.",
@@ -75,17 +91,38 @@ const COPY = {
 
 type Copy = (typeof COPY)["zh"];
 
-function mailHref(input: { mailboxId: string; threadKey?: string; cursor?: string | null }): string {
+function mailHref(input: { mailboxId: string; threadKey?: string; cursor?: string | null; messageId?: string }): string {
   const search = new URLSearchParams({ mailboxId: input.mailboxId });
   if (input.cursor) search.set("cursor", input.cursor);
   if (input.threadKey) search.set("threadKey", input.threadKey);
+  if (input.messageId) search.set("messageId", input.messageId);
   return `/mail?${search.toString()}`;
 }
 
-const formatTime = (value: Date) => formatDateTime(value, "yyyy-MM-dd HH:mm");
+function formatTime(value: Date, copy: Copy): string {
+  return value.toLocaleString(copy.locale, {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
 
-function formatAddress(entry: MailAddress): string {
-  return entry.name ? `${entry.name} <${entry.address}>` : entry.address;
+const clean = (text: string) => text.replace(BIDI_CONTROLS, "");
+
+function formatAddress(entry: { name: string | null; address: string }): string {
+  const name = entry.name === null ? "" : clean(entry.name);
+  const address = clean(entry.address);
+  return name ? `${name} <${address}>` : address;
+}
+
+/** Sender as shown everywhere: the address always appears, since the display name is whatever the sender chose. */
+function formatSender(name: string | null, address: string | null, unknown: string): string {
+  if (address) return formatAddress({ name, address });
+  return name ? clean(name) || unknown : unknown;
 }
 
 function formatSize(bytes: number): string {
@@ -96,13 +133,14 @@ function formatSize(bytes: number): string {
 
 /**
  * /mail, read only. Every piece of mail text (subject, names, addresses, attachment names, body) is rendered as a
- * React text node, so markup in a message is shown as characters and never parsed.
+ * React text node, so markup in a message is shown as characters and never parsed. No link is prefetched: each one
+ * opens mail, and only a click should read it.
  */
-export function MailClient(props: {
+export function MailView(props: {
   english: boolean;
   /** null: the page could not be loaded because the mail configuration is invalid. */
   data: MailPageData | null;
-  /** The thread list cursor of the current page, kept when a thread is opened from it. */
+  /** The thread list cursor of the current page, kept when a thread or a body is opened from it. */
   cursor?: string | null;
 }) {
   const copy = props.english ? COPY.en : COPY.zh;
@@ -123,7 +161,7 @@ function MailPageBody({ copy, data, cursor }: { copy: Copy; data: MailPageData; 
       {connection === null ? (
         <p className="text-sm">
           {copy.noMailbox}{" "}
-          <Link className="underline" href={SETTINGS_HREF}>{copy.connect}</Link>
+          <Link className="underline" href={SETTINGS_HREF} prefetch={false}>{copy.connect}</Link>
         </p>
       ) : connection.status === "DISCONNECTING" ? (
         <p className="text-sm">{copy.disconnecting}</p>
@@ -135,6 +173,7 @@ function MailPageBody({ copy, data, cursor }: { copy: Copy; data: MailPageData; 
             <Link
               key={mailbox.id}
               href={mailHref({ mailboxId: mailbox.id })}
+              prefetch={false}
               aria-current={mailbox.id === selectedMailbox?.id ? "page" : undefined}
               className={cn(
                 "min-w-0 rounded-full border border-[color:var(--border)] px-3 py-1",
@@ -153,7 +192,7 @@ function MailPageBody({ copy, data, cursor }: { copy: Copy; data: MailPageData; 
           <MailboxState copy={copy} mailbox={selectedMailbox} />
           <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
             <ThreadList copy={copy} data={data} mailbox={selectedMailbox} cursor={cursor} />
-            {data.thread ? <ThreadView copy={copy} thread={data.thread} /> : null}
+            {data.thread ? <ThreadView copy={copy} thread={data.thread} cursor={cursor} /> : null}
           </div>
         </>
       ) : mailboxes.length > 0 ? (
@@ -168,12 +207,12 @@ function MailboxState({ copy, mailbox }: { copy: Copy; mailbox: MailboxView }) {
     <div className="min-w-0 space-y-1 text-sm">
       <p className={cn("font-medium text-[color:var(--foreground)]", WRAP)}>{mailbox.address}</p>
       <p className={MUTED}>
-        {copy.lastSync}：{mailbox.lastSyncAt ? formatTime(mailbox.lastSyncAt) : copy.neverSynced}
+        {copy.lastSync}：{mailbox.lastSyncAt ? formatTime(mailbox.lastSyncAt, copy) : copy.neverSynced}
       </p>
       {mailbox.status === "AUTH_FAILED" && mailbox.isOwner ? (
         <p>
           {copy.authFailedOwner}{" "}
-          <Link className="underline" href={SETTINGS_HREF}>{copy.reconnect}</Link>
+          <Link className="underline" href={SETTINGS_HREF} prefetch={false}>{copy.reconnect}</Link>
         </p>
       ) : mailbox.status === "AUTH_FAILED" ? (
         <p>{copy.authFailedShared}</p>
@@ -185,9 +224,12 @@ function MailboxState({ copy, mailbox }: { copy: Copy; mailbox: MailboxView }) {
 }
 
 function ThreadList({ copy, data, mailbox, cursor }: { copy: Copy; data: MailPageData; mailbox: MailboxView; cursor: string | null }) {
+  const firstPage = <Link className="underline" href={mailHref({ mailboxId: mailbox.id })} prefetch={false}>{copy.firstPage}</Link>;
   return (
     <section className="min-w-0 space-y-3" data-mail-thread-list aria-label={copy.threads}>
-      {data.threads.length === 0 ? (
+      {data.cursorRejected ? (
+        <p className="text-sm">{copy.cursorRejected} {firstPage}</p>
+      ) : data.threads.length === 0 ? (
         <p className={cn("text-sm", MUTED)}>{copy.noThreads}</p>
       ) : (
         <ul className="min-w-0 divide-y divide-[color:var(--border)] rounded-[16px] border border-[color:var(--border)]">
@@ -195,6 +237,7 @@ function ThreadList({ copy, data, mailbox, cursor }: { copy: Copy; data: MailPag
             <li key={thread.threadKey} className="min-w-0">
               <Link
                 href={mailHref({ mailboxId: mailbox.id, threadKey: thread.threadKey, cursor })}
+                prefetch={false}
                 aria-current={data.thread?.threadKey === thread.threadKey ? "true" : undefined}
                 className={cn(
                   "block min-w-0 px-3 py-2 text-sm hover:bg-[color:var(--surface-subtle)]",
@@ -202,10 +245,10 @@ function ThreadList({ copy, data, mailbox, cursor }: { copy: Copy; data: MailPag
                   data.thread?.threadKey === thread.threadKey && "bg-[color:var(--surface-subtle)]",
                 )}
               >
-                <span className="block font-medium text-[color:var(--foreground)]">{thread.subject}</span>
+                <span className="block font-medium text-[color:var(--foreground)]">{clean(thread.subject)}</span>
                 <span className={cn("block text-xs", MUTED)}>
                   {thread.direction === "OUTBOUND" ? `${copy.sent} · ` : ""}
-                  {thread.fromName ?? thread.fromAddress ?? copy.unknownSender} · {formatTime(thread.lastReceivedAt)}
+                  {formatSender(thread.fromName, thread.fromAddress, copy.unknownSender)} · {formatTime(thread.lastReceivedAt, copy)}
                   {thread.messageCount > 1 ? ` · ${thread.messageCount}` : ""}
                   {thread.hasAttachments ? ` · ${copy.attachmentMark}` : ""}
                 </span>
@@ -214,40 +257,46 @@ function ThreadList({ copy, data, mailbox, cursor }: { copy: Copy; data: MailPag
           ))}
         </ul>
       )}
-      <div className="flex gap-4 text-sm">
-        {cursor ? <Link className="underline" href={mailHref({ mailboxId: mailbox.id })}>{copy.firstPage}</Link> : null}
-        {data.nextCursor ? (
-          <Link className="underline" href={mailHref({ mailboxId: mailbox.id, cursor: data.nextCursor })}>{copy.nextPage}</Link>
-        ) : null}
-      </div>
+      {(cursor && !data.cursorRejected) || data.nextCursor ? (
+        <div className="flex gap-4 text-sm">
+          {cursor && !data.cursorRejected ? firstPage : null}
+          {data.nextCursor ? (
+            <Link className="underline" href={mailHref({ mailboxId: mailbox.id, cursor: data.nextCursor })} prefetch={false}>{copy.nextPage}</Link>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }
 
-function ThreadView({ copy, thread }: { copy: Copy; thread: MailPageThread }) {
+function ThreadView({ copy, thread, cursor }: { copy: Copy; thread: MailPageThread; cursor: string | null }) {
   return (
     <article className="min-w-0 space-y-4" data-mail-thread>
-      <h2 className={cn("text-lg font-semibold text-[color:var(--foreground)]", WRAP)}>{thread.subject}</h2>
+      <h2 className={cn("text-lg font-semibold text-[color:var(--foreground)]", WRAP)}>{clean(thread.subject)}</h2>
       {thread.messages.map((message) => (
-        <MessageView key={message.id} copy={copy} message={message} body={thread.bodies[message.id]} />
+        <MessageView
+          key={message.id}
+          copy={copy}
+          message={message}
+          body={thread.bodies[message.id]}
+          openHref={mailHref({ mailboxId: thread.mailboxId, threadKey: thread.threadKey, cursor, messageId: message.id })}
+        />
       ))}
     </article>
   );
 }
 
-function MessageView({ copy, message, body }: { copy: Copy; message: MailMessageView; body: MailMessageBodyView | undefined }) {
-  const sender = message.fromAddress
-    ? formatAddress({ name: message.fromName, address: message.fromAddress })
-    : message.fromName ?? copy.unknownSender;
+function MessageView(props: { copy: Copy; message: MailMessageView; body: MailMessageBodyView | undefined; openHref: string }) {
+  const { copy, message, body } = props;
   return (
     <section className="min-w-0 space-y-2 rounded-[16px] border border-[color:var(--border)] p-4" data-mail-message={message.id}>
       <div className={cn("space-y-1 text-xs", MUTED)}>
         <p className={cn("text-sm font-medium text-[color:var(--foreground)]", WRAP)} data-testid="mail-message-from">
-          {sender}
+          {formatSender(message.fromName, message.fromAddress, copy.unknownSender)}
         </p>
         <p>
           {message.direction === "OUTBOUND" ? `${copy.sent} · ` : ""}
-          {formatTime(message.sentAt ?? message.receivedAt)}
+          {formatTime(message.sentAt ?? message.receivedAt, copy)}
         </p>
         {message.to.length > 0 ? <p className={WRAP}>{copy.to}：{message.to.map(formatAddress).join(", ")}</p> : null}
         {message.cc.length > 0 ? <p className={WRAP}>{copy.cc}：{message.cc.map(formatAddress).join(", ")}</p> : null}
@@ -256,21 +305,29 @@ function MessageView({ copy, message, body }: { copy: Copy; message: MailMessage
         <ul className={cn("space-y-1 text-xs", MUTED)} aria-label={copy.attachments}>
           {message.attachments.map((attachment) => (
             <li key={attachment.id} className={WRAP}>
-              {attachment.filename} · {attachment.contentType} · {formatSize(attachment.sizeBytes)}
+              {clean(attachment.filename)} · {attachment.contentType} · {formatSize(attachment.sizeBytes)}
             </li>
           ))}
         </ul>
       ) : null}
-      <MessageBody copy={copy} state={body?.bodyState ?? message.bodyState} body={body} />
+      <MessageBody copy={copy} state={body?.bodyState ?? message.bodyState} body={body} openHref={props.openHref} />
     </section>
   );
 }
 
-function MessageBody({ copy, state, body }: { copy: Copy; state: MailMessageView["bodyState"]; body: MailMessageBodyView | undefined }) {
+function MessageBody(props: { copy: Copy; state: MailMessageView["bodyState"]; body: MailMessageBodyView | undefined; openHref: string }) {
+  const { copy, state, body } = props;
   const placeholder = cn("text-sm", MUTED);
   if (state === "PURGED") return <p className={placeholder}>{copy.bodyPurged}</p>;
   if (state === "PARSE_FAILED") return <p className={placeholder}>{copy.bodyParseFailed}</p>;
-  if (!body || body.text === null) return <p className={placeholder}>{copy.bodyNotLoaded}</p>;
+  if (!body || body.text === null) {
+    return (
+      <p className={placeholder}>
+        {copy.bodyNotLoaded}{" "}
+        <Link className="underline" href={props.openHref} prefetch={false}>{copy.openBody}</Link>
+      </p>
+    );
+  }
   return (
     <>
       <div className={cn("whitespace-pre-wrap text-sm text-[color:var(--foreground)]", WRAP)} data-testid="mail-message-body">

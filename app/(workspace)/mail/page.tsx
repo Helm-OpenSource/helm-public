@@ -1,6 +1,7 @@
+import { Prisma } from "@prisma/client";
 import { notFound } from "next/navigation";
 
-import { MailClient } from "@/features/mail/mail-client";
+import { MailView } from "@/features/mail/mail-view";
 import { loadMailPage, type MailPageData } from "@/features/mail/page-loader";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
@@ -13,13 +14,18 @@ export const metadata = { title: "公司邮件", robots: { index: false, follow:
 
 type SearchParams = Record<string, string | string[] | undefined>;
 
+/** Prisma's own error codes (P2010 and the like) form a closed set; nothing else from an error is logged. */
+const PRISMA_CODE = /^P\d{4}$/u;
+
 /** A repeated parameter is ignored rather than guessed at. */
 function single(value: string | string[] | undefined): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
 // Read only. With the switch off for this member the page does not exist and no mail function runs; with it on and
-// the mail configuration invalid, the member sees a plain unavailable notice, never the key or the reason.
+// the mail configuration invalid, the member sees a plain unavailable notice, never the key or the reason. Any other
+// failure goes to the error page as a bare error: a database error's message can carry identity, database and table
+// names or row values, so neither the page nor the log gets it.
 export default async function MailPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const session = await getCurrentWorkspaceSession();
   if (!isMemberMailEnabledForUser(session.user.id)) notFound();
@@ -33,13 +39,18 @@ export default async function MailPage({ searchParams }: { searchParams: Promise
       mailboxId: single(params.mailboxId),
       threadKey: single(params.threadKey),
       cursor,
+      messageId: single(params.messageId),
     });
   } catch (error) {
-    if (!(error instanceof MailConfigError)) throw error;
+    if (!(error instanceof MailConfigError)) {
+      const code = error instanceof Prisma.PrismaClientKnownRequestError && PRISMA_CODE.test(error.code) ? error.code : "unknown";
+      console.error(JSON.stringify({ event: "mail_page_failed", code }));
+      throw new Error("mail page failed");
+    }
     // Closed code only: the message names the configuration key.
     console.warn(JSON.stringify({ event: "mail_page_unavailable", code: error.code }));
     data = null;
   }
 
-  return <MailClient english={english} data={data} cursor={cursor ?? null} />;
+  return <MailView english={english} data={data} cursor={cursor ?? null} />;
 }

@@ -200,7 +200,7 @@ const workspaceViews: readonly WorkspaceView[] = [
     id: "mail",
     route: "/mail",
     status: "enforced",
-    files: ["app/(workspace)/mail/page.tsx", "features/mail/mail-client.tsx"],
+    files: ["app/(workspace)/mail/page.tsx", "features/mail/mail-view.tsx"],
     leadingObjectMarkers: ["data-mail-thread-list", "data-mail-thread", "data-mail-message"],
   },
   {
