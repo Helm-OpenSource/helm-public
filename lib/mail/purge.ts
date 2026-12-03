@@ -65,12 +65,13 @@ async function readCredentials(db: PrismaClient, mailboxId: string) {
 /**
  * The retired credentials of mailboxes no sync pass visits: a pass runs only while a mailbox is PENDING_VERIFY or
  * ACTIVE and retires the replaced credential itself (lib/mail/sync runPass). In practice this is a reconnect whose
- * new password failed at once (AUTH_FAILED), which keeps the member from trying again until the old one is gone.
- * Uses the sync's own rule for when a reference may be destroyed. Returns the number of columns cleared.
+ * new password failed at once (AUTH_FAILED), which keeps the member from trying again until the old one is gone. A
+ * DISCONNECTING mailbox is the purge's: it retires both columns before it deletes the row. Uses the sync's own rule for
+ * when a reference may be destroyed. Returns the number of columns cleared.
  */
 export async function destroyRetiredCredentials(deps: MailCleanupDeps): Promise<number> {
   const candidates = await deps.db.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Mailbox WHERE retiredCredentialRef IS NOT NULL AND status NOT IN ('PENDING_VERIFY', 'ACTIVE')`;
+    SELECT id FROM Mailbox WHERE retiredCredentialRef IS NOT NULL AND status NOT IN ('PENDING_VERIFY', 'ACTIVE', 'DISCONNECTING')`;
   let cleared = 0;
   for (const { id } of candidates) {
     if (deps.shouldStop?.()) break;
@@ -79,7 +80,7 @@ export async function destroyRetiredCredentials(deps: MailCleanupDeps): Promise<
       // makes the mailbox (and its newly retired credential) the sync pass's again.
       const done = await underLease(deps, id, async (token) => {
         const row = await readCredentials(deps.db, id);
-        if (!row || row.retiredCredentialRef === null || row.status === "PENDING_VERIFY" || row.status === "ACTIVE") return false;
+        if (!row || row.retiredCredentialRef === null || ["PENDING_VERIFY", "ACTIVE", "DISCONNECTING"].includes(row.status)) return false;
         return retireCredential(deps, id, token, row.retiredCredentialRef);
       });
       if (done) cleared += 1;
@@ -127,26 +128,18 @@ function writeOrphanDestroyedAudit(db: PrismaClient, orphan: { id: string; works
   );
 }
 
+type OpenOrphan = { id: string; workspaceId: string; ref: string; createdAt: Date };
+
 /**
- * Destroys the credentials lib/mail/connect sealed for a row it then failed to write, which it records as
- * `mail_credential_orphaned` audit rows: the web process may only seal, never destroy, so removal is left to the
- * worker. Each record is closed by a `mail_credential_orphan_destroyed` row with the same reference in the same
- * workspace, matched by the parsed reference, not by the payload text. Oldest first, at most MAIL_ORPHAN_BATCH destroy
- * attempts a pass.
- *
- * A reference some mailbox column still holds (a connect that reported a failure but had committed) is not an orphan:
- * that mailbox's own retire or purge destroys it, and the record is closed on a pass after that. Nothing writes a
- * reference into a mailbox after its orphan record exists, so the check cannot be overtaken. A vault that cannot delete
- * (a seal-only role) leaves the record open for the next pass. A vault whose reference is the ciphertext itself has
- * nothing outside the row to remove, and its connects write no such records. Returns the number destroyed.
+ * The `mail_credential_orphaned` records not yet closed by a `mail_credential_orphan_destroyed` row with the same
+ * reference in the same workspace, matched by the parsed reference, not by the payload text; oldest first.
  */
-export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise<number> {
-  if (!deps.vault.destroyRequired) return 0;
+async function openOrphans(db: PrismaClient): Promise<OpenOrphan[]> {
   // AuditLog's indexes all lead with workspaceId, so the records are read one workspace at a time.
-  const workspaces = await deps.db.$queryRaw<Array<{ workspaceId: string }>>`SELECT DISTINCT workspaceId FROM AuditLog`;
-  const open: Array<{ id: string; workspaceId: string; ref: string; createdAt: Date }> = [];
+  const workspaces = await db.$queryRaw<Array<{ workspaceId: string }>>`SELECT DISTINCT workspaceId FROM AuditLog`;
+  const open: OpenOrphan[] = [];
   for (const { workspaceId } of workspaces) {
-    const rows = await deps.db.$queryRaw<Array<{ id: string; actionType: string; payload: string | null; createdAt: Date }>>`
+    const rows = await db.$queryRaw<Array<{ id: string; actionType: string; payload: string | null; createdAt: Date }>>`
       SELECT id, actionType, payload, createdAt FROM AuditLog
       WHERE workspaceId = ${workspaceId} AND actionType IN (${ORPHANED}, ${ORPHAN_DESTROYED})
       ORDER BY createdAt, id`;
@@ -165,7 +158,29 @@ export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise
       }
     }
   }
-  open.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  return open.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+}
+
+/**
+ * Destroys the credentials lib/mail/connect sealed for a row it then failed to write, which it records as
+ * `mail_credential_orphaned` audit rows: the web process may only seal, never destroy, so removal is left to the
+ * worker. Each record is closed by a `mail_credential_orphan_destroyed` row. Oldest first, at most MAIL_ORPHAN_BATCH
+ * destroy attempts a pass.
+ *
+ * A reference some mailbox column still holds (a connect that reported a failure but had committed) is not an orphan:
+ * that mailbox's own retire or purge destroys it, and the record is closed on a pass after that. Nothing writes a
+ * reference into a mailbox after its orphan record exists, so the check cannot be overtaken. A vault that cannot delete
+ * (a seal-only role) leaves the record open for the next pass. A vault whose reference is the ciphertext itself has
+ * nothing outside the row to remove and its connects write no such records, so open records under it mean the web
+ * process sealed with another vault: they are counted in one log line every pass and left for a worker given that
+ * vault. Returns the number destroyed.
+ */
+export async function destroyOrphanedCredentials(deps: MailCleanupDeps): Promise<number> {
+  const open = await openOrphans(deps.db);
+  if (!deps.vault.destroyRequired) {
+    if (open.length > 0) console.info(JSON.stringify({ event: "mail_credential_orphan", code: "vault_unavailable", open: open.length }));
+    return 0;
+  }
 
   let destroyed = 0;
   let attempts = 0;

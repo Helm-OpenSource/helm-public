@@ -5,7 +5,7 @@ import { ActorType, Prisma, type PrismaClient } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 
 import { MAIL_AUTH_FAILURE_LIMIT, type MailConfig } from "./config";
-import type { MailCredentialVault } from "./credential-vault";
+import { defaultMailCredentialVault, type MailCredentialVault } from "./credential-vault";
 import { MailImapError, type MailImapAttachment, type MailImapConnector, type MailImapHeader, type MailImapSession } from "./imap";
 import { MailParseError, hashRfcMessageId, isStorableDateTime, normalizeMailSource, type NormalizedMail } from "./normalize";
 import type { MailFolderRole } from "./types";
@@ -298,10 +298,20 @@ async function markConnected(deps: MailSyncDeps, mailboxId: string, token: strin
 }
 
 /**
+ * The default vault's references start with this prefix (lib/mail/credential-vault, which keeps it private; the purge
+ * tests seal with the real default vault to hold the two together).
+ */
+const DEFAULT_VAULT_REF_PREFIX = "ts:";
+
+/**
  * The credential a reconnect replaced, once the new one has worked: destroyed when the vault keeps credentials outside
  * the row and no mailbox column still refers to it, then the column is cleared. A vault that cannot delete leaves the
  * column for the next pass. Also used by lib/mail/purge for mailboxes no pass visits, under its own lease. Returns
  * whether the column was cleared.
+ *
+ * The default vault has nothing to delete because its reference is the ciphertext. A reference in any other shape was
+ * sealed by another vault (the web process was given one, this worker was not), so clearing the column would lose the
+ * only pointer to an entry still stored elsewhere: it is kept, as for a vault that cannot delete.
  */
 export async function retireCredential(
   deps: Pick<MailSyncDeps, "db" | "vault" | "now">,
@@ -309,6 +319,10 @@ export async function retireCredential(
   token: string,
   ref: string,
 ): Promise<boolean> {
+  if (deps.vault === defaultMailCredentialVault && !ref.startsWith(DEFAULT_VAULT_REF_PREFIX)) {
+    log({ event: "mail_sync_retired_credential", mailboxId, code: "vault_unavailable" });
+    return false;
+  }
   const [{ holders }] = await deps.db.$queryRaw<Array<{ holders: bigint }>>`
     SELECT COUNT(*) AS holders FROM Mailbox
     WHERE credentialRef = ${ref} OR (retiredCredentialRef = ${ref} AND id <> ${mailboxId})`;

@@ -447,13 +447,19 @@ describeMysql("member mail worker on MySQL", () => {
     expect(await destroyedRecords()).toHaveLength(1);
   });
 
-  it("a vault whose references are the ciphertext itself has no orphans to remove", async () => {
+  it("a vault whose references are the ciphertext itself removes no orphan, and says so when there are some", async () => {
     vaultState.destroyRequired = false;
-    await recordOrphan("orphan-1");
+    expect(await runMailWorkerPass(deps({ syncEnabled: false }))).toMatchObject({ ok: true, orphansDestroyed: 0 });
+    expect(jsonLines().filter((line) => line.event === "mail_credential_orphan")).toEqual([]);
 
-    expect(await runMailWorkerPass(deps({ syncEnabled: false }))).toMatchObject({ orphansDestroyed: 0 });
+    // A record only a vault that keeps credentials outside the row writes: this worker was given the wrong vault.
+    await recordOrphan("orphan-1");
+    await recordOrphan("orphan-2");
+    expect(await runMailWorkerPass(deps({ syncEnabled: false }))).toMatchObject({ ok: true, orphansDestroyed: 0 });
     expect(vaultState.destroyed).toEqual([]);
     expect(await destroyedRecords()).toEqual([]);
+    expect(jsonLines().filter((line) => line.event === "mail_credential_orphan")).toEqual([{ event: "mail_credential_orphan", code: "vault_unavailable", open: 2 }]);
+    expect(lines.join("\n")).not.toContain("orphan-1");
   });
 
   it(`one pass tries at most ${MAIL_ORPHAN_BATCH} orphans; the rest wait for the next`, async () => {

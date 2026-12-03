@@ -2,7 +2,7 @@ import type { PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MailConfig } from "./config";
-import type { MailCredentialVault } from "./credential-vault";
+import { defaultMailCredentialVault, type MailCredentialVault } from "./credential-vault";
 import type { MailImapConnector } from "./imap";
 import { MAIL_PURGE_BATCH, destroyRetiredCredentials, purgeDisconnectingMailboxes } from "./purge";
 import { MAIL_RETENTION_BATCH, applyMailRetention } from "./retention";
@@ -295,6 +295,58 @@ describeMysql("member mail purge and retention on MySQL", () => {
     expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ retiredCredentialRef: null });
   });
 
+  it("the sweep leaves a disconnecting mailbox's retired credential to the purge, which destroys it with the row", async () => {
+    const leaving = await seedMailbox("alice", { status: "DISCONNECTING", retiredCredentialRef: "ref-old", disconnectRequestedAt: ago(0, -60_000) });
+
+    expect(await destroyRetiredCredentials({ db: worker, vault: fakeVault, now: () => T0, workerId: "worker-a" })).toBe(0);
+    expect(vaultState.destroyed).toEqual([]);
+    expect(await admin.mailbox.findUniqueOrThrow({ where: { id: leaving } })).toMatchObject({ retiredCredentialRef: "ref-old", leaseToken: null });
+
+    expect(await purge(T0)).toMatchObject({ purged: 1 });
+    expect(vaultState.destroyed.sort()).toEqual(["ref-alice", "ref-old"]);
+  });
+
+  it("with the default vault a reference it did not seal is never cleared, and its mailbox is not recorded as erased", async () => {
+    vi.stubEnv("CONNECTOR_TOKEN_SECRET", "default-vault-fixture-key-0123456789abcdef");
+    const logged: string[] = [];
+    vi.spyOn(console, "info").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    try {
+      const vault = defaultMailCredentialVault;
+      const deps = { db: worker, vault, now: () => T0, workerId: "worker-a" };
+      // Sealed by this vault: the ciphertext is the reference, so clearing the column is deleting the credential.
+      const own = await seedMailbox("alice", {
+        status: "DISCONNECTING",
+        credentialRef: await vault.seal("app-secret-alice"),
+        retiredCredentialRef: await vault.seal("old-secret-alice"),
+        disconnectRequestedAt: ago(0, -120_000),
+      });
+      // Sealed by another vault (a secret store the web process was given), which this worker cannot delete from.
+      const foreign = await seedMailbox("bob", { status: "DISCONNECTING", credentialRef: "secret-store/entry-bob", disconnectRequestedAt: ago(0, -60_000) });
+      await seedContent(foreign, users.bob, [{ receivedAt: ago(1), attachments: 1 }]);
+
+      expect(await purgeDisconnectingMailboxes(deps)).toMatchObject({ purged: 1, pending: 1 });
+      expect(await rowCounts(own)).toEqual(EMPTY);
+      // The mail is gone; the reference is kept for a worker that can delete it, and no row says it was removed.
+      expect(await rowCounts(foreign)).toMatchObject({ Mailbox: 1, MailMessage: 0, MailMessageBody: 0, MailAttachment: 0 });
+      expect(await admin.mailbox.findUniqueOrThrow({ where: { id: foreign } })).toMatchObject({ credentialRef: null, retiredCredentialRef: "secret-store/entry-bob" });
+      expect((await purgeAudits()).map((audit) => audit.targetId)).toEqual([own]);
+      expect(logged).toContain(JSON.stringify({ event: "mail_sync_retired_credential", mailboxId: foreign, code: "vault_unavailable" }));
+      expect(logged.join("\n")).not.toContain("secret-store");
+
+      // The sweep of mailboxes no pass visits follows the same rule.
+      const failed = await seedMailbox("alice", { status: "AUTH_FAILED", credentialRef: await vault.seal("new-secret"), retiredCredentialRef: "secret-store/entry-alice" });
+      expect(await destroyRetiredCredentials(deps)).toBe(0);
+      expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ retiredCredentialRef: "secret-store/entry-alice" });
+      await admin.mailbox.update({ where: { id: failed }, data: { retiredCredentialRef: await vault.seal("old-secret") } });
+      expect(await destroyRetiredCredentials(deps)).toBe(1);
+      expect(await admin.mailbox.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ retiredCredentialRef: null });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("a retired credential seen by both the sync pass and destroyRetiredCredentials is destroyed exactly once", async () => {
     const sync = (mailboxId: string) =>
       syncMailboxOnce({ db: worker, now: () => T0, connectImap: emptyImap, vault: fakeVault, config: CONFIG, workerId: "worker-a" }, mailboxId);
@@ -324,7 +376,7 @@ describeMysql("member mail purge and retention on MySQL", () => {
         if (property === "$queryRaw") {
           return async (strings: TemplateStringsArray, ...values: unknown[]) => {
             const rows: unknown = await target.$queryRaw(strings, ...values);
-            if (strings.join("?").includes("status NOT IN ('PENDING_VERIFY', 'ACTIVE')")) {
+            if (strings.join("?").includes("status NOT IN ('PENDING_VERIFY', 'ACTIVE', 'DISCONNECTING')")) {
               await admin.mailbox.update({
                 where: { id: mailboxId },
                 data: { status: "PENDING_VERIFY", credentialRef: "ref-newer", retiredCredentialRef: "ref-new" },
