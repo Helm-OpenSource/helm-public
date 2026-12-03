@@ -23,6 +23,9 @@ const WIRED_PACKAGE_JSON = JSON.stringify(
 const WIRED_CI = [
   "jobs:",
   "  member-mail-mysql:",
+  "    strategy:",
+  "      matrix:",
+  "        layout: [same, separate]",
   "    steps:",
   "      - name: Verify the member mail tables",
   "        run: npm run test:mail:mysql",
@@ -195,6 +198,77 @@ describe("mail access boundary guard", () => {
         ]);
       },
     );
+  });
+
+  it("MAIL-TABLE-UNQUALIFIED: sees through escaped backticks in a template and a table joined by a comma", () => {
+    withFixture(
+      {
+        "lib/mail/access.ts": [
+          "export const escaped = (db: any) => db.$queryRaw`SELECT id FROM \\`MailMessage\\` WHERE 1 = 1`;",
+          "export const comma = (db: any, tables: any) => db.$queryRaw`SELECT m.id FROM ${tables.Mailbox} m, MailboxAccess a WHERE 1 = 1`;",
+          "export const commaQualified = (db: any, tables: any) => db.$queryRaw`SELECT 1 FROM ${tables.Mailbox} m, \\`helm\\`.\\`MailAttachment\\` a`;",
+          "export const fine = (db: any, tables: any) => db.$queryRaw`SELECT 1 FROM ${tables.Mailbox} m, ${tables.MailboxAccess} a`;",
+          "",
+        ].join("\n"),
+        "features/rogue/raw.ts": "export const q = (db: any) => db.$queryRaw`SELECT 1 FROM Workspace w, \\`MailMessageBody\\` b`;\n",
+      },
+      (root) => {
+        expect(checkMailAccessBoundary(root)).toEqual([
+          expect.objectContaining({ rule: "MAIL-RAW-SQL-OUTSIDE", file: "features/rogue/raw.ts", line: 1 }),
+          expect.objectContaining({ rule: "MAIL-TABLE-UNQUALIFIED", file: "lib/mail/access.ts", line: 1 }),
+          expect.objectContaining({ rule: "MAIL-TABLE-UNQUALIFIED", file: "lib/mail/access.ts", line: 2 }),
+          expect.objectContaining({ rule: "MAIL-TABLE-UNQUALIFIED", file: "lib/mail/access.ts", line: 3 }),
+        ]);
+      },
+    );
+  });
+
+  it("MAIL-TABLE-WORD: reports any mail table name in lib/mail code or template text, outside comments, quoted strings and lib/mail/tables", () => {
+    withFixture(
+      {
+        "lib/mail/sync/store.ts": [
+          "// A comment may say Mailbox and MailMessage.",
+          "/* So may a block comment: MailAttachment. */",
+          'export const targetType = "Mailbox";',
+          "export const label = 'MailMessageBody';",
+          "export const fine = (tables: any) => [tables.Mailbox, tables.MailboxFolderState];",
+          "export const text = (column: string) => `MailMessage.${column} is not a list`;",
+          'import type { MailboxAccess } from "@prisma/client";',
+          "export const name = (x: string) => `${x} for MailAttachment`;",
+          "",
+        ].join("\n"),
+        "lib/mail/tables.ts": 'export const MAIL_TABLE_NAMES = ["Mailbox", "MailboxAccess"] as const;\nexport type T = { Mailbox: 1 };\n',
+        "lib/mail/sync/store.test.ts": "export const q = `FROM Mailbox`;\n",
+      },
+      (root) => {
+        expect(checkMailAccessBoundary(root)).toEqual([
+          expect.objectContaining({ rule: "MAIL-TABLE-WORD", file: "lib/mail/sync/store.ts", line: 6 }),
+          expect.objectContaining({ rule: "MAIL-TABLE-WORD", file: "lib/mail/sync/store.ts", line: 7 }),
+          expect.objectContaining({ rule: "MAIL-TABLE-WORD", file: "lib/mail/sync/store.ts", line: 8 }),
+        ]);
+      },
+    );
+  });
+
+  it("MAIL-CI-WIRING: the member mail MySQL job runs both layouts", () => {
+    for (const layouts of ["[separate]", "[same]", "[same, separte]"]) {
+      withFixture({ ".github/workflows/ci.yml": WIRED_CI.replace("[same, separate]", layouts) }, (root) => {
+        expect(checkMailAccessBoundary(root)).toEqual([
+          expect.objectContaining({ rule: "MAIL-CI-WIRING", file: ".github/workflows/ci.yml", detail: expect.stringContaining("same and separate") }),
+        ]);
+      });
+    }
+    // The matrix of another job does not count.
+    const elsewhere = WIRED_CI.replace("    strategy:\n      matrix:\n        layout: [same, separate]\n", "") +
+      "  other-job:\n    strategy:\n      matrix:\n        layout: [same, separate]\n";
+    withFixture({ ".github/workflows/ci.yml": elsewhere }, (root) => {
+      expect(checkMailAccessBoundary(root)).toEqual([
+        expect.objectContaining({ rule: "MAIL-CI-WIRING", file: ".github/workflows/ci.yml", detail: expect.stringContaining("same and separate") }),
+      ]);
+    });
+    withFixture({ ".github/workflows/ci.yml": WIRED_CI.replace("[same, separate]", "[separate, same]") }, (root) => {
+      expect(checkMailAccessBoundary(root)).toEqual([]);
+    });
   });
 
   it("MAIL-MIGRATION-TWIN: a mail migration has a byte-identical twin under prisma/member-mail, and the reverse", () => {

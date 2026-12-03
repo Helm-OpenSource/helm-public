@@ -77,10 +77,17 @@ const INTERNAL_IMPORT_ALLOWED_FILES = new Set([
 // and backtick-quoted, so type names, identifiers and `from "./mailbox"` imports
 // do not match. Case-insensitive like the precedent: a server with
 // lower_case_table_names resolves `mailbox` to the same table.
-const MAIL_TABLE_IN_SQL = new RegExp(
-  String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE)\s+(?:\x60?\w+\x60?\.)?\x60?(?:${MAIL_TABLES.join("|")})\x60?(?![\w-])`,
-  "giu",
-);
+// A backtick may be escaped (\`) inside a TypeScript template.
+const QUOTE_MARK = String.raw`(?:\\?\x60)?`;
+const MAIL_TABLE_NAME = String.raw`(?:${QUOTE_MARK}\w+${QUOTE_MARK}\.)?${QUOTE_MARK}(?:${MAIL_TABLES.join("|")})${QUOTE_MARK}(?![\w-])`;
+const MAIL_TABLE_IN_SQL = new RegExp(String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE)\s+${MAIL_TABLE_NAME}`, "giu");
+// A table joined by a comma further along the same FROM list: `FROM a x, Mailbox m`.
+const MAIL_TABLE_IN_FROM_LIST = new RegExp(String.raw`\bFROM\b[^;\n]*?,\s*${MAIL_TABLE_NAME}`, "giu");
+// lib/mail names the mail tables only through lib/mail/tables; anywhere else there, outside comments and quoted
+// strings (audit target types, say), a bare table name as a word is SQL text or code that bypasses it.
+const MAIL_TABLE_WORD = new RegExp(String.raw`(?<![\w$])(?:${MAIL_TABLES.join("|")})(?![\w$])`, "gu");
+const MAIL_TABLE_WORD_EXEMPT = new Set(["lib/mail/tables.ts"]);
+const CI_LAYOUTS = ["same", "separate"] as const;
 // For migrations, which also name a table after ON (an index) or REFERENCES.
 const MAIL_TABLE_IN_MIGRATION = new RegExp(
   String.raw`\b(?:FROM|JOIN|INTO|UPDATE|TABLE|TRUNCATE|ON|REFERENCES)\s+\x60?(?:${MAIL_TABLES.join("|")})\x60?(?![\w-])`,
@@ -88,6 +95,54 @@ const MAIL_TABLE_IN_MIGRATION = new RegExp(
 );
 const MODULE_SPECIFIER =
   /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(["'\x60])([^"'\x60\n]+)\1/gu;
+
+/** Mail table names in SQL text: after a SQL keyword, or joined by a comma in a FROM list. One per line. */
+function mailTablesInSql(content: string): number[] {
+  const offsets = new Map<number, number>();
+  for (const pattern of [MAIL_TABLE_IN_SQL, MAIL_TABLE_IN_FROM_LIST]) {
+    for (const match of content.matchAll(pattern)) {
+      const line = lineNumberAt(content, match.index ?? 0);
+      if (!offsets.has(line)) offsets.set(line, match.index ?? 0);
+    }
+  }
+  return [...offsets.values()].sort((a, b) => a - b);
+}
+
+/**
+ * The source with comments and single- or double-quoted strings blanked out, keeping every offset. Template literals
+ * are kept: SQL is written in them. A quoted string ends at a line break at the latest, so an apostrophe in template
+ * text blanks no more than the rest of its line.
+ */
+function blankCommentsAndQuotedStrings(content: string): string {
+  let output = "";
+  let index = 0;
+  const blank = (text: string) => text.replace(/[^\n]/gu, " ");
+  while (index < content.length) {
+    const rest = content.slice(index, index + 2);
+    let end = -1;
+    if (rest === "//") {
+      end = content.indexOf("\n", index);
+      if (end < 0) end = content.length;
+    } else if (rest === "/*") {
+      end = content.indexOf("*/", index + 2);
+      end = end < 0 ? content.length : end + 2;
+    } else if (content[index] === '"' || content[index] === "'") {
+      end = index + 1;
+      while (end < content.length && content[end] !== content[index] && content[end] !== "\n") {
+        end += content[end] === "\\" ? 2 : 1;
+      }
+      end = Math.min(end + 1, content.length);
+    }
+    if (end < 0) {
+      output += content[index];
+      index += 1;
+    } else {
+      output += blank(content.slice(index, end));
+      index = end;
+    }
+  }
+  return output;
+}
 
 function toPosix(value: string): string {
   return value.split(path.sep).join("/");
@@ -200,18 +255,32 @@ function scanSourceFile(
   }
 
   if (insideMail) {
-    for (const match of content.matchAll(MAIL_TABLE_IN_SQL)) {
+    const unqualified = new Set<number>();
+    for (const offset of mailTablesInSql(content)) {
+      unqualified.add(lineNumberAt(content, offset));
       report(
         "MAIL-TABLE-UNQUALIFIED",
-        match.index ?? 0,
+        offset,
         "mail table named in SQL text; name it through lib/mail/tables so it carries HELM_MEMBER_MAIL_DATABASE",
       );
     }
+    if (SOURCE_FILE.test(relative) && !MAIL_TABLE_WORD_EXEMPT.has(relative)) {
+      const code = blankCommentsAndQuotedStrings(content);
+      const reportedLines = new Set(unqualified);
+      for (const match of code.matchAll(MAIL_TABLE_WORD)) {
+        const offset = match.index ?? 0;
+        const line = lineNumberAt(content, offset);
+        // `tables.Mailbox` is the qualified name itself.
+        if (reportedLines.has(line) || code.slice(Math.max(0, offset - 7), offset) === "tables.") continue;
+        reportedLines.add(line);
+        report("MAIL-TABLE-WORD", offset, `${match[0]} named outside lib/mail/tables; use the qualified name it gives`);
+      }
+    }
   } else if (!relative.startsWith("prisma/")) {
-    for (const match of content.matchAll(MAIL_TABLE_IN_SQL)) {
+    for (const offset of mailTablesInSql(content)) {
       report(
         "MAIL-RAW-SQL-OUTSIDE",
-        match.index ?? 0,
+        offset,
         "mail table named in SQL outside lib/mail; read mail through @/lib/mail/access",
       );
     }
@@ -333,6 +402,17 @@ function checkCiWiring(repoRoot: string): MailBoundaryViolation[] {
 
   const workflowPath = path.join(repoRoot, CI_WORKFLOW);
   const workflow = existsSync(workflowPath) ? readFileSync(workflowPath, "utf8") : "";
+  // Both layouts, or a run that only ever saw one database would pass the separate layout's tests by skipping them.
+  const job = /^ {2}member-mail-mysql:[ \t]*\n((?:(?: {3}.*|[ \t]*)(?:\n|$))*)/mu.exec(workflow)?.[1] ?? "";
+  const layouts = (/^\s+layout:\s*\[([^\]\n]*)\]/mu.exec(job)?.[1] ?? "").split(",").map((layout) => layout.trim());
+  if (!CI_LAYOUTS.every((layout) => layouts.includes(layout))) {
+    violations.push({
+      rule: "MAIL-CI-WIRING",
+      file: CI_WORKFLOW,
+      line: 1,
+      detail: "the member-mail-mysql job must run the layouts same and separate in its matrix",
+    });
+  }
   if (!/^\s*(?:-\s+)?run:\s*npm run test:mail:mysql\s*$/mu.test(workflow)) {
     violations.push({
       rule: "MAIL-CI-WIRING",
