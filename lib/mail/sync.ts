@@ -33,10 +33,10 @@ export const MAIL_SENT_FOLDER_FALLBACK_NAMES: readonly string[] = Object.freeze(
  * The most bytes one message hands the parser. Parsing was measured at about 0.32 s per MiB, nearly all of it MIME
  * decoding (10 MiB of base64 HTML: 4.6 s, about 0.46 s per MiB; 50 MiB: 16 s). Taking the slower rate, decoding one
  * message costs at most about 0.9 s. Turning an HTML-only body into text comes on top: it is bounded separately
- * (MAIL_HTML_TO_TEXT_MAX_BYTES in lib/mail/normalize, about 0.56 s at its limit on deeply nested markup), so one message
- * costs at most about 1.5 s and a full pass of 200 at most about 5 minutes, inside the pass budget below. A larger
- * message is fetched as its header block and one text part within this size, and its attachments are listed from the
- * message structure.
+ * (MAIL_HTML_TO_TEXT_MAX_BYTES in lib/mail/normalize), and the slowest markup measured near that limit took about 1.5 s
+ * (250 KiB of nested inline tags). So one message costs at most about 2.4 s, and a pass of 200 such messages would take
+ * about 8 minutes: the pass budget below, checked before each message, ends the pass there. A larger message is fetched
+ * as its header block and one text part within this size, and its attachments are listed from the message structure.
  */
 export const MAIL_NORMALIZE_SOURCE_MAX_BYTES = 2 * 1024 * 1024;
 /**

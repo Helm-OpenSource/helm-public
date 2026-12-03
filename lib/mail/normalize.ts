@@ -57,7 +57,8 @@ const HTML_TO_TEXT_OPTIONS: SimpleParserOptions = { keepCidLinks: true, skipImag
 /**
  * The most HTML handed to the text converter. Its cost grows faster than the input on deeply nested markup: measured
  * on nested divs, 256 KiB took about 0.56 s, 512 KiB 3.6 s and 1.9 MiB about a minute, with the event loop blocked
- * throughout. Longer HTML is cut here and the body marked truncated.
+ * throughout; the slowest of ten pathological shapes cut to 250 KiB, nested inline tags, took about 1.5 s. Longer HTML
+ * is cut here and the body marked truncated.
  */
 export const MAIL_HTML_TO_TEXT_MAX_BYTES = 256 * 1024;
 
