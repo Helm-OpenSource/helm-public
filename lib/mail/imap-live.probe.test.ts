@@ -22,7 +22,13 @@ function readCredential(path: string): { address: string; password: string } {
   if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
     throw new Error("credential file must be a regular file owned by the current user with mode 600 or stricter");
   }
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { address?: unknown; password?: unknown };
+  let parsed: { address?: unknown; password?: unknown };
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8")) as typeof parsed;
+  } catch {
+    // The parser's message quotes the text around the fault, which can be the password.
+    throw new Error("credential file must be JSON with an address and a password");
+  }
   if (typeof parsed.address !== "string" || typeof parsed.password !== "string" || !parsed.address || !parsed.password) {
     throw new Error("credential file must hold a non-empty address and password");
   }

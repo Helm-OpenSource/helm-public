@@ -21,7 +21,7 @@ public_safety: Product and operations description of a Core module. Synthetic ex
 
 ## 表和状态
 
-六张新表，迁移都只新增表和索引。回滚时回退代码、保留表，不删表。
+六张新表。迁移新增这六张表和它们的索引，另外给 `Mailbox` 加了一列可空的 `leaseToken`（同步租约的令牌，见下文「租约和停止」）。回滚时回退代码，表和 `leaseToken` 列都保留，不删表也不删列：之前的代码不读写这一列。
 
 | 表 | 内容 |
 |---|---|

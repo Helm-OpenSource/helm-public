@@ -21,7 +21,7 @@ Status: draft. This page describes phase 1 of member mail sync in Core: the tabl
 
 ## Tables and states
 
-There are six new tables. The migrations only add tables and indexes. Rolling back means rolling back the code and keeping the tables; tables are never dropped.
+There are six new tables. The migrations add these tables and their indexes, and one nullable column, `leaseToken`, on `Mailbox` (the sync lease's token; see "Leases and stopping" below). Rolling back means rolling back the code and keeping the tables and the `leaseToken` column; neither is dropped, and code from before the column never reads or writes it.
 
 | Table | Holds |
 |---|---|
