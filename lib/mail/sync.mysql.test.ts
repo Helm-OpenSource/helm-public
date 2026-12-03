@@ -752,25 +752,43 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     const url = new URL(process.env.MAIL_WORKER_DATABASE_URL!);
     url.searchParams.set("connection_limit", "1");
     const db = createMailWorkerDatabase(url.toString());
+    let locked!: () => void;
+    const lockTaken = new Promise<void>((resolve) => (locked = resolve));
     let release!: () => void;
     const released = new Promise<void>((resolve) => (release = resolve));
+    // Another connection holds the watermark row until the pass's first transaction has failed.
+    const holding = admin.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM MailboxFolderState WHERE mailboxId = ${mailboxId} AND folderRole = 'INBOX' FOR UPDATE`;
+        locked();
+        await released;
+      },
+      { timeout: 15_000 },
+    );
     try {
       await db.$executeRawUnsafe("SET SESSION innodb_lock_wait_timeout = 1");
-      // Another connection holds the watermark row. It lets go half a second after the first wait has given up, so a
-      // second write (a placeholder, say) would go through.
-      const holding = admin.$transaction(
-        async (tx) => {
-          await tx.$queryRaw`SELECT id FROM MailboxFolderState WHERE mailboxId = ${mailboxId} AND folderRole = 'INBOX' FOR UPDATE`;
-          await released;
+      await lockTaken;
+      // The row is free again before the pass sees the failure, so a second write (a placeholder, say) would go in.
+      const releasingOnFailure = new Proxy(db, {
+        get(target, property) {
+          if (property === "$transaction") {
+            return (...args: Parameters<PrismaClient["$transaction"]>) =>
+              (target.$transaction as (...inner: typeof args) => Promise<unknown>)(...args).catch(async (error: unknown) => {
+                release();
+                await holding;
+                throw error;
+              });
+          }
+          const value = Reflect.get(target, property, target) as unknown;
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
         },
-        { timeout: 15_000 },
-      );
-      const passing = syncMailboxOnce(deps({ db }), mailboxId);
-      setTimeout(release, 1500);
-      expect(await passing).toEqual({ outcome: "store_failed", inserted: 0, placeholders: 0, duplicates: 0 });
-      await holding;
+      });
+      expect(await syncMailboxOnce(deps({ db: releasingOnFailure }), mailboxId)).toEqual({ outcome: "store_failed", inserted: 0, placeholders: 0, duplicates: 0 });
+      // The pool kept its one connection, so the wait above gave up after the session's one second.
+      expect(await db.$queryRawUnsafe<Array<{ timeout: bigint | number }>>("SELECT @@innodb_lock_wait_timeout AS timeout")).toEqual([{ timeout: 1n }]);
     } finally {
       release();
+      await holding;
       await db.$disconnect();
     }
     expect(await messages(mailboxId)).toEqual([]);
