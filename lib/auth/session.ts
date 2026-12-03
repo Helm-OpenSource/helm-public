@@ -192,11 +192,43 @@ async function getAuthSessionRecordByKey(sessionKey: string) {
     include: authSessionUserInclude,
   });
 
-  if (!authSession || !isSessionUsable(authSession) || !isSessionProviderAllowed(authSession.providerType)) {
-    return null;
-  }
+  return usableSession(authSession);
+}
 
-  return authSession;
+function usableSession<T extends { expiresAt: Date; revokedAt: Date | null; providerType: string | null }>(
+  session: T | null,
+) {
+  return session && isSessionUsable(session) && isSessionProviderAllowed(session.providerType)
+    ? session
+    : null;
+}
+
+// ID-only callers still need both membership checks, in the original preference order.
+async function readSessionIdentity(sessionKey: string) {
+  const session = await db.authSession.findUnique({
+    where: { sessionKeyHash: hashAuthSessionKey(sessionKey) },
+    select: {
+      id: true,
+      activeWorkspaceId: true,
+      providerType: true,
+      expiresAt: true,
+      revokedAt: true,
+      user: {
+        select: {
+          memberships: {
+            orderBy: { createdAt: "asc" },
+            select: {
+              workspaceId: true,
+              status: true,
+              accessScope: true,
+              workspace: { select: { slug: true, systemKey: true } },
+            },
+          },
+        },
+      },
+    },
+  });
+  return usableSession(session);
 }
 
 async function getAuthSessionForReplacementByKey(sessionKey: string) {
@@ -231,7 +263,11 @@ function isAuthSessionMissingUserRelationError(error: unknown) {
   );
 }
 
-async function getCurrentAuthSessionRecord() {
+function getCurrentAuthSessionRecord() {
+  return readCurrentSession(getAuthSessionRecordByKey);
+}
+
+async function readCurrentSession<T>(read: (key: string) => Promise<T>) {
   const cookieStore = await cookies();
   const sessionKey = cookieStore.get(SESSION_ID_COOKIE)?.value;
 
@@ -240,15 +276,13 @@ async function getCurrentAuthSessionRecord() {
   }
 
   try {
-    return await getAuthSessionRecordByKey(sessionKey);
+    return await read(sessionKey);
   } catch (error) {
     if (!isAuthSessionMissingUserRelationError(error)) {
       throw error;
     }
 
-    console.warn("[auth-session] found corrupt session relation; clearing session", {
-      sessionKeyHash: hashAuthSessionKey(sessionKey),
-    });
+    console.warn("[auth-session] found corrupt session relation; clearing session");
 
     try {
       const now = new Date();
@@ -262,8 +296,8 @@ async function getCurrentAuthSessionRecord() {
           lastSeenAt: now,
         },
       });
-    } catch (cleanupError) {
-      console.warn("[auth-session] failed to revoke corrupt session", cleanupError);
+    } catch {
+      console.warn("[auth-session] failed to revoke corrupt session");
     }
 
     try {
@@ -271,11 +305,8 @@ async function getCurrentAuthSessionRecord() {
       cookieStore.delete(ACTIVE_WORKSPACE_COOKIE);
       cookieStore.delete(FIRST_LOGIN_IDENTITY_SETUP_COOKIE);
       cookieStore.delete(LEGACY_SESSION_COOKIE);
-    } catch (cookieError) {
-      console.warn("[auth-session] unable to clear corrupt session cookies in readonly context", {
-        sessionKeyHash: hashAuthSessionKey(sessionKey),
-        error: cookieError instanceof Error ? cookieError.message : String(cookieError),
-      });
+    } catch {
+      console.warn("[auth-session] unable to clear corrupt session cookies in readonly context");
     }
 
     return null;
@@ -1229,7 +1260,7 @@ export async function clearSession() {
  * other caller sees no session, so an extension route that does not opt in refuses external members by default.
  */
 export async function getSessionId(options?: { externalMemberSurface?: ExternalMemberScope }) {
-  const authSession = await getCurrentAuthSessionRecord();
+  const authSession = await readCurrentSession(readSessionIdentity);
   if (!authSession) return null;
   const cookieStore = await cookies();
   const membership = resolvePreferredMembership(
