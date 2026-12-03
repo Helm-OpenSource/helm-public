@@ -45,9 +45,10 @@ export const MAIL_NORMALIZE_SOURCE_MAX_BYTES = 2 * 1024 * 1024;
  */
 export const MAIL_SYNC_PASS_BUDGET_SECONDS = MAIL_SYNC_LEASE_SECONDS - 120;
 /**
- * A download still running at this point (one that keeps trickling in, which the socket timeout does not catch) is cut
- * off by dropping the connection; the message in hand is not stored and the pass ends as `timeout`. The minute left
- * covers recording that and releasing the lease, so a pass never outlives its lease.
+ * Counted from the start of the pass. A credential the vault has not handed over by then ends the pass as
+ * `vault_timeout`; a connection not yet made, or a download still running (one that keeps trickling in, which the
+ * socket timeout does not catch), is cut off by dropping the connection and ends it as `timeout`, and the message in
+ * hand is not stored. The minute left covers recording that and releasing the lease, so a pass never outlives its lease.
  */
 export const MAIL_SYNC_PASS_DEADLINE_SECONDS = MAIL_SYNC_LEASE_SECONDS - 60;
 /** How often a running pass compares its clock with the deadline. */
@@ -71,6 +72,7 @@ export type MailSyncOutcome =
   | "protocol_error"
   | "credential_missing"
   | "vault_unavailable"
+  | "vault_timeout"
   | "store_failed"
   | "lease_busy"
   | "not_active";
@@ -218,21 +220,51 @@ async function readMailbox(db: PrismaClient, mailboxId: string): Promise<Mailbox
   return row ?? null;
 }
 
+const PAST_DEADLINE = Symbol("past deadline");
+
 /**
- * The password, or why the pass cannot have it: the vault has no such entry (`credential_missing`), or the vault failed,
- * whatever it threw (`vault_unavailable`). Either way the pass is skipped, never retried with another credential; the
- * code is all that is recorded, never the error text or the reference.
+ * The promise's outcome, or PAST_DEADLINE once `expired` fires first. A value that arrives later goes to `late`, so a
+ * connection made after the pass gave up on it is still closed.
+ */
+function beforeDeadline<T>(promise: Promise<T>, expired: AbortSignal, late: (value: T) => void = () => {}): Promise<T | typeof PAST_DEADLINE> {
+  return new Promise((resolve, reject) => {
+    const giveUp = () => {
+      promise.then(late, () => {});
+      resolve(PAST_DEADLINE);
+    };
+    if (expired.aborted) return giveUp();
+    expired.addEventListener("abort", giveUp, { once: true });
+    promise.then(
+      (value) => {
+        expired.removeEventListener("abort", giveUp);
+        resolve(value);
+      },
+      (error: unknown) => {
+        expired.removeEventListener("abort", giveUp);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * The password, or why the pass cannot have it: the vault has no such entry (`credential_missing`), the vault failed,
+ * whatever it threw (`vault_unavailable`), or it had not answered by the pass deadline (`vault_timeout`). Either way
+ * the pass is skipped, never retried with another credential; the code is all that is recorded, never the error text
+ * or the reference.
  */
 async function openCredential(
   vault: MailCredentialVault,
   ref: string,
-): Promise<{ password: string } | { code: "credential_missing" | "vault_unavailable" }> {
-  let password: string | null;
+  expired: AbortSignal,
+): Promise<{ password: string } | { code: "credential_missing" | "vault_unavailable" | "vault_timeout" }> {
+  let password: string | null | typeof PAST_DEADLINE;
   try {
-    password = await vault.open(ref);
+    password = await beforeDeadline(vault.open(ref), expired);
   } catch {
     return { code: "vault_unavailable" };
   }
+  if (password === PAST_DEADLINE) return { code: "vault_timeout" };
   return password === null ? { code: "credential_missing" } : { password };
 }
 
@@ -590,59 +622,71 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
     await recordSyncError(deps, mailboxId, token, "credential_missing");
     return "credential_missing";
   }
-  const opened = await openCredential(deps.vault, credentialRef);
-  if ("code" in opened) {
-    await recordSyncError(deps, mailboxId, token, opened.code);
-    return opened.code;
-  }
-  const { password } = opened;
 
-  let session: MailImapSession;
-  try {
-    session = await deps.connectImap({ host: deps.config.imapHost, port: deps.config.imapPort, address: mailbox.address, password });
-  } catch (error) {
-    if (!(error instanceof MailImapError)) throw error;
-    if (error.code === "auth_failed") return (await recordAuthFailure(deps, mailboxId, token, credentialRef)) ? "auth_failed" : "not_active";
-    // Unreachable, timed out or garbled: not the password's fault. Status and failure count stay as they are.
-    await recordSyncError(deps, mailboxId, token, error.code);
-    return error.code;
-  }
-
-  // Connecting is bounded by the connector's own timeouts; from here on a stalled call is cut off at the deadline.
-  let cutOff = false;
+  // From here on, whatever does not return by the deadline is given up: the vault, the connection, any IMAP call.
+  const expired = new AbortController();
+  let session: MailImapSession | null = null;
   const deadline = started.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000;
   const watchdog = setInterval(() => {
-    if (cutOff || deps.now().getTime() < deadline) return;
-    cutOff = true;
-    session.abort();
+    if (expired.signal.aborted || deps.now().getTime() < deadline) return;
+    expired.abort();
+    session?.abort();
   }, DEADLINE_CHECK_MS);
   watchdog.unref();
   try {
-    if (!(await markConnected(deps, mailboxId, token, credentialRef))) return "not_active";
-    if (mailbox.retiredCredentialRef !== null) await retireCredential(deps, mailboxId, token, mailbox.retiredCredentialRef);
-
-    const pass: Pass = { deps, mailbox, session, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, counts };
-    const sentFound = await syncFolders(pass);
-    // A missing sent folder stays reported; any other earlier error is cleared by a complete pass.
-    const finished = await deps.db.$executeRaw`
-      UPDATE Mailbox SET lastSyncAt = ${deps.now()}, lastSyncErrorCode = ${sentFound ? null : "sent_folder_not_found"}, updatedAt = ${deps.now()}
-      WHERE id = ${mailboxId} AND leaseToken = ${token} AND status IN ('PENDING_VERIFY', 'ACTIVE')`;
-    if (finished !== 1) return "not_active";
-    return mailbox.status === "PENDING_VERIFY" ? "verified" : "synced";
-  } catch (error) {
-    if (error instanceof PassStopped) return "not_active";
-    if (error instanceof StoreFailed) {
-      await recordSyncError(deps, mailboxId, token, "store_failed");
-      return "store_failed";
+    const opened = await openCredential(deps.vault, credentialRef, expired.signal);
+    if ("code" in opened) {
+      await recordSyncError(deps, mailboxId, token, opened.code);
+      return opened.code;
     }
-    if (!(error instanceof MailImapError)) throw error;
-    // The connection this pass dropped itself fails as unreachable; the cause was the deadline.
-    const code = cutOff ? "timeout" : error.code;
-    await recordSyncError(deps, mailboxId, token, code);
-    return code;
+
+    let connected: MailImapSession | typeof PAST_DEADLINE;
+    try {
+      connected = await beforeDeadline(
+        deps.connectImap({ host: deps.config.imapHost, port: deps.config.imapPort, address: mailbox.address, password: opened.password, signal: expired.signal }),
+        expired.signal,
+        (late) => void late.close().catch(() => {}),
+      );
+    } catch (error) {
+      if (!(error instanceof MailImapError)) throw error;
+      if (error.code === "auth_failed") return (await recordAuthFailure(deps, mailboxId, token, credentialRef)) ? "auth_failed" : "not_active";
+      // Unreachable, timed out or garbled: not the password's fault. Status and failure count stay as they are.
+      await recordSyncError(deps, mailboxId, token, error.code);
+      return error.code;
+    }
+    if (connected === PAST_DEADLINE) {
+      await recordSyncError(deps, mailboxId, token, "timeout");
+      return "timeout";
+    }
+    session = connected;
+    try {
+      if (!(await markConnected(deps, mailboxId, token, credentialRef))) return "not_active";
+      if (mailbox.retiredCredentialRef !== null) await retireCredential(deps, mailboxId, token, mailbox.retiredCredentialRef);
+
+      const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, counts };
+      const sentFound = await syncFolders(pass);
+      // A missing sent folder stays reported; any other earlier error is cleared by a complete pass.
+      const finished = await deps.db.$executeRaw`
+        UPDATE Mailbox SET lastSyncAt = ${deps.now()}, lastSyncErrorCode = ${sentFound ? null : "sent_folder_not_found"}, updatedAt = ${deps.now()}
+        WHERE id = ${mailboxId} AND leaseToken = ${token} AND status IN ('PENDING_VERIFY', 'ACTIVE')`;
+      if (finished !== 1) return "not_active";
+      return mailbox.status === "PENDING_VERIFY" ? "verified" : "synced";
+    } catch (error) {
+      if (error instanceof PassStopped) return "not_active";
+      if (error instanceof StoreFailed) {
+        await recordSyncError(deps, mailboxId, token, "store_failed");
+        return "store_failed";
+      }
+      if (!(error instanceof MailImapError)) throw error;
+      // The connection this pass dropped itself fails as unreachable; the cause was the deadline.
+      const code = expired.signal.aborted ? "timeout" : error.code;
+      await recordSyncError(deps, mailboxId, token, code);
+      return code;
+    } finally {
+      await connected.close();
+    }
   } finally {
     clearInterval(watchdog);
-    await session.close();
   }
 }
 

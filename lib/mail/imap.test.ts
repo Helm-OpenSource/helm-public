@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import net from "node:net";
 
 import { ImapFlow, type ImapFlowOptions, type MessageStructureObject } from "imapflow";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MailImapError,
@@ -363,11 +363,12 @@ describe("mail / imap port over imapflow (injected client)", () => {
 /**
  * stall: logs in and answers everything except a message source fetch, which it never answers.
  * huge: announces a message source far larger than the partial fetch asked for.
+ * mute: greets, then never answers the login.
  */
-type ServerMode = "ok" | "reject" | "drop" | "silent" | "stall" | "huge";
+type ServerMode = "ok" | "reject" | "drop" | "silent" | "stall" | "huge" | "mute";
 const SOURCE = "Message-ID: <m3@example.com>\r\nSubject: hello\r\n\r\nbody\r\n";
 
-async function startServer(mode: ServerMode): Promise<{ port: number; commands: string[]; close: () => Promise<void> }> {
+async function startServer(mode: ServerMode): Promise<{ port: number; commands: string[]; connections: () => number; close: () => Promise<void> }> {
   const commands: string[] = [];
   const sockets = new Set<net.Socket>();
   const server = net.createServer((socket) => {
@@ -388,6 +389,7 @@ async function startServer(mode: ServerMode): Promise<{ port: number; commands: 
         const verb = command.toUpperCase();
         const reply = (text: string) => socket.write(`${text}\r\n`);
         if (verb.startsWith("LOGIN")) {
+          if (mode === "mute") continue;
           if (mode === "drop") socket.destroy();
           else if (mode === "reject") reply(`${tag} NO [AUTHENTICATIONFAILED] invalid credentials`);
           else reply(`${tag} OK [CAPABILITY IMAP4rev1] logged in`);
@@ -437,6 +439,7 @@ async function startServer(mode: ServerMode): Promise<{ port: number; commands: 
   return {
     port,
     commands,
+    connections: () => sockets.size,
     close: () =>
       new Promise<void>((resolve) => {
         for (const socket of sockets) socket.destroy();
@@ -521,6 +524,20 @@ describe("mail / imap port against a loopback IMAP server", () => {
     await expect(session.fetchSource(3, 1000)).rejects.toBeInstanceOf(MailImapError);
     expect(Date.now() - started).toBeLessThan(2000);
     await session.close();
+  });
+
+  it("aborting the signal gives up a login the server never answers, and drops the socket", { timeout: 10_000 }, async () => {
+    const server = await startServer("mute");
+    stop = server.close;
+    const expired = new AbortController();
+    const connecting = loopbackConnector(server.port)({ ...INPUT, signal: expired.signal }).catch((error: unknown) => error);
+    while (!server.commands.includes("LOGIN")) await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const started = Date.now();
+    expired.abort();
+    expect(await connecting).toMatchObject({ code: "timeout" });
+    expect(Date.now() - started).toBeLessThan(2000);
+    await vi.waitFor(() => expect(server.connections()).toBe(0));
   });
 
   it("the exported connector is built from the same factory", () => {

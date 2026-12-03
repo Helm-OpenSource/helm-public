@@ -130,7 +130,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 - 同步和清除抢的是同一把租约，有效期 600 秒。每次抢到租约都会生成一个令牌，此后对 `Mailbox` 行的每次写入都比对这个令牌。误起两个实例时，同一个邮箱不会被同时处理。
 - 收到 `SIGTERM` 或 `SIGINT` 后，手上的邮箱会做完并用令牌放掉租约，之后不再开始新的邮箱或步骤，然后退出；两轮之间的等待会立即结束。
 - 再收到一次 `SIGTERM` 或 `SIGINT`，工作进程不等手上的邮箱，立即以退出码 1 退出。
-- 单个邮箱的一轮最长约 9 分钟（`MAIL_SYNC_PASS_DEADLINE_SECONDS`）。被强杀时，租约最多 600 秒后自然过期，这期间别的进程拿不到这个邮箱；每封信单独一个事务，已存的信不受影响。
+- 单个邮箱的一轮最长约 9 分钟（`MAIL_SYNC_PASS_DEADLINE_SECONDS`），从这一轮开始计时，取凭据、建立连接和每次 IMAP 调用都算在内：到时凭据库还没返回，记 `vault_timeout`；连接还没建好或下载还没完，断开连接，记 `timeout`。截止之后才建好的连接会被立即关闭。被强杀时，租约最多 600 秒后自然过期，这期间别的进程拿不到这个邮箱；每封信单独一个事务，已存的信不受影响。
 
 ## 凭据保管端口
 
@@ -141,7 +141,7 @@ npm run mail:worker -- --interval-seconds=30 --heartbeat-file=/run/mail-worker/h
 - `destroy(ref)`：删除凭据，幂等。
 - `destroyRequired`：凭据是否存放在行外。
 
-调用方把实现抛出的任何异常都当作 `vault_unavailable` 处理，实现不需要引用 Core 的错误类。读不到凭据时本轮跳过该邮箱，不会退回别的凭据。同步记下的错误码（`Mailbox.lastSyncErrorCode`）区分两种情况：凭据库里没有这条凭据记 `credential_missing`，凭据库抛错记 `vault_unavailable`。两者都不带异常文本和引用。
+调用方把实现抛出的任何异常都当作 `vault_unavailable` 处理，实现不需要引用 Core 的错误类。读不到凭据时本轮跳过该邮箱，不会退回别的凭据。同步记下的错误码（`Mailbox.lastSyncErrorCode`）区分两种情况：凭据库里没有这条凭据记 `credential_missing`，凭据库抛错记 `vault_unavailable`，到本轮截止时间凭据库还没返回记 `vault_timeout`。三者都不带异常文本和引用。
 
 **缺省实现：** 用 `CONNECTOR_TOKEN_SECRET`（至少 32 个字符）加密，引用就是密文本身，存在 `Mailbox` 行里。`destroyRequired` 为 `false`，删行即删凭据，也不会产生孤儿记录。
 

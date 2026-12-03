@@ -130,7 +130,7 @@ Other rules:
 - Sync and erasure take the same lease, valid for 600 seconds. Each time a lease is taken, a fresh token is drawn, and every later write to the `Mailbox` row checks that token. If two instances run by mistake, they never work on the same mailbox at the same time.
 - On `SIGTERM` or `SIGINT`, the mailboxes in hand are finished and their leases released by token. No new mailbox or step starts after that, and the worker exits; a pause between passes ends at once.
 - On a second `SIGTERM` or `SIGINT`, the worker exits with code 1 at once, without waiting for the mailboxes in hand.
-- One mailbox's pass can last up to about 9 minutes (`MAIL_SYNC_PASS_DEADLINE_SECONDS`). When the worker is killed, its leases run out on their own within 600 seconds, and no other process can take those mailboxes meanwhile; each message is stored in its own transaction, so mail already stored is not affected.
+- One mailbox's pass can last up to about 9 minutes (`MAIL_SYNC_PASS_DEADLINE_SECONDS`), counted from its start and covering the credential, the connection and every IMAP call: a vault that has not answered by then is recorded as `vault_timeout`; a connection not yet made or a download still running is dropped and recorded as `timeout`. A connection made after the deadline is closed at once. When the worker is killed, its leases run out on their own within 600 seconds, and no other process can take those mailboxes meanwhile; each message is stored in its own transaction, so mail already stored is not affected.
 
 ## Credential vault port
 
@@ -141,7 +141,7 @@ The interface is `MailCredentialVault` (`lib/mail/credential-vault.ts`):
 - `destroy(ref)`: removes the credential; idempotent.
 - `destroyRequired`: whether credentials live outside the row.
 
-Callers treat any exception from an implementation as `vault_unavailable`, so implementations need not import Core's error class. When a credential cannot be read, the mailbox is skipped for that pass; no other credential is tried. The error code the sync records (`Mailbox.lastSyncErrorCode`) tells the two cases apart: `credential_missing` when the vault has no such credential, `vault_unavailable` when the vault threw. Neither carries the error text or the reference.
+Callers treat any exception from an implementation as `vault_unavailable`, so implementations need not import Core's error class. When a credential cannot be read, the mailbox is skipped for that pass; no other credential is tried. The error code the sync records (`Mailbox.lastSyncErrorCode`) tells the two cases apart: `credential_missing` when the vault has no such credential, `vault_unavailable` when the vault threw, `vault_timeout` when the vault had not answered by the pass deadline. None carries the error text or the reference.
 
 **Default implementation:** encrypts with `CONNECTOR_TOKEN_SECRET` (at least 32 characters). The reference is the ciphertext itself and lives in the `Mailbox` row. `destroyRequired` is `false`: deleting the row deletes the credential, and no orphan records arise.
 

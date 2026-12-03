@@ -42,7 +42,14 @@ export interface MailImapSession {
   close(): Promise<void>;
 }
 
-export type MailImapConnector = (input: { host: string; port: number; address: string; password: string }) => Promise<MailImapSession>;
+/** `signal`: aborting it gives up a connection still being made; the connector closes it and fails with `timeout`. */
+export type MailImapConnector = (input: {
+  host: string;
+  port: number;
+  address: string;
+  password: string;
+  signal?: AbortSignal;
+}) => Promise<MailImapSession>;
 
 /** The part of imapflow the port uses; tests inject a stand-in. */
 export type ImapflowClient = Pick<ImapFlow, "connect" | "logout" | "close" | "list" | "mailboxOpen" | "search" | "fetch" | "fetchOne" | "on">;
@@ -297,7 +304,7 @@ function openSession(client: ImapflowClient, state: { lastError: unknown }): Mai
 }
 
 export function createImapflowConnector(createClient: (options: ImapFlowOptions) => ImapflowClient): MailImapConnector {
-  return async ({ host, port, address, password }) => {
+  return async ({ host, port, address, password, signal }) => {
     const client = createClient({
       host,
       port,
@@ -316,11 +323,18 @@ export function createImapflowConnector(createClient: (options: ImapFlowOptions)
     client.on("error", (error: unknown) => {
       state.lastError = error;
     });
+    // Closing the socket fails a connect still in progress.
+    const cancel = () => client.close();
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
+      if (signal?.aborted) throw new MailImapError("timeout");
       await client.connect();
+      if (signal?.aborted) throw new MailImapError("timeout");
     } catch (error) {
       client.close();
-      throw new MailImapError(classifyImapError(error));
+      throw new MailImapError(signal?.aborted ? "timeout" : classifyImapError(error));
+    } finally {
+      signal?.removeEventListener("abort", cancel);
     }
     return openSession(client, state);
   };

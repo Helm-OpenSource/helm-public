@@ -7,7 +7,7 @@ import type { MailConfig } from "./config";
 import type { MailCredentialVault } from "./credential-vault";
 import type { MailImapConnector, MailImapSession } from "./imap";
 import { MAIL_ORPHAN_BATCH, destroyOrphanedCredentials, type MailCleanupDeps } from "./purge";
-import { MAIL_SYNC_MAX_MESSAGES_PER_PASS } from "./sync";
+import { MAIL_SYNC_MAX_MESSAGES_PER_PASS, MAIL_SYNC_PASS_DEADLINE_SECONDS } from "./sync";
 import { mailMysqlConfigured, mailTestClients } from "./testing/mysql-fixture";
 import { listDueMailboxes, runMailWorkerCli, runMailWorkerPass, type MailWorkerDeps } from "./worker";
 
@@ -45,6 +45,7 @@ class FakeImap {
   accounts = new Map<string, FakeMessage[]>();
   connects: string[] = [];
   beforeFetch: ((address: string, uid: number) => Promise<void> | void) | null = null;
+  beforeConnect: ((address: string) => Promise<void>) | null = null;
 
   account(address: string, count: number) {
     const messages = Array.from({ length: count }, (_unused, index) => {
@@ -61,6 +62,7 @@ class FakeImap {
 
   connector: MailImapConnector = async ({ address }) => {
     this.connects.push(address);
+    await this.beforeConnect?.(address);
     const inbox = this.accounts.get(address) ?? [];
     let open: FakeMessage[] = [];
     const session: MailImapSession = {
@@ -95,13 +97,20 @@ class FakeImap {
   };
 }
 
-const vaultState = { opened: [] as string[], destroyed: [] as string[], destroyFails: false, destroyRequired: true };
+const vaultState = {
+  opened: [] as string[],
+  destroyed: [] as string[],
+  destroyFails: false,
+  destroyRequired: true,
+  beforeOpen: null as ((ref: string) => Promise<void>) | null,
+};
 const fakeVault: MailCredentialVault = {
   async seal() {
     throw new Error("the worker never seals");
   },
   async open(ref) {
     vaultState.opened.push(ref);
+    await vaultState.beforeOpen?.(ref);
     return `secret-for-${ref}`;
   },
   async destroy(ref) {
@@ -225,6 +234,7 @@ describeMysql("member mail worker on MySQL", () => {
     vaultState.destroyed = [];
     vaultState.destroyFails = false;
     vaultState.destroyRequired = true;
+    vaultState.beforeOpen = null;
     for (const table of MAIL_TABLES) await admin.$executeRawUnsafe(`DELETE FROM \`${table}\``);
     await admin.membership.updateMany({ where: { workspaceId }, data: { status: "ACTIVE" } });
     await admin.auditLog.deleteMany({ where: { OR: [{ workspaceId }, { actionType: { in: ORPHAN_ACTIONS } }] } });
@@ -296,6 +306,46 @@ describeMysql("member mail worker on MySQL", () => {
     // The rest of the back-fill waits for the large mailbox's next turn.
     expect(await admin.mailboxFolderState.findUnique({ where: { mailboxId_folderRole: { mailboxId: large, folderRole: "INBOX" } } }))
       .toMatchObject({ backfillDone: false });
+  });
+
+  /** member1 syncs first; member0 then hangs at `hang` until past its deadline. The pass must still end and run retention. */
+  async function passWithOneStalledMailbox(hang: (stall: () => Promise<never>) => void) {
+    imap.account("member0@example.com", 1);
+    imap.account("member1@example.com", 1);
+    const stalled = await seedMailbox(0, { lastSyncAttemptAt: new Date(T0.getTime() - INTERVAL_MS - 1) });
+    const healthy = await seedMailbox(1, { lastSyncAttemptAt: new Date(T0.getTime() - 2 * INTERVAL_MS) });
+    hang(async () => {
+      clock = new Date(T0.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000);
+      return new Promise<never>(() => {});
+    });
+    const state = { retentionCompletedAt: null as Date | null };
+    const started = Date.now();
+    const summary = await runMailWorkerPass(deps({ config: { ...CONFIG, syncConcurrency: 1 }, state }));
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(summary).toMatchObject({ synced: 1, skipped: 1, retention: { bodiesPurged: 0, messagesDeleted: 0 } });
+    expect(state.retentionCompletedAt).not.toBeNull();
+    expect(await messageCount(healthy)).toBe(1);
+    expect(await messageCount(stalled)).toBe(0);
+    return mailboxRow(stalled);
+  }
+
+  it("a vault that never answers holds one mailbox up to its deadline only; the pass ends and retention still runs", { timeout: 20_000 }, async () => {
+    const stalled = await passWithOneStalledMailbox((stall) => {
+      vaultState.beforeOpen = async (ref) => {
+        if (ref === "ref-0") await stall();
+      };
+    });
+    expect(stalled).toMatchObject({ lastSyncErrorCode: "vault_timeout", leaseToken: null });
+    expect(imap.connects).toEqual(["member1@example.com"]);
+  });
+
+  it("a connection that never completes holds one mailbox up to its deadline only; the pass ends and retention still runs", { timeout: 20_000 }, async () => {
+    const stalled = await passWithOneStalledMailbox((stall) => {
+      imap.beforeConnect = async (address) => {
+        if (address === "member0@example.com") await stall();
+      };
+    });
+    expect(stalled).toMatchObject({ lastSyncErrorCode: "timeout", leaseToken: null });
   });
 
   it("an owner who is no longer an active member is disconnected and erased in the same pass, never synced", async () => {

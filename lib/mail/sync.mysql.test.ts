@@ -106,6 +106,7 @@ class FakeImap {
   passwords: string[] = [];
   strayAccess: string[] = [];
   connectResults: Array<MailImapErrorCode | null> = [];
+  signals: Array<AbortSignal | undefined> = [];
   onConnect: (() => Promise<void>) | null = null;
   onOpen: ((path: string) => Promise<void>) | null = null;
   beforeFetch: ((uid: number) => Promise<void>) | null = null;
@@ -121,9 +122,10 @@ class FakeImap {
     return this.calls.filter((call) => call.startsWith("fetch")).map((call) => Number(call.split(":")[1]));
   }
 
-  connector: MailImapConnector = async ({ password }) => {
+  connector: MailImapConnector = async ({ password, signal }) => {
     this.calls.push("connect");
     this.passwords.push(password);
+    this.signals.push(signal);
     await this.onConnect?.();
     const failure = this.connectResults.shift();
     if (failure) throw new MailImapError(failure);
@@ -223,6 +225,8 @@ class FakeImap {
 const vaultState = {
   secrets: new Map<string, string>(),
   mode: "ok" as "ok" | "missing" | "throws",
+  /** Runs before open answers; a promise that never settles is a vault that never answers. */
+  beforeOpen: null as (() => Promise<void>) | null,
   destroyed: [] as string[],
   destroyFails: false,
   destroyRequired: true,
@@ -232,6 +236,7 @@ const fakeVault: MailCredentialVault = {
     throw new Error("the worker never seals");
   },
   async open(ref) {
+    await vaultState.beforeOpen?.();
     // A plain Error: an implementation outside Core need not use Core's error class.
     if (vaultState.mode === "throws") throw new Error("secret store endpoint unreachable");
     if (vaultState.mode === "missing") return null;
@@ -325,6 +330,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     clock = T0;
     vaultState.secrets = new Map([["ref-alice", SECRET]]);
     vaultState.mode = "ok";
+    vaultState.beforeOpen = null;
     vaultState.destroyed = [];
     vaultState.destroyFails = false;
     vaultState.destroyRequired = true;
@@ -829,6 +835,43 @@ describeMysql("member mail IMAP sync on MySQL", () => {
     imap.beforeFetch = null;
     clock = new Date(T0.getTime() + MAIL_SYNC_LEASE_SECONDS * 1000);
     expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 2 });
+  });
+
+  it("a vault that never answers ends the pass at its deadline as vault_timeout, without connecting", { timeout: 15_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    vaultState.beforeOpen = async () => {
+      clock = new Date(T0.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000);
+      await new Promise<never>(() => {});
+    };
+
+    const started = Date.now();
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "vault_timeout", inserted: 0, placeholders: 0, duplicates: 0 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(imap.calls).toEqual([]);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", lastSyncErrorCode: "vault_timeout", authFailureCount: 0, leaseToken: null });
+  });
+
+  it("a connection not made by the deadline is given up as timeout, and closed when it arrives later", { timeout: 15_000 }, async () => {
+    const mailboxId = await seedMailbox();
+    imap.folder("INBOX").push(mail(1, 1));
+    imap.folder("Sent", "\\Sent");
+    let arrive!: () => void;
+    imap.onConnect = async () => {
+      clock = new Date(T0.getTime() + MAIL_SYNC_PASS_DEADLINE_SECONDS * 1000);
+      await new Promise<void>((resolve) => (arrive = resolve));
+    };
+
+    const started = Date.now();
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "timeout", inserted: 0, placeholders: 0, duplicates: 0 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // The connector was told to give up.
+    expect(imap.signals[0]?.aborted).toBe(true);
+    expect(await mailboxRow(mailboxId)).toMatchObject({ status: "ACTIVE", lastSyncErrorCode: "timeout", authFailureCount: 0, leaseToken: null });
+
+    // The connection comes through after all: it is closed, and nothing is read through it.
+    arrive();
+    await vi.waitFor(() => expect(imap.calls).toEqual(["connect", "close"]));
+    expect(await messages(mailboxId)).toEqual([]);
   });
 
   it("first sync fetches newest first, at most 200 per pass, and nothing older than 180 days", { timeout: 180_000 }, async () => {
