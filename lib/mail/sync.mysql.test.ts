@@ -773,9 +773,11 @@ describeMysql("member mail IMAP sync on MySQL", () => {
       // The placeholder keeps the Message-ID read from the head of its header, so a copy elsewhere is still found.
       expect((await messages(mailboxId, "INBOX"))[1]!.rfcMessageIdHash).toBe(hashRfcMessageId("<m2@example.com>"));
       expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: 2n });
-      expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
+      // Cut short, so due again at once rather than after a sync interval.
+      expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null, lastSyncAttemptAt: null });
 
       expect(await syncMailboxOnce(deps({ connectImap }), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
+      expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null, lastSyncAttemptAt: T0 });
       expect((await messages(mailboxId, "INBOX")).map((row) => [row.uid, row.bodyState])).toEqual([
         [1n, "STORED"],
         [2n, "PARSE_FAILED"],

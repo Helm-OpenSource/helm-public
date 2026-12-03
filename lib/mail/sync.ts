@@ -696,9 +696,12 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
 
       const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, sessionLost: false, counts };
       const sentFound = await syncFolders(pass);
-      // A missing sent folder stays reported; any other earlier error is cleared by a complete pass.
+      // A missing sent folder stays reported; any other earlier error is cleared by a complete pass. A pass cut short by
+      // an answer over the client's bounds is due again at once, so a run of such messages costs a pass each, not a sync
+      // interval each.
       const finished = await deps.db.$executeRaw`
-        UPDATE Mailbox SET lastSyncAt = ${deps.now()}, lastSyncErrorCode = ${sentFound ? null : "sent_folder_not_found"}, updatedAt = ${deps.now()}
+        UPDATE Mailbox SET lastSyncAt = ${deps.now()}, lastSyncErrorCode = ${sentFound ? null : "sent_folder_not_found"},
+          ${pass.sessionLost ? Prisma.sql`lastSyncAttemptAt = NULL,` : Prisma.empty} updatedAt = ${deps.now()}
         WHERE id = ${mailboxId} AND leaseToken = ${token} AND status IN ('PENDING_VERIFY', 'ACTIVE')`;
       if (finished !== 1) return "not_active";
       return mailbox.status === "PENDING_VERIFY" ? "verified" : "synced";
