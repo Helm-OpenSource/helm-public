@@ -9,6 +9,7 @@ import { requestMailboxDisconnect } from "./connect";
 import type { MailCredentialVault } from "./credential-vault";
 import {
   MailImapError,
+  MailImapMessageUnreadable,
   createImapflowConnector,
   type MailImapConnector,
   type MailImapErrorCode,
@@ -20,6 +21,7 @@ import {
   MAIL_NORMALIZE_SOURCE_MAX_BYTES,
   MAIL_SYNC_LEASE_SECONDS,
   MAIL_SYNC_MAX_MESSAGES_PER_PASS,
+  MAIL_SYNC_MAX_UNREADABLE_PER_PASS,
   MAIL_SYNC_PASS_DEADLINE_SECONDS,
   claimMailboxLease,
   disconnectMailboxesOfDepartedOwners,
@@ -776,6 +778,35 @@ describeMysql("member mail IMAP sync on MySQL", () => {
 
     expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({ outcome: "synced", inserted: 1, placeholders: 0, duplicates: 0 });
     expect((await messages(mailboxId)).map((row) => row.bodyState)).toEqual(["STORED"]);
+  });
+
+  it("a pass that finds too many messages unreadable stops as protocol_error, keeping their placeholders and the watermark", async () => {
+    const mailboxId = await seedMailbox();
+    const inbox = imap.folder("INBOX");
+    imap.folder("Sent", "\\Sent");
+    await syncMailboxOnce(deps(), mailboxId);
+    const count = MAIL_SYNC_MAX_UNREADABLE_PER_PASS + 5;
+    inbox.push(...Array.from({ length: count }, (_, index) => mail(index + 1, 1 - index / 100)));
+    // A server that answers every fetch with OK and no data.
+    imap.fetchFailure = () => new MailImapMessageUnreadable();
+    imap.calls = [];
+
+    expect(await syncMailboxOnce(deps(), mailboxId)).toEqual({
+      outcome: "protocol_error",
+      inserted: 0,
+      placeholders: MAIL_SYNC_MAX_UNREADABLE_PER_PASS,
+      duplicates: 0,
+    });
+    expect(Math.max(...imap.fetched())).toBe(MAIL_SYNC_MAX_UNREADABLE_PER_PASS);
+    expect(await messages(mailboxId, "INBOX")).toHaveLength(MAIL_SYNC_MAX_UNREADABLE_PER_PASS);
+    expect(await folderState(mailboxId, "INBOX")).toMatchObject({ lastUid: BigInt(MAIL_SYNC_MAX_UNREADABLE_PER_PASS) });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: "protocol_error" });
+    expect(imap.calls).not.toContain("openReadOnly:Sent");
+
+    // Once the server answers again, the next pass goes on after the last placeholder.
+    imap.fetchFailure = null;
+    expect(await syncMailboxOnce(deps(), mailboxId)).toMatchObject({ outcome: "synced", inserted: 5 });
+    expect(await mailboxRow(mailboxId)).toMatchObject({ lastSyncErrorCode: null });
   });
 
   it("a per-message fetch failure other than an answer over the client's bounds stores nothing and keeps the cursor", async () => {

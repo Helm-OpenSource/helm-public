@@ -51,6 +51,12 @@ export const MAIL_SYNC_PASS_BUDGET_SECONDS = MAIL_SYNC_LEASE_SECONDS - 120;
  * hand is not stored. The minute left covers recording that and releasing the lease, so a pass never outlives its lease.
  */
 export const MAIL_SYNC_PASS_DEADLINE_SECONDS = MAIL_SYNC_LEASE_SECONDS - 60;
+/**
+ * The most messages one pass stores as placeholders because the server gave no data for them. One such message is the
+ * message's fault; this many in a row points at the server or the client, so the pass stops as `protocol_error`, which
+ * the mailbox shows, keeping what it stored.
+ */
+export const MAIL_SYNC_MAX_UNREADABLE_PER_PASS = 20;
 /** How often a running pass compares its clock with the deadline. */
 const DEADLINE_CHECK_MS = 1000;
 
@@ -182,6 +188,8 @@ type Pass = {
   remaining: number;
   /** The client dropped the connection over an answer too large: the pass opens and fetches nothing more. */
   sessionLost: boolean;
+  /** Messages stored as placeholders because the server gave no data for them; see MAIL_SYNC_MAX_UNREADABLE_PER_PASS. */
+  unreadable: number;
   counts: Omit<MailSyncResult, "outcome">;
 };
 type Step = { lastUid: number } | { cursor: number };
@@ -491,7 +499,7 @@ async function storeMessage(pass: Pass, folder: FolderState, header: MailImapHea
  * A message whose answer is over the client's bounds (a name in its structure longer than the bound, say) is stored as
  * a placeholder too. The client has dropped the connection by then, so the pass ends after it and the next pass goes on.
  * So is a message the server gives no data for (an answer the client drops, say); the session is still usable then,
- * and the pass goes on.
+ * and the pass goes on, up to MAIL_SYNC_MAX_UNREADABLE_PER_PASS such messages.
  */
 async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHeader, step: Step): Promise<void> {
   if (await messageExists(pass, folder, header.uid, null)) return skipDuplicate(pass, folder, step);
@@ -500,6 +508,7 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
 
   let headerHash: string | null = null;
   let fetched: Fetched;
+  let unreadable = false;
   try {
     const [read] = await collect(pass.session.fetchMessageIds({ uids: [header.uid] }));
     headerHash = read?.uid === header.uid && read.rfcMessageId !== null ? hashRfcMessageId(read.rfcMessageId) : null;
@@ -511,6 +520,7 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
       pass.sessionLost = true;
     } else if (error instanceof MailImapMessageUnreadable) {
       log({ event: "mail_sync_message", mailboxId: pass.mailbox.id, code: "message_unreadable" });
+      unreadable = true;
     } else {
       throw error;
     }
@@ -534,6 +544,8 @@ async function syncMessage(pass: Pass, folder: FolderState, header: MailImapHead
   if (stored === "duplicate") pass.counts.duplicates += 1;
   else if (fetched) pass.counts.inserted += 1;
   else pass.counts.placeholders += 1;
+  // Stored with its watermark step already; the pass stops after it.
+  if (unreadable && ++pass.unreadable >= MAIL_SYNC_MAX_UNREADABLE_PER_PASS) throw new MailImapError("protocol_error");
 }
 
 async function skipDuplicate(pass: Pass, folder: FolderState, step: Step): Promise<void> {
@@ -702,7 +714,7 @@ async function runPass(deps: MailSyncDeps, mailboxId: string, token: string, sta
       if (!(await markConnected(deps, mailboxId, token, credentialRef))) return "not_active";
       if (mailbox.retiredCredentialRef !== null) await retireCredential(deps, mailboxId, token, mailbox.retiredCredentialRef);
 
-      const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, sessionLost: false, counts };
+      const pass: Pass = { deps, mailbox, session: connected, token, started: started.getTime(), remaining: MAIL_SYNC_MAX_MESSAGES_PER_PASS, sessionLost: false, unreadable: 0, counts };
       const sentFound = await syncFolders(pass);
       // A missing sent folder stays reported; any other earlier error is cleared by a complete pass. A pass cut short by
       // an answer over the client's bounds is due again at once, so a run of such messages costs a pass each, not a sync
