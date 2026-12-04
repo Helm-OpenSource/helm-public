@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getWorkspaceChoices } from "./workspace-choices";
+import { getWorkspaceChoices, labelLoginWorkspaceChoices } from "./workspace-choices";
 
 const member = (workspaceId: string, name: string, status = "ACTIVE") => ({
   workspaceId, role: "MEMBER" as const, status,
@@ -24,5 +24,27 @@ describe("workspace choices", () => {
   it("does not expose membership details beyond the choice fields", () => {
     const row = { ...member("a", "A"), privateNotes: "internal", user: { email: "member@example.com" } };
     expect(Object.keys(getWorkspaceChoices([row], "zh-CN")[0]).sort()).toEqual(["roleLabel", "status", "workspaceId", "workspaceName"]);
+  });
+
+  it("labels only offered memberships and keeps the selected workspace ID, role and status", async () => {
+    const choices = getWorkspaceChoices([member("a", "Unit"), member("b", "Unit"), member("c", "Direct", "INVITED"), member("d", "Removed", "INACTIVE")], "en-US");
+    const labels = vi.fn().mockResolvedValue([
+      { workspaceId: "b", title: "East", detail: "Unit B" },
+      { workspaceId: "a", title: "West", detail: "Unit A" },
+      { workspaceId: "d", title: "Hidden", detail: "Hidden" },
+    ]);
+    const result = await labelLoginWorkspaceChoices(choices, "user", "en-US", labels);
+    expect(labels).toHaveBeenCalledExactlyOnceWith({ userId: "user", workspaceIds: ["a", "b", "c"], locale: "en-US" });
+    expect(result).toEqual([
+      { ...choices[1], workspaceName: "East", detailLabel: "Unit B" },
+      { ...choices[0], workspaceName: "West", detailLabel: "Unit A" },
+      choices[2],
+    ]);
+  });
+
+  it("keeps original choices if there is no provider or its read fails", async () => {
+    const choices = getWorkspaceChoices([member("a", "Unit")], "en-US");
+    expect(await labelLoginWorkspaceChoices(choices, "user", "en-US")).toBe(choices);
+    expect(await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => { throw Error(); })).toBe(choices);
   });
 });

@@ -412,3 +412,7 @@ Seat device approval offers audience options only from the registered `seatDevic
 3. 它是否脱离单一客户和单一宿主工作区仍然成立？
 
 只要第二题答案偏向交付 / 结算 / 邀请 / 复核，或第三题答案是否定，就不要直接归入 `Skill / Worker`。
+
+### 登录组织列表的展示名称
+
+服务端 Pack 可通过 `loginWorkspaceLabels` 为登录选择页提供主标题和说明。Core 只传入当前用户和通过部署筛选的成员工作区 ID，并保留原工作区 ID、角色及邀请状态。提供方应按用户和工作区重新核对关联关系。未注册、缺少映射或暂时读取失败时，选择页显示工作区原名。

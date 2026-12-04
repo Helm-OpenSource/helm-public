@@ -25,6 +25,7 @@ import type { IndustryDemoPack } from "@/lib/demo/industry-fixtures/types";
 import type { SignalCollectionJob } from "@/lib/signal-collection/types";
 import { PUBLIC_PAGE_PREFIXES, WORKSPACE_PAGE_PREFIXES } from "@/lib/auth/workspace-route-guard";
 import type { SeatDeviceAudienceOptionsContribution } from "@/lib/seat-device/contract";
+import type { LoginWorkspaceLabels } from "@/lib/auth/workspace-choices";
 import type { CustomerIntakeSource } from "@/features/opportunities/customer-intake";
 
 import {
@@ -121,6 +122,8 @@ export type ImplementationConsoleContribution = {
 // ---------------------------------------------------------------------------
 
 export type PackContributions = {
+  /** Optional display labels for a signed-in user's existing login choices (first provider wins). */
+  loginWorkspaceLabels?: LoginWorkspaceLabels;
   catalog?: ReadonlyArray<SolutionExtensionCatalogEntry>;
   reportsExtensions?: ReadonlyArray<ReportsExtensionDescriptor>;
   workspaceNavExtensions?: ReadonlyArray<WorkspaceNavExtensionDescriptor>;
@@ -223,6 +226,7 @@ export type ExternalMemberSurfaceContribution = {
 // ---------------------------------------------------------------------------
 
 type MutableStore = {
+  loginWorkspaceLabels?: LoginWorkspaceLabels;
   catalog: SolutionExtensionCatalogEntry[];
   reportsExtensions: ReportsExtensionDescriptor[];
   workspaceNavExtensions: WorkspaceNavExtensionDescriptor[];
@@ -314,6 +318,7 @@ export function registerPackContributions(
     s.seatDeviceAudienceOptions = { packId, contribution: contributions.seatDeviceAudienceOptions };
   }
   s.registeredPackIds.add(packId);
+  s.loginWorkspaceLabels ??= contributions.loginWorkspaceLabels;
 
   if (contributions.catalog) s.catalog.push(...contributions.catalog);
   if (contributions.reportsExtensions)
@@ -509,6 +514,10 @@ export function getRegisteredExternalMemberSurface(scope: string): ExternalMembe
 }
 export function getRegisteredSeatDeviceAudienceOptions(): SeatDeviceAudienceOptionsContribution | null {
   return store().seatDeviceAudienceOptions?.contribution ?? null;
+}
+
+export function getLoginWorkspaceLabels() {
+  return store().loginWorkspaceLabels;
 }
 export function getRegisteredAuditDisplayLabels(): RegisteredAuditDisplayLabels {
   const labels = store().auditDisplayLabels;
