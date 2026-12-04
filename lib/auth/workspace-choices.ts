@@ -15,7 +15,9 @@ export type LoginWorkspaceLabels = (context: {
   userId: string;
   workspaceIds: readonly string[];
   locale: UiLocale;
-}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail: string }>>;
+}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail?: string }>>;
+
+const LOGIN_LABEL_TIMEOUT_MS = 1500;
 
 export async function labelLoginWorkspaceChoices(
   choices: WorkspaceChoice[],
@@ -24,14 +26,21 @@ export async function labelLoginWorkspaceChoices(
   provider?: LoginWorkspaceLabels,
 ): Promise<WorkspaceChoice[]> {
   if (!provider || !choices.length) return choices;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const labels = await provider({ userId, workspaceIds: choices.map(c => c.workspaceId), locale });
+    const labels = await Promise.race([
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("login_label_timeout")), LOGIN_LABEL_TIMEOUT_MS);
+      }),
+      provider({ userId, workspaceIds: choices.map(c => c.workspaceId), locale }),
+    ]);
     const byWorkspace = new Map(labels.map(label => [label.workspaceId, label]));
     return choices.map(choice => {
       const label = byWorkspace.get(choice.workspaceId);
-      return label?.title.trim() && label.detail.trim()
-        ? { ...choice, workspaceName: label.title, detailLabel: label.detail }
-        : choice;
+      const title = label?.title.trim();
+      if (!title) return choice;
+      const detail = label?.detail?.trim();
+      return { ...choice, workspaceName: title, ...(detail && { detailLabel: detail }) };
     }).sort((a, b) => {
       if (a.status !== b.status) return a.status === "ACTIVE" ? -1 : 1;
       return a.workspaceName.localeCompare(b.workspaceName, locale)
@@ -41,6 +50,8 @@ export async function labelLoginWorkspaceChoices(
     // Label lookup is optional. Keep the user's selectable memberships and their original names.
     console.warn("login_workspace_labels_unavailable");
     return choices;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

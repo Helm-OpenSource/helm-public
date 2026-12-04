@@ -47,4 +47,25 @@ describe("workspace choices", () => {
     expect(await labelLoginWorkspaceChoices(choices, "user", "en-US")).toBe(choices);
     expect(await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => { throw Error(); })).toBe(choices);
   });
+
+  it("accepts a title without a secondary label", async () => {
+    const choices = getWorkspaceChoices([member("a", "Unit")], "en-US");
+    const result = await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => [
+      { workspaceId: "a", title: "Organization" },
+    ]);
+    expect(result).toEqual([{ ...choices[0], workspaceName: "Organization" }]);
+  });
+
+  it("returns the original choices when a provider never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const choices = getWorkspaceChoices([member("a", "Unit")], "en-US");
+      const result = labelLoginWorkspaceChoices(choices, "user", "en-US", () => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(await result).toBe(choices);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
