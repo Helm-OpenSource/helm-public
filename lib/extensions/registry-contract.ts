@@ -318,7 +318,10 @@ export function registerPackContributions(
     s.seatDeviceAudienceOptions = { packId, contribution: contributions.seatDeviceAudienceOptions };
   }
   s.registeredPackIds.add(packId);
-  s.loginWorkspaceLabels ??= contributions.loginWorkspaceLabels;
+  if (contributions.loginWorkspaceLabels) {
+    if (s.loginWorkspaceLabels) console.warn("login_workspace_labels_duplicate_provider");
+    else s.loginWorkspaceLabels = contributions.loginWorkspaceLabels;
+  }
 
   if (contributions.catalog) s.catalog.push(...contributions.catalog);
   if (contributions.reportsExtensions)

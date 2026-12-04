@@ -27,10 +27,11 @@ export async function labelLoginWorkspaceChoices(
 ): Promise<WorkspaceChoice[]> {
   if (!provider || !choices.length) return choices;
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new Error("login_label_timeout");
   try {
     const labels = await Promise.race([
       new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => reject(new Error("login_label_timeout")), LOGIN_LABEL_TIMEOUT_MS);
+        timeout = setTimeout(() => reject(timeoutError), LOGIN_LABEL_TIMEOUT_MS);
       }),
       provider({ userId, workspaceIds: choices.map(c => c.workspaceId), locale }),
     ]);
@@ -46,9 +47,9 @@ export async function labelLoginWorkspaceChoices(
       return a.workspaceName.localeCompare(b.workspaceName, locale)
         || (a.detailLabel ?? "").localeCompare(b.detailLabel ?? "", locale);
     });
-  } catch {
+  } catch (error) {
     // Label lookup is optional. Keep the user's selectable memberships and their original names.
-    console.warn("login_workspace_labels_unavailable");
+    console.warn("login_workspace_labels_unavailable", error === timeoutError ? "timeout" : "provider_error");
     return choices;
   } finally {
     clearTimeout(timeout);

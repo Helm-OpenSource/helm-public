@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getWorkspaceChoices, labelLoginWorkspaceChoices } from "./workspace-choices";
+import { __resetPackRegistryForTest, getLoginWorkspaceLabels, registerPackContributions } from "@/lib/extensions/registry-contract";
 
 const member = (workspaceId: string, name: string, status = "ACTIVE") => ({
   workspaceId, role: "MEMBER" as const, status,
@@ -54,6 +55,21 @@ describe("workspace choices", () => {
       { workspaceId: "a", title: "Organization" },
     ]);
     expect(result).toEqual([{ ...choices[0], workspaceName: "Organization" }]);
+  });
+
+  it("keeps the first label provider and reports a second registration", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    __resetPackRegistryForTest();
+    try {
+      const first = async () => [];
+      registerPackContributions("unit-a", { loginWorkspaceLabels: first });
+      registerPackContributions("unit-b", { loginWorkspaceLabels: async () => [] });
+      expect(getLoginWorkspaceLabels()).toBe(first);
+      expect(warn).toHaveBeenCalledExactlyOnceWith("login_workspace_labels_duplicate_provider");
+    } finally {
+      __resetPackRegistryForTest();
+      warn.mockRestore();
+    }
   });
 
   it("returns the original choices when a provider never settles", async () => {
