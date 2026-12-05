@@ -70,6 +70,7 @@ export function WorkspaceSelectorPanel({
                   <span>{option.workspaceName}</span>
                 </p>
                 <p className="text-xs text-[color:var(--muted-foreground)]">
+                  {option.detailLabel && <>{option.detailLabel} · </>}
                   {option.roleLabel} ·{" "}
                   {option.status === "ACTIVE"
                     ? english

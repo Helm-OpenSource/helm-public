@@ -6,9 +6,55 @@ import { getLocalizedRoleLabels } from "@/lib/i18n/labels";
 export type WorkspaceChoice = {
   workspaceId: string;
   workspaceName: string;
+  detailLabel?: string;
   roleLabel: string;
   status: "ACTIVE" | "INVITED";
 };
+
+export type LoginWorkspaceLabels = (context: {
+  userId: string;
+  workspaceIds: readonly string[];
+  locale: UiLocale;
+}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail?: string }>>;
+
+const LOGIN_LABEL_TIMEOUT_MS = 1500;
+
+export async function labelLoginWorkspaceChoices(
+  choices: WorkspaceChoice[],
+  userId: string,
+  locale: UiLocale,
+  provider?: LoginWorkspaceLabels,
+): Promise<WorkspaceChoice[]> {
+  if (!provider || !choices.length) return choices;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new Error("login_label_timeout");
+  try {
+    const labels = await Promise.race([
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(timeoutError), LOGIN_LABEL_TIMEOUT_MS);
+      }),
+      provider({ userId, workspaceIds: choices.map(c => c.workspaceId), locale }),
+    ]);
+    const byWorkspace = new Map(labels.map(label => [label.workspaceId, label]));
+    return choices.map(choice => {
+      const label = byWorkspace.get(choice.workspaceId);
+      const title = label?.title.trim();
+      if (!title) return choice;
+      const detail = label?.detail?.trim();
+      return { ...choice, workspaceName: title, ...(detail && { detailLabel: detail }) };
+    }).sort((a, b) => {
+      if (a.status !== b.status) return a.status === "ACTIVE" ? -1 : 1;
+      return a.workspaceName.localeCompare(b.workspaceName, locale)
+        || (a.detailLabel ?? "").localeCompare(b.detailLabel ?? "", locale);
+    });
+  } catch (error) {
+    // Label lookup is optional. Keep the user's selectable memberships and their original names.
+    console.warn("login_workspace_labels_unavailable", error === timeoutError ? "timeout" : "provider_error");
+    return choices;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 export function getWorkspaceChoices(
   memberships: Array<{
