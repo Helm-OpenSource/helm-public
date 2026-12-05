@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { NextRequest } from "next/server";
+import { proxy } from "@/proxy";
 import {
   isWorkspacePagePathname,
   shouldRedirectMissingWorkspaceSession,
@@ -6,6 +8,16 @@ import {
 } from "@/lib/auth/workspace-route-guard";
 
 describe("workspace route guard", () => {
+  it("carries the AI device page back through login after an anonymous navigation", () => {
+    const response = proxy(new NextRequest("https://fixture.example.test/ai-device"));
+    const location = response.headers.get("location");
+    expect(location).toBe("https://fixture.example.test/login?callback=%2Fai-device");
+    expect(response.status).toBe(307);
+    expect(shouldRedirectWorkspaceToIdentitySetup({
+      pathname: "/ai-device", hasAuthSessionCookie: true, hasPendingIdentitySetupCookie: true,
+    })).toBe(true);
+  });
+
   it("treats workspace shell pages as protected page navigations", () => {
     expect(isWorkspacePagePathname("/dashboard")).toBe(true);
     expect(isWorkspacePagePathname("/reports")).toBe(true);
