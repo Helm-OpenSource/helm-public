@@ -1325,6 +1325,8 @@ model MemberAgentConnection {
   clientType             String    @db.VarChar(32)
   deviceLabel            String    @db.VarChar(80)
   deviceRef              String    @db.VarChar(191)
+  resourceType           String    @default("member_collaboration") @db.VarChar(32)
+  destinationPolicyRef   String?   @db.VarChar(80)
   scopesJson             String    @db.Text
   status                 String    @db.VarChar(16)
   version                Int       @default(0)
@@ -1369,6 +1371,57 @@ model MemberAgentApproverGrant {
 
   @@index([workspaceId, approverUserId, revokedAt], map: "MAApproverGrant_ws_approver_revoked_idx")
   @@index([workspaceId, groupTag, revokedAt], map: "MAApproverGrant_ws_group_revoked_idx")
+}
+
+/// Short-lived shared AI device request. Poll credentials and human codes are
+/// stored as digests; it does not become a device grant until a separate claim.
+model AiDevicePairing {
+  id                String    @id @default(cuid())
+  pollDigest        String    @unique @db.Char(64)
+  codeDigest        String?   @unique @db.Char(64)
+  clientType        String    @db.VarChar(32)
+  deviceLabel       String    @db.VarChar(80)
+  sourceDigest      String    @db.Char(64)
+  audience          String    @db.VarChar(191)
+  status            String    @db.VarChar(16)
+  boundConnectionId String?
+  boundVersion      Int?
+  passwordSetAt     DateTime?
+  membershipJoinedAt DateTime?
+  lastPollAt        DateTime?
+  version           Int       @default(0)
+  createdAt         DateTime
+  expiresAt         DateTime
+
+  @@index([expiresAt])
+  @@index([sourceDigest, expiresAt])
+}
+
+/// One grant per approved shared AI connection, separate from seat and member credentials.
+model AiDeviceGrant {
+  id                String    @id @default(cuid())
+  connectionId      String    @unique
+  connectionVersion Int
+  passwordSetAt     DateTime?
+  membershipJoinedAt DateTime?
+  audience          String    @db.VarChar(191)
+  accessDigest      String    @unique @db.Char(64)
+  refreshDigest     String    @unique @db.Char(64)
+  issuedAt          DateTime
+  accessExpiresAt   DateTime
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  lastRefreshAt     DateTime?
+  version           Int       @default(0)
+  retiredRefreshes  AiDeviceRetiredRefresh[]
+}
+
+model AiDeviceRetiredRefresh {
+  digest  String        @id @db.Char(64)
+  grantId String
+  grant   AiDeviceGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId])
 }
 
 /// Seat desktop device authorization (D1): a device-initiated request that a

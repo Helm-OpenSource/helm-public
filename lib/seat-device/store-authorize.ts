@@ -610,16 +610,16 @@ const BUCKET_CODE_ENTRY_LIMIT = codeEntryLimit(SEAT_DEVICE_CODE_ENTRY_MAX_FAILUR
 
 type CodeEntryKey = { identifierHash: string; limit: FailureLimit };
 
-function codeEntryKeys(userId: string, source: string | null): CodeEntryKey[] {
+export function codeEntryKeys(userId: string, source: string | null, namespace: "seat-device-code" | "shared-ai-code" = "seat-device-code"): CodeEntryKey[] {
   const bucket = source ? seatDeviceSourceBucket(source) : null;
-  const keys = [{ identifierHash: hashLoginIdentifier(`seat-device-code:user:${userId}`), limit: ACCOUNT_CODE_ENTRY_LIMIT }];
-  if (bucket) keys.push({ identifierHash: hashLoginIdentifier(`seat-device-code:ip:${bucket}`), limit: BUCKET_CODE_ENTRY_LIMIT });
+  const keys = [{ identifierHash: hashLoginIdentifier(`${namespace}:user:${userId}`), limit: ACCOUNT_CODE_ENTRY_LIMIT }];
+  if (bucket) keys.push({ identifierHash: hashLoginIdentifier(`${namespace}:ip:${bucket}`), limit: BUCKET_CODE_ENTRY_LIMIT });
   return keys;
 }
 
 type CodeEntryCounter = { identifierHash: string; attemptCount: number; windowStartedAt: Date; lockedUntil: Date | null };
 
-async function openCodeEntryInTx(tx: Prisma.TransactionClient, keys: CodeEntryKey[], now: Date) {
+export async function openCodeEntryInTx(tx: Prisma.TransactionClient, keys: CodeEntryKey[], now: Date) {
   const counters: CodeEntryCounter[] = await tx.failedLoginAttempt.findMany({
     where: { identifierHash: { in: keys.map((key) => key.identifierHash) } },
     select: { identifierHash: true, attemptCount: true, windowStartedAt: true, lockedUntil: true },
@@ -631,7 +631,7 @@ async function openCodeEntryInTx(tx: Prisma.TransactionClient, keys: CodeEntryKe
 
 // Committed with the transaction that found the code wrong; the caller
 // answers pairing_code_invalid only after that commit.
-async function countCodeEntryFailureInTx(tx: Prisma.TransactionClient, keys: CodeEntryKey[], counters: CodeEntryCounter[], now: Date) {
+export async function countCodeEntryFailureInTx(tx: Prisma.TransactionClient, keys: CodeEntryKey[], counters: CodeEntryCounter[], now: Date) {
   for (const { identifierHash, limit } of keys) {
     const next = nextStateOnFailure(counters.find((counter) => counter.identifierHash === identifierHash) ?? null, now, limit);
     await tx.failedLoginAttempt.upsert({
@@ -644,7 +644,7 @@ async function countCodeEntryFailureInTx(tx: Prisma.TransactionClient, keys: Cod
 }
 
 // Two first failures racing to create the same counter row: retried.
-const isCodeEntryConflict = (error: unknown) => isWriteConflictError(error) || isUniqueViolation(error, "identifierHash");
+export const isCodeEntryConflict = (error: unknown) => isWriteConflictError(error) || isUniqueViolation(error, "identifierHash");
 
 export type SeatDeviceLookup = {
   requestId: string;
@@ -794,6 +794,16 @@ export async function verifySeatDeviceApprovalPassword(input: {
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
   assertDeploymentEnabled();
+  return verifyDeviceConfirmationPassword(input);
+}
+
+// Shared password confirmation primitive. Callers independently require a
+// password-backed session and validate the proof against its current subject.
+export async function verifyDeviceConfirmationPassword(input: {
+  userId: string;
+  password: string;
+  now?: Date;
+}): Promise<SeatDevicePasswordProof> {
   const now = input.now ?? new Date();
   const user = await db.user.findUnique({ where: { id: input.userId }, select: { email: true, passwordHash: true, passwordSetAt: true } });
   if (!user) throw new SeatDeviceAuthError("reauthentication_required");
@@ -812,6 +822,15 @@ export async function verifySeatDeviceApprovalPassword(input: {
   const proof = Object.freeze({}) as SeatDevicePasswordProof;
   issuedPasswordProofs.set(proof, { userId: input.userId, passwordSetAt: user.passwordSetAt?.getTime() ?? null, verifiedAt: now.getTime() });
   return proof;
+}
+
+export function devicePasswordProofMatches(
+  proof: SeatDevicePasswordProof | null, userId: string, passwordSetAt: Date | null, now: Date,
+) {
+  const facts = proof ? issuedPasswordProofs.get(proof) : undefined;
+  const age = facts ? now.getTime() - facts.verifiedAt : Number.NaN;
+  return facts?.userId === userId && facts.passwordSetAt === (passwordSetAt?.getTime() ?? null)
+    && age >= 0 && age <= SEAT_DEVICE_STEP_UP_MAX_SESSION_AGE_SECONDS * 1000;
 }
 
 type Decision = "approve" | "reject";
@@ -865,13 +884,7 @@ export async function decideSeatDeviceAuthorization(input: {
   if (input.decision === "approve") {
     const refusal = approvalRefusal(member, input.expectedWorkspaceId);
     if (refusal) throw new SeatDeviceAuthError(refusal);
-    const proof = input.passwordProof ? issuedPasswordProofs.get(input.passwordProof) : undefined;
-    const proofAgeMs = proof ? now.getTime() - proof.verifiedAt : Number.NaN;
-    if (
-      proof?.userId !== member.userId ||
-      proof.passwordSetAt !== (member.passwordSetAt?.getTime() ?? null) ||
-      !(proofAgeMs >= 0 && proofAgeMs <= SEAT_DEVICE_STEP_UP_MAX_SESSION_AGE_SECONDS * 1000)
-    ) {
+    if (!devicePasswordProofMatches(input.passwordProof, member.userId, member.passwordSetAt, now)) {
       throw new SeatDeviceAuthError("reauthentication_required");
     }
   }

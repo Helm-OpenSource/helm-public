@@ -1,5 +1,11 @@
 import { MembershipStatus } from "@prisma/client";
 import { z } from "zod";
+import {
+  SHARED_BUSINESS_READ_RESOURCE,
+  aiAccessRequestSchema,
+  readSharedBusinessDestinationPolicies,
+} from "@/lib/ai-device/access-contract";
+import { readAiDeviceConfig } from "@/lib/ai-device/device-contract";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { listMemberResponsesNeedingHuman } from "@/lib/member-mcp/needs-human";
@@ -17,7 +23,6 @@ import {
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import {
-  MEMBER_MCP_CLIENT_TYPES,
   MEMBER_MCP_ENDPOINT_PATH,
   canManageMemberApproverGrants,
   readMemberMcpWorkspaceFlags,
@@ -25,21 +30,14 @@ import {
 
 const id = z.string().min(3).max(191);
 
-const actionSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("request"),
-    clientType: z.enum(MEMBER_MCP_CLIENT_TYPES),
-    deviceLabel: z.string().min(2).max(80),
-    includeWrite: z.boolean().optional(),
-    includeTasks: z.boolean().optional(),
-  }).strict(),
+const actionSchema = z.union([aiAccessRequestSchema, z.discriminatedUnion("action", [
   z.object({ action: z.literal("approve"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("reject"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("claim"), connectionId: id }).strict(),
   z.object({ action: z.literal("revoke"), connectionId: id }).strict(),
   z.object({ action: z.literal("grant_approver"), approverUserId: id, groupTag: z.string().min(1).max(60) }).strict(),
   z.object({ action: z.literal("revoke_approver"), grantId: id }).strict(),
-]);
+])]);
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
 
@@ -65,6 +63,7 @@ export async function GET() {
   const { actor, workspace } = await currentActor();
   const now = new Date();
   const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
+  const sharedPolicies = readSharedBusinessDestinationPolicies(workspace.featureFlagsJson);
   const manager = actor.membershipActive && canManageMemberApproverGrants(actor.role);
   const [mine, approvable, grants, groupTags, members, needsHuman] = await Promise.all([
     listMyMemberAgentConnections(workspace.id, actor.userId, now),
@@ -79,6 +78,8 @@ export async function GET() {
     {
       runtimeEnabled: flags.enabled,
       approvedClients: flags.approvedClients,
+      sharedApprovedClients: flags.enabled ? flags.approvedClients.filter((client) => sharedPolicies[client]) : [],
+      sharedDevicePairingAvailable: flags.enabled && readAiDeviceConfig() !== null,
       endpointPath: MEMBER_MCP_ENDPOINT_PATH,
       mine,
       approvable,
@@ -128,8 +129,10 @@ export async function POST(request: Request) {
           actor,
           clientType: body.clientType,
           deviceLabel: body.deviceLabel,
-          includeWrite: body.includeWrite === true,
-          includeTasks: body.includeTasks === true,
+          resourceType: body.resourceType,
+          ...(body.resourceType === SHARED_BUSINESS_READ_RESOURCE
+            ? { scopeIds: body.scopeIds }
+            : { includeWrite: body.includeWrite, includeTasks: body.includeTasks }),
         }), 201);
       case "approve":
       case "reject":

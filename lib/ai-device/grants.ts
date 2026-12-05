@@ -1,0 +1,243 @@
+import "server-only";
+
+import { MembershipStatus, Prisma } from "@prisma/client";
+import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
+import { externalScopeOf } from "@/lib/auth/external-member-scope";
+import { writeAuditLog } from "@/lib/audit";
+import { db } from "@/lib/db";
+import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { readMemberMcpWorkspaceFlags, type MemberMcpClientType } from "@/lib/member-mcp/contract";
+import {
+  SHARED_ACTIVE,
+  SHARED_APPROVED,
+  SHARED_BUSINESS_READ_RESOURCE,
+  readSharedBusinessAccessPolicy,
+  readStoredSharedBusinessScopes,
+} from "./access-contract";
+import {
+  AI_DEVICE_ABSOLUTE_TTL,
+  AI_DEVICE_ACCESS_TTL,
+  AI_DEVICE_MAX_ACTIVE_PER_MEMBER,
+  AI_DEVICE_POLL_INTERVAL,
+  digestAiDeviceSecret,
+  mintAiDeviceSecret,
+  readAiDeviceConfig,
+  readAiDeviceIntrospectionCredential,
+  type AiDeviceGrantAnswer,
+  type AiDeviceIdentity,
+} from "./device-contract";
+import { AiDeviceError } from "./pairing";
+import { aiDeviceNow } from "./device-clock";
+
+const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
+const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
+type Connection = Prisma.MemberAgentConnectionGetPayload<object>;
+type Grant = Prisma.AiDeviceGrantGetPayload<object>;
+type Generations = { passwordSetAt: Date | null; membershipJoinedAt: Date | null };
+
+function sameGenerations(stored: Generations, live: Generations) {
+  return stored.membershipJoinedAt !== null &&
+    stored.membershipJoinedAt.getTime() === live.membershipJoinedAt?.getTime() &&
+    (stored.passwordSetAt?.getTime() ?? null) === (live.passwordSetAt?.getTime() ?? null);
+}
+
+export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row: Connection, audience: string, now: Date) {
+  if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !row.destinationPolicyRef) return null;
+  const [workspace, membership, user] = await Promise.all([
+    tx.workspace.findUnique({ where: { id: row.workspaceId }, select: { status: true, slug: true, systemKey: true, featureFlagsJson: true } }),
+    tx.membership.findUnique({
+      where: { id: row.membershipId },
+      select: { userId: true, workspaceId: true, status: true, accessScope: true, joinedAt: true },
+    }),
+    tx.user.findUnique({ where: { id: row.userId }, select: { passwordSetAt: true } }),
+  ]);
+  if (!user || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace) || membership?.status !== MembershipStatus.ACTIVE
+    || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScopeOf(membership) !== null) return null;
+  const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
+  const policy = readSharedBusinessAccessPolicy(workspace.featureFlagsJson);
+  const client = row.clientType as MemberMcpClientType;
+  const scopes = readStoredSharedBusinessScopes(row.scopesJson);
+  if (!flags.enabled || !flags.approvedClients.includes(client) || !policy ||
+    policy.destinations[client] !== row.destinationPolicyRef || scopes.length === 0 ||
+    (policy.notAfter && policy.notAfter <= now)) return null;
+  const identity: AiDeviceIdentity = {
+    subjectId: row.userId, workspaceId: row.workspaceId, membershipId: row.membershipId,
+    connectionId: row.id, audience, scopes, destinationPolicyRef: row.destinationPolicyRef,
+  };
+  return {
+    identity, notAfter: policy.notAfter?.getTime() ?? Number.POSITIVE_INFINITY,
+    generations: { passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
+  };
+}
+
+type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };
+
+export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
+  const config = readAiDeviceConfig();
+  if (!config) throw new AiDeviceError("disabled");
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<Claim> => {
+    const pair = await tx.aiDevicePairing.findUnique({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } });
+    const now = await aiDeviceNow(tx, fixtureTime);
+    if (!pair || pair.expiresAt <= now || pair.audience !== config.audience || pair.status === "claimed") return { status: "expired" };
+    if (pair.status === "cancelled") return { status: "cancelled" };
+    const delay = pair.lastPollAt ? AI_DEVICE_POLL_INTERVAL * 1000 - (now.getTime() - pair.lastPollAt.getTime()) : 0;
+    if (delay > 0) throw new AiDeviceError("rate_limited", Math.ceil(delay / 1000));
+    if (pair.status === "pending") {
+      const changed = await tx.aiDevicePairing.updateMany({
+        where: { id: pair.id, status: "pending", version: pair.version },
+        data: { lastPollAt: now, version: { increment: 1 } },
+      });
+      if (changed.count !== 1) throw new AiDeviceError("state_conflict");
+      return { status: "pending" };
+    }
+    if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
+    const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
+    if (!connection || connection.status !== SHARED_APPROVED || connection.version !== pair.boundVersion
+      || connection.clientType !== pair.clientType || !connection.claimDeadlineAt || connection.claimDeadlineAt <= now) return { status: "expired" };
+    const standing = await readSharedDeviceStanding(tx, connection, config.audience, now);
+    if (!standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
+    const { identity, notAfter, generations } = standing;
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + AI_DEVICE_ABSOLUTE_TTL * 1000, notAfter));
+    const expiresIn = Math.min(AI_DEVICE_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
+    if (expiresIn < 1) return { status: "expired" };
+    const activeConnections = await tx.memberAgentConnection.findMany({ where: {
+      workspaceId: identity.workspaceId, membershipId: identity.membershipId,
+      resourceType: SHARED_BUSINESS_READ_RESOURCE, status: SHARED_ACTIVE, expiresAt: { gt: now },
+    }, select: { id: true } });
+    // Account recovery invalidates the old epoch; those grants must not
+    // silently reserve all of the user’s new device slots.
+    const active = await tx.aiDeviceGrant.count({ where: {
+      connectionId: { in: activeConnections.map(row => row.id) }, ...generations,
+      revokedAt: null, expiresAt: { gt: now },
+    } });
+    if (active >= AI_DEVICE_MAX_ACTIVE_PER_MEMBER) throw new AiDeviceError("state_conflict");
+    if (!readAiDeviceIntrospectionCredential()) throw new AiDeviceError("unavailable", 1);
+    const claimDeadline = Math.min(connection.claimDeadlineAt.getTime(), pair.expiresAt.getTime(), notAfter);
+    const writeTime = await aiDeviceNow(tx, fixtureTime);
+    if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
+    const paired = await tx.aiDevicePairing.updateMany({
+      where: { id: pair.id, status: "bound", version: pair.version, expiresAt: { gt: writeTime } },
+      data: { status: "claimed", lastPollAt: now, version: { increment: 1 } },
+    });
+    if (paired.count !== 1) throw new AiDeviceError("state_conflict");
+    const activated = await tx.memberAgentConnection.updateMany({
+      where: {
+        id: connection.id, status: SHARED_APPROVED, resourceType: SHARED_BUSINESS_READ_RESOURCE,
+        version: connection.version, claimDeadlineAt: { gt: writeTime },
+      },
+      data: { status: SHARED_ACTIVE, expiresAt, issuedAt: now, version: { increment: 1 } },
+    });
+    if (activated.count !== 1) throw new AiDeviceError("state_conflict");
+    const access = mintAiDeviceSecret("access");
+    const refresh = mintAiDeviceSecret("refresh");
+    await tx.aiDeviceGrant.create({ data: {
+      connectionId: connection.id, connectionVersion: connection.version + 1, audience: config.audience,
+      accessDigest: access.digest, refreshDigest: refresh.digest, issuedAt: now, expiresAt,
+      accessExpiresAt: new Date(now.getTime() + expiresIn * 1000),
+      ...generations,
+    } });
+    await writeAuditLog({
+      workspaceId: identity.workspaceId, userId: identity.subjectId, actor: "Shared AI device", actorType: "USER",
+      actionType: "SHARED_AI_DEVICE_CLAIMED", targetType: "MemberAgentConnection", targetId: identity.connectionId,
+      summary: "领取共享 AI 设备凭据", payload: { scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef },
+    }, { client: tx });
+    // A write that waited on another transaction must not commit a claim
+    // that expired while it was waiting.
+    if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
+    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
+  }, TX), retries);
+}
+
+export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
+  const config = readAiDeviceConfig();
+  if (!config) return null;
+  return db.$transaction(async (tx) => {
+    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
+    const now = await aiDeviceNow(tx, fixtureTime);
+    if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
+    const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+    if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
+    const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
+    if (!standing || !sameGenerations(grant, standing.generations)) return null;
+    const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
+    if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+    return { ...standing.identity, exp };
+  }, TX);
+}
+
+async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {
+  const current = await tx.aiDeviceGrant.findUnique({ where: { refreshDigest: digest } });
+  if (current) return { grant: current, retired: false } as const;
+  const history = await tx.aiDeviceRetiredRefresh.findUnique({ where: { digest }, include: { grant: true } });
+  return history ? { grant: history.grant, retired: true } as const : null;
+}
+
+async function revokeGrantInTx(tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "device_logout" | "refresh_reuse") {
+  if (grant.revokedAt) return;
+  await tx.aiDeviceGrant.update({
+    where: { id: grant.id, version: grant.version, revokedAt: null },
+    data: { revokedAt: now, version: { increment: 1 } },
+  });
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (!row || row.resourceType !== SHARED_BUSINESS_READ_RESOURCE) return;
+  if (row.status === SHARED_ACTIVE) {
+    await tx.memberAgentConnection.update({
+      where: { id: row.id, status: SHARED_ACTIVE, version: row.version },
+      data: { status: "revoked", revokedAt: now, revokedByUserId: row.userId, version: { increment: 1 } },
+    });
+  }
+  await writeAuditLog({
+    workspaceId: row.workspaceId, userId: row.userId, actor: "Shared AI device", actorType: "USER",
+    actionType: "SHARED_AI_DEVICE_REVOKED", targetType: "MemberAgentConnection", targetId: row.id,
+    summary: "撤销共享 AI 设备凭据", payload: { reason },
+  }, { client: tx });
+}
+
+export async function refreshAiDevice(token: string, fixtureTime?: Date): Promise<AiDeviceGrantAnswer | null> {
+  const config = readAiDeviceConfig();
+  if (!config) return null;
+  const digest = digestAiDeviceSecret(token);
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const hit = await findRefreshGrant(tx, digest);
+    const now = await aiDeviceNow(tx, fixtureTime);
+    if (!hit || hit.grant.audience !== config.audience || hit.grant.revokedAt || hit.grant.expiresAt <= now) return null;
+    if (hit.retired) {
+      // Return (rather than throw) so the revocation and audit commit.
+      await revokeGrantInTx(tx, hit.grant, now, "refresh_reuse");
+      return null;
+    }
+    const grant = hit.grant;
+    if (grant.lastRefreshAt && now.getTime() - grant.lastRefreshAt.getTime() < 10_000) {
+      throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
+    }
+    const connection = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+    if (!connection || connection.status !== SHARED_ACTIVE || connection.version !== grant.connectionVersion) return null;
+    const standing = await readSharedDeviceStanding(tx, connection, config.audience, now);
+    if (!standing || !sameGenerations(grant, standing.generations)) return null;
+    const { identity, notAfter } = standing;
+    if (!readAiDeviceIntrospectionCredential()) throw new AiDeviceError("unavailable", 1);
+    const deadline = Math.min(grant.expiresAt.getTime(), notAfter);
+    const writeTime = await aiDeviceNow(tx, fixtureTime);
+    const expiresIn = Math.min(AI_DEVICE_ACCESS_TTL, Math.floor((deadline - writeTime.getTime()) / 1000));
+    if (expiresIn < 1) return null;
+    const access = mintAiDeviceSecret("access");
+    const refresh = mintAiDeviceSecret("refresh");
+    await tx.aiDeviceGrant.update({
+      where: { id: grant.id, version: grant.version, refreshDigest: digest, revokedAt: null },
+      data: {
+        accessDigest: access.digest, refreshDigest: refresh.digest, lastRefreshAt: writeTime,
+        accessExpiresAt: new Date(writeTime.getTime() + expiresIn * 1000), version: { increment: 1 },
+      },
+    });
+    await tx.aiDeviceRetiredRefresh.create({ data: { digest, grantId: grant.id } });
+    if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= deadline) throw new AiDeviceError("state_conflict");
+    return { status: "claimed" as const, accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
+  }, TX), retries);
+}
+
+export async function revokeAiDevice(token: string, now = new Date()) {
+  await runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const hit = await findRefreshGrant(tx, digestAiDeviceSecret(token));
+    if (hit) await revokeGrantInTx(tx, hit.grant, now, "device_logout");
+  }, TX), retries);
+}

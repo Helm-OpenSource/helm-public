@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES } from "@/lib/ai-device/access-contract";
 import { MEMBER_MCP_CLIENT_LABELS, MEMBER_MCP_OVERSEAS_CLIENTS, type MemberMcpClientType } from "@/lib/member-mcp/client-types";
 
 type Connection = {
@@ -9,6 +10,8 @@ type Connection = {
   userId: string;
   clientType: string;
   deviceLabel: string;
+  resourceType: string;
+  destinationPolicyRef: string | null;
   scopes: string[];
   status: string | null;
   requestedAt: string;
@@ -26,6 +29,8 @@ type Connection = {
 type Overview = {
   runtimeEnabled: boolean;
   approvedClients: MemberMcpClientType[];
+  sharedApprovedClients: MemberMcpClientType[];
+  sharedDevicePairingAvailable?: boolean;
   endpointPath: string;
   mine: Connection[];
   approvable: { scope: "none" | "group" | "workspace"; connections: Connection[] };
@@ -77,6 +82,10 @@ const SCOPE_LABELS: Record<string, string> = {
   "member:prompt:respond": "回应提问",
   "member:task:read": "读派给我的任务",
   "member:task:receipt": "回报任务进展",
+  "identity.read": "查看接入身份",
+  "principal.read": "查询本金",
+  "ops.followup.read": "查询案件跟进",
+  "management.report.read": "查看管理报告",
 };
 
 const RESPONSE_KIND_LABELS: Record<string, string> = {
@@ -135,6 +144,8 @@ export function AiAccessClient() {
   const [pending, startTransition] = useTransition();
   const [clientType, setClientType] = useState<string>("");
   const [deviceLabel, setDeviceLabel] = useState("");
+  const [shared, setShared] = useState(false);
+  const [sharedScopes, setSharedScopes] = useState<string[]>(["identity.read"]);
   const [includeWrite, setIncludeWrite] = useState(false);
   const [includeTasks, setIncludeTasks] = useState(false);
   const [claimed, setClaimed] = useState<{ token: string; clientType: string } | null>(null);
@@ -170,6 +181,8 @@ export function AiAccessClient() {
   if (!overview) return <p>加载中…</p>;
   const endpoint = typeof window === "undefined" ? overview.endpointPath : `${window.location.origin}${overview.endpointPath}`;
   const approvers = overview.approvable.connections;
+  const sharedClients = overview.sharedApprovedClients ?? [];
+  const requestClients = shared ? sharedClients : overview.approvedClients;
 
   return <div className="max-w-4xl space-y-8">
     <header className="space-y-2">
@@ -194,19 +207,48 @@ export function AiAccessClient() {
       <h2 className="text-lg font-medium">我的接入</h2>
       <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
         event.preventDefault();
-        run({ action: "request", clientType, deviceLabel, includeWrite, includeTasks }, () => { setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setMessage("已提交申请，等待批准。"); });
+        if (!requestClients.some(value => value === clientType)) return;
+        run({
+          action: "request", clientType, deviceLabel,
+          ...(shared
+            ? { resourceType: SHARED_BUSINESS_READ_RESOURCE, scopeIds: sharedScopes }
+            : { includeWrite, includeTasks }),
+        }, () => { setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setMessage("已提交申请，等待批准。"); });
       }}>
+        {(shared || sharedClients.length > 0) && <label className="text-sm">接入用途
+          <select className="block border p-2" value={shared ? SHARED_BUSINESS_READ_RESOURCE : MEMBER_COLLABORATION_RESOURCE} onChange={event => {
+            setShared(event.target.value === SHARED_BUSINESS_READ_RESOURCE);
+            setClientType("");
+          }} disabled={!overview.runtimeEnabled || pending}>
+            <option value={MEMBER_COLLABORATION_RESOURCE}>成员协作</option>
+            <option value={SHARED_BUSINESS_READ_RESOURCE} disabled={sharedClients.length === 0}>共享业务（只读）</option>
+          </select>
+        </label>}
         <label className="text-sm">客户端<select className="block border p-2" value={clientType} onChange={event => setClientType(event.target.value)} required disabled={!overview.runtimeEnabled || pending}>
           <option value="">请选择</option>
-          {overview.approvedClients.map(value => <option key={value} value={value}>{clientLabel(value)}</option>)}
+          {requestClients.map(value => <option key={value} value={value}>{clientLabel(value)}</option>)}
         </select></label>
         <label className="text-sm">设备名称<Input value={deviceLabel} onChange={event => setDeviceLabel(event.target.value)} placeholder="例如：办公室 MacBook" minLength={2} maxLength={80} required disabled={!overview.runtimeEnabled || pending} /></label>
+        {shared ? <fieldset className="space-y-1 text-sm" disabled={!overview.runtimeEnabled || pending || !sharedClients.length}>
+          <legend>申请只读能力（不改变已有业务权限）</legend>
+          {SHARED_BUSINESS_SCOPES.map(scope => <label className="flex items-center gap-2" key={scope}>
+            <input type="checkbox" checked={sharedScopes.includes(scope)} onChange={event => {
+              const checked = event.target.checked;
+              setSharedScopes(previous => checked ? [...previous, scope] : previous.filter(value => value !== scope));
+            }} />{SCOPE_LABELS[scope]}
+          </label>)}
+        </fieldset> : <>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeWrite} onChange={event => setIncludeWrite(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请写入（提交工作信号、现场报告与回应 CAIO 提问；信号与报告只作为待审阅的候选）</label>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeTasks} onChange={event => setIncludeTasks(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请任务（查看一把手派给我的工作包并回报进展；回报只作为待审阅的候选，不会关闭任务）</label>
-        <Button type="submit" disabled={!overview.runtimeEnabled || pending || !clientType}>申请接入</Button>
+        </>}
+        <Button type="submit" disabled={!overview.runtimeEnabled || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length)}>申请接入</Button>
       </form>
       <ConnectionTable rows={overview.mine} actions={row => <>
-        {row.status === "approved" && <Button size="sm" disabled={pending} onClick={() => run({ action: "claim", connectionId: row.id }, data => setClaimed({ token: String(data.token), clientType: row.clientType }))}>领取令牌</Button>}
+        {row.status === "approved" && (row.resourceType === SHARED_BUSINESS_READ_RESOURCE
+          ? overview.sharedDevicePairingAvailable
+            ? <a className="text-sm underline" href="/ai-device">确认设备配对</a>
+            : <span className="text-sm text-muted-foreground">已批准；暂不能配对</span>
+          : (row.resourceType === MEMBER_COLLABORATION_RESOURCE || row.resourceType === undefined) && <Button size="sm" disabled={pending} onClick={() => run({ action: "claim", connectionId: row.id }, data => setClaimed({ token: String(data.token), clientType: row.clientType }))}>领取令牌</Button>)}
         {["requested", "approved", "active"].includes(row.status ?? "") && <Button size="sm" variant="outline" disabled={pending} onClick={() => run({ action: "revoke", connectionId: row.id })}>吊销</Button>}
       </>} />
     </section>
@@ -270,7 +312,10 @@ function ConnectionTable({ rows, actions, showMember = false }: { rows: Connecti
     <tbody>{rows.map(row => <tr key={row.id} className="border-t align-top">
       {showMember && <td>{row.memberName ?? row.memberEmail ?? "—"}</td>}
       <td>{clientLabel(row.clientType)}</td>
-      <td>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}<div className="text-xs text-muted-foreground">{scopeSummary(row.scopes)}</div></td>
+      <td>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
+        {row.resourceType === SHARED_BUSINESS_READ_RESOURCE && <div className="text-xs text-muted-foreground">共享业务（只读）{row.destinationPolicyRef && ` · 用途策略：${row.destinationPolicyRef}`}</div>}
+        <div className="text-xs text-muted-foreground">{scopeSummary(row.scopes)}</div>
+      </td>
       <td>{STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}{row.status === "approved" && <div className="text-xs text-muted-foreground">领取截止 {time(row.claimDeadlineAt)}</div>}</td>
       <td>{time(row.requestedAt)}</td>
       <td>{time(row.expiresAt)}</td>

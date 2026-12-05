@@ -1,0 +1,8 @@
+ALTER TABLE `AiDevicePairing`
+  ADD COLUMN `passwordSetAt` DATETIME(3) NULL,
+  ADD COLUMN `membershipJoinedAt` DATETIME(3) NULL,
+  ALGORITHM=INSTANT;
+ALTER TABLE `AiDeviceGrant`
+  ADD COLUMN `passwordSetAt` DATETIME(3) NULL,
+  ADD COLUMN `membershipJoinedAt` DATETIME(3) NULL,
+  ALGORITHM=INSTANT;

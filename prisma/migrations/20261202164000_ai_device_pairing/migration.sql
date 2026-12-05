@@ -1,0 +1,21 @@
+CREATE TABLE `AiDevicePairing` (
+  `id` VARCHAR(191) NOT NULL,
+  `pollDigest` CHAR(64) NOT NULL,
+  `codeDigest` CHAR(64) NULL,
+  `clientType` VARCHAR(32) NOT NULL,
+  `deviceLabel` VARCHAR(80) NOT NULL,
+  `sourceDigest` CHAR(64) NOT NULL,
+  `audience` VARCHAR(191) NOT NULL,
+  `status` VARCHAR(16) NOT NULL,
+  `boundConnectionId` VARCHAR(191) NULL,
+  `boundVersion` INTEGER NULL,
+  `lastPollAt` DATETIME(3) NULL,
+  `version` INTEGER NOT NULL DEFAULT 0,
+  `createdAt` DATETIME(3) NOT NULL,
+  `expiresAt` DATETIME(3) NOT NULL,
+  UNIQUE INDEX `AiDevicePairing_pollDigest_key` (`pollDigest`),
+  UNIQUE INDEX `AiDevicePairing_codeDigest_key` (`codeDigest`),
+  INDEX `AiDevicePairing_expiresAt_idx` (`expiresAt`),
+  INDEX `AiDevicePairing_sourceDigest_expiresAt_idx` (`sourceDigest`, `expiresAt`),
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

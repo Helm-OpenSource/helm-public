@@ -1,0 +1,28 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261202163000_member_agent_connection_resource",
+  "summary": {
+    "zh": "为 AI 工具接入申请增加资源与用途策略引用。原有记录仍属成员协作；共享只读申请默认关闭，本阶段不签发共享凭据。",
+    "en": "Adds resource and destination-policy references to AI access requests. Existing rows remain collaboration requests; shared read requests are default-off and this slice issues no shared credentials."
+  },
+  "ddl": [{ "table": "MemberAgentConnection", "existingTable": true, "algorithm": "INSTANT", "lock": "NONE", "rebuild": false }],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "保留新增列与审批记录。可先禁用共享申请再回退应用；旧应用不识别 shared_requested/shared_approved，不会误签令牌。不要删除记录或改写状态。",
+      "en": "Keep the added columns and approval evidence. Disable shared requests before rolling back the application; the old application does not recognize shared_requested/shared_approved and will not issue credentials for them. Do not delete records or rewrite their status."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "在同版本 MySQL 的隔离副本验证 INSTANT DDL；旧行 resourceType 默认为 member_collaboration、destinationPolicyRef 为 NULL。MySQL 不接受 INSTANT 时停下，不静默改用表重建。",
+      "en": "Verify the INSTANT DDL on an isolated copy at the same MySQL version. Old rows must have member_collaboration and a NULL destinationPolicyRef. Stop if MySQL refuses INSTANT; do not silently allow a table copy."
+    },
+    {
+      "zh": "没有工作区布尔开关 sharedBusinessAiAccess 及客户端策略映射 sharedBusinessAiDestinationPolicies 时拒绝新申请；共享申请获批也不能用成员协作接口领取。",
+      "en": "Without a workspace boolean sharedBusinessAiAccess and a client policy in sharedBusinessAiDestinationPolicies, reject new shared applications. Approved shared applications cannot claim through the collaboration endpoint."
+    }
+  ]
+}
