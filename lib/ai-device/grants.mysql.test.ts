@@ -7,6 +7,7 @@ import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } 
 import { requestAiDevicePairing } from "./pairing";
 import { digestAiDeviceSecret } from "./device-contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
+import { readApprovalMembership, readApprovalProjection } from "./approval-projection";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -75,6 +76,29 @@ mysql("shared AI grant persistence", () => {
     });
     return { pair, connection };
   }
+
+  it("projects only the current member's approval without issuing a grant", async () => {
+    const { connection } = await requestBoundFixture();
+    const identity = { subjectId: actor.userId, workspaceId, resource: audience, clientType: "codex" as const };
+    const read = () => db.$transaction(async (tx) => {
+      const member = await readApprovalMembership(tx, identity);
+      if (!member) throw new Error("Fixture member was not admitted");
+      return readApprovalProjection(tx, identity, member, now);
+    });
+    try {
+      expect(await db.$transaction((tx) => readApprovalMembership(tx, {
+        ...identity, workspaceId: "unrelated-fixture-workspace",
+      }))).toBeNull();
+      expect(await read()).toEqual({
+        ...identity, state: "approved", scopeIds: ["identity.read", "principal.read"],
+        expiresAt: connection.claimDeadlineAt?.toISOString(),
+      });
+      expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(0);
+    } finally {
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    }
+    expect(await read()).toEqual({ ...identity, state: "unapproved" });
+  });
 
   it("claims once under contention, issues only hashed credentials, and honors a subsequent website revocation", async () => {
     const { pair, connection } = await requestBoundFixture();

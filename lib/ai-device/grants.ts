@@ -1,18 +1,13 @@
 import "server-only";
 
-import { MembershipStatus, Prisma } from "@prisma/client";
-import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
-import { externalScopeOf } from "@/lib/auth/external-member-scope";
+import { Prisma } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
-import { readMemberMcpWorkspaceFlags, type MemberMcpClientType } from "@/lib/member-mcp/contract";
 import {
   SHARED_ACTIVE,
   SHARED_APPROVED,
   SHARED_BUSINESS_READ_RESOURCE,
-  readSharedBusinessAccessPolicy,
-  readStoredSharedBusinessScopes,
 } from "./access-contract";
 import {
   AI_DEVICE_ABSOLUTE_TTL,
@@ -28,10 +23,10 @@ import {
 } from "./device-contract";
 import { AiDeviceError } from "./pairing";
 import { aiDeviceNow } from "./device-clock";
+import { readSharedDeviceStanding } from "./shared-device-standing";
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
 const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
-type Connection = Prisma.MemberAgentConnectionGetPayload<object>;
 type Grant = Prisma.AiDeviceGrantGetPayload<object>;
 type Generations = { passwordSetAt: Date | null; membershipJoinedAt: Date | null };
 
@@ -39,35 +34,6 @@ function sameGenerations(stored: Generations, live: Generations) {
   return stored.membershipJoinedAt !== null &&
     stored.membershipJoinedAt.getTime() === live.membershipJoinedAt?.getTime() &&
     (stored.passwordSetAt?.getTime() ?? null) === (live.passwordSetAt?.getTime() ?? null);
-}
-
-export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row: Connection, audience: string, now: Date) {
-  if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !row.destinationPolicyRef) return null;
-  const [workspace, membership, user] = await Promise.all([
-    tx.workspace.findUnique({ where: { id: row.workspaceId }, select: { status: true, slug: true, systemKey: true, featureFlagsJson: true } }),
-    tx.membership.findUnique({
-      where: { id: row.membershipId },
-      select: { userId: true, workspaceId: true, status: true, accessScope: true, joinedAt: true },
-    }),
-    tx.user.findUnique({ where: { id: row.userId }, select: { passwordSetAt: true } }),
-  ]);
-  if (!user || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace) || membership?.status !== MembershipStatus.ACTIVE
-    || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScopeOf(membership) !== null) return null;
-  const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
-  const policy = readSharedBusinessAccessPolicy(workspace.featureFlagsJson);
-  const client = row.clientType as MemberMcpClientType;
-  const scopes = readStoredSharedBusinessScopes(row.scopesJson);
-  if (!flags.enabled || !flags.approvedClients.includes(client) || !policy ||
-    policy.destinations[client] !== row.destinationPolicyRef || scopes.length === 0 ||
-    (policy.notAfter && policy.notAfter <= now)) return null;
-  const identity: AiDeviceIdentity = {
-    subjectId: row.userId, workspaceId: row.workspaceId, membershipId: row.membershipId,
-    connectionId: row.id, audience, scopes, destinationPolicyRef: row.destinationPolicyRef,
-  };
-  return {
-    identity, notAfter: policy.notAfter?.getTime() ?? Number.POSITIVE_INFINITY,
-    generations: { passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
-  };
 }
 
 type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };

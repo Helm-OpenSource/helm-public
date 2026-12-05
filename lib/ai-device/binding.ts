@@ -12,7 +12,7 @@ import {
 import { SHARED_APPROVED } from "./access-contract";
 import { readAiDeviceConfig, readAiDeviceIntrospectionCredential } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
-import { readSharedDeviceStanding } from "./grants";
+import { readSharedDeviceStanding } from "./shared-device-standing";
 import { AiDeviceError } from "./pairing";
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
