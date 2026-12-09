@@ -15,7 +15,7 @@ const now = new Date("2026-12-02T08:00:00.000Z");
 const issuer = "https://issuer.example.test";
 const audience = "https://gateway.example.test:8743/mcp";
 const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
-const fixturePassword = "synthetic-only-fixture-password";
+const fixturePassword = "FIXTURE_DEVICE_PASSWORD_PLACEHOLDER";
 
 mysql("shared AI grant persistence", () => {
   let workspaceId: string;
@@ -168,7 +168,7 @@ mysql("shared AI grant persistence", () => {
     expect(lookup).toMatchObject({ connectionId: requested.id, clientType: "codex", deviceLabel: "This fixture's Mac" });
     const bind = { ...input, pairingId: lookup.pairingId, password: fixturePassword };
     await expect(bindAiDevicePairing({ ...bind, workspaceId: "other-workspace" })).rejects.toMatchObject({ code: "forbidden" });
-    await expect(bindAiDevicePairing({ ...bind, password: "wrong-fixture-password" })).rejects.toMatchObject({ code: "password_invalid" });
+    await expect(bindAiDevicePairing({ ...bind, password: "FIXTURE_WRONG_PASSWORD_PLACEHOLDER" })).rejects.toMatchObject({ code: "password_invalid" });
     const pendingAt = new Date(now.getTime() + 1_000);
     expect(await claimAiDevice(pair.pollSecret, pendingAt)).toEqual({ status: "pending" });
     expect(await bindAiDevicePairing(bind)).toEqual({ status: "bound" });
