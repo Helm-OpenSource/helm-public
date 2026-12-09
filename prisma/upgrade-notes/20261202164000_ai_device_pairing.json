@@ -1,0 +1,33 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261202164000_ai_device_pairing",
+  "summary": {
+    "zh": "新增共享 AI 短时配对表，只保存摘要。不会读取或迁移已有成员、坐席凭据；此片只创建或取消配对请求，不签发访问凭据。",
+    "en": "Adds the short-lived shared AI pairing table, which holds secret digests only. Existing member and seat credentials are untouched. This slice only creates or cancels pairing requests and does not mint access credentials."
+  },
+  "ddl": [{ "table": "AiDevicePairing", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先关闭签发链开关，可回退代码并保留短时记录；不改写其他凭据或回退已有审批。",
+      "en": "Disable the device switch before rolling back application code, retaining short-lived rows. Other credentials and existing approval records remain untouched."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_SHARED_AI_DEVICE_ENABLED", "codeDefault": "false",
+      "enablePrerequisites": [{ "zh": "完成设备授权与网关隔离验收；本片不允许启用生产配对。", "en": "Complete device authorization and gateway isolation acceptance; this slice does not authorize production pairing." }]
+    },
+    {
+      "key": "HELM_SHARED_AI_DEVICE_RESOURCE", "codeDefault": "",
+      "enablePrerequisites": [{ "zh": "登记唯一规范的 HTTPS MCP 资源地址，缺失时功能关闭。", "en": "Register one canonical HTTPS MCP resource URI; missing configuration disables the surface." }]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "检查摘要唯一索引、过期与网络桶组合索引；关闭任一部署开关、取消或超过过期边界均不能领取凭据。",
+      "en": "Check unique digest and expiry/source indexes. A disabled deployment, cancellation or expiry must never yield a credential."
+    }
+  ]
+}

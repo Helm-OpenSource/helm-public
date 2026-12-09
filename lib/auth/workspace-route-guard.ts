@@ -1,5 +1,6 @@
 export const WORKSPACE_PAGE_PREFIXES = [
   "/account",
+  "/ai-device",
   "/analytics",
   "/approvals",
   "/billing",

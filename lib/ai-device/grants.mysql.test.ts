@@ -1,0 +1,345 @@
+import { MembershipStatus, WorkspaceRole } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { db } from "@/lib/db";
+import { hashPassword } from "@/lib/auth/formal-auth";
+import { decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
+import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
+import { requestAiDevicePairing } from "./pairing";
+import { digestAiDeviceSecret } from "./device-contract";
+import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
+import { readApprovalMembership, readApprovalProjection } from "./approval-projection";
+
+const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
+const mysql = databaseUrl ? describe.sequential : describe.skip;
+const now = new Date("2026-12-02T08:00:00.000Z");
+const issuer = "https://issuer.example.test";
+const audience = "https://gateway.example.test:8743/mcp";
+const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
+const fixturePassword = "synthetic-only-fixture-password";
+
+mysql("shared AI grant persistence", () => {
+  let workspaceId: string;
+  let workspaceSlug: string;
+  let fixtureNetwork = 0;
+  let actor: { userId: string; name: string; role: WorkspaceRole; membershipActive: true };
+  let membershipId: string;
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
+    vi.stubEnv("HELM_SHARED_AI_DEVICE_ENABLED", "true");
+    vi.stubEnv("APP_URL", issuer);
+    vi.stubEnv("HELM_SHARED_AI_DEVICE_RESOURCE", audience);
+    vi.stubEnv("HELM_SHARED_AI_INTROSPECTION_SECRET", "a".repeat(43));
+    const workspace = await db.workspace.create({ data: {
+      name: "AI grant fixture", slug: `ai-grant-fixture-${suffix}`,
+      featureFlagsJson: JSON.stringify({
+        memberMcp: true, memberMcpApprovedClients: ["codex"], sharedBusinessAiAccess: true,
+        sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" },
+      }),
+    } });
+    workspaceId = workspace.id;
+    workspaceSlug = workspace.slug;
+    const user = await db.user.create({ data: {
+      name: "Fixture owner", email: `ai-grant-${suffix}@example.test`,
+      passwordHash: hashPassword(fixturePassword), passwordSetAt: now,
+    } });
+    actor = { userId: user.id, name: user.name, role: WorkspaceRole.OWNER, membershipActive: true };
+    const membership = await db.membership.create({
+      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: actor.role },
+    });
+    membershipId = membership.id;
+  });
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  async function requestBoundFixture() {
+    const requested = await requestMemberAgentConnection({
+      workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
+      resourceType: "shared_business_read", scopeIds: ["identity.read", "principal.read"], now,
+    });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
+    const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
+    const pair = await requestAiDevicePairing({
+      clientType: "codex", source: `198.18.${++fixtureNetwork}.42`, deviceLabel: "Managed test device", now,
+    });
+    const generations = {
+      passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: actor.userId } })).passwordSetAt,
+      membershipJoinedAt: (await db.membership.findUniqueOrThrow({ where: { id: membershipId } })).joinedAt,
+    };
+    // Isolate the grants store. A separate website test must exercise the real
+    // subject/session/password binding gate before any production claim.
+    await db.aiDevicePairing.update({
+      where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) },
+      data: { status: "bound", boundConnectionId: connection.id, boundVersion: connection.version, codeDigest: null, ...generations },
+    });
+    return { pair, connection };
+  }
+
+  it("projects only the current member's approval without issuing a grant", async () => {
+    const { connection } = await requestBoundFixture();
+    const identity = { subjectId: actor.userId, workspaceId, resource: audience, clientType: "codex" as const };
+    const read = () => db.$transaction(async (tx) => {
+      const member = await readApprovalMembership(tx, identity);
+      if (!member) throw new Error("Fixture member was not admitted");
+      return readApprovalProjection(tx, identity, member, now);
+    });
+    try {
+      expect(await db.$transaction((tx) => readApprovalMembership(tx, {
+        ...identity, workspaceId: "unrelated-fixture-workspace",
+      }))).toBeNull();
+      expect(await read()).toEqual({
+        ...identity, state: "approved", scopeIds: ["identity.read", "principal.read"],
+        expiresAt: connection.claimDeadlineAt?.toISOString(),
+      });
+      expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(0);
+    } finally {
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    }
+    expect(await read()).toEqual({ ...identity, state: "unapproved" });
+  });
+
+  it("claims once under contention, issues only hashed credentials, and honors a subsequent website revocation", async () => {
+    const { pair, connection } = await requestBoundFixture();
+    const attempts = await Promise.all([claimAiDevice(pair.pollSecret, now), claimAiDevice(pair.pollSecret, now)]);
+    const issued = attempts.filter((answer) => answer.status === "claimed");
+    expect(issued).toHaveLength(1);
+    const grant = issued[0];
+    expect(grant).toMatchObject({ expiresIn: 900, identity: {
+      subjectId: actor.userId, workspaceId, connectionId: connection.id, audience,
+      scopes: ["identity.read", "principal.read"],
+    } });
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).toMatchObject({
+      accessDigest: digestAiDeviceSecret(grant.accessToken),
+      refreshDigest: digestAiDeviceSecret(grant.refreshToken),
+    });
+    expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject(grant.identity);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+  });
+
+  it("does not issue after pairing expiry or after a bound application changes", async () => {
+    const expired = await requestBoundFixture();
+    expect(await claimAiDevice(expired.pair.pollSecret, new Date(now.getTime() + 600_000))).toEqual({ status: "expired" });
+    const revoked = await requestBoundFixture();
+    await revokeMemberAgentConnection({ workspaceId, connectionId: revoked.connection.id, actor, now });
+    expect(await claimAiDevice(revoked.pair.pollSecret, now)).toEqual({ status: "expired" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: { in: [expired.connection.id, revoked.connection.id] } } })).toBe(0);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: expired.connection.id, actor, now });
+  });
+
+  it("rotates access and refresh; reuse of a retired refresh affects only its own connection", async () => {
+    const first = await requestBoundFixture();
+    const second = await requestBoundFixture();
+    const a = await claimAiDevice(first.pair.pollSecret, now);
+    const b = await claimAiDevice(second.pair.pollSecret, now);
+    if (a.status !== "claimed" || b.status !== "claimed") throw new Error("Missing fixture credentials");
+    const later = new Date(now.getTime() + 10_000);
+    const rotated = await refreshAiDevice(a.refreshToken, later);
+    expect(rotated).toMatchObject({ identity: a.identity, expiresIn: 900 });
+    if (!rotated) throw new Error("Missing rotation result");
+    expect(rotated.refreshToken).not.toBe(a.refreshToken);
+    expect(await readAiDeviceIdentity(a.accessToken, later)).toBeNull();
+    expect(await refreshAiDevice(a.refreshToken, later)).toBeNull();
+    expect(await readAiDeviceIdentity(rotated.accessToken, later)).toBeNull();
+    expect(await readAiDeviceIdentity(b.accessToken, later)).toMatchObject(b.identity);
+    await revokeAiDevice(b.refreshToken, later);
+    await revokeAiDevice(b.refreshToken, later);
+    expect(await readAiDeviceIdentity(b.accessToken, later)).toBeNull();
+  });
+
+  it("binds the exact approved application and polling instance only in a freshly confirmed password session", async () => {
+    const requested = await requestMemberAgentConnection({
+      workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed fixture",
+      resourceType: "shared_business_read", scopeIds: ["identity.read"], now,
+    });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
+    const pair = await requestAiDevicePairing({ clientType: "codex", source: "203.0.113.15", deviceLabel: "This fixture's Mac", now });
+    const session = await db.authSession.create({ data: {
+      userId: actor.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: digestAiDeviceSecret(`fixture-${suffix}`), expiresAt: new Date(now.getTime() + 3600_000),
+    } });
+    const input = {
+      authSessionId: session.id, userId: actor.userId, workspaceId, connectionId: requested.id,
+      userCode: pair.userCode, source: "203.0.113.15", now,
+    };
+    const lookup = await lookupAiDevicePairing(input);
+    expect(lookup).toMatchObject({ connectionId: requested.id, clientType: "codex", deviceLabel: "This fixture's Mac" });
+    const bind = { ...input, pairingId: lookup.pairingId, password: fixturePassword };
+    await expect(bindAiDevicePairing({ ...bind, workspaceId: "other-workspace" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(bindAiDevicePairing({ ...bind, password: "wrong-fixture-password" })).rejects.toMatchObject({ code: "password_invalid" });
+    const pendingAt = new Date(now.getTime() + 1_000);
+    expect(await claimAiDevice(pair.pollSecret, pendingAt)).toEqual({ status: "pending" });
+    expect(await bindAiDevicePairing(bind)).toEqual({ status: "bound" });
+    await expect(bindAiDevicePairing(bind)).rejects.toMatchObject({ code: "pairing_code_invalid" });
+    const issued = await claimAiDevice(pair.pollSecret, new Date(now.getTime() + 6_000));
+    expect(issued).toMatchObject({ status: "claimed", identity: { connectionId: requested.id, workspaceId } });
+    if (issued.status === "claimed") await revokeAiDevice(issued.refreshToken, new Date(now.getTime() + 7_000));
+  });
+
+  it("caps device and access expiry at the workspace cutoff and does not extend it on refresh", async () => {
+    const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    const cutoff = new Date(now.getTime() + 45_000);
+    await db.workspace.update({
+      where: { id: workspaceId },
+      data: { featureFlagsJson: JSON.stringify({
+        ...JSON.parse(workspace.featureFlagsJson ?? "{}"),
+        sharedBusinessAiCredentialNotAfter: cutoff.toISOString(),
+      }) },
+    });
+    try {
+      const { pair } = await requestBoundFixture();
+      const claimed = await claimAiDevice(pair.pollSecret, now);
+      if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+      expect(claimed.expiresIn).toBe(45);
+      const rotated = await refreshAiDevice(claimed.refreshToken, new Date(now.getTime() + 10_000));
+      expect(rotated?.expiresIn).toBe(35);
+      if (!rotated) throw new Error("Missing refresh result");
+      expect(await readAiDeviceIdentity(rotated.accessToken, cutoff)).toBeNull();
+      await revokeAiDevice(rotated.refreshToken, cutoff);
+    } finally {
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
+    }
+  });
+
+  it("invalidates bound and active devices when account recovery changes the password generation", async () => {
+    const first = await requestBoundFixture();
+    const pending = await requestBoundFixture();
+    const grant = await claimAiDevice(first.pair.pollSecret, now);
+    if (grant.status !== "claimed") throw new Error("Missing fixture credential");
+    const changed = new Date(now.getTime() + 1);
+    await db.user.update({ where: { id: actor.userId }, data: { passwordSetAt: changed } });
+    try {
+      expect(await readAiDeviceIdentity(grant.accessToken, changed)).toBeNull();
+      expect(await refreshAiDevice(grant.refreshToken, changed)).toBeNull();
+      expect(await claimAiDevice(pending.pair.pollSecret, changed)).toEqual({ status: "expired" });
+    } finally {
+      await revokeAiDevice(grant.refreshToken, changed);
+      await revokeMemberAgentConnection({ workspaceId, connectionId: pending.connection.id, actor, now: changed });
+    }
+  });
+
+  it("does not revive credentials when the same membership is reactivated", async () => {
+    const first = await requestBoundFixture();
+    const pending = await requestBoundFixture();
+    const grant = await claimAiDevice(first.pair.pollSecret, now);
+    if (grant.status !== "claimed") throw new Error("Missing fixture credential");
+    const membership = await db.membership.findUniqueOrThrow({ where: { id: membershipId } });
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+    await db.membership.update({
+      where: { id: membershipId },
+      data: { status: MembershipStatus.ACTIVE, joinedAt: new Date(membership.joinedAt.getTime() + 1) },
+    });
+    try {
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+      expect(await refreshAiDevice(grant.refreshToken, now)).toBeNull();
+      expect(await claimAiDevice(pending.pair.pollSecret, now)).toEqual({ status: "expired" });
+    } finally {
+      await revokeAiDevice(grant.refreshToken, now);
+      await revokeMemberAgentConnection({ workspaceId, connectionId: pending.connection.id, actor, now });
+    }
+  });
+
+  it("applies the live deployment workspace allowlist to claim, refresh and introspection", async () => {
+    const oldSlugs = process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS;
+    const oldKeys = process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SYSTEM_KEYS;
+    process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS = workspaceSlug;
+    delete process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SYSTEM_KEYS;
+    const first = await requestBoundFixture();
+    const pending = await requestBoundFixture();
+    const grant = await claimAiDevice(first.pair.pollSecret, now);
+    if (grant.status !== "claimed") throw new Error("Missing fixture credential");
+    try {
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject({ workspaceId });
+      process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS = "different-fixture";
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+      expect(await refreshAiDevice(grant.refreshToken, now)).toBeNull();
+      expect(await claimAiDevice(pending.pair.pollSecret, now)).toEqual({ status: "expired" });
+    } finally {
+      if (oldSlugs === undefined) delete process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS;
+      else process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS = oldSlugs;
+      if (oldKeys === undefined) delete process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SYSTEM_KEYS;
+      else process.env.HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SYSTEM_KEYS = oldKeys;
+      await revokeAiDevice(grant.refreshToken, now);
+      await revokeMemberAgentConnection({ workspaceId, connectionId: pending.connection.id, actor, now });
+    }
+  });
+
+  it("commits a browser rejection before subsequent device claims", async () => {
+    const requested = await requestMemberAgentConnection({
+      workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed fixture",
+      resourceType: "shared_business_read", scopeIds: ["identity.read"], now,
+    });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
+    const pair = await requestAiDevicePairing({ clientType: "codex", source: "203.0.113.18", deviceLabel: "Fixture to reject", now });
+    const session = await db.authSession.create({ data: {
+      userId: actor.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: digestAiDeviceSecret(`rejection-fixture-${suffix}`), expiresAt: new Date(now.getTime() + 3600_000),
+    } });
+    const input = {
+      authSessionId: session.id, userId: actor.userId, workspaceId, connectionId: requested.id,
+      userCode: pair.userCode, source: "203.0.113.18", now,
+    };
+    const lookup = await lookupAiDevicePairing(input);
+    await expect(rejectAiDevicePairing({ ...input, pairingId: "other-fixture" })).rejects.toMatchObject({ code: "pairing_code_invalid" });
+    expect(await rejectAiDevicePairing({ ...input, pairingId: lookup.pairingId })).toEqual({ status: "cancelled" });
+    expect(await claimAiDevice(pair.pollSecret, now)).toEqual({ status: "cancelled" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: requested.id } })).toBe(0);
+    const app = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
+    expect(app.status).toBe("shared_approved");
+    await revokeMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, now });
+  });
+
+  it("does not issue a bound grant while the dedicated resource service identity is missing", async () => {
+    const { pair, connection } = await requestBoundFixture();
+    const valid = process.env.HELM_SHARED_AI_INTROSPECTION_SECRET;
+    delete process.env.HELM_SHARED_AI_INTROSPECTION_SECRET;
+    try {
+      // Report only status even on regression; never echo a fixture grant.
+      const result = await claimAiDevice(pair.pollSecret, now).then(
+        (answer) => ({ status: answer.status }),
+        (error: { code?: string }) => ({ code: error.code }),
+      );
+      expect(result).toEqual({ code: "unavailable" });
+      expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(0);
+    } finally {
+      if (valid !== undefined) process.env.HELM_SHARED_AI_INTROSPECTION_SECRET = valid;
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    }
+  });
+
+  it("counts current devices in this membership and refuses the fourth active claim", async () => {
+    const credentials: string[] = [];
+    try {
+      for (let i = 0; i < 3; i++) {
+        const { pair } = await requestBoundFixture();
+        const answer = await claimAiDevice(pair.pollSecret, now);
+        expect(answer.status).toBe("claimed");
+        if (answer.status === "claimed") credentials.push(answer.refreshToken);
+      }
+      const { pair, connection } = await requestBoundFixture();
+      const result = await claimAiDevice(pair.pollSecret, now).then(
+        answer => ({ status: answer.status }), (error: { code?: string }) => ({ code: error.code }),
+      );
+      expect(result).toEqual({ code: "state_conflict" });
+      expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(0);
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    } finally {
+      for (const token of credentials) await revokeAiDevice(token, now);
+    }
+  });
+
+  it("treats two concurrent refreshes as one rotation and revokes that family on replay", async () => {
+    const { pair } = await requestBoundFixture();
+    const grant = await claimAiDevice(pair.pollSecret, now);
+    if (grant.status !== "claimed") throw new Error("Missing fixture credential");
+    const when = new Date(now.getTime() + 10_000);
+    const motions = await Promise.all([refreshAiDevice(grant.refreshToken, when), refreshAiDevice(grant.refreshToken, when)]);
+    expect(motions.map(item => item?.status ?? "denied").sort()).toEqual(["claimed", "denied"]);
+    const replacement = motions.find(item => item !== null);
+    if (!replacement) throw new Error("Missing rotated fixture");
+    expect(await readAiDeviceIdentity(replacement.accessToken, when)).toBeNull();
+  });
+});
