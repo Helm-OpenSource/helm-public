@@ -78,6 +78,7 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "llm/logs:GET": "platform.llm-log.list",
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
