@@ -100,8 +100,9 @@ export type BusinessActionGrantAnswer = {
 type Claim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 // One live session per approval. The approval is not consumed: once a session
-// has ended (expired or logged out) a new password-confirmed pairing replaces
-// its grant row, and the ended session's tokens can never match again.
+// has ended (expired, logged out, or invalidated by a password change or
+// membership re-entry) a new password-confirmed pairing replaces its grant row,
+// and the ended session's tokens can never match again.
 export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
@@ -126,7 +127,8 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       ? await readBusinessActionStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
-    if (previous && !previous.revokedAt && previous.expiresAt > now) throw new AiDeviceError("state_conflict");
+    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
+    if (previousLive) throw new AiDeviceError("state_conflict");
     const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
