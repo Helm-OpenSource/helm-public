@@ -272,12 +272,12 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
       id: captureSessionId,
     },
     include: {
-      user: true,
+      user: { select: { id: true, name: true } },
       linkedMeeting: {
         include: {
           company: true,
           opportunity: true,
-          contacts: true,
+          contacts: { select: { id: true, name: true } },
         },
       },
         transcript: true,
@@ -300,7 +300,7 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
       },
       include: {
         approvalTask: true,
-        contact: true,
+        contact: { select: { id: true, name: true } },
         opportunity: true,
         meeting: true,
       },

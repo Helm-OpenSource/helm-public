@@ -185,7 +185,7 @@ type AnalyticsClientProps = {
         fallbackReason: string | null;
         errorMessage: string | null;
         createdAt: Date;
-        user: { id: string; name: string; email: string } | null;
+        user: { id: string; name: string } | null;
       }>;
     };
   };
