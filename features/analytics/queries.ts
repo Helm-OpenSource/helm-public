@@ -32,7 +32,8 @@ export async function getAnalyticsOverview(workspaceId: string) {
         },
       },
       include: {
-        user: true,
+        // The usage list shows each member's name and email.
+        user: { select: { id: true, name: true, email: true } },
       },
       orderBy: [{ date: "asc" }],
     }),
