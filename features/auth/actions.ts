@@ -23,6 +23,7 @@ import {
   requireCurrentUser,
   resolvePreferredMembership,
   setActiveWorkspace,
+  userHasPassword,
 } from "@/lib/auth/session";
 import { canSelfCreateOrganization } from "@/lib/auth/organization-creation-policy";
 import { isEmailEntryEnabled } from "@/lib/auth/email-entry-policy";
@@ -296,7 +297,7 @@ async function finalizeLoginForUser(
   await recordUserLastLogin(user.id);
   const workspaceConfig = normalizeWorkspaceUiConfig(activeMembership.workspace);
   const requiresIdentityCompletion =
-    externalScopeOf(activeMembership) === null && !workspaceConfig.demoMode && shouldRequireFirstLoginIdentityCompletion(user);
+    externalScopeOf(activeMembership) === null && !workspaceConfig.demoMode && shouldRequireFirstLoginIdentityCompletion({ ...user, hasPassword: Boolean(user.passwordHash) });
   const entryKind = workspaceConfig.demoMode
     ? "demo"
     : activeMembership.status === MembershipStatus.INVITED
@@ -2019,7 +2020,8 @@ export async function selectLoginWorkspaceAction(
 
   await setActiveWorkspace(parsed.data.workspaceId);
 
-  const requiresIdentityCompletion = externalScopeOf(selectedMembership) === null && shouldRequireFirstLoginIdentityCompletion(user);
+  const requiresIdentityCompletion = externalScopeOf(selectedMembership) === null &&
+    shouldRequireFirstLoginIdentityCompletion({ ...user, hasPassword: await userHasPassword(user.id) });
   const redirectTo = externalMemberPostLoginPath(selectedMembership, resolveLoginCallbackDestination(
     requiresIdentityCompletion
       ? FIRST_LOGIN_IDENTITY_SETUP_PATH

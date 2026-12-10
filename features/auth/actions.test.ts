@@ -60,6 +60,7 @@ const mocks = vi.hoisted(() => {
       createSession: vi.fn(),
       requireCurrentUser: vi.fn(),
       setActiveWorkspace: vi.fn(),
+      userHasPassword: vi.fn(async () => true),
       resolvePreferredMembership: vi.fn((memberships: unknown[]) => memberships[0] ?? null),
     },
     analytics: {
@@ -91,6 +92,7 @@ vi.mock("@/lib/auth/session", () => ({
   createSession: mocks.session.createSession,
   requireCurrentUser: mocks.session.requireCurrentUser,
   setActiveWorkspace: mocks.session.setActiveWorkspace,
+  userHasPassword: mocks.session.userHasPassword,
   resolvePreferredMembership: mocks.session.resolvePreferredMembership,
 }));
 
@@ -1161,7 +1163,7 @@ describe("auth verification code attempt cap", () => {
   it("fails closed on own workspace selection when auto-activation is off", async () => {
     mocks.session.requireCurrentUser.mockResolvedValue({
       id: "user-1", email: "member@example.com", phone: "+8613800000000",
-      passwordHash: "hash", lastLoginAt: new Date(), memberships: [],
+      lastLoginAt: new Date(), memberships: [],
     });
     mocks.db.membership.findUnique.mockResolvedValue({
       workspaceId: "workspace-1", userId: "user-1", role: WorkspaceRole.MEMBER,
@@ -1180,7 +1182,7 @@ describe("auth verification code attempt cap", () => {
   it("switches to the member's workspace after opted-in activation succeeds", async () => {
     mocks.session.requireCurrentUser.mockResolvedValue({
       id: "user-1", email: "member@example.com", phone: "+8613800000000",
-      passwordHash: "hash", lastLoginAt: new Date(), memberships: [],
+      lastLoginAt: new Date(), memberships: [],
     });
     mocks.db.membership.findUnique.mockResolvedValue({
       workspaceId: "workspace-1", userId: "user-1", role: WorkspaceRole.MEMBER,
