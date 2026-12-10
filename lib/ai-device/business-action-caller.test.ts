@@ -1,0 +1,166 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Call counters around the real classifier and audit writer: a refusal before
+// classification must reach neither. Cases that do classify here answer from a
+// stubbed result; the real classifier is exercised in the MySQL suite.
+vi.mock("./business-action-device", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./business-action-device")>();
+  return { ...actual, classifyBusinessActionAccessToken: vi.fn(actual.classifyBusinessActionAccessToken) };
+});
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+});
+
+import { writeAuditLog } from "@/lib/audit";
+import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
+import { BUSINESS_ACTION_ROUTES, readBusinessActionRoutes, resolveBusinessActionCaller } from "./business-action-caller";
+import { mintBusinessActionSecret } from "./business-action-contract";
+import { classifyBusinessActionAccessToken } from "./business-action-device";
+import { mintAiDeviceSecret } from "./device-contract";
+
+const table = { "fixture/records:GET": "fixture.record.read", "fixture/records:POST": "fixture.record-change.submit" };
+const route = "fixture/records:GET";
+const url = "https://site.example.test/api/fixture/records";
+const access = mintBusinessActionSecret("access").value;
+const classify = vi.mocked(classifyBusinessActionAccessToken);
+const audit = vi.mocked(writeAuditLog);
+
+function channelOn(routes = route) {
+  vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
+  vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+  vi.stubEnv("HELM_BUSINESS_ACTION_RESOURCE", "https://site.example.test/business-actions");
+  vi.stubEnv("APP_URL", "https://issuer.example.test");
+  vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", routes);
+}
+
+const call = (headers: Record<string, string>, key = route) =>
+  resolveBusinessActionCaller(new Request(url, { headers }), key, { table });
+
+async function outward(caller: Awaited<ReturnType<typeof resolveBusinessActionCaller>>) {
+  if (caller.kind !== "refused") throw new Error(`Expected a refusal, got ${caller.kind}`);
+  const { response } = caller;
+  return { status: response.status, body: await response.text(), cacheControl: response.headers.get("cache-control") };
+}
+
+let warn: ReturnType<typeof vi.spyOn>;
+let error: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  classify.mockClear();
+  audit.mockClear();
+  warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  warn.mockRestore();
+  error.mockRestore();
+});
+
+describe("business action route entry: configuration", () => {
+  it("admits no route in code and lists none by default", () => {
+    expect(BUSINESS_ACTION_ROUTES).toEqual({});
+    expect(readBusinessActionRoutes({})).toEqual([]);
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "" }, table)).toEqual([]);
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: " fixture/records:GET , " }, table)).toEqual([route]);
+    // A listed key the code does not know misconfigures the whole entry.
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "fixture/records:GET,fixture/other:GET" }, table)).toBeNull();
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: route })).toBeNull();
+  });
+});
+
+describe("business action route entry: browser callers", () => {
+  it("leaves every request to the browser session while the channel is off", async () => {
+    vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", route);
+    expect(await call({ authorization: `Bearer ${access}` })).toEqual({ kind: "browser" });
+    channelOn();
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    expect(await call({ authorization: `Bearer ${access}` })).toEqual({ kind: "browser" });
+    expect(classify).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("leaves a request without an Authorization header to the browser session", async () => {
+    channelOn();
+    expect(await call({ cookie: "fixture=1", origin: "https://site.example.test", "sec-fetch-site": "same-origin" }))
+      .toEqual({ kind: "browser" });
+    // Also with a list the code does not know: the browser path never reads it.
+    channelOn("fixture/other:GET");
+    expect(await call({})).toEqual({ kind: "browser" });
+    expect(classify).not.toHaveBeenCalled();
+  });
+});
+
+describe("business action route entry: refusals before classification", () => {
+  const signIn = { status: 401, body: JSON.stringify({ error: { code: "sign_in_required" } }), cacheControl: "no-store" };
+  const notAllowed = { status: 403, body: JSON.stringify({ error: { code: "route_not_allowed" } }), cacheControl: "no-store" };
+  const cases: Array<{ name: string; reason: string; routes?: string; key?: string; headers: Record<string, string>; answer: object }> = [
+    { name: "a list with a key the code does not know", reason: "misconfigured", routes: `${route},fixture/other:GET`,
+      headers: { authorization: `Bearer ${access}` },
+      answer: { status: 503, body: JSON.stringify({ error: { code: "cli_channel_misconfigured" } }), cacheControl: "no-store" } },
+    { name: "a key the code does not know", reason: "route_unknown", key: "fixture/other:GET",
+      headers: { authorization: `Bearer ${access}` }, answer: notAllowed },
+    { name: "a key the deployment does not list", reason: "route_not_listed", key: "fixture/records:POST",
+      headers: { authorization: `Bearer ${access}` }, answer: { status: 404, body: "", cacheControl: "no-store" } },
+    { name: "a Cookie", reason: "browser_context", headers: { authorization: `Bearer ${access}`, cookie: "fixture=1" }, answer: notAllowed },
+    { name: "an Origin", reason: "browser_context", headers: { authorization: `Bearer ${access}`, origin: "https://site.example.test" }, answer: notAllowed },
+    ...["same-origin", "same-site", "cross-site"].map((site) => ({
+      name: `sec-fetch-site ${site}`, reason: "browser_context",
+      headers: { authorization: `Bearer ${access}`, "sec-fetch-site": site }, answer: notAllowed,
+    })),
+    { name: "another scheme", reason: "malformed", headers: { authorization: "Basic Zml4dHVyZTpmaXh0dXJl" }, answer: signIn },
+    { name: "a lowercase scheme", reason: "malformed", headers: { authorization: `bearer ${access}` }, answer: signIn },
+    { name: "an empty business credential", reason: "malformed", headers: { authorization: "Bearer hba_" }, answer: signIn },
+    { name: "a member AI client credential", reason: "malformed",
+      headers: { authorization: `Bearer ${MEMBER_MCP_TOKEN_PREFIX}${"A".repeat(43)}` }, answer: signIn },
+    { name: "a read-only AI device credential", reason: "malformed",
+      headers: { authorization: `Bearer ${mintAiDeviceSecret("access").value}` }, answer: signIn },
+    { name: "a business refresh credential", reason: "malformed",
+      headers: { authorization: `Bearer ${mintBusinessActionSecret("refresh").value}` }, answer: signIn },
+  ];
+
+  it.each(cases)("refuses $name with a closed answer, one log line and no audit row", async ({ reason, routes, key, headers, answer }) => {
+    channelOn(routes);
+    expect(await outward(await call(headers, key))).toEqual(answer);
+    expect(classify).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("[business-action]", JSON.stringify({ event: "call_refused", reason, route: key ?? route }));
+  });
+
+  it("does not take sec-fetch-site none for a browser context", async () => {
+    channelOn();
+    classify.mockResolvedValueOnce({ ok: false, code: "token_invalid" });
+    expect((await outward(await call({ authorization: `Bearer ${access}`, "sec-fetch-site": "none" }))).status).toBe(401);
+    expect(classify).toHaveBeenCalledWith(access);
+  });
+});
+
+describe("business action route entry: unidentified and failed classification", () => {
+  type Code = "channel_disabled" | "token_invalid" | "token_expired" | "credential_revoked" | "standing_lost";
+  const unidentified: Array<{ code: Code; status: number; body: string }> = [
+    { code: "channel_disabled", status: 404, body: "" },
+    ...(["token_invalid", "token_expired", "credential_revoked", "standing_lost"] as const)
+      .map((code) => ({ code, status: 401, body: JSON.stringify({ error: { code: "sign_in_required" } }) })),
+  ];
+
+  it.each(unidentified)("answers the classifier's $code without an audit row", async ({ code, status, body }) => {
+    channelOn();
+    classify.mockResolvedValueOnce({ ok: false, code });
+    expect(await outward(await call({ authorization: `Bearer ${access}` }))).toEqual({ status, body, cacheControl: "no-store" });
+    expect(audit).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("[business-action]", JSON.stringify({ event: "call_refused", reason: code, route }));
+  });
+
+  it("answers a classifier failure 503 with a fixed log line and nothing from the error", async () => {
+    channelOn();
+    classify.mockRejectedValueOnce(Object.assign(new Error(`fixture failure ${access}`), { code: "P2024" }));
+    expect(await outward(await call({ authorization: `Bearer ${access}` }))).toEqual({
+      status: 503, body: JSON.stringify({ error: { code: "temporarily_unavailable" } }), cacheControl: "no-store",
+    });
+    expect(audit).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith("[business-action]", JSON.stringify({ event: "call_failed", route, error: "Error:P2024" }));
+    expect(JSON.stringify([...warn.mock.calls, ...error.mock.calls])).not.toContain(access);
+  });
+});
