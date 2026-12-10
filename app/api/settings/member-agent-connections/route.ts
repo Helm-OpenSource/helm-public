@@ -86,7 +86,8 @@ export async function GET() {
   // The operator terminal is offered only while its channel and the workspace policy are on.
   const businessPolicy = readBusinessActionConfig() ? readBusinessActionPolicy(workspace.featureFlagsJson) : null;
   const businessIds = businessPolicy
-    ? [...mine, ...approvable.connections].filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE).map((row) => row.id)
+    ? [...mine, ...approvable.connections]
+      .filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved").map((row) => row.id)
     : [];
   return Response.json(
     {

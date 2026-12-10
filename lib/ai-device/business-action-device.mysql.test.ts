@@ -484,7 +484,11 @@ mysql("business action device pairing and claim", () => {
     expect(await end(approver, connection.id, at(61))).toBe("approved");
     expect(await classify(again.accessToken, at(62))).toEqual({ ok: false, code: "credential_revoked" });
     expect(await db.auditLog.count({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } })).toBe(2);
+    // A revoked connection leaves its grant row; that is not a session to end.
+    await claimed(connection, at(90));
     for (const id of [connection.id, shared.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
+    expect(await end(member, connection.id, at(92))).toBe("STATE_CONFLICT");
+    expect(await db.auditLog.count({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } })).toBe(2);
   });
 
   it("refuses an approval decided before the member's current joining at bind, claim, refresh and classification", async () => {

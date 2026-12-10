@@ -534,7 +534,8 @@ export async function revokeMemberAgentConnection(input: {
 // Ends the live device session of a business-action connection and keeps the
 // approval: the member pairs again with their password. The member may end
 // their own; anyone else needs the same right as to revoke the connection.
-// Without a live session there is nothing to end (STATE_CONFLICT, no audit).
+// Without a live session under a current approval there is nothing to end
+// (STATE_CONFLICT, no audit).
 export async function endBusinessActionSession(input: {
   workspaceId: string;
   connectionId: string;
@@ -553,7 +554,7 @@ export async function endBusinessActionSession(input: {
   return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
     const current = await tx.memberAgentConnection.findUniqueOrThrow({ where: { id: row.id } });
     const grant = await tx.aiDeviceGrant.findUnique({ where: { connectionId: row.id } });
-    if (!grant || grant.revokedAt || grant.expiresAt <= now) conflict();
+    if (current.status !== ACTION_APPROVED || !grant || grant.revokedAt || grant.expiresAt <= now) conflict();
     await endBusinessActionInTx(tx, current, {
       now, reason: "session_ended", by: { userId: input.actor.userId, name: input.actor.name }, grant,
     });
