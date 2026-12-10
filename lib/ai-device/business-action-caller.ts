@@ -35,7 +35,7 @@ export type BusinessActionRouteCaller =
   | { kind: "browser" }
   // The session's three records, read now; nothing else of the session (no
   // auth session, no access state), so a route needing more fails to compile.
-  | { kind: "business_action"; user: User; membership: Membership; workspace: Workspace; connectionId: string; capability: string }
+  | { kind: "business_action"; user: Pick<User, "id" | "name">; membership: Membership; workspace: Workspace; connectionId: string; capability: string }
   | { kind: "refused"; response: Response };
 
 const BROWSER: BusinessActionRouteCaller = { kind: "browser" };
@@ -123,7 +123,8 @@ export async function resolveBusinessActionCaller(
     if (!caller.ok) return refuse(caller.code, route);
     if (!caller.scopes.includes(capability)) return await refuseIdentified("scope_missing", caller, route, capability);
     const membership = await db.membership.findUnique({
-      where: { id: caller.membershipId }, include: { user: true, workspace: true },
+      // Handlers name the caller by ID and name; nothing more of the user is loaded.
+      where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
     });
     // The same live re-read the browser session makes before it seats a member.
     if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {

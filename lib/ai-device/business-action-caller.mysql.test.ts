@@ -78,6 +78,8 @@ mysql("business action route entry against MySQL", () => {
       user: { id: operator.actor.userId }, workspace: { id: operator.workspaceId },
       membership: { id: operator.membershipId, role: WorkspaceRole.OPERATOR, status: MembershipStatus.ACTIVE },
     });
+    // Handlers name the caller by ID and name; the entry loads nothing more of the user.
+    expect(first.kind === "business_action" && Object.keys(first.user).sort()).toEqual(["id", "name"]);
     await db.membership.update({ where: { id: operator.membershipId }, data: { role: WorkspaceRole.ADMIN } });
     try {
       expect(await resolve(accessToken)).toMatchObject({ kind: "business_action", membership: { role: WorkspaceRole.ADMIN } });
