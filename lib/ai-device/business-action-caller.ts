@@ -26,6 +26,9 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
   "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "memory/facts:GET": "platform.memory-fact.list",
+  "memory/timeline:GET": "platform.memory.timeline",
+  "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes

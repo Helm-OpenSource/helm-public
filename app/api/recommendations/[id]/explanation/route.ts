@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { logEvent } from "@/lib/analytics";
 import { resolveApiWorkspaceMessage } from "@/lib/i18n/api-message-locale";
@@ -9,11 +10,13 @@ export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const caller = await resolveBusinessActionCaller(request, "recommendations/[id]/explanation:GET");
+  if (caller.kind === "refused") return caller.response;
   let workspaceLocale: string | null | undefined;
 
   try {
-    const user = await requireCurrentUser();
-    const workspace = await getCurrentWorkspace();
+    const user = caller.kind === "business_action" ? caller.user : await requireCurrentUser();
+    const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
     workspaceLocale = workspace.defaultLocale;
     const { id } = await params;
     const data = await getRecommendationExplanation(workspace.id, id);

@@ -77,12 +77,15 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "memory/facts:GET": "platform.memory-fact.list",
+      "memory/timeline:GET": "platform.memory.timeline",
+      "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
     });
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
-      expect(source, key).toContain(`export async function ${method}(request: Request)`);
+      expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
       expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
     }
     // And no route passes a key the table does not admit.
