@@ -72,6 +72,7 @@ describe("business action route entry: configuration", () => {
       "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
       "blockers:GET": "platform.blocker.list",
       "commitments:GET": "platform.commitment.list",
+      "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
       "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
       "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
