@@ -6,13 +6,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 // the fixture member's own records, as a signed-in browser would get them.
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
-  return { ...actual, requireCurrentUser: vi.fn(), getCurrentWorkspace: vi.fn() };
+  return { ...actual, requireCurrentUser: vi.fn(), getCurrentWorkspace: vi.fn(), getCurrentWorkspaceSession: vi.fn() };
 });
 
 import { GET as captureResultsRoute } from "@/app/api/conversation-capture/[sessionId]/results/route";
 import { GET as captureSessionRoute } from "@/app/api/conversation-capture/[sessionId]/route";
 import { GET as llmLogsRoute } from "@/app/api/llm/logs/route";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { getAnalyticsOverview } from "@/features/analytics/queries";
 import { getDiagnosticsData } from "@/features/diagnostics/queries";
@@ -57,7 +57,8 @@ mysql("people in read route answers", () => {
       name: "Fixture Member", email: secrets.userEmail, phone: secrets.userPhone, passwordHash: secrets.passwordHash,
     } });
     userId = user.id;
-    const membership = await db.membership.create({ data: { workspaceId, userId, role: WorkspaceRole.MEMBER, status: "ACTIVE" } });
+    // An admin reads every record these views list (see activity-record-access.mysql.test.ts).
+    const membership = await db.membership.create({ data: { workspaceId, userId, role: WorkspaceRole.ADMIN, status: "ACTIVE" } });
     const contact = await db.contact.create({ data: {
       workspaceId, name: "Fixture Contact", email: secrets.contactEmail, phone: secrets.contactPhone, notes: secrets.contactNotes,
     } });
@@ -113,6 +114,13 @@ mysql("people in read route answers", () => {
     vi.mocked(getCurrentWorkspace).mockResolvedValue(
       await db.workspace.findUniqueOrThrow({ where: { id: membership.workspaceId }, include: { billingAccount: true, trialState: true, workerEntitlements: true } }),
     );
+    const seated = await db.membership.findUniqueOrThrow({
+      where: { id: membership.id },
+      include: { user: { omit: { passwordHash: true } }, workspace: { include: { billingAccount: true, trialState: true, workerEntitlements: true } } },
+    });
+    vi.mocked(getCurrentWorkspaceSession).mockResolvedValue(
+      { authSessionId: "fixture", user: seated.user, membership: seated, workspace: seated.workspace, accessState: "ACTIVE" } as never,
+    );
   });
   afterAll(async () => {
     await db.$disconnect();
@@ -132,14 +140,14 @@ mysql("people in read route answers", () => {
   });
 
   it("hands the analytics and diagnostics pages the members they show, without their secrets", async () => {
-    const analytics = await getAnalyticsOverview(workspaceId);
-    expect.soft(analytics.llmOverview.recentLogs.map((log) => log.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
+    const analytics = await getAnalyticsOverview(workspaceId, WorkspaceRole.ADMIN);
+    expect.soft(analytics.llmOverview.recentLogs?.map((log) => log.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
     // The usage list shows the member's email; nothing more of the record.
     expect.soft(analytics.userUsage.map((usage) => usage.user)).toEqual([{ id: userId, name: "Fixture Member", email: secrets.userEmail }]);
     const { userEmail: _shown, ...hidden } = secrets;
     for (const [field, value] of Object.entries(hidden)) expect.soft(JSON.stringify(analytics), field).not.toContain(value);
     const diagnostics = await getDiagnosticsData(workspaceId);
-    expect.soft(diagnostics.llmOverview.recentLogs.map((log) => log.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
+    expect.soft(diagnostics.llmOverview.recentLogs).toBeNull();
     expectOnlyIdAndName(JSON.stringify(diagnostics));
   });
 
