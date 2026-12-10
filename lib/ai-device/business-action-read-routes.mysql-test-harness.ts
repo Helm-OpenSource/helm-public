@@ -219,15 +219,22 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
     // The route's own role check answers the terminal as it answers the website.
     // It is not one of the entry's refusals and leaves no audit row.
     if (options.refusedRole) describe.each(routes)("$key for a role the route refuses", (route) => {
-      it("gives the route's own refusal, the website's answer", async () => {
-        const before = await auditRows(home);
+      it("refuses the terminal from the closed set with one audit row, and keeps the website's own refusal", async () => {
+        const beforeWebsite = await auditRows(home);
         const browser = await asWebsite(member.refused, () => get(route, seeded.alpha, null));
+        const websiteBody = await browser.text();
+        expect(browser.status).toBe(403);
+        expect(websiteBody).not.toContain("route_not_allowed");
+        expect(await auditRows(home)).toBe(beforeWebsite);
         route.reached.mockClear();
+        const beforeTerminal = await auditRows(home);
         const terminal = await get(route, seeded.alpha, tokens.refused);
-        expect([browser.status, terminal.status]).toEqual([403, 403]);
-        expect(await terminal.json()).toEqual(await browser.json());
+        expect([terminal.status, terminal.headers.get("cache-control"), await terminal.text()])
+          .toEqual([403, "no-store", JSON.stringify({ error: { code: "route_not_allowed" } })]);
         neitherReached(route);
-        expect(await auditRows(home)).toBe(before);
+        expect(await auditRows(home)).toBe(beforeTerminal + 1);
+        const rows = (await refusalRows(connections.refused)).map((row) => JSON.parse(row.payload ?? "null"));
+        expect(rows.filter((row) => row.route === route.key)).toEqual([{ route: route.key, capability: route.capability, code: "role_refused" }]);
       });
     });
 
