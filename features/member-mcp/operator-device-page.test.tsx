@@ -53,6 +53,21 @@ describe("operator terminal verification page", () => {
     ]));
   });
 
+  it("names each approved connection's client the way the settings page does, in both families", async () => {
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const options = () => [...container.querySelectorAll("option")].map((option) => option.textContent);
+    await act(async () => root.render(<AiDeviceConfirmClient family="business" workspaceId="work" workspaceName="Fixture workspace"
+      approved={[{ id: "business-approved", clientType: "operator_cli", label: "Terminal" }]} />));
+    expect(options()).toEqual(["请选择", "Terminal · 业务操作终端"]);
+    await act(async () => root.render(<AiDeviceConfirmClient workspaceId="work" workspaceName="Fixture workspace"
+      approved={[{ id: "shared-approved", clientType: "codex", label: "AI client" }]} />));
+    expect(options()).toEqual(["请选择", "AI client · Codex（ChatGPT）（境外）"]);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
   it("answers a wrong code with the generic message and asks only the business endpoint", async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: "pairing_code_invalid" } }), { status: 400 }));
     vi.stubGlobal("fetch", fetch);

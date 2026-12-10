@@ -6,7 +6,7 @@ import {
   BUSINESS_ACTION_RESOURCE, MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES,
 } from "@/lib/ai-device/access-contract";
 import {
-  MEMBER_MCP_CLIENT_LABELS, MEMBER_MCP_OVERSEAS_CLIENTS, OPERATOR_CLI_CLIENT_TYPE, type MemberMcpClientType,
+  OPERATOR_CLI_CLIENT_TYPE, memberMcpClientLabel as clientLabel, type MemberMcpClientType,
 } from "@/lib/member-mcp/client-types";
 
 type Connection = {
@@ -117,11 +117,6 @@ function scopeSummary(scopes: string[]) {
   return scopes.map(scope => SCOPE_LABELS[scope] ?? scope).join("、");
 }
 
-function clientLabel(value: string) {
-  const label = MEMBER_MCP_CLIENT_LABELS[value as keyof typeof MEMBER_MCP_CLIENT_LABELS] ?? value;
-  return MEMBER_MCP_OVERSEAS_CLIENTS.includes(value as MemberMcpClientType) ? `${label}（境外）` : label;
-}
-
 function time(value: string | null) {
   return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 }
@@ -205,7 +200,8 @@ export function AiAccessClient() {
   return <div className="max-w-4xl space-y-8">
     <header className="space-y-2">
       <h1 className="text-xl font-semibold">AI 工具接入</h1>
-      <p className="text-sm text-muted-foreground">用你自己的 Codex、QwenWork、Claude Code 或 WorkBuddy 连接 CAIO：读取你的简报和 CAIO 发给你的提问。当前阶段只读，不会替你做任何审批、发送或执行。一台设备一个令牌，由 owner 或你的主管批准后，由你本人领取，令牌只显示一次、30 天有效。</p>
+      <p className="text-sm text-muted-foreground">用你自己的 Codex、QwenWork、Claude Code 或 WorkBuddy 连接 CAIO：读取你的简报和 CAIO 发给你的提问。AI 工具接入只读，不会替你做任何审批、发送或执行。一台设备一个令牌，由 owner 或你的主管批准后，由你本人领取，令牌只显示一次、30 天有效。</p>
+      {overview.businessAction && <p className="text-sm text-muted-foreground">业务操作终端只能办理已批准的能力；需要审批或确认的事项，仍由有权限的人完成。</p>}
       <p className="text-sm text-muted-foreground">标注“境外”的工具由境外厂商处理数据：使用时 CAIO 发给你的提问摘要会传到境外。批准前请确认该同事的岗位适合使用。</p>
       <p className="text-sm text-muted-foreground">派给你的任务也可以在网页上看：<a className="underline" href="/caio/my-work">我的 CAIO 任务</a>。</p>
       {!overview.runtimeEnabled && <p className="text-sm text-[color:var(--status-warning-text)]">本工作区尚未开启 AI 工具接入，可以查看记录，但暂时不能申请或使用。</p>}
@@ -231,7 +227,10 @@ export function AiAccessClient() {
           ...(business ? { resourceType: BUSINESS_ACTION_RESOURCE, scopeIds: businessScopes }
             : shared ? { resourceType: SHARED_BUSINESS_READ_RESOURCE, scopeIds: sharedScopes }
             : { includeWrite, includeTasks }),
-        }, () => { setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setMessage("已提交申请，等待批准。"); });
+        }, () => {
+          setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setBusinessScopes([]);
+          setMessage("已提交申请，等待批准。");
+        });
       }}>
         {(purpose !== MEMBER_COLLABORATION_RESOURCE || sharedClients.length > 0 || overview.businessAction) && <label className="text-sm">接入用途
           <select className="block border p-2" value={purpose} onChange={event => {

@@ -47,6 +47,13 @@ async function render(businessOn: boolean) {
 
 afterEach(() => vi.unstubAllGlobals());
 
+function setValue(element: HTMLInputElement | HTMLSelectElement, value: string) {
+  const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value);
+  element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+}
+const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+
 describe("member connection settings", () => {
   it("never offers a member a decision on their own business request, and leaves other decisions as they were", async () => {
     const view = await render(true);
@@ -78,5 +85,39 @@ describe("member connection settings", () => {
     expect([...off.container.querySelectorAll("option")].map((option) => option.textContent)).not.toContain("业务操作终端");
     expect(off.names("other-live-terminal")).toEqual(["吊销"]);
     await off.done();
+  });
+
+  it("says AI access is read-only and the terminal acts only within approved capabilities", async () => {
+    const on = await render(true);
+    const header = () => on.container.querySelector("header")!.textContent;
+    expect(header()).toContain("AI 工具接入只读");
+    expect(header()).toContain("业务操作终端只能办理已批准的能力；需要审批或确认的事项，仍由有权限的人完成。");
+    expect(header()).not.toContain("当前阶段只读");
+    await on.done();
+    const off = await render(false);
+    expect(off.container.querySelector("header")!.textContent).not.toContain("业务操作终端");
+    await off.done();
+  });
+
+  it("clears the requested capabilities once a terminal request is submitted", async () => {
+    const view = await render(true);
+    const form = view.container.querySelector("form")!;
+    const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
+    await act(async () => setValue(purpose, "business_action"));
+    await act(async () => setValue(form.querySelector('input[placeholder="例如：办公室 MacBook"]')!, "Fixture laptop"));
+    const box = () => [...form.querySelectorAll("label")].find((label) => label.textContent === "fixture.record.read")!
+      .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => { box().click(); });
+    expect(box().checked).toBe(true);
+    await act(async () => { form.requestSubmit(); });
+    await settle();
+    const post = view.fetch.mock.calls.find(([, init]) => init?.method === "POST");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      action: "request", clientType: "operator_cli", deviceLabel: "Fixture laptop",
+      resourceType: "business_action", scopeIds: ["fixture.record.read"],
+    });
+    expect(view.container.textContent).toContain("已提交申请，等待批准。");
+    expect(box().checked).toBe(false);
+    await view.done();
   });
 });
