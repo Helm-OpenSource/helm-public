@@ -17,6 +17,7 @@ import { loadContactDetailPageData } from "@/features/contacts/page-loader";
 import { getDashboardData } from "@/features/dashboard/queries";
 import { getInboxData } from "@/features/inbox/queries";
 import { getMeetingDetailData } from "@/features/meetings/queries";
+import { getWorkspaceLayoutData } from "@/features/workspace/queries";
 
 /**
  * Workspace pages hand client components only the contact and member fields
@@ -155,5 +156,11 @@ mysql("people in workspace page data", () => {
     expectAbsent(text, { ...shown, title: "Fixture title" }, "dashboard, shown contact");
     expectAbsent(text, other, "dashboard, other contact");
     expectAbsent(text, member, "dashboard, member");
+  });
+
+  it("hands the shell's quick-create owner list member names only", async () => {
+    const { quickCreateData } = await getWorkspaceLayoutData(workspaceId, userId);
+    expect(quickCreateData.memberships.map((membership) => membership.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
+    expectAbsent(JSON.stringify(quickCreateData.memberships), member, "quick-create members");
   });
 });

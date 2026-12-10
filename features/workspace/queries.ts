@@ -114,6 +114,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
   const membershipUserIds = Array.from(
     new Set(memberships.map((membershipItem) => membershipItem.userId)),
   );
+  // The shell's quick-create owner picker (a client component) shows names only.
   const membershipUsers = membershipUserIds.length
     ? await db.user.findMany({
         where: {
@@ -121,6 +122,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
             in: membershipUserIds,
           },
         },
+        select: { id: true, name: true },
       })
     : [];
   const membershipUserMap = new Map(
