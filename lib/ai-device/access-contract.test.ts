@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aiAccessRequestSchema, readSharedBusinessDestinationPolicies } from "./access-contract";
+import { SHARED_BUSINESS_SCOPES, aiAccessRequestSchema, readSharedBusinessDestinationPolicies } from "./access-contract";
 
 const base = { action: "request", clientType: "codex", deviceLabel: "Office fixture" };
 const shared = { ...base, resourceType: "shared_business_read", scopeIds: ["identity.read", "principal.read"] };
@@ -22,6 +22,18 @@ describe("AI access request contract", () => {
       { ...base, scopeIds: ["identity.read"] },
       { ...base, resourceType: "other-resource" },
     ]) expect(aiAccessRequestSchema.safeParse(request).success).toBe(false);
+  });
+
+  it("issues every read scope the shared gateway registers, and only read scopes", () => {
+    const gatewayScopes = [
+      "identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read",
+      "cases.assigned-counts.read", "finance.wallet-summary.read", "bd.my-opportunities.read", "seat.dial-status.read",
+    ];
+    expect([...SHARED_BUSINESS_SCOPES].sort()).toEqual([...gatewayScopes].sort());
+    expect(SHARED_BUSINESS_SCOPES.every((scope) => scope.endsWith(".read"))).toBe(true);
+    expect(aiAccessRequestSchema.parse({ ...shared, scopeIds: gatewayScopes })).toEqual({ ...shared, scopeIds: gatewayScopes });
+    expect(aiAccessRequestSchema.safeParse({ ...shared, scopeIds: ["identity.read", "cases.assigned-counts.write"] }).success)
+      .toBe(false);
   });
 
   it("does not infer destination approval from the client being on the workspace allowlist", () => {
