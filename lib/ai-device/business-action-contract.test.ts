@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import { MEMBER_MCP_CLIENT_TYPES, OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { aiAccessRequestSchema } from "./access-contract";
+import {
+  BUSINESS_ACTION_RESOURCE,
+  businessActionRequestSchema,
+  grantedBusinessCapabilities,
+  isCapabilityId,
+  readBusinessActionConfig,
+  readBusinessActionPolicy,
+  readStoredBusinessActionScopes,
+} from "./business-action-contract";
+import { aiDeviceSchemas, readAiDeviceConfig } from "./device-contract";
+
+const request = {
+  action: "request", resourceType: "business_action", clientType: "operator_cli",
+  deviceLabel: "Fixture terminal", scopeIds: ["fixture.record.read", "fixture.record-change.submit"],
+};
+const policy = {
+  businessActionAccess: true,
+  businessActionCapabilities: ["fixture.record.read", "fixture.record-change.submit", "fixture.record.approve"],
+};
+
+describe("business action capability IDs", () => {
+  it("accepts dotted lowercase words joined by single hyphens", () => {
+    for (const id of ["principal.read", "fixture.record-change.submit", "a.b.c.d"]) expect(isCapabilityId(id)).toBe(true);
+  });
+
+  it("refuses wildcards, expansion words and anything outside the format", () => {
+    for (const id of [
+      "single", "fixture.*", "*.read", "fixture.record.*", "fixture.all", "all.read", "fixture.any.submit",
+      "Fixture.read", "fixture..read", "fixture.read.", ".fixture.read", "fixture.-read", "fixture.read-",
+      "fixture.re--ad", "fixture_record.read", "fixture.record2.read", "fixture.record read", "fixture:record.read",
+      `fixture.${"a".repeat(80)}`,
+    ]) expect(isCapabilityId(id), id).toBe(false);
+  });
+});
+
+describe("business action request contract", () => {
+  it("accepts only the operator terminal, the business resource and well-formed unique capabilities", () => {
+    expect(businessActionRequestSchema.parse(request)).toEqual(request);
+    for (const body of [
+      { ...request, clientType: "codex" },
+      { ...request, resourceType: "shared_business_read" },
+      { ...request, scopeIds: [] },
+      { ...request, scopeIds: ["fixture.record.read", "fixture.record.read"] },
+      { ...request, scopeIds: ["fixture.*"] },
+      { ...request, includeWrite: true },
+      { ...request, destinationPolicyRef: "user-supplied" },
+    ]) expect(businessActionRequestSchema.safeParse(body).success).toBe(false);
+  });
+
+  it("keeps the operator terminal and the AI-client resources apart in both directions", () => {
+    expect(MEMBER_MCP_CLIENT_TYPES).not.toContain(OPERATOR_CLI_CLIENT_TYPE);
+    expect(aiAccessRequestSchema.safeParse(request).success).toBe(false);
+    expect(aiAccessRequestSchema.safeParse({ ...request, resourceType: "shared_business_read", scopeIds: ["identity.read"] }).success).toBe(false);
+    expect(aiAccessRequestSchema.safeParse({ action: "request", clientType: "operator_cli", deviceLabel: "Fixture terminal" }).success).toBe(false);
+    expect(aiDeviceSchemas.pair.safeParse({ clientType: "operator_cli", deviceLabel: "Fixture terminal" }).success).toBe(false);
+    expect(BUSINESS_ACTION_RESOURCE.length).toBeLessThanOrEqual(32);
+  });
+});
+
+describe("business action workspace policy", () => {
+  it("is the closed set of capabilities and needs the explicit opt-in", () => {
+    expect(readBusinessActionPolicy(JSON.stringify(policy))).toEqual({ capabilities: policy.businessActionCapabilities });
+    for (const raw of [
+      JSON.stringify({ ...policy, businessActionAccess: "true" }),
+      JSON.stringify({ businessActionAccess: true }),
+      JSON.stringify({ ...policy, businessActionCapabilities: [] }),
+      JSON.stringify({ ...policy, businessActionCapabilities: ["fixture.record.read", "fixture.*"] }),
+      JSON.stringify({ sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.v1" } }),
+      "invalid json", null,
+    ]) expect(readBusinessActionPolicy(raw)).toBeNull();
+  });
+
+  it("grants only what was approved and is still offered, by exact match", () => {
+    const offered = readBusinessActionPolicy(JSON.stringify(policy));
+    if (!offered) throw new Error("fixture policy did not parse");
+    const stored = readStoredBusinessActionScopes(JSON.stringify(["fixture.record.read", "fixture.record.submit", "fixture.record"]));
+    expect(stored).toEqual(["fixture.record.read", "fixture.record.submit", "fixture.record"]);
+    expect(grantedBusinessCapabilities(stored, offered)).toEqual(["fixture.record.read"]);
+    expect(readStoredBusinessActionScopes(JSON.stringify(["fixture.*"]))).toEqual([]);
+    expect(readStoredBusinessActionScopes("not json")).toEqual([]);
+  });
+});
+
+describe("business action deployment switch", () => {
+  const env = {
+    HELM_MEMBER_MCP_ENABLED: "true",
+    HELM_BUSINESS_ACTION_ENABLED: "true",
+    APP_URL: "https://issuer.example.test",
+    HELM_BUSINESS_ACTION_RESOURCE: "https://site.example.test/business-actions",
+  };
+
+  it("is off by default and needs both switches and one canonical HTTPS audience", () => {
+    expect(readBusinessActionConfig({})).toBeNull();
+    expect(readBusinessActionConfig(env)).toEqual({
+      issuer: "https://issuer.example.test",
+      audience: "https://site.example.test/business-actions",
+      verificationUri: "https://issuer.example.test/operator-device",
+    });
+    expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_ENABLED: undefined })).toBeNull();
+    expect(readBusinessActionConfig({ ...env, HELM_MEMBER_MCP_ENABLED: "false" })).toBeNull();
+    expect(readBusinessActionConfig({ ...env, APP_URL: "http://issuer.example.test" })).toBeNull();
+    for (const resource of [
+      "http://site.example.test/business-actions", "https://user@site.example.test/business-actions",
+      "https://site.example.test/business-actions?x=1", "https://site.example.test/business-actions/",
+      "https://site.example.test/", "https://site.example.test/mcp", "https://site.example.test:443/business-actions",
+    ]) expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_RESOURCE: resource }), resource).toBeNull();
+  });
+
+  it("cannot share the read-only resource's audience", () => {
+    const shared = "https://site.example.test/mcp";
+    const both = { ...env, HELM_SHARED_AI_DEVICE_ENABLED: "true", HELM_SHARED_AI_DEVICE_RESOURCE: shared };
+    expect(readAiDeviceConfig(both)?.audience).toBe(shared);
+    expect(readBusinessActionConfig({ ...both, HELM_BUSINESS_ACTION_RESOURCE: shared })).toBeNull();
+    expect(readBusinessActionConfig(both)?.audience).not.toBe(readAiDeviceConfig(both)?.audience);
+  });
+});

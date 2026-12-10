@@ -1,0 +1,106 @@
+import { z } from "zod";
+import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
+import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+
+// A business-action connection lets a member's own operator terminal call the
+// workspace's business actions, reads and writes alike, one capability at a
+// time. It is a separate resource from the AI-client resources: its own client
+// type, stored phases, workspace policy, audience and credential family.
+export const BUSINESS_ACTION_RESOURCE = "business_action";
+
+// Stored phases unknown to earlier binaries: after a code rollback they can
+// neither approve nor issue anything for these rows.
+export const ACTION_REQUESTED = "action_requested";
+export const ACTION_APPROVED = "action_approved";
+
+// An approval stays usable for this long; every pairing within it re-checks the
+// member's password, and each credential lives at most a few hours.
+export const BUSINESS_ACTION_APPROVAL_DAYS = 30;
+
+// Input bounds, not product limits.
+export const MAX_REQUESTED_CAPABILITIES = 64;
+const MAX_OFFERED_CAPABILITIES = 256;
+const MAX_CAPABILITY_ID_LENGTH = 80;
+
+// <segment>.<segment>[.<segment>...], lowercase words joined by single hyphens.
+const SEGMENT = "[a-z]+(?:-[a-z]+)*";
+const CAPABILITY_ID = new RegExp(`^${SEGMENT}(?:\\.${SEGMENT})+$`);
+// Core compares capability IDs as exact strings and never expands one; an ID
+// that reads as an expansion is refused rather than left to be misread.
+const RESERVED_SEGMENTS = new Set(["all", "any"]);
+
+export function isCapabilityId(value: string) {
+  return value.length <= MAX_CAPABILITY_ID_LENGTH && CAPABILITY_ID.test(value)
+    && !value.split(".").some((segment) => RESERVED_SEGMENTS.has(segment));
+}
+
+const capabilityIds = (max: number) => z.array(z.string().refine(isCapabilityId))
+  .min(1)
+  .max(max)
+  .refine((ids) => new Set(ids).size === ids.length);
+
+export const requestedCapabilitiesSchema = capabilityIds(MAX_REQUESTED_CAPABILITIES);
+
+export const businessActionRequestSchema = z.object({
+  action: z.literal("request"),
+  resourceType: z.literal(BUSINESS_ACTION_RESOURCE),
+  clientType: z.literal(OPERATOR_CLI_CLIENT_TYPE),
+  deviceLabel: z.string().min(2).max(80),
+  scopeIds: requestedCapabilitiesSchema,
+}).strict();
+
+// The closed set of capabilities comes from the workspace policy; Core only
+// checks the format. The policy is written by the deployment, never by members.
+const policySchema = z.object({
+  businessActionAccess: z.literal(true),
+  businessActionCapabilities: capabilityIds(MAX_OFFERED_CAPABILITIES),
+});
+
+export type BusinessActionPolicy = { capabilities: readonly string[] };
+
+export function readBusinessActionPolicy(raw: string | null | undefined): BusinessActionPolicy | null {
+  try {
+    const policy = policySchema.safeParse(JSON.parse(raw ?? "{}"));
+    return policy.success ? { capabilities: policy.data.businessActionCapabilities } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readStoredBusinessActionScopes(raw: string) {
+  try {
+    const scopes = requestedCapabilitiesSchema.safeParse(JSON.parse(raw));
+    return scopes.success ? scopes.data : [];
+  } catch {
+    return [];
+  }
+}
+
+// What a connection may do right now: approved for it and still offered by the
+// workspace. A capability withdrawn from the policy stops working at once.
+export function grantedBusinessCapabilities(stored: readonly string[], policy: BusinessActionPolicy) {
+  return stored.filter((id) => policy.capabilities.includes(id));
+}
+
+// The audience is the business site itself, under a fixed path that can never
+// equal the shared-read resource (whose path must be /mcp).
+export const BUSINESS_ACTION_AUDIENCE_PATH = "/business-actions";
+export const BUSINESS_ACTION_VERIFICATION_PATH = "/operator-device";
+
+// Off unless both deployment switches are on and the audience is one canonical
+// HTTPS URL. The member connection management surface sits behind
+// HELM_MEMBER_MCP_ENABLED, so this channel cannot be on without it.
+export function readBusinessActionConfig(env: Readonly<Record<string, string | undefined>> = process.env) {
+  if (env.HELM_MEMBER_MCP_ENABLED !== "true" || env.HELM_BUSINESS_ACTION_ENABLED !== "true") return null;
+  try {
+    const issuer = resolveTrustedPublicOrigin(env);
+    const raw = env.HELM_BUSINESS_ACTION_RESOURCE;
+    if (!raw || raw.length > 191) return null;
+    const resource = new URL(raw);
+    if (resource.href !== raw || resource.protocol !== "https:" || resource.username || resource.password ||
+      resource.pathname !== BUSINESS_ACTION_AUDIENCE_PATH || resource.search || resource.hash) return null;
+    return { issuer, audience: resource.href, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
+  } catch {
+    return null;
+  }
+}

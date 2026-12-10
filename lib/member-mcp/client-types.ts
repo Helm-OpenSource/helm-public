@@ -8,6 +8,12 @@ export const MEMBER_MCP_CLIENT_TYPES = [
 
 export type MemberMcpClientType = (typeof MEMBER_MCP_CLIENT_TYPES)[number];
 
+// A member's own operator terminal: a person runs the commands, no model does.
+// Deliberately outside MEMBER_MCP_CLIENT_TYPES, so it can never request or be
+// approved for an AI-client resource, and AI clients never get business actions.
+export const OPERATOR_CLI_CLIENT_TYPE = "operator_cli";
+export type OperatorCliClientType = typeof OPERATOR_CLI_CLIENT_TYPE;
+
 export const MEMBER_MCP_CLIENT_LABELS: Record<MemberMcpClientType, string> = {
   codex: "Codex（ChatGPT）",
   qwenwork: "QwenWork",
