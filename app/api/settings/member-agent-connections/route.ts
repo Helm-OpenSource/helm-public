@@ -5,6 +5,7 @@ import {
   aiAccessRequestSchema,
   readSharedBusinessDestinationPolicies,
 } from "@/lib/ai-device/access-contract";
+import { BUSINESS_ACTION_RESOURCE, businessActionRequestSchema } from "@/lib/ai-device/business-action-contract";
 import { readAiDeviceConfig } from "@/lib/ai-device/device-contract";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
@@ -30,7 +31,7 @@ import {
 
 const id = z.string().min(3).max(191);
 
-const actionSchema = z.union([aiAccessRequestSchema, z.discriminatedUnion("action", [
+const actionSchema = z.union([aiAccessRequestSchema, businessActionRequestSchema, z.discriminatedUnion("action", [
   z.object({ action: z.literal("approve"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("reject"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("claim"), connectionId: id }).strict(),
@@ -130,7 +131,7 @@ export async function POST(request: Request) {
           clientType: body.clientType,
           deviceLabel: body.deviceLabel,
           resourceType: body.resourceType,
-          ...(body.resourceType === SHARED_BUSINESS_READ_RESOURCE
+          ...(body.resourceType === SHARED_BUSINESS_READ_RESOURCE || body.resourceType === BUSINESS_ACTION_RESOURCE
             ? { scopeIds: body.scopeIds }
             : { includeWrite: body.includeWrite, includeTasks: body.includeTasks }),
         }), 201);
