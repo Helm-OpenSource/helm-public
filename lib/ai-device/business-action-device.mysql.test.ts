@@ -2,6 +2,8 @@ import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
+import { changeMemberPassword } from "@/lib/auth/password-management";
+import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
 import {
   decideMemberAgentConnection,
   requestMemberAgentConnection,
@@ -12,11 +14,16 @@ import { lookupAiDevicePairing } from "./binding";
 import {
   bindBusinessActionPairing,
   claimBusinessActionDevice,
+  classifyBusinessActionAccessToken,
   lookupBusinessActionPairing,
+  refreshBusinessActionDevice,
   rejectBusinessActionPairing,
   requestBusinessActionPairing,
+  revokeBusinessActionDevice,
 } from "./business-action-device";
 import { digestAiDeviceSecret } from "./device-contract";
+import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
+import { introspectAiDeviceRequest } from "./introspection";
 import { requestAiDevicePairing } from "./pairing";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -82,10 +89,13 @@ mysql("business action device pairing and claim", () => {
   }
 
   const pairAt = (when: Date) => requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now: when });
+  const sharedPairAt = (when: Date) => requestAiDevicePairing({
+    clientType: "codex", deviceLabel: "Fixture AI client", source: `198.18.${++network}.9`, now: when,
+  });
 
   // Isolates claim from the website step, which has its own test below.
-  async function bound(connection: { id: string; version: number }, when = now) {
-    const pair = await pairAt(when);
+  async function bound(connection: { id: string; version: number }, when = now, pairing: typeof pairAt = pairAt) {
+    const pair = await pairing(when);
     const generations = {
       passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: member.userId } })).passwordSetAt,
       membershipJoinedAt: (await db.membership.findUniqueOrThrow({ where: { id: membershipId } })).joinedAt,
@@ -260,5 +270,146 @@ mysql("business action device pairing and claim", () => {
     for (const id of [recovered.id, rejoined.id, withdrawn.id, switchedOff.id]) {
       await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
     }
+  });
+
+  async function claimed(connection: { id: string; version: number }, when = now) {
+    const answer = await claimBusinessActionDevice((await bound(connection, when)).pollSecret, when);
+    if (answer.status !== "claimed") throw new Error(`Missing fixture session: ${answer.status}`);
+    return answer;
+  }
+  const classify = (token: string, when: Date) => classifyBusinessActionAccessToken(token, { now: when });
+  const setOffered = (capabilities: readonly string[]) => db.workspace.update({
+    where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({ ...flags, businessActionCapabilities: capabilities }) },
+  });
+
+  it("classifies a live access credential without writing, using the scopes the workspace offers now", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    const grant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } });
+    const audits = await db.auditLog.count({ where: { workspaceId } });
+    const live = {
+      ok: true, userId: member.userId, membershipId, workspaceId, connectionId: connection.id, grantId: grant.id,
+      accessDigest: digestAiDeviceSecret(session.accessToken), scopes: offered.slice(0, 2), expiresAt: at(900),
+    };
+    expect(await classify(session.accessToken, at(10))).toEqual(live);
+    expect(await db.$transaction((tx) => classifyBusinessActionAccessToken(session.accessToken, { client: tx, now: at(10) }))).toEqual(live);
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { id: grant.id } })).toEqual(grant);
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(audits);
+    try {
+      await setOffered([offered[0]!, offered[2]!]);
+      expect(await classify(session.accessToken, at(11))).toEqual({ ...live, scopes: [offered[0]] });
+      await setOffered(offered.slice(2));
+      expect(await classify(session.accessToken, at(12))).toEqual({ ok: false, code: "standing_lost" });
+    } finally {
+      await setOffered(offered);
+    }
+    expect(await classify(session.accessToken, at(900))).toEqual({ ok: false, code: "token_expired" });
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      expect(await classify(session.accessToken, at(13))).toEqual({ ok: false, code: "channel_disabled" });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("keeps business and read-only credentials apart in both directions", async () => {
+    const business = await approved();
+    const shared = await approved("shared_business_read");
+    const ours = await claimed(business);
+    const theirs = await claimAiDevice((await bound(shared, now, sharedPairAt)).pollSecret, now);
+    if (theirs.status !== "claimed") throw new Error(`Missing read-only fixture session: ${theirs.status}`);
+    for (const token of [theirs.accessToken, theirs.refreshToken, ours.refreshToken, mintSeatDeviceToken("access").token]) {
+      expect(await classify(token, at(10))).toEqual({ ok: false, code: "token_invalid" });
+    }
+    expect(await readAiDeviceIdentity(theirs.accessToken, at(10))).toMatchObject({ connectionId: shared.id });
+    expect(await readAiDeviceIdentity(ours.accessToken, at(10))).toBeNull();
+    const introspection = await introspectAiDeviceRequest(new Request("https://site.example.test/api/internal/ai-access/introspect", {
+      method: "POST", body: JSON.stringify({ token: ours.accessToken }),
+      headers: { authorization: `Bearer ${"a".repeat(43)}`, "content-type": "application/json" },
+    }));
+    expect(introspection.status).toBe(400);
+
+    const ids = [business.id, shared.id];
+    const snapshot = async () => ({
+      grants: await db.aiDeviceGrant.findMany({ where: { connectionId: { in: ids } }, orderBy: { connectionId: "asc" } }),
+      connections: await db.memberAgentConnection.findMany({ where: { id: { in: ids } }, orderBy: { id: "asc" } }),
+      audits: await db.auditLog.count({ where: { targetId: { in: ids } } }),
+    });
+    const before = await snapshot();
+    expect(await refreshAiDevice(ours.refreshToken, at(20))).toBeNull();
+    expect(await refreshBusinessActionDevice(theirs.refreshToken, at(20))).toBeNull();
+    await revokeAiDevice(ours.refreshToken, at(20));
+    await revokeBusinessActionDevice(theirs.refreshToken, at(20));
+    expect(await snapshot()).toEqual(before);
+    expect(await classify(ours.accessToken, at(21))).toMatchObject({ ok: true, connectionId: business.id });
+    for (const id of ids) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
+  });
+
+  it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const second = await refreshBusinessActionDevice(first.refreshToken, at(60));
+    if (!second) throw new Error("Missing rotation");
+    expect(second).toMatchObject({ status: "claimed", expiresIn: 900, identity: { connectionId: connection.id } });
+    expect(second.accessToken).toMatch(/^hba_/);
+    expect(second.refreshToken).toMatch(/^hbr_/);
+    expect(await classify(first.accessToken, at(61))).toEqual({ ok: false, code: "token_invalid" });
+    expect(await classify(second.accessToken, at(61))).toMatchObject({ ok: true, expiresAt: at(960) });
+    expect(await outcome(refreshBusinessActionDevice(second.refreshToken, at(65)))).toBe("rate_limited");
+    const sessionEnd = 12 * 3600;
+    const late = await refreshBusinessActionDevice(second.refreshToken, at(sessionEnd - 100));
+    if (!late) throw new Error("Missing late rotation");
+    expect(late).toMatchObject({ status: "claimed", expiresIn: 100 });
+
+    expect(await refreshBusinessActionDevice(first.refreshToken, at(sessionEnd - 90))).toBeNull();
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(at(sessionEnd - 90));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("revoked");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "refresh_reuse", approvalRevoked: true });
+    expect(await classify(late.accessToken, at(sessionEnd - 89))).toEqual({ ok: false, code: "credential_revoked" });
+  });
+
+  it("refuses the very next request after logout or revocation; logout keeps the approval", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    await revokeBusinessActionDevice(session.refreshToken, at(30));
+    expect(await classify(session.accessToken, at(31))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await refreshBusinessActionDevice(session.refreshToken, at(40))).toBeNull();
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "device_logout", approvalRevoked: false });
+
+    const again = await claimed(connection, at(60));
+    expect(await classify(again.accessToken, at(61))).toMatchObject({ ok: true, connectionId: connection.id });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: approver, now: at(62) });
+    expect(await classify(again.accessToken, at(63))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await refreshBusinessActionDevice(again.refreshToken, at(80))).toBeNull();
+  });
+
+  // Runs last: it changes the member's password.
+  it("refuses credentials once the member leaves and rejoins or the password changes", async () => {
+    const connection = await approved();
+    const beforeLeaving = await claimed(connection);
+    const membership = await db.membership.findUniqueOrThrow({ where: { id: membershipId } });
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    expect(await classify(beforeLeaving.accessToken, at(10))).toEqual({ ok: false, code: "standing_lost" });
+    await db.membership.update({
+      where: { id: membershipId }, data: { status: MembershipStatus.ACTIVE, joinedAt: new Date(membership.joinedAt.getTime() + 1000) },
+    });
+    expect(await classify(beforeLeaving.accessToken, at(11))).toEqual({ ok: false, code: "standing_lost" });
+    expect(await refreshBusinessActionDevice(beforeLeaving.refreshToken, at(12))).toBeNull();
+
+    const beforeReset = await claimed(connection, at(12 * 3600 + 60));
+    const afterRejoin = at(12 * 3600 + 61);
+    expect(await classify(beforeReset.accessToken, afterRejoin)).toMatchObject({ ok: true });
+    const session = await passwordSession("password-change");
+    await changeMemberPassword(
+      { userId: member.userId, sessionId: session.id, workspaceId },
+      { currentPassword: fixturePassword, newPassword: "FIXTURE_NEW_PASSWORD_2_PLACEHOLDER" },
+    );
+    expect(await classify(beforeReset.accessToken, afterRejoin)).toEqual({ ok: false, code: "standing_lost" });
+    expect(await refreshBusinessActionDevice(beforeReset.refreshToken, afterRejoin)).toBeNull();
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 });
