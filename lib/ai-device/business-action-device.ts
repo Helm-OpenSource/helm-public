@@ -8,6 +8,7 @@ import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { decideDevicePairing, lookupDevicePairing, type PairingFamily } from "./binding";
 import {
   ACTION_APPROVED,
+  ACTION_REQUESTED,
   BUSINESS_ACTION_ACCESS_TTL,
   BUSINESS_ACTION_RESOURCE,
   BUSINESS_ACTION_SESSION_TTL,
@@ -162,29 +163,60 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
   }, TX), retries);
 }
 
+type BusinessRevokeReason = "device_logout" | "refresh_reuse" | "membership_inactive";
+
 // Logging out ends this device session only: the approval stays and the member
 // pairs again with their password. A replayed refresh credential is treated as
-// theft and also revokes the approval. Grants of another family are untouched.
+// theft and also revokes the approval, as does the member leaving ACTIVE.
+// A session whose grant is not revoked here stops at its next request, since
+// every use re-reads the connection's status and version.
+async function endBusinessActionInTx(
+  tx: Prisma.TransactionClient,
+  row: ConnectionRow,
+  input: { now: Date; reason: BusinessRevokeReason; by: { userId: string; name: string }; grant?: Grant },
+) {
+  const { now, reason, by, grant } = input;
+  if (grant) {
+    await tx.aiDeviceGrant.update({
+      where: { id: grant.id, version: grant.version, revokedAt: null },
+      data: { revokedAt: now, version: { increment: 1 } },
+    });
+  }
+  const approvalRevoked = reason !== "device_logout" && (row.status === ACTION_REQUESTED || row.status === ACTION_APPROVED);
+  if (approvalRevoked) {
+    await tx.memberAgentConnection.update({
+      where: { id: row.id, status: row.status, version: row.version },
+      data: { status: "revoked", revokedAt: now, revokedByUserId: by.userId, version: { increment: 1 } },
+    });
+  }
+  await writeAuditLog({
+    workspaceId: row.workspaceId, userId: by.userId, actor: by.name, actorType: "USER",
+    actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection", targetId: row.id,
+    summary: "撤销业务操作终端凭据", payload: { reason, approvalRevoked },
+  }, { client: tx });
+}
+
+// Grants of another family are untouched.
 async function revokeBusinessGrantInTx(tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "device_logout" | "refresh_reuse") {
   if (grant.revokedAt) return;
   const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
   if (row?.resourceType !== BUSINESS_ACTION_RESOURCE) return;
-  await tx.aiDeviceGrant.update({
-    where: { id: grant.id, version: grant.version, revokedAt: null },
-    data: { revokedAt: now, version: { increment: 1 } },
-  });
-  const approvalRevoked = reason === "refresh_reuse" && row.status === ACTION_APPROVED;
-  if (approvalRevoked) {
-    await tx.memberAgentConnection.update({
-      where: { id: row.id, status: ACTION_APPROVED, version: row.version },
-      data: { status: "revoked", revokedAt: now, revokedByUserId: row.userId, version: { increment: 1 } },
-    });
-  }
-  await writeAuditLog({
-    workspaceId: row.workspaceId, userId: row.userId, actor: "Operator terminal", actorType: "USER",
-    actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection", targetId: row.id,
-    summary: "撤销业务操作终端凭据", payload: { reason, approvalRevoked },
-  }, { client: tx });
+  await endBusinessActionInTx(tx, row, { now, reason, by: { userId: row.userId, name: "Operator terminal" }, grant });
+}
+
+// Runs in the transaction that takes the member out of ACTIVE. Pairing does
+// not consume an approval, so without this a re-activated member (perhaps in
+// another role) would pair again on it without anyone deciding again.
+export async function revokeBusinessActionsOfDepartedMemberInTx(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; userId: string; by: { userId: string; name: string }; now: Date },
+) {
+  const rows = await tx.memberAgentConnection.findMany({ where: {
+    workspaceId: input.workspaceId, userId: input.userId, resourceType: BUSINESS_ACTION_RESOURCE,
+    status: { in: [ACTION_REQUESTED, ACTION_APPROVED] },
+  } });
+  for (const row of rows) await endBusinessActionInTx(tx, row, { now: input.now, reason: "membership_inactive", by: input.by });
+  return rows.length;
 }
 
 export async function refreshBusinessActionDevice(token: string, fixtureTime?: Date): Promise<BusinessActionGrantAnswer | null> {
