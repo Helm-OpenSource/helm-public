@@ -68,8 +68,9 @@ mysql("business action device pairing and claim", () => {
       passwordHash: hashPassword(fixturePassword), passwordSetAt: now,
     } });
     const admin = await db.user.create({ data: { name: "Fixture approver", email: `business-approver-${suffix}@example.test` } });
+    // Joined before every fixture approval, which the business standing requires.
     membershipId = (await db.membership.create({
-      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR },
+      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR, joinedAt: at(-86_400) },
     })).id;
     await db.membership.create({ data: { workspaceId, userId: admin.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.ADMIN } });
     member = { userId: user.id, name: user.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
@@ -80,13 +81,13 @@ mysql("business action device pairing and claim", () => {
     await db.$disconnect();
   });
 
-  async function approved(resource: "business_action" | "shared_business_read" = "business_action") {
+  async function approved(resource: "business_action" | "shared_business_read" = "business_action", when = now) {
     const requested = await requestMemberAgentConnection(resource === "business_action"
       ? { workspaceId, membershipId, actor: member, clientType: "operator_cli", deviceLabel: "Fixture terminal",
-        resourceType: resource, scopeIds: offered.slice(0, 2), now }
+        resourceType: resource, scopeIds: offered.slice(0, 2), now: when }
       : { workspaceId, membershipId, actor: member, clientType: "codex", deviceLabel: "Fixture AI client",
-        resourceType: resource, scopeIds: ["identity.read"], now });
-    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: approver, decision: "approve", now });
+        resourceType: resource, scopeIds: ["identity.read"], now: when });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: approver, decision: "approve", now: when });
     return db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
   }
 
@@ -426,21 +427,45 @@ mysql("business action device pairing and claim", () => {
     }
   });
 
-  // Runs last: it changes the member's password.
+  it("refuses an approval decided before the member's current joining at bind, claim, refresh and classification", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    const membership = await db.membership.findUniqueOrThrow({ where: { id: membershipId } });
+    const rejoinedAt = at(30);
+    await db.membership.update({ where: { id: membershipId }, data: { joinedAt: rejoinedAt } });
+    // A grant already carrying the new generation, as one issued on the old approval after re-entry would.
+    await db.aiDeviceGrant.update({ where: { connectionId: connection.id }, data: { membershipJoinedAt: rejoinedAt } });
+    try {
+      expect(await classify(session.accessToken, at(40))).toEqual({ ok: false, code: "standing_lost" });
+      expect(await refreshBusinessActionDevice(session.refreshToken, at(40))).toBeNull();
+      const pair = await pairAt(at(40));
+      const web = await passwordSession("rejoined-bind");
+      expect(await outcome(lookupBusinessActionPairing({
+        authSessionId: web.id, userId: member.userId, workspaceId, connectionId: connection.id,
+        userCode: pair.userCode, source: "203.0.113.32", now: at(40),
+      }))).toBe("forbidden");
+      expect(await claimBusinessActionDevice((await bound(connection, at(40))).pollSecret, at(41))).toEqual({ status: "expired" });
+    } finally {
+      await db.membership.update({ where: { id: membershipId }, data: { joinedAt: membership.joinedAt } });
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  // Runs last: it changes the member's password and joining time.
   it("refuses credentials once the member leaves and rejoins or the password changes, and lets them pair again at once", async () => {
     const connection = await approved();
     const beforeLeaving = await claimed(connection);
-    const membership = await db.membership.findUniqueOrThrow({ where: { id: membershipId } });
     await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
     expect(await classify(beforeLeaving.accessToken, at(10))).toEqual({ ok: false, code: "standing_lost" });
-    await db.membership.update({
-      where: { id: membershipId }, data: { status: MembershipStatus.ACTIVE, joinedAt: new Date(membership.joinedAt.getTime() + 1000) },
-    });
-    expect(await classify(beforeLeaving.accessToken, at(11))).toEqual({ ok: false, code: "standing_lost" });
-    expect(await refreshBusinessActionDevice(beforeLeaving.refreshToken, at(12))).toBeNull();
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.ACTIVE, joinedAt: at(30) } });
+    expect(await classify(beforeLeaving.accessToken, at(31))).toEqual({ ok: false, code: "standing_lost" });
+    expect(await refreshBusinessActionDevice(beforeLeaving.refreshToken, at(32))).toBeNull();
+    // The approval predates the re-entry: the member requests again and someone else decides.
+    expect(await claimBusinessActionDevice((await bound(connection, at(60))).pollSecret, at(60))).toEqual({ status: "expired" });
+    const renewed = await approved("business_action", at(60));
 
-    // The invalidated session does not hold the approval for the rest of its 12 hours.
-    const beforeReset = await claimed(connection, at(60));
+    // A session invalidated by a password change does not hold the approval for the rest of its 12 hours.
+    const beforeReset = await claimed(renewed, at(60));
     expect(await classify(beforeReset.accessToken, at(61))).toMatchObject({ ok: true });
     const session = await passwordSession("password-change");
     await changeMemberPassword(
@@ -449,9 +474,9 @@ mysql("business action device pairing and claim", () => {
     );
     expect(await classify(beforeReset.accessToken, at(62))).toEqual({ ok: false, code: "standing_lost" });
     expect(await refreshBusinessActionDevice(beforeReset.refreshToken, at(62))).toBeNull();
-    const afterReset = await claimed(connection, at(120));
-    expect(await classify(afterReset.accessToken, at(121))).toMatchObject({ ok: true, connectionId: connection.id });
+    const afterReset = await claimed(renewed, at(120));
+    expect(await classify(afterReset.accessToken, at(121))).toMatchObject({ ok: true, connectionId: renewed.id });
     expect(await classify(beforeReset.accessToken, at(121))).toEqual({ ok: false, code: "token_invalid" });
-    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+    for (const id of [connection.id, renewed.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });
 });

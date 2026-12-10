@@ -41,14 +41,19 @@ export type BusinessActionIdentity = {
 
 // What a business-action credential needs from its connection at this moment:
 // an approval still in force, the same active internal membership, and the
-// capabilities both approved and still offered by the workspace.
+// capabilities both approved and still offered by the workspace. Pairing does
+// not consume an approval, so one decided before the member's current joining
+// (they left and were re-activated since) no longer counts, even where the
+// departure did not revoke it. Bind, claim, refresh and classification all
+// read this.
 export async function readBusinessActionStanding(tx: Prisma.TransactionClient, row: ConnectionRow, audience: string, now: Date) {
   if (row.resourceType !== BUSINESS_ACTION_RESOURCE || row.clientType !== OPERATOR_CLI_CLIENT_TYPE
     || row.status !== ACTION_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
   const member = await readDeviceMemberStanding(tx, row);
-  const policy = member && readBusinessActionPolicy(member.featureFlagsJson);
+  if (!member || !row.decidedAt || row.decidedAt < member.generations.membershipJoinedAt) return null;
+  const policy = readBusinessActionPolicy(member.featureFlagsJson);
   const scopes = policy ? grantedBusinessCapabilities(readStoredBusinessActionScopes(row.scopesJson), policy) : [];
-  if (!member || scopes.length === 0) return null;
+  if (scopes.length === 0) return null;
   const identity: BusinessActionIdentity = {
     subjectId: row.userId, membershipId: row.membershipId, workspaceId: row.workspaceId,
     connectionId: row.id, audience, scopes,
