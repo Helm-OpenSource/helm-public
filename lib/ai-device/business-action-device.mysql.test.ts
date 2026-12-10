@@ -1,5 +1,14 @@
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// The settings route reads the signed-in member; the tests sign in fixture members.
+vi.mock("@/lib/auth/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/session")>();
+  return { ...actual, getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession) };
+});
+
+import * as settingsRoute from "@/app/api/settings/member-agent-connections/route";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { changeMemberPassword } from "@/lib/auth/password-management";
@@ -513,6 +522,74 @@ mysql("business action device pairing and claim", () => {
       await db.membership.update({ where: { id: membershipId }, data: { joinedAt: membership.joinedAt } });
     }
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  async function signedIn(actor: MemberMcpActor) {
+    const [user, membership, workspace] = await Promise.all([
+      db.user.findUniqueOrThrow({ where: { id: actor.userId } }),
+      db.membership.findFirstOrThrow({ where: { workspaceId, userId: actor.userId } }),
+      db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+    ]);
+    vi.mocked(getCurrentWorkspaceSession).mockResolvedValue({ user, membership, workspace } as never);
+  }
+  // The route takes the time from the clock; only Date is faked.
+  async function atClock<T>(when: Date, run: () => Promise<T>) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(when);
+    try {
+      return await run();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("lists a terminal session on the settings page only while its approval stands", async () => {
+    const live = await approved();
+    const gone = await approved();
+    await claimed(live, at(100));
+    await claimed(gone, at(100));
+    await revokeMemberAgentConnection({ workspaceId, connectionId: gone.id, actor: member, now: at(110) });
+    // Revoking leaves the grant row; the credential dies because every use re-reads the connection.
+    expect(Object.keys(await readLiveBusinessSessions([live.id, gone.id], at(120))).sort()).toEqual([live.id, gone.id].sort());
+
+    for (const actor of [member, approver]) {
+      await signedIn(actor);
+      const body = await atClock(at(200), async () => (await settingsRoute.GET()).json());
+      expect(body.businessSessions[live.id]).toBe(at(100 + 12 * 3600).toISOString());
+      expect(body.businessSessions).not.toHaveProperty(gone.id);
+    }
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      expect(await atClock(at(200), async () => (await settingsRoute.GET()).json()))
+        .toMatchObject({ businessAction: null, businessSessions: {} });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: live.id, actor: member, now: at(300) });
+  });
+
+  it("ends a live session through the settings route while the business channel is off, keeping the approval", async () => {
+    const connection = await approved();
+    const session = await claimed(connection, at(400));
+    await signedIn(member);
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      const response = await atClock(at(410), () => settingsRoute.POST(new Request(`${issuer}/api/settings/member-agent-connections`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "end_session", connectionId: connection.id }),
+      })));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id: connection.id, status: "approved" });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(at(410));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(audit.userId).toBe(member.userId);
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "session_ended", approvalRevoked: false });
+    expect(await classify(session.accessToken, at(420))).toEqual({ ok: false, code: "credential_revoked" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now: at(430) });
   });
 
   // Runs last: it changes the member's password and joining time.
