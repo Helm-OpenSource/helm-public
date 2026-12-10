@@ -19,6 +19,13 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+  "blockers:GET": "platform.blocker.list",
+  "commitments:GET": "platform.commitment.list",
+  "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
+  "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
+  "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+  "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes
