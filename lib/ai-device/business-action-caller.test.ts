@@ -105,6 +105,20 @@ describe("business action route entry: configuration", () => {
     // A handler body with a 403 or a role check must hand a terminal caller to
     // refuseBusinessActionRole, or that caller would get the route's own answer
     // and leave no audit row.
+    //
+    // Recognised role checks: a 403, a `.role` read, can*(), and require*/assert*/
+    // ensure*/is*/has* calls whose name speaks of a role, admin, owner, capability,
+    // permission or access. Not recognised: checks made inside services or helpers
+    // the handler calls, and differently named predicates. Ownership asserts
+    // (assertWorkspaceObjectOwnership) answer "not found", not a role refusal, and
+    // are deliberately not matched.
+    const roleCheck = new RegExp([
+      String.raw`\b403\b`,
+      String.raw`\.role\b`,
+      String.raw`\bcan[A-Z]\w*\(`,
+      String.raw`\b(?:require|assert|ensure)\w*(?:Role|Admin|Owner(?!ship)|Capabilit|Permission|Access)\w*\(`,
+      String.raw`\b(?:is|has)[A-Z]\w*(?:Role|Admin|Owner(?!ship)|Capabilit|Permission|Allowed|Permitted)\w*\(`,
+    ].join("|"));
     const refusing: string[] = [];
     for (const key of Object.keys(BUSINESS_ACTION_ROUTES)) {
       const [routePath, method] = key.split(":");
@@ -112,7 +126,7 @@ describe("business action route entry: configuration", () => {
       const start = source.indexOf(`export async function ${method}(`);
       const next = source.indexOf("\nexport ", start + 1);
       const body = source.slice(start, next === -1 ? undefined : next);
-      if (!/\b403\b|\.role\b|\bcan[A-Z]\w*\(/.test(body)) continue;
+      if (!roleCheck.test(body)) continue;
       refusing.push(key);
       expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
     }
