@@ -10,6 +10,7 @@ vi.mock("@/lib/conversation-capture/capture-session.service", async (importOrigi
   return { ...actual, getCaptureSessionDetails: vi.fn(actual.getCaptureSessionDetails) };
 });
 
+import { GET as captureResultsRoute } from "@/app/api/conversation-capture/[sessionId]/results/route";
 import { GET as captureSessionRoute } from "@/app/api/conversation-capture/[sessionId]/route";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { getCaptureSessionDetails } from "@/lib/conversation-capture/capture-session.service";
@@ -17,9 +18,23 @@ import { db } from "@/lib/db";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
 
 type Seeded = { captureSessionId: string };
-type CaptureSessionAnswer = {
-  data: Record<string, unknown> & { transcript: { segments: unknown[] }; insights: unknown[]; actions: unknown[]; approvals: unknown[] };
-};
+type CaptureSession = Record<string, unknown>;
+// The terminal gets the session's title, states, times and counts: no transcript, people or linked records.
+// Both routes answer it with the same summary.
+const summary = (session: CaptureSession, message: string) => ({
+  success: true, message,
+  data: {
+    id: session.id, title: session.title, status: session.status, sourceType: session.sourceType,
+    transcriptStatus: session.transcriptStatus, processingStatus: session.processingStatus,
+    startedAt: session.startedAt, endedAt: session.endedAt, durationSeconds: session.durationSeconds,
+    createdAt: session.createdAt, updatedAt: session.updatedAt,
+    counts: { transcriptSegments: 2, insights: 1, actions: 1, approvals: 0 },
+  },
+});
+const withheld = (marker: string) => [
+  `Said first ${marker}`, `Full text ${marker}`, `Insight content ${marker}`, `Contact ${marker}`, `Meeting ${marker}`, `Action ${marker}`,
+];
+const missing = { captureSessionId: "missing-capture-session" };
 
 describeOperatorReadRoutes<Seeded>("operator terminal on the capture session read route", {
   website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
@@ -51,22 +66,14 @@ describeOperatorReadRoutes<Seeded>("operator terminal on the capture session rea
       get: (request, { captureSessionId }) => captureSessionRoute(request, { params: Promise.resolve({ sessionId: captureSessionId }) }),
       reached: vi.mocked(getCaptureSessionDetails),
       shows: (marker) => `Capture ${marker}`,
-      // The terminal gets the session's title, states, times and counts: no transcript, people or linked records.
-      terminal: (website) => {
-        const { data } = website as CaptureSessionAnswer;
-        return {
-          success: true, message: "ok",
-          data: {
-            id: data.id, title: data.title, status: data.status, sourceType: data.sourceType,
-            transcriptStatus: data.transcriptStatus, processingStatus: data.processingStatus,
-            startedAt: data.startedAt, endedAt: data.endedAt, durationSeconds: data.durationSeconds,
-            createdAt: data.createdAt, updatedAt: data.updatedAt,
-            counts: { transcriptSegments: 2, insights: 1, actions: 1, approvals: 0 },
-          },
-        };
-      },
-      withheld: (marker) => [
-        `Said first ${marker}`, `Full text ${marker}`, `Insight content ${marker}`, `Contact ${marker}`, `Meeting ${marker}`, `Action ${marker}`,
-      ] },
+      terminal: (website) => summary((website as { data: CaptureSession }).data, "ok"),
+      withheld, missing },
+    { key: "conversation-capture/[sessionId]/results:GET", capability: "platform.conversation-capture.get",
+      path: ({ captureSessionId }) => `/api/conversation-capture/${captureSessionId}/results`,
+      get: (request, { captureSessionId }) => captureResultsRoute(request, { params: Promise.resolve({ sessionId: captureSessionId }) }),
+      reached: vi.mocked(getCaptureSessionDetails),
+      shows: (marker) => `Capture ${marker}`,
+      terminal: (website) => summary((website as { data: { session: CaptureSession } }).data.session, "capture results"),
+      withheld, missing },
   ],
 });

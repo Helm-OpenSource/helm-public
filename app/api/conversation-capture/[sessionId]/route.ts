@@ -1,4 +1,4 @@
-import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { businessActionNotFound, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import {
   getCaptureSessionDetails,
@@ -22,6 +22,7 @@ export async function GET(
   const session = await getCaptureSessionDetails(workspace.id, params.sessionId);
 
   if (!session) {
+    if (caller.kind === "business_action") return businessActionNotFound();
     return errorResponse(english ? "Capture session not found" : "未找到对应现场记录", "CAPTURE_NOT_FOUND", 404);
   }
 

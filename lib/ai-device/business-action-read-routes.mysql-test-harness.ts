@@ -34,6 +34,8 @@ export type OperatorReadRoute<Seeded> = {
   terminal?: (website: unknown) => unknown;
   // Text the website shows for one workspace's rows and the terminal must not.
   withheld?: (marker: Marker) => string[];
+  // For a route that reads one record: rows that name a record that is not there.
+  missing?: Seeded;
 };
 type Marker = "alpha" | "beta";
 // The session functions a route's website path calls, wrapped call-counters on the real ones.
@@ -55,7 +57,8 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
 }) {
   const { routes, website } = options;
   const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
-  const reads = routes.map((route) => route.capability);
+  // Several routes may share one capability.
+  const reads = [...new Set(routes.map((route) => route.capability))];
   const offer = (capabilities: string[]) => JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: capabilities });
 
   (databaseUrl ? describe.sequential : describe.skip)(title, () => {
@@ -171,6 +174,18 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         expect(JSON.stringify(body)).toContain(shows(route, "alpha"));
         expect(JSON.stringify(body)).not.toContain(shows(route, "beta"));
         expect(terminalEvents).toEqual(websiteEvents);
+      });
+
+      const { missing: absent } = route;
+      if (absent) it("answers the terminal the closed set's bodiless 404 for a record that is not there", async () => {
+        const missing = (token: string | null) => get(route, absent, token);
+        const before = await auditRows(home);
+        const browser = await asWebsite(member.operator, () => missing(null));
+        expect(browser.status).toBe(404);
+        expect(await browser.text()).not.toBe("");
+        const terminal = await missing(tokens.full);
+        expect([terminal.status, terminal.headers.get("cache-control"), await terminal.text()]).toEqual([404, "no-store", ""]);
+        expect(await auditRows(home)).toBe(before);
       });
 
       it("reads only the credential's own workspace, and refuses there once its workspace stops offering the read", async () => {
