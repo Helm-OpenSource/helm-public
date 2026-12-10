@@ -134,6 +134,30 @@ mysql("business action connection request and approval", () => {
     await db.memberAgentConnection.deleteMany({ where: { id: { in: ids } } });
   });
 
+  it("stores and reads back 512 approved capabilities of 80 characters from a 1024-capability workspace list", async () => {
+    // Letters only (capability IDs take no digits), each padded to 80 characters.
+    const letters = (n: number): string => (n < 26 ? "" : letters(Math.floor(n / 26))) + String.fromCharCode(97 + (n % 26));
+    const ids = Array.from({ length: 1024 }, (_, index) => {
+      const tail = `.${letters(index)}`;
+      return `fixture.${"x".repeat(80 - "fixture.".length - tail.length)}${tail}`;
+    });
+    await db.workspace.update({ where: { id: workspaceId }, data: {
+      featureFlagsJson: JSON.stringify({ ...flags, businessActionCapabilities: ids }),
+    } });
+    try {
+      const requested = await request("operator", { scopeIds: ids.slice(0, 512) });
+      expect(await decide("admin", requested.id)).toMatchObject({ status: "approved" });
+      const row = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
+      expect(row.scopesJson.length).toBe(512 * 83 + 1);
+      expect(JSON.parse(row.scopesJson)).toEqual(ids.slice(0, 512));
+      expect(await listMyMemberAgentConnections(workspaceId, members.operator.actor.userId, now))
+        .toContainEqual(expect.objectContaining({ id: requested.id, status: "approved", scopes: ids.slice(0, 512) }));
+      await revokeMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: members.operator.actor, now });
+    } finally {
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify(flags) } });
+    }
+  });
+
   it("keeps requests and approvals inside the offered capabilities and the deployment switch", async () => {
     expect(await outcome(request("operator", { scopeIds: ["fixture.record.delete"] }))).toBe("FORBIDDEN");
     expect(await outcome(request("operator", { scopeIds: ["fixture.*"] }))).toBe("INVALID_INPUT");
