@@ -7,6 +7,7 @@ import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
 import { mintBusinessActionSecret } from "./business-action-contract";
 import {
   decideMemberAgentConnection,
+  endBusinessActionSession,
   requestMemberAgentConnection,
   revokeMemberAgentConnection,
   type MemberMcpActor,
@@ -17,6 +18,7 @@ import {
   claimBusinessActionDevice,
   classifyBusinessActionAccessToken,
   lookupBusinessActionPairing,
+  readLiveBusinessSessions,
   refreshBusinessActionDevice,
   rejectBusinessActionPairing,
   requestBusinessActionPairing,
@@ -454,6 +456,35 @@ mysql("business action device pairing and claim", () => {
     }
     expect(answers).toEqual(Array(4).fill({ status: 400, body: JSON.stringify({ error: { code: "pairing_code_invalid" } }) }));
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("ends a session from the website and keeps the approval; only the member or someone who may close it can", async () => {
+    const connection = await approved();
+    const shared = await approved("shared_business_read");
+    const session = await claimed(connection);
+    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(12 * 3600).toISOString() });
+    const bystanderUser = await db.user.create({ data: { name: "Fixture bystander", email: `business-bystander-${suffix}@example.test` } });
+    await db.membership.create({ data: { workspaceId, userId: bystanderUser.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR } });
+    const bystander: MemberMcpActor = { userId: bystanderUser.id, name: bystanderUser.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
+    const end = (actor: MemberMcpActor, connectionId = connection.id, when = at(20)) =>
+      outcome(endBusinessActionSession({ workspaceId, connectionId, actor, now: when }));
+
+    expect(await end(bystander)).toBe("FORBIDDEN");
+    expect(await end(member, shared.id)).toBe("NOT_FOUND");
+    expect(await end(member)).toBe("approved");
+    expect(await classify(session.accessToken, at(21))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await readLiveBusinessSessions([connection.id], at(21))).toEqual({});
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(audit.userId).toBe(member.userId);
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "session_ended", approvalRevoked: false });
+    expect(await end(member, connection.id, at(22))).toBe("STATE_CONFLICT");
+
+    const again = await claimed(connection, at(60));
+    expect(await end(approver, connection.id, at(61))).toBe("approved");
+    expect(await classify(again.accessToken, at(62))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await db.auditLog.count({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } })).toBe(2);
+    for (const id of [connection.id, shared.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });
 
   it("refuses an approval decided before the member's current joining at bind, claim, refresh and classification", async () => {

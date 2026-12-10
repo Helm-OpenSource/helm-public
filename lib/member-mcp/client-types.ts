@@ -14,11 +14,12 @@ export type MemberMcpClientType = (typeof MEMBER_MCP_CLIENT_TYPES)[number];
 export const OPERATOR_CLI_CLIENT_TYPE = "operator_cli";
 export type OperatorCliClientType = typeof OPERATOR_CLI_CLIENT_TYPE;
 
-export const MEMBER_MCP_CLIENT_LABELS: Record<MemberMcpClientType, string> = {
+export const MEMBER_MCP_CLIENT_LABELS: Record<MemberMcpClientType | OperatorCliClientType, string> = {
   codex: "Codex（ChatGPT）",
   qwenwork: "QwenWork",
   claude_code: "Claude Code",
   workbuddy: "WorkBuddy",
+  operator_cli: "业务操作终端",
 };
 
 // Clients whose vendor processes data outside mainland China. Shown to members

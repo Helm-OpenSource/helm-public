@@ -2,8 +2,12 @@
 import { useCallback, useEffect, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES } from "@/lib/ai-device/access-contract";
-import { MEMBER_MCP_CLIENT_LABELS, MEMBER_MCP_OVERSEAS_CLIENTS, type MemberMcpClientType } from "@/lib/member-mcp/client-types";
+import {
+  BUSINESS_ACTION_RESOURCE, MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES,
+} from "@/lib/ai-device/access-contract";
+import {
+  MEMBER_MCP_CLIENT_LABELS, MEMBER_MCP_OVERSEAS_CLIENTS, OPERATOR_CLI_CLIENT_TYPE, type MemberMcpClientType,
+} from "@/lib/member-mcp/client-types";
 
 type Connection = {
   id: string;
@@ -32,6 +36,11 @@ type Overview = {
   sharedApprovedClients: MemberMcpClientType[];
   sharedDevicePairingAvailable?: boolean;
   endpointPath: string;
+  viewerUserId: string;
+  // Present only while the operator terminal channel and the workspace policy are on.
+  businessAction: { capabilities: string[] } | null;
+  // Live operator terminal sessions: connection id to session end.
+  businessSessions: Record<string, string>;
   mine: Connection[];
   approvable: { scope: "none" | "group" | "workspace"; connections: Connection[] };
   canManageApprovers: boolean;
@@ -109,7 +118,7 @@ function scopeSummary(scopes: string[]) {
 }
 
 function clientLabel(value: string) {
-  const label = MEMBER_MCP_CLIENT_LABELS[value as MemberMcpClientType] ?? value;
+  const label = MEMBER_MCP_CLIENT_LABELS[value as keyof typeof MEMBER_MCP_CLIENT_LABELS] ?? value;
   return MEMBER_MCP_OVERSEAS_CLIENTS.includes(value as MemberMcpClientType) ? `${label}（境外）` : label;
 }
 
@@ -144,8 +153,9 @@ export function AiAccessClient() {
   const [pending, startTransition] = useTransition();
   const [clientType, setClientType] = useState<string>("");
   const [deviceLabel, setDeviceLabel] = useState("");
-  const [shared, setShared] = useState(false);
+  const [purpose, setPurpose] = useState<string>(MEMBER_COLLABORATION_RESOURCE);
   const [sharedScopes, setSharedScopes] = useState<string[]>(["identity.read"]);
+  const [businessScopes, setBusinessScopes] = useState<string[]>([]);
   const [includeWrite, setIncludeWrite] = useState(false);
   const [includeTasks, setIncludeTasks] = useState(false);
   const [claimed, setClaimed] = useState<{ token: string; clientType: string } | null>(null);
@@ -182,7 +192,15 @@ export function AiAccessClient() {
   const endpoint = typeof window === "undefined" ? overview.endpointPath : `${window.location.origin}${overview.endpointPath}`;
   const approvers = overview.approvable.connections;
   const sharedClients = overview.sharedApprovedClients ?? [];
-  const requestClients = shared ? sharedClients : overview.approvedClients;
+  const shared = purpose === SHARED_BUSINESS_READ_RESOURCE;
+  const business = purpose === BUSINESS_ACTION_RESOURCE;
+  const requestClients: readonly string[] = business ? [OPERATOR_CLI_CLIENT_TYPE] : shared ? sharedClients : overview.approvedClients;
+  // The operator terminal has its own switch and policy, independent of the AI client allowlist.
+  const requestOpen = business ? overview.businessAction !== null : overview.runtimeEnabled;
+  const sessions = overview.businessSessions ?? {};
+  const endSession = (row: Connection) => sessions[row.id]
+    ? <Button size="sm" variant="outline" disabled={pending} onClick={() => run({ action: "end_session", connectionId: row.id }, () => setMessage("已结束终端会话；批准仍然有效，可用口令重新配对。"))}>结束会话</Button>
+    : null;
 
   return <div className="max-w-4xl space-y-8">
     <header className="space-y-2">
@@ -210,26 +228,35 @@ export function AiAccessClient() {
         if (!requestClients.some(value => value === clientType)) return;
         run({
           action: "request", clientType, deviceLabel,
-          ...(shared
-            ? { resourceType: SHARED_BUSINESS_READ_RESOURCE, scopeIds: sharedScopes }
+          ...(business ? { resourceType: BUSINESS_ACTION_RESOURCE, scopeIds: businessScopes }
+            : shared ? { resourceType: SHARED_BUSINESS_READ_RESOURCE, scopeIds: sharedScopes }
             : { includeWrite, includeTasks }),
         }, () => { setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setMessage("已提交申请，等待批准。"); });
       }}>
-        {(shared || sharedClients.length > 0) && <label className="text-sm">接入用途
-          <select className="block border p-2" value={shared ? SHARED_BUSINESS_READ_RESOURCE : MEMBER_COLLABORATION_RESOURCE} onChange={event => {
-            setShared(event.target.value === SHARED_BUSINESS_READ_RESOURCE);
-            setClientType("");
-          }} disabled={!overview.runtimeEnabled || pending}>
+        {(purpose !== MEMBER_COLLABORATION_RESOURCE || sharedClients.length > 0 || overview.businessAction) && <label className="text-sm">接入用途
+          <select className="block border p-2" value={purpose} onChange={event => {
+            setPurpose(event.target.value);
+            setClientType(event.target.value === BUSINESS_ACTION_RESOURCE ? OPERATOR_CLI_CLIENT_TYPE : "");
+          }} disabled={(!overview.runtimeEnabled && !overview.businessAction) || pending}>
             <option value={MEMBER_COLLABORATION_RESOURCE}>成员协作</option>
             <option value={SHARED_BUSINESS_READ_RESOURCE} disabled={sharedClients.length === 0}>共享业务（只读）</option>
+            {overview.businessAction && <option value={BUSINESS_ACTION_RESOURCE}>业务操作终端</option>}
           </select>
         </label>}
-        <label className="text-sm">客户端<select className="block border p-2" value={clientType} onChange={event => setClientType(event.target.value)} required disabled={!overview.runtimeEnabled || pending}>
+        <label className="text-sm">客户端<select className="block border p-2" value={clientType} onChange={event => setClientType(event.target.value)} required disabled={!requestOpen || pending}>
           <option value="">请选择</option>
           {requestClients.map(value => <option key={value} value={value}>{clientLabel(value)}</option>)}
         </select></label>
-        <label className="text-sm">设备名称<Input value={deviceLabel} onChange={event => setDeviceLabel(event.target.value)} placeholder="例如：办公室 MacBook" minLength={2} maxLength={80} required disabled={!overview.runtimeEnabled || pending} /></label>
-        {shared ? <fieldset className="space-y-1 text-sm" disabled={!overview.runtimeEnabled || pending || !sharedClients.length}>
+        <label className="text-sm">设备名称<Input value={deviceLabel} onChange={event => setDeviceLabel(event.target.value)} placeholder="例如：办公室 MacBook" minLength={2} maxLength={80} required disabled={!requestOpen || pending} /></label>
+        {business ? <fieldset className="space-y-1 text-sm" disabled={!requestOpen || pending}>
+          <legend>申请能力（由他人审批，本人不能批准自己的申请）</legend>
+          {(overview.businessAction?.capabilities ?? []).map(capability => <label className="flex items-center gap-2" key={capability}>
+            <input type="checkbox" checked={businessScopes.includes(capability)} onChange={event => {
+              const checked = event.target.checked;
+              setBusinessScopes(previous => checked ? [...previous, capability] : previous.filter(value => value !== capability));
+            }} /><span className="font-mono text-xs">{capability}</span>
+          </label>)}
+        </fieldset> : shared ? <fieldset className="space-y-1 text-sm" disabled={!overview.runtimeEnabled || pending || !sharedClients.length}>
           <legend>申请只读能力（不改变已有业务权限）</legend>
           {SHARED_BUSINESS_SCOPES.map(scope => <label className="flex items-center gap-2" key={scope}>
             <input type="checkbox" checked={sharedScopes.includes(scope)} onChange={event => {
@@ -241,10 +268,14 @@ export function AiAccessClient() {
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeWrite} onChange={event => setIncludeWrite(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请写入（提交工作信号、现场报告与回应 CAIO 提问；信号与报告只作为待审阅的候选）</label>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeTasks} onChange={event => setIncludeTasks(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请任务（查看一把手派给我的工作包并回报进展；回报只作为待审阅的候选，不会关闭任务）</label>
         </>}
-        <Button type="submit" disabled={!overview.runtimeEnabled || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length)}>申请接入</Button>
+        <Button type="submit" disabled={!requestOpen || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length) || (business && !businessScopes.length)}>申请接入</Button>
       </form>
-      <ConnectionTable rows={overview.mine} actions={row => <>
-        {row.status === "approved" && (row.resourceType === SHARED_BUSINESS_READ_RESOURCE
+      <ConnectionTable rows={overview.mine} sessions={sessions} actions={row => <>
+        {row.status === "approved" && row.resourceType === BUSINESS_ACTION_RESOURCE && (overview.businessAction
+          ? <a className="text-sm underline" href="/operator-device">确认设备配对</a>
+          : <span className="text-sm text-muted-foreground">已批准；暂不能配对</span>)}
+        {row.resourceType === BUSINESS_ACTION_RESOURCE && endSession(row)}
+        {row.status === "approved" && row.resourceType !== BUSINESS_ACTION_RESOURCE && (row.resourceType === SHARED_BUSINESS_READ_RESOURCE
           ? overview.sharedDevicePairingAvailable
             ? <a className="text-sm underline" href="/ai-device">确认设备配对</a>
             : <span className="text-sm text-muted-foreground">已批准；暂不能配对</span>
@@ -255,11 +286,14 @@ export function AiAccessClient() {
 
     {overview.approvable.scope !== "none" && <section className="space-y-3">
       <h2 className="text-lg font-medium">审批{overview.approvable.scope === "group" ? "（本组同事）" : "（全体成员）"}</h2>
-      <ConnectionTable showMember rows={approvers} actions={row => <>
-        {row.status === "requested" && <>
+      <ConnectionTable showMember rows={approvers} sessions={sessions} actions={row => <>
+        {row.status === "requested" && row.resourceType === BUSINESS_ACTION_RESOURCE && row.userId === overview.viewerUserId
+          ? <span className="text-sm text-muted-foreground">本人申请，须由他人审批</span>
+          : row.status === "requested" && <>
           <Button size="sm" disabled={pending} onClick={() => run({ action: "approve", connectionId: row.id })}>批准</Button>
           <Button size="sm" variant="outline" disabled={pending} onClick={() => run({ action: "reject", connectionId: row.id })}>驳回</Button>
         </>}
+        {row.resourceType === BUSINESS_ACTION_RESOURCE && row.userId !== overview.viewerUserId && endSession(row)}
         {["approved", "active"].includes(row.status ?? "") && <Button size="sm" variant="outline" disabled={pending} onClick={() => run({ action: "revoke", connectionId: row.id })}>吊销</Button>}
       </>} />
     </section>}
@@ -305,7 +339,12 @@ export function AiAccessClient() {
   </div>;
 }
 
-function ConnectionTable({ rows, actions, showMember = false }: { rows: Connection[]; actions: (row: Connection) => React.ReactNode; showMember?: boolean }) {
+export function ConnectionTable({ rows, actions, showMember = false, sessions = {} }: {
+  rows: Connection[];
+  actions: (row: Connection) => React.ReactNode;
+  showMember?: boolean;
+  sessions?: Record<string, string>;
+}) {
   if (rows.length === 0) return <p className="text-sm text-muted-foreground">暂无记录。</p>;
   return <table className="w-full text-sm"><thead><tr className="text-left">
     {showMember && <th>成员</th>}<th>客户端</th><th>设备</th><th>状态</th><th>申请时间</th><th>到期</th><th>最近使用</th><th /></tr></thead>
@@ -314,9 +353,11 @@ function ConnectionTable({ rows, actions, showMember = false }: { rows: Connecti
       <td>{clientLabel(row.clientType)}</td>
       <td>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
         {row.resourceType === SHARED_BUSINESS_READ_RESOURCE && <div className="text-xs text-muted-foreground">共享业务（只读）{row.destinationPolicyRef && ` · 用途策略：${row.destinationPolicyRef}`}</div>}
+        {sessions[row.id] && <div className="text-xs text-muted-foreground">终端会话至 {time(sessions[row.id] ?? null)}</div>}
         <div className="text-xs text-muted-foreground">{scopeSummary(row.scopes)}</div>
       </td>
-      <td>{STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}{row.status === "approved" && <div className="text-xs text-muted-foreground">领取截止 {time(row.claimDeadlineAt)}</div>}</td>
+      <td>{row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved" ? "已批准" : STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}
+        {row.status === "approved" && <div className="text-xs text-muted-foreground">{row.resourceType === BUSINESS_ACTION_RESOURCE ? "批准有效至" : "领取截止"} {time(row.claimDeadlineAt)}</div>}</td>
       <td>{time(row.requestedAt)}</td>
       <td>{time(row.expiresAt)}</td>
       <td>{time(row.lastUsedAt)}{row.lastClientName && <div className="text-xs text-muted-foreground">{row.lastClientName}</div>}</td>

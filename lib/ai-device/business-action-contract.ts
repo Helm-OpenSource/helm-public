@@ -2,13 +2,14 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { BUSINESS_ACTION_RESOURCE } from "./access-contract";
 import { digestAiDeviceSecret } from "./device-contract";
 
 // A business-action connection lets a member's own operator terminal call the
 // workspace's business actions, reads and writes alike, one capability at a
 // time. It is a separate resource from the AI-client resources: its own client
 // type, stored phases, workspace policy, audience and credential family.
-export const BUSINESS_ACTION_RESOURCE = "business_action";
+export { BUSINESS_ACTION_RESOURCE };
 
 // Stored phases unknown to earlier binaries: after a code rollback they can
 // neither approve nor issue anything for these rows.
