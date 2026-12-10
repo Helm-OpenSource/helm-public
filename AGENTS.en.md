@@ -2,6 +2,12 @@
 
 # AGENTS.md
 
+## Before You Start: Ownership and Coordination
+
+- **Confirm ownership.** This repository is the independently buildable public Core, owning the shared product, runtime contracts, and public integration interfaces. Keep customer adaptations, commercial implementation, and specific deployments out. For shared interface changes, document publishable compatibility, upgrade order, and verification in the public PR. Coordinate nonpublic dependencies in authorized channels without linking back from the public PR.
+- **Check for overlap.** Review the primary issue, open PRs, and remote baseline before taking the work. Use a separate branch and working tree as described in §9.1. Keep one writer per working tree. If changes overlap on a file or contract, pause the overlapping work and agree on one owning branch. Do not duplicate shared state.
+- **Match evidence to the change.** Keep entry docs synchronized in both languages and run `check:public-release`; follow all applicable gates in §10. For interface or behavior changes, show the call path, compatibility checks, and rollback. Green CI does not replace customer deployment or runtime acceptance.
+
 ## 1. Purpose
 
 This file is the long-term, project-level execution standard for the Helm repository.
