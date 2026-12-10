@@ -16,6 +16,38 @@ import { readSharedDeviceStanding } from "./shared-device-standing";
 import { AiDeviceError } from "./pairing";
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
+type ConnectionRow = Prisma.MemberAgentConnectionGetPayload<object>;
+
+// What differs between credential families at the website step. Everything
+// else (password session, code entry budget, pairing CAS, deadlines) is shared.
+export type PairingFamily = {
+  config: () => { audience: string } | null;
+  // The connection's live standing if it may bind a device now, else null.
+  approved: (tx: Prisma.TransactionClient, row: ConnectionRow, audience: string, now: Date) => Promise<{
+    identity: { workspaceId: string; subjectId: string; scopes: readonly string[]; destinationPolicyRef?: string };
+    generations: { passwordSetAt: Date | null; membershipJoinedAt: Date | null };
+    notAfter: number;
+    approvalDeadline: Date;
+  } | null>;
+  bindReady: () => boolean;
+  audit: { bound: string; rejected: string; boundSummary: string; rejectedSummary: string };
+};
+
+const SHARED_READ: PairingFamily = {
+  config: readAiDeviceConfig,
+  async approved(tx, row, audience, now) {
+    if (row.status !== SHARED_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
+    const standing = await readSharedDeviceStanding(tx, row, audience, now);
+    return standing && { ...standing, approvalDeadline: row.claimDeadlineAt };
+  },
+  // The gateway must be able to introspect what it is about to receive.
+  bindReady: () => readAiDeviceIntrospectionCredential() !== null,
+  audit: {
+    bound: "SHARED_AI_DEVICE_BOUND", rejected: "SHARED_AI_DEVICE_REJECTED",
+    boundSummary: "确认共享 AI 设备配对", rejectedSummary: "拒绝共享 AI 设备配对",
+  },
+};
+
 type BindingInput = {
   authSessionId: string;
   userId: string;
@@ -40,16 +72,13 @@ async function loadPasswordSession(tx: Prisma.TransactionClient, input: BindingI
   return session;
 }
 
-async function loadApprovedConnection(tx: Prisma.TransactionClient, input: BindingInput, audience: string, now: Date) {
+async function loadApprovedConnection(tx: Prisma.TransactionClient, family: PairingFamily, input: BindingInput, audience: string, now: Date) {
   const row = await tx.memberAgentConnection.findFirst({
     where: { id: input.connectionId, userId: input.userId, workspaceId: input.workspaceId },
   });
-  if (!row || row.status !== SHARED_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) {
-    throw new AiDeviceError("forbidden");
-  }
-  const standing = await readSharedDeviceStanding(tx, row, audience, now);
-  if (!standing) throw new AiDeviceError("forbidden");
-  return { row, approvalDeadline: row.claimDeadlineAt, ...standing };
+  const standing = row && await family.approved(tx, row, audience, now);
+  if (!row || !standing) throw new AiDeviceError("forbidden");
+  return { row, ...standing };
 }
 
 function fromSeatSecurity(error: unknown): never {
@@ -61,15 +90,20 @@ function fromSeatSecurity(error: unknown): never {
   throw error;
 }
 
-export async function lookupAiDevicePairing(input: BindingInput) {
-  const config = readAiDeviceConfig();
+export function lookupAiDevicePairing(input: BindingInput) {
+  return lookupDevicePairing(SHARED_READ, input);
+}
+
+// One code-entry budget for every family: all pairing codes live in one table.
+export async function lookupDevicePairing(family: PairingFamily, input: BindingInput) {
+  const config = family.config();
   if (!config) throw new AiDeviceError("disabled");
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
   const digest = hashSeatDevicePairingCode(input.userCode);
   const result = await retried(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     await loadPasswordSession(tx, input, now);
-    const { row, identity } = await loadApprovedConnection(tx, input, config.audience, now);
+    const { row, identity } = await loadApprovedConnection(tx, family, input, config.audience, now);
     const counters = await openCodeEntryInTx(tx, keys, now);
     const pair = digest && await tx.aiDevicePairing.findUnique({ where: { codeDigest: digest } });
     if (!pair || pair.status !== "pending" || pair.expiresAt <= now || pair.audience !== config.audience || pair.clientType !== row.clientType) {
@@ -89,19 +123,21 @@ export async function lookupAiDevicePairing(input: BindingInput) {
 type DecisionInput = BindingInput & { pairingId: string };
 
 export function bindAiDevicePairing(input: DecisionInput & { password: string }) {
-  return decideAiDevicePairing(input, { kind: "bind", password: input.password });
+  return decideDevicePairing(SHARED_READ, input, { kind: "bind", password: input.password });
 }
 
 export function rejectAiDevicePairing(input: DecisionInput) {
-  return decideAiDevicePairing(input, { kind: "reject" });
+  return decideDevicePairing(SHARED_READ, input, { kind: "reject" });
 }
 
-async function decideAiDevicePairing(input: DecisionInput, decision: { kind: "bind"; password: string } | { kind: "reject" }) {
-  const config = readAiDeviceConfig();
+export async function decideDevicePairing(
+  family: PairingFamily, input: DecisionInput, decision: { kind: "bind"; password: string } | { kind: "reject" },
+) {
+  const config = family.config();
   if (!config) throw new AiDeviceError("disabled");
   const confirmTime = await aiDeviceNow(db, input.now);
   await loadPasswordSession(db, input, confirmTime);
-  if (decision.kind === "bind" && !readAiDeviceIntrospectionCredential()) throw new AiDeviceError("unavailable", 1);
+  if (decision.kind === "bind" && !family.bindReady()) throw new AiDeviceError("unavailable", 1);
   const proof = decision.kind === "bind" ? await verifyDeviceConfirmationPassword({
     userId: input.userId, password: decision.password, now: confirmTime,
   }).catch(fromSeatSecurity) : null;
@@ -110,7 +146,7 @@ async function decideAiDevicePairing(input: DecisionInput, decision: { kind: "bi
   const bound = await retried(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     const session = await loadPasswordSession(tx, input, now);
-    const { row, identity, generations, notAfter, approvalDeadline } = await loadApprovedConnection(tx, input, config.audience, now);
+    const { row, identity, generations, notAfter, approvalDeadline } = await loadApprovedConnection(tx, family, input, config.audience, now);
     const counters = await openCodeEntryInTx(tx, keys, now);
     const pair = digest && await tx.aiDevicePairing.findUnique({ where: { codeDigest: digest } });
     if (!pair || pair.id !== input.pairingId || pair.status !== "pending" ||
@@ -134,9 +170,9 @@ async function decideAiDevicePairing(input: DecisionInput, decision: { kind: "bi
     if (changed.count !== 1) throw new AiDeviceError("state_conflict");
     await writeAuditLog({
       workspaceId: identity.workspaceId, userId: identity.subjectId, actor: session.user.name, actorType: "USER",
-      actionType: decision.kind === "bind" ? "SHARED_AI_DEVICE_BOUND" : "SHARED_AI_DEVICE_REJECTED",
+      actionType: decision.kind === "bind" ? family.audit.bound : family.audit.rejected,
       targetType: "MemberAgentConnection", targetId: row.id,
-      summary: decision.kind === "bind" ? "确认共享 AI 设备配对" : "拒绝共享 AI 设备配对",
+      summary: decision.kind === "bind" ? family.audit.boundSummary : family.audit.rejectedSummary,
       payload: { clientType: pair.clientType, scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef },
     }, { client: tx });
     if ((await aiDeviceNow(tx, input.now)).getTime() >= deadline) throw new AiDeviceError("state_conflict");

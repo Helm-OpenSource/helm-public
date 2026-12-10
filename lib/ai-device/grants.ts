@@ -30,7 +30,7 @@ const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 type Grant = Prisma.AiDeviceGrantGetPayload<object>;
 type Generations = { passwordSetAt: Date | null; membershipJoinedAt: Date | null };
 
-function sameGenerations(stored: Generations, live: Generations) {
+export function sameGenerations(stored: Generations, live: Generations) {
   return stored.membershipJoinedAt !== null &&
     stored.membershipJoinedAt.getTime() === live.membershipJoinedAt?.getTime() &&
     (stored.passwordSetAt?.getTime() ?? null) === (live.passwordSetAt?.getTime() ?? null);
