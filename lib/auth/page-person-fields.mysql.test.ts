@@ -158,9 +158,16 @@ mysql("people in workspace page data", () => {
     expectAbsent(text, member, "dashboard, member");
   });
 
-  it("hands the shell's quick-create owner list member names only", async () => {
+  it("hands the shell's quick-create pickers names and titles only", async () => {
     const { quickCreateData } = await getWorkspaceLayoutData(workspaceId, userId);
     expect(quickCreateData.memberships.map((membership) => membership.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
-    expectAbsent(JSON.stringify(quickCreateData.memberships), member, "quick-create members");
+    expect.soft(quickCreateData.companies).toEqual([{ id: companyId, name: "Fixture Company" }]);
+    expect.soft(quickCreateData.contacts).toEqual([{ id: otherId, name: "Other Contact" }, named()]);
+    expect.soft(quickCreateData.opportunities.map((opportunity) => Object.keys(opportunity).sort())).toEqual([["id", "title"]]);
+    expect.soft(quickCreateData.opportunities.map((opportunity) => opportunity.title)).toEqual(["Fixture opportunity"]);
+    const text = JSON.stringify(quickCreateData);
+    expectAbsent(text, member, "quick-create, member");
+    expectAbsent(text, shown, "quick-create, shown contact");
+    expectAbsent(text, other, "quick-create, other contact");
   });
 });
