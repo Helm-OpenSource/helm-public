@@ -230,6 +230,15 @@ Mandatory rules:
   the affected worktrees / branches / files, turn the current WIP into an atomic
   commit or move it into an isolated worktree, then record the recovery action.
 
+## 9.3 Handoffs Across People and Tools
+
+Use this workflow for accepted work that needs a handoff to another person, machine, or AI tool. A small change finished by one person needs no extra handoff issue; existing PR gates still apply.
+
+1. For work that can be public, keep one primary issue with the goal, acceptance criteria, latest decisions, implementation PRs and exact commit SHAs, verified and unverified items, the next owner, and the next action. PRs link back to that issue. Merging one slice does not complete the whole task.
+2. Start from the primary issue. Use your own account to check the applicable rules, latest decisions, working tree, and remote commit before stating the first action you can take. Report missing access or conflicting evidence; do not borrow accounts or guess the status.
+3. Track merged code, executed tests, built artifacts, deployment, configuration and data readiness, actual availability, and outcomes separately. Handoff acknowledgment, tests with substitutes, and older artifacts do not replace runtime acceptance or grant additional authority.
+4. Post only public-safe handoff information here. Do not share private links, raw conversations, credentials, customer data, or recordings. Keep nonpublic handoffs in authorized private channels without references in public issues, PRs, or commits. Follow [SECURITY.en.md](SECURITY.en.md) for security reports.
+
 ## 10. Unified Verification Commands
 
 Unless the user explicitly waives them, tasks must include the following verification list:
