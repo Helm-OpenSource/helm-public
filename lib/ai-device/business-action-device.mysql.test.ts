@@ -27,6 +27,7 @@ import { digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
 import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
 import { requestAiDevicePairing } from "./pairing";
+import { handleBusinessActionWebsiteRequest } from "./website-routes";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -425,6 +426,34 @@ mysql("business action device pairing and claim", () => {
       vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
       vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
     }
+  });
+
+  it("answers every unusable code on the confirmation page alike, so a code's existence does not show", async () => {
+    // The website step reads the database clock, so this test does too.
+    const wall = new Date();
+    const connection = await approved();
+    const web = await db.authSession.create({ data: {
+      userId: member.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: digestAiDeviceSecret(`website-${suffix}`), expiresAt: new Date(wall.getTime() + 3_600_000),
+    } });
+    const claimedPair = await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: "198.19.250.7", now: wall });
+    await db.aiDevicePairing.update({ where: { pollDigest: digestAiDeviceSecret(claimedPair.pollSecret) }, data: { status: "claimed" } });
+    const codes = [
+      "BCDF-GHJK",
+      (await requestAiDevicePairing({ clientType: "codex", deviceLabel: "Fixture AI client", source: "198.18.250.7", now: wall })).userCode,
+      claimedPair.userCode,
+      (await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: "198.19.251.7", now: new Date(wall.getTime() - 700_000) })).userCode,
+    ];
+    const answers = [];
+    for (const userCode of codes) {
+      const response = await handleBusinessActionWebsiteRequest(new Request(`${issuer}/api/settings/operator-device`, {
+        method: "POST", body: JSON.stringify({ action: "lookup", workspaceId, connectionId: connection.id, userCode }),
+        headers: { "content-type": "application/json", origin: issuer, "sec-fetch-site": "same-origin" },
+      }), async () => ({ authSessionId: web.id, userId: member.userId }));
+      answers.push({ status: response.status, body: await response.text() });
+    }
+    expect(answers).toEqual(Array(4).fill({ status: 400, body: JSON.stringify({ error: { code: "pairing_code_invalid" } }) }));
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
   it("refuses an approval decided before the member's current joining at bind, claim, refresh and classification", async () => {
