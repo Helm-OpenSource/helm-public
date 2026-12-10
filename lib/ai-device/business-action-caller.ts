@@ -14,7 +14,12 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 //
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
-export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({});
+export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  "evolution/insights:GET": "platform.evolution-insights.list",
+  "evolution/patterns:GET": "platform.evolution-patterns.list",
+  "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
+  "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+});
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes
 // to the refusal audit row once the caller is identified, else to one log line.

@@ -12,10 +12,12 @@ vi.mock("@/lib/audit", async (importOriginal) => {
   return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
 });
 
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { writeAuditLog } from "@/lib/audit";
 import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
 import { BUSINESS_ACTION_ROUTES, readBusinessActionRoutes, resolveBusinessActionCaller } from "./business-action-caller";
-import { mintBusinessActionSecret } from "./business-action-contract";
+import { isCapabilityId, mintBusinessActionSecret } from "./business-action-contract";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import { mintAiDeviceSecret } from "./device-contract";
 
@@ -25,6 +27,9 @@ const url = "https://site.example.test/api/fixture/records";
 const access = mintBusinessActionSecret("access").value;
 const classify = vi.mocked(classifyBusinessActionAccessToken);
 const audit = vi.mocked(writeAuditLog);
+const root = path.resolve(__dirname, "..", "..");
+const routeFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((item) =>
+  item.isDirectory() ? routeFiles(path.join(dir, item.name)) : item.name === "route.ts" ? [path.join(dir, item.name)] : []);
 
 function channelOn(routes = route) {
   vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
@@ -59,9 +64,26 @@ afterEach(() => {
 });
 
 describe("business action route entry: configuration", () => {
-  it("admits no route in code and lists none by default", () => {
-    expect(BUSINESS_ACTION_ROUTES).toEqual({});
+  it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
+    expect(BUSINESS_ACTION_ROUTES).toEqual({
+      "evolution/insights:GET": "platform.evolution-insights.list",
+      "evolution/patterns:GET": "platform.evolution-patterns.list",
+      "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
+      "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+    });
+    for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
+      expect(isCapabilityId(capability), capability).toBe(true);
+      const [routePath, method] = key.split(":");
+      const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      expect(source, key).toContain(`export async function ${method}(request: Request)`);
+      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+    }
+    // And no route passes a key the table does not admit.
+    const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+    expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "" }, table)).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: " fixture/records:GET , " }, table)).toEqual([route]);
     // A listed key the code does not know misconfigures the whole entry.
