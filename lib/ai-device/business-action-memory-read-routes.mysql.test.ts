@@ -58,6 +58,7 @@ describeOperatorReadRoutes<Seeded>("operator terminal on the memory and recommen
     { key: "recommendations/[id]/explanation:GET", capability: "platform.recommendation.explanation",
       path: ({ recommendationId }) => `/api/recommendations/${recommendationId}/explanation`,
       get: (request, { recommendationId }) => explanationRoute(request, { params: Promise.resolve({ id: recommendationId }) }),
-      reached: vi.mocked(getRecommendationExplanation) },
+      reached: vi.mocked(getRecommendationExplanation),
+      missing: { contactId: "missing-contact", recommendationId: "missing-recommendation" } },
   ],
 });
