@@ -191,7 +191,7 @@ Default expectations:
 All subsequent Codex / Claude / other-agent parallel tasks must establish
 workspace ownership before editing files.
 
-A shared primary checkout, such as `/Users/tommyqian/Documents/helm-public`, is
+Use `git rev-parse --show-toplevel` to identify the current checkout root. A shared primary checkout is
 for inspection, sync, audit, or short rescue work by default; it is not a
 long-lived implementation WIP area. Any non-trivial implementation, task that
 needs multiple validation rounds, or task likely to span more than one work turn
@@ -240,7 +240,7 @@ Mandatory rules:
 
 Use this workflow for accepted work that needs a handoff to another person, machine, or AI tool. A small change finished by one person needs no extra handoff issue; existing PR gates still apply.
 
-1. For work that can be public, keep one primary issue with the goal, acceptance criteria, latest decisions, implementation PRs and exact commit SHAs, verified and unverified items, the next owner, and the next action. PRs link back to that issue. Merging one slice does not complete the whole task.
+1. For work that can be public, keep one primary issue with the goal, acceptance criteria, latest decisions, implementation PRs and exact commit SHAs, verified and unverified items, the next owner, and the next action. A public PR may link back only to a public primary issue. If the primary issue is private, record the public PR there without a backlink from the public side. Merging one slice does not complete the whole task.
 2. Start from the primary issue. Use your own account to check the applicable rules, latest decisions, working tree, and remote commit before stating the first action you can take. Report missing access or conflicting evidence; do not borrow accounts or guess the status.
 3. Track merged code, executed tests, built artifacts, deployment, configuration and data readiness, actual availability, and outcomes separately. Handoff acknowledgment, tests with substitutes, and older artifacts do not replace runtime acceptance or grant additional authority.
 4. Post only public-safe handoff information here. Do not share private links, raw conversations, credentials, customer data, or recordings. Keep nonpublic handoffs in authorized private channels without references in public issues, PRs, or commits. Follow [SECURITY.en.md](SECURITY.en.md) for security reports.
