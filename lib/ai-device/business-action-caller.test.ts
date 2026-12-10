@@ -100,6 +100,27 @@ describe("business action route entry: configuration", () => {
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "fixture/records:GET,fixture/other:GET" }, table)).toBeNull();
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: route })).toBeNull();
   });
+
+  it("has every admitted handler that refuses on its own answer a terminal caller through the entry", () => {
+    // A handler body with a 403 or a role check must hand a terminal caller to
+    // refuseBusinessActionRole, or that caller would get the route's own answer
+    // and leave no audit row.
+    const refusing: string[] = [];
+    for (const key of Object.keys(BUSINESS_ACTION_ROUTES)) {
+      const [routePath, method] = key.split(":");
+      const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      const start = source.indexOf(`export async function ${method}(`);
+      const next = source.indexOf("\nexport ", start + 1);
+      const body = source.slice(start, next === -1 ? undefined : next);
+      if (!/\b403\b|\.role\b|\bcan[A-Z]\w*\(/.test(body)) continue;
+      refusing.push(key);
+      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+    }
+    // The handlers known to refuse on their own; a key added here is checked above.
+    expect(refusing.sort()).toEqual([
+      "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
+    ]);
+  });
 });
 
 describe("business action route entry: browser callers", () => {
