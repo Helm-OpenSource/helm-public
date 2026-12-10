@@ -42,7 +42,8 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   routes: OperatorReadRoute<Seeded>[];
   seed: (workspaceId: string, marker: Marker, suffix: string) => Promise<Seeded>;
   website: WebsiteSession;
-  // A role the routes themselves refuse: its member, holding the reads, gets the route's own answer.
+  // A role the routes themselves refuse: its member, holding the reads, gets the closed set's refusal
+  // on the terminal and the route's own answer on the website.
   refusedRole?: WorkspaceRole;
 }) {
   const { routes, website } = options;
@@ -216,8 +217,8 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       });
     });
 
-    // The route's own role check answers the terminal as it answers the website.
-    // It is not one of the entry's refusals and leaves no audit row.
+    // The route's own role check refuses the terminal as the entry refuses a missing
+    // capability: the closed set's 403 and one audit row. The website keeps the route's answer.
     if (options.refusedRole) describe.each(routes)("$key for a role the route refuses", (route) => {
       it("refuses the terminal from the closed set with one audit row, and keeps the website's own refusal", async () => {
         const beforeWebsite = await auditRows(home);
