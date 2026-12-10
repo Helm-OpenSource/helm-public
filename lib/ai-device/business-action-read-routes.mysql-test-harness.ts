@@ -42,6 +42,8 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   routes: OperatorReadRoute<Seeded>[];
   seed: (workspaceId: string, marker: Marker, suffix: string) => Promise<Seeded>;
   website: WebsiteSession;
+  // A role the routes themselves refuse: its member, holding the reads, gets the route's own answer.
+  refusedRole?: WorkspaceRole;
 }) {
   const { routes, website } = options;
   const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
@@ -52,8 +54,8 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
     let home: string;
     let other: string;
     const seeded = {} as Record<Marker, Seeded>;
-    const member = {} as Record<"operator" | "approver" | "second" | "otherOperator" | "otherApprover", FixtureMember>;
-    const tokens = {} as Record<"full" | "writeOnly" | "firstOnly" | "secondOnly" | "revoked" | "aiClient" | "other", string>;
+    const member = {} as Record<"operator" | "approver" | "second" | "refused" | "otherOperator" | "otherApprover", FixtureMember>;
+    const tokens = {} as Record<"full" | "writeOnly" | "firstOnly" | "secondOnly" | "revoked" | "aiClient" | "refused" | "other", string>;
     const connections = {} as Record<keyof typeof tokens, string>;
 
     beforeAll(async () => {
@@ -86,6 +88,10 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       await claim("aiClient", member.second, member.approver, reads);
       await db.memberAgentConnection.update({ where: { id: connections.aiClient }, data: { clientType: "codex" } });
       await claim("other", member.otherOperator, member.otherApprover, [...reads, write]);
+      if (options.refusedRole) {
+        member.refused = await addBusinessMember(home, email("refused"), options.refusedRole, now);
+        await claim("refused", member.refused, member.approver, reads);
+      }
     });
     beforeEach(() => {
       for (const spy of [...Object.values(website), ...routes.map((route) => route.reached)]) spy?.mockClear();
@@ -207,6 +213,21 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
           expect(rows).toHaveLength(rowsBefore + 1);
           expect(rows.filter((row) => row.route === route.key)).toEqual([{ route: route.key, capability: route.capability, code: "scope_missing" }]);
         }
+      });
+    });
+
+    // The route's own role check answers the terminal as it answers the website.
+    // It is not one of the entry's refusals and leaves no audit row.
+    if (options.refusedRole) describe.each(routes)("$key for a role the route refuses", (route) => {
+      it("gives the route's own refusal, the website's answer", async () => {
+        const before = await auditRows(home);
+        const browser = await asWebsite(member.refused, () => get(route, seeded.alpha, null));
+        route.reached.mockClear();
+        const terminal = await get(route, seeded.alpha, tokens.refused);
+        expect([browser.status, terminal.status]).toEqual([403, 403]);
+        expect(await terminal.json()).toEqual(await browser.json());
+        neitherReached(route);
+        expect(await auditRows(home)).toBe(before);
       });
     });
 
