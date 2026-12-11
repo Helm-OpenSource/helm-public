@@ -42,7 +42,9 @@ import { handleBusinessActionWebsiteRequest } from "./website-routes";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
-const now = new Date("2026-12-10T08:00:00.000Z");
+// Relative to the wall clock, which the one-off database shares: password changes
+// judge the website session against the database clock.
+const now = new Date();
 const at = (seconds: number) => new Date(now.getTime() + seconds * 1000);
 const issuer = "https://issuer.example.test";
 const audience = "https://site.example.test/business-actions";

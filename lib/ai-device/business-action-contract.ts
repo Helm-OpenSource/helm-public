@@ -20,9 +20,12 @@ export const ACTION_APPROVED = "action_approved";
 // member's password, and each credential lives at most a few hours.
 export const BUSINESS_ACTION_APPROVAL_DAYS = 30;
 
-// Input bounds, not product limits.
-export const MAX_REQUESTED_CAPABILITIES = 64;
-const MAX_OFFERED_CAPABILITIES = 256;
+// Input bounds, not product limits. One role may need several hundred
+// capabilities, one scope each. At the ID ceiling 512 approved IDs serialise to
+// 512 * 83 + 1 = 42,497 bytes of ASCII, inside the TEXT column (65,535) that
+// stores them; the offered list lives in the workspace's LONGTEXT flags.
+export const MAX_REQUESTED_CAPABILITIES = 512;
+const MAX_OFFERED_CAPABILITIES = 1024;
 const MAX_CAPABILITY_ID_LENGTH = 80;
 
 // <segment>.<segment>[.<segment>...], lowercase words joined by single hyphens.

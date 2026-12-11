@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspace, getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { assertWorkspaceRelatedObjectOwnership, isWorkspaceOwnershipError } from "@/lib/auth/tenant-ownership";
 import {
@@ -11,7 +12,9 @@ import { canManageWorkspaceMemory, getMemoryManagementDeniedMessage } from "@/li
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 export async function GET(request: Request) {
-  const workspace = await getCurrentWorkspace();
+  const caller = await resolveBusinessActionCaller(request, "commitments:GET");
+  if (caller.kind === "refused") return caller.response;
+  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const { searchParams } = new URL(request.url);
 
   const data = await getCommitments({
