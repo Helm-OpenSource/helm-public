@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getWorkspaceChoices, labelLoginWorkspaceChoices } from "./workspace-choices";
+import { getWorkspaceChoices, groupLoginWorkspaceChoices, labelLoginWorkspaceChoices } from "./workspace-choices";
 import { __resetPackRegistryForTest, getLoginWorkspaceLabels, registerPackContributions } from "@/lib/extensions/registry-contract";
 
 const member = (workspaceId: string, name: string, status = "ACTIVE") => ({
@@ -41,6 +41,29 @@ describe("workspace choices", () => {
       { ...choices[0], workspaceName: "West", detailLabel: "Unit A" },
       choices[2],
     ]);
+  });
+
+  it("groups only labeled organization IDs and retains every offered workspace", async () => {
+    const choices = getWorkspaceChoices([
+      member("direct", "Direct"),
+      member("agency-a", "Unit A"),
+      member("agency-b", "Unit B", "INVITED"),
+      member("other", "Unit C"),
+      member("unmapped", "Same name"),
+    ], "en-US");
+    const labeled = await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => [
+      { workspaceId: "direct", title: "Same name", organizationKey: "one" },
+      { workspaceId: "agency-a", title: "Same name", detail: "Unit A", organizationKey: "one" },
+      { workspaceId: "agency-b", title: "Same name", detail: "Unit B", organizationKey: "one" },
+      { workspaceId: "other", title: "Same name", organizationKey: "two" },
+      { workspaceId: "forbidden", title: "Same name", organizationKey: "one" },
+    ]);
+    const groups = groupLoginWorkspaceChoices(labeled);
+    expect(groups.map(group => group.name)).toEqual(["Same name", "Same name", "Same name"]);
+    expect(groups.map(group => group.workspaces.map(workspace => workspace.workspaceId))).toEqual([
+      ["direct", "agency-a", "agency-b"], ["unmapped"], ["other"],
+    ]);
+    expect(groups[0].workspaces[2].status).toBe("INVITED");
   });
 
   it("keeps original choices if there is no provider or its read fails", async () => {

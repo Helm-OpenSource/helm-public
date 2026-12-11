@@ -7,6 +7,8 @@ export type WorkspaceChoice = {
   workspaceId: string;
   workspaceName: string;
   detailLabel?: string;
+  organizationKey?: string;
+  organizationDetail?: string;
   roleLabel: string;
   status: "ACTIVE" | "INVITED";
 };
@@ -15,7 +17,7 @@ export type LoginWorkspaceLabels = (context: {
   userId: string;
   workspaceIds: readonly string[];
   locale: UiLocale;
-}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail?: string }>>;
+}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail?: string; organizationKey?: string; organizationDetail?: string }>>;
 
 const LOGIN_LABEL_TIMEOUT_MS = 1500;
 
@@ -41,7 +43,15 @@ export async function labelLoginWorkspaceChoices(
       const title = label?.title.trim();
       if (!title) return choice;
       const detail = label?.detail?.trim();
-      return { ...choice, workspaceName: title, ...(detail && { detailLabel: detail }) };
+      const organizationKey = label?.organizationKey?.trim();
+      const organizationDetail = label?.organizationDetail?.trim();
+      return {
+        ...choice,
+        workspaceName: title,
+        ...(detail && { detailLabel: detail }),
+        ...(organizationKey && { organizationKey }),
+        ...(organizationKey && organizationDetail && { organizationDetail }),
+      };
     }).sort((a, b) => {
       if (a.status !== b.status) return a.status === "ACTIVE" ? -1 : 1;
       return a.workspaceName.localeCompare(b.workspaceName, locale)
@@ -54,6 +64,35 @@ export async function labelLoginWorkspaceChoices(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export type LoginOrganizationChoice = {
+  name: string;
+  detail?: string;
+  workspaces: WorkspaceChoice[];
+};
+
+export function groupLoginWorkspaceChoices(choices: WorkspaceChoice[]): LoginOrganizationChoice[] {
+  const organizations: LoginOrganizationChoice[] = [];
+  const byOrganization = new Map<string, LoginOrganizationChoice>();
+  const nameCounts = new Map<string, number>();
+  for (const { organizationKey, organizationDetail, ...choice } of choices) {
+    const existing = organizationKey && byOrganization.get(organizationKey);
+    if (existing) {
+      existing.workspaces.push(choice);
+      continue;
+    }
+    const name = choice.workspaceName;
+    const organization = { name, detail: organizationDetail, workspaces: [choice] };
+    organizations.push(organization);
+    if (organizationKey) byOrganization.set(organizationKey, organization);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  return organizations.map(({ name, detail, workspaces }) => ({
+    name,
+    workspaces,
+    ...(detail && (nameCounts.get(name) ?? 0) > 1 && { detail }),
+  }));
 }
 
 export function getWorkspaceChoices(

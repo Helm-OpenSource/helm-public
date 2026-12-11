@@ -9,7 +9,7 @@ import {
 } from "@/lib/auth/deployment-entry";
 import { resolvePostLoginRedirectPath } from "@/lib/auth/first-login-identity-completion";
 import { resolveUiLocale } from "@/lib/i18n/config";
-import { getWorkspaceChoices, labelLoginWorkspaceChoices } from "@/lib/auth/workspace-choices";
+import { getWorkspaceChoices, groupLoginWorkspaceChoices, labelLoginWorkspaceChoices } from "@/lib/auth/workspace-choices";
 import { getLoginWorkspaceLabels } from "@/lib/extensions/registry-contract";
 
 export default async function LoginWorkspaceSelectionPage({
@@ -43,12 +43,13 @@ export default async function LoginWorkspaceSelectionPage({
     );
   }
 
+  const labeledChoices = await labelLoginWorkspaceChoices(choices, user.id, locale, getLoginWorkspaceLabels());
   return (
     <div className="min-h-screen bg-[color:var(--background)] px-6 py-12">
       <div className="mx-auto max-w-3xl">
         <WorkspaceSelectorPanel
           locale={locale}
-          options={await labelLoginWorkspaceChoices(choices, user.id, locale, getLoginWorkspaceLabels())}
+          organizations={groupLoginWorkspaceChoices(labeledChoices)}
         />
       </div>
     </div>
