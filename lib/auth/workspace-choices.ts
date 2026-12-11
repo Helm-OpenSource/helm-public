@@ -7,6 +7,7 @@ export type WorkspaceChoice = {
   workspaceId: string;
   workspaceName: string;
   detailLabel?: string;
+  workspaceFallbackLabel?: string;
   organizationKey?: string;
   organizationDetail?: string;
   roleLabel: string;
@@ -45,10 +46,12 @@ export async function labelLoginWorkspaceChoices(
       const detail = label?.detail?.trim();
       const organizationKey = label?.organizationKey?.trim();
       const organizationDetail = label?.organizationDetail?.trim();
+      const workspaceFallbackLabel = organizationKey && !detail ? choice.workspaceName : undefined;
       return {
         ...choice,
         workspaceName: title,
         ...(detail && { detailLabel: detail }),
+        ...(workspaceFallbackLabel && { workspaceFallbackLabel }),
         ...(organizationKey && { organizationKey }),
         ...(organizationDetail && { organizationDetail }),
       };

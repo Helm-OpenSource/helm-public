@@ -57,7 +57,7 @@ export function WorkspaceSelectorPanel({
     <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
       <div className="space-y-1">
         {grouped
-          ? <p className="text-sm font-medium">{option.detailLabel ?? option.workspaceName}</p>
+          ? <p className="text-sm font-medium">{option.detailLabel ?? option.workspaceFallbackLabel ?? option.workspaceName}</p>
           : organizationTitle(option.workspaceName, organizationDetail)}
         <p className="text-xs text-[color:var(--muted-foreground)]">
           {!grouped && option.detailLabel && <>{option.detailLabel} · </>}

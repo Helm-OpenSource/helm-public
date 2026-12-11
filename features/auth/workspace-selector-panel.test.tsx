@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { groupLoginWorkspaceChoices } from "@/lib/auth/workspace-choices";
+import { groupLoginWorkspaceChoices, labelLoginWorkspaceChoices } from "@/lib/auth/workspace-choices";
 import { WorkspaceSelectorPanel } from "./workspace-selector-panel";
 
 const mocks = vi.hoisted(() => ({ choose: vi.fn(), push: vi.fn(), refresh: vi.fn() }));
@@ -52,4 +52,21 @@ it("shows one organization entry and lets the member select an authorized unit",
   fireEvent.click(within(row).getByRole("button", { name: "Enter workspace" }));
   await waitFor(() => expect(mocks.push).toHaveBeenCalledWith("/dashboard"));
   expect(mocks.choose.mock.calls[0][0]).toEqual({ workspaceId: "unit-2", locale: "en-US" });
+});
+
+
+it("uses original workspace names inside an organization when the provider omits details", async () => {
+  const common = { roleLabel: "Member", status: "ACTIVE" as const };
+  const choices = await labelLoginWorkspaceChoices([
+    { ...common, workspaceId: "north", workspaceName: "North workspace" },
+    { ...common, workspaceId: "south", workspaceName: "South workspace" },
+  ], "user", "en-US", async ({ workspaceIds }) => workspaceIds.map(workspaceId => ({
+    workspaceId,
+    title: "Organization",
+    organizationKey: "org",
+  })));
+  render(<WorkspaceSelectorPanel locale="en-US" organizations={groupLoginWorkspaceChoices(choices)} />);
+  fireEvent.click(screen.getByText("Organization"));
+  expect(screen.getByText("North workspace")).toBeTruthy();
+  expect(screen.getByText("South workspace")).toBeTruthy();
 });
