@@ -12,7 +12,7 @@ describe("first-login identity completion", () => {
       shouldRequireFirstLoginIdentityCompletion({
         email: "member@example.com",
         phone: "+8613800000000",
-        passwordHash: "hashed",
+        hasPassword: true,
         lastLoginAt: null,
       }),
     ).toBe(false);
@@ -21,7 +21,7 @@ describe("first-login identity completion", () => {
       shouldRequireFirstLoginIdentityCompletion({
         email: "member@example.com",
         phone: null,
-        passwordHash: "hashed",
+        hasPassword: true,
         lastLoginAt: null,
       }),
     ).toBe(true);
@@ -30,7 +30,7 @@ describe("first-login identity completion", () => {
       shouldRequireFirstLoginIdentityCompletion({
         email: "member@example.com",
         phone: "+8613800000000",
-        passwordHash: null,
+        hasPassword: false,
         lastLoginAt: null,
       }),
     ).toBe(true);
@@ -39,7 +39,7 @@ describe("first-login identity completion", () => {
       shouldRequireFirstLoginIdentityCompletion({
         email: "member@example.com",
         phone: null,
-        passwordHash: null,
+        hasPassword: false,
         lastLoginAt: new Date("2026-05-07T00:00:00.000Z"),
       }),
     ).toBe(false);

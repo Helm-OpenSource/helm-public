@@ -71,12 +71,15 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
       orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
       take: 4,
     }),
+    // Quick-create pickers in the shell (a client component) list names and titles only.
     db.company.findMany({
       where: { workspaceId },
+      select: { id: true, name: true },
       orderBy: { name: "asc" },
     }),
     db.contact.findMany({
       where: { workspaceId, archivedAt: null },
+      select: { id: true, name: true },
       orderBy: { name: "asc" },
       take: 100,
     }),
@@ -87,6 +90,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
           notIn: ["DONE", "LOST"],
         },
       },
+      select: { id: true, title: true },
       orderBy: { updatedAt: "desc" },
       take: 100,
     }),
@@ -114,6 +118,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
   const membershipUserIds = Array.from(
     new Set(memberships.map((membershipItem) => membershipItem.userId)),
   );
+  // The shell's quick-create owner picker (a client component) shows names only.
   const membershipUsers = membershipUserIds.length
     ? await db.user.findMany({
         where: {
@@ -121,6 +126,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
             in: membershipUserIds,
           },
         },
+        select: { id: true, name: true },
       })
     : [];
   const membershipUserMap = new Map(

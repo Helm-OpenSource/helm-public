@@ -54,8 +54,11 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   // A role the routes themselves refuse: its member, holding the reads, gets the closed set's refusal
   // on the terminal and the route's own answer on the website.
   refusedRole?: WorkspaceRole;
+  // The role of the member who reads, in both workspaces. Defaults to OPERATOR; a route
+  // limited to admins is read by an admin, and its refusal covered with `refusedRole`.
+  readerRole?: WorkspaceRole;
 }) {
-  const { routes, website } = options;
+  const { routes, website, readerRole = WorkspaceRole.OPERATOR } = options;
   const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
   // Several routes may share one capability.
   const reads = [...new Set(routes.map((route) => route.capability))];
@@ -78,11 +81,11 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       seeded.alpha = await options.seed(home, "alpha", suffix);
       seeded.beta = await options.seed(other, "beta", suffix);
       const email = (label: string) => `business-reads-${label}-${suffix}@example.test`;
-      member.operator = await addBusinessMember(home, email("operator"), WorkspaceRole.OPERATOR, now);
+      member.operator = await addBusinessMember(home, email("operator"), readerRole, now);
       member.approver = await addBusinessMember(home, email("approver"), WorkspaceRole.ADMIN, now);
       member.second = await addBusinessMember(home, email("second"), WorkspaceRole.OPERATOR, now);
       // The same person as the operator, in another workspace.
-      member.otherOperator = await addBusinessMember(other, email("operator"), WorkspaceRole.OPERATOR, now);
+      member.otherOperator = await addBusinessMember(other, email("operator"), readerRole, now);
       member.otherApprover = await addBusinessMember(other, email("other-approver"), WorkspaceRole.ADMIN, now);
       const claim = async (name: keyof typeof tokens, who: FixtureMember, approver: FixtureMember, scopes: string[]) => {
         const claimed = await claimBusinessAccessToken(who, approver, scopes, now);

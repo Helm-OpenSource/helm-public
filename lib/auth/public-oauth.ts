@@ -603,7 +603,7 @@ export async function finalizePublicOauthLogin(input: {
     };
   }
 
-  const requiresIdentityCompletion = externalScopeOf(activeMembership) === null && shouldRequireFirstLoginIdentityCompletion(input.user);
+  const requiresIdentityCompletion = externalScopeOf(activeMembership) === null && shouldRequireFirstLoginIdentityCompletion({ ...input.user, hasPassword: Boolean(input.user.passwordHash) });
 
   const patchName = normalizeName(input.profile?.name);
   const patchPhone = normalizePhoneNumber(input.profile?.phone ?? "");

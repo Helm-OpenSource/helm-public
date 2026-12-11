@@ -2,6 +2,12 @@
 
 # AGENTS.md
 
+## Before You Start: Ownership and Coordination
+
+- **Confirm ownership.** This repository is the independently buildable public Core, owning the shared product, runtime contracts, and public integration interfaces. Keep customer adaptations, commercial implementation, and specific deployments out. For shared interface changes, document publishable compatibility, upgrade order, and verification in the public PR. Coordinate nonpublic dependencies in authorized channels without linking back from the public PR.
+- **Check for overlap.** Review the primary issue, open PRs, and remote baseline before taking the work. Use a separate branch and working tree as described in §9.1. Keep one writer per working tree. If changes overlap on a file or contract, pause the overlapping work and agree on one owning branch. Do not duplicate shared state.
+- **Match evidence to the change.** Keep entry docs synchronized in both languages and run `check:public-release`; follow all applicable gates in §10. For interface or behavior changes, show the call path, compatibility checks, and rollback. Green CI does not replace customer deployment or runtime acceptance.
+
 ## 1. Purpose
 
 This file is the long-term, project-level execution standard for the Helm repository.
@@ -185,7 +191,7 @@ Default expectations:
 All subsequent Codex / Claude / other-agent parallel tasks must establish
 workspace ownership before editing files.
 
-A shared primary checkout, such as `/Users/tommyqian/Documents/helm-public`, is
+Use `git rev-parse --show-toplevel` to identify the current checkout root. A shared primary checkout is
 for inspection, sync, audit, or short rescue work by default; it is not a
 long-lived implementation WIP area. Any non-trivial implementation, task that
 needs multiple validation rounds, or task likely to span more than one work turn
@@ -229,6 +235,15 @@ Mandatory rules:
   first action is not to keep implementing. First stop implementation, inventory
   the affected worktrees / branches / files, turn the current WIP into an atomic
   commit or move it into an isolated worktree, then record the recovery action.
+
+## 9.3 Handoffs Across People and Tools
+
+Use this workflow for accepted work that needs a handoff to another person, machine, or AI tool. A small change finished by one person needs no extra handoff issue; existing PR gates still apply.
+
+1. For work that can be public, keep one primary issue with the goal, acceptance criteria, latest decisions, implementation PRs and exact commit SHAs, verified and unverified items, the next owner, and the next action. A public PR may link back only to a public primary issue. If the primary issue is private, record the public PR there without a backlink from the public side. Merging one slice does not complete the whole task.
+2. Start from the primary issue. Use your own account to check the applicable rules, latest decisions, working tree, and remote commit before stating the first action you can take. Report missing access or conflicting evidence; do not borrow accounts or guess the status.
+3. Track merged code, executed tests, built artifacts, deployment, configuration and data readiness, actual availability, and outcomes separately. Handoff acknowledgment, tests with substitutes, and older artifacts do not replace runtime acceptance or grant additional authority.
+4. Post only public-safe handoff information here. Do not share private links, raw conversations, credentials, customer data, or recordings. Keep nonpublic handoffs in authorized private channels without references in public issues, PRs, or commits. Follow [SECURITY.en.md](SECURITY.en.md) for security reports.
 
 ## 10. Unified Verification Commands
 

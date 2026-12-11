@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   cookiesMock: vi.fn(),
   redirectMock: vi.fn(),
   getCurrentUserMock: vi.fn(),
+  userHasPasswordMock: vi.fn(),
 }));
 
 vi.mock("next/headers", () => ({
@@ -37,6 +38,7 @@ vi.mock("@/features/auth/first-login-identity-completion-panel", () => ({
 
 vi.mock("@/lib/auth/session", () => ({
   getCurrentUser: mocks.getCurrentUserMock,
+  userHasPassword: mocks.userHasPasswordMock,
 }));
 
 import GettingStartedPage from "@/app/getting-started/page";
@@ -90,8 +92,8 @@ describe("getting-started salvage contract", () => {
       id: "user-1",
       email: "owner@example.com",
       phone: null,
-      passwordHash: null,
     });
+    mocks.userHasPasswordMock.mockResolvedValue(false);
     mocks.cookiesMock.mockResolvedValue(
       createCookieStore({
         "helm-ui-locale": "zh-CN",
@@ -107,5 +109,6 @@ describe("getting-started salvage contract", () => {
     expect(html).toContain("首次登录初始化");
     expect(html).toContain("identity-completion-panel");
     expect(html).not.toContain("3 步");
+    expect(mocks.userHasPasswordMock).toHaveBeenCalledWith("user-1");
   });
 });

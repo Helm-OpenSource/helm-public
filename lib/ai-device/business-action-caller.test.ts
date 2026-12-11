@@ -136,6 +136,7 @@ describe("business action route entry: configuration", () => {
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
+      "llm/logs:GET",
     ]);
   });
 });

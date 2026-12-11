@@ -1,5 +1,5 @@
 import { businessActionNotFound, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import {
   getCaptureSessionDetails,
   summarizeCaptureSessionForTerminal,
@@ -15,11 +15,11 @@ export async function GET(
 ) {
   const caller = await resolveBusinessActionCaller(request, "conversation-capture/[sessionId]/results:GET");
   if (caller.kind === "refused") return caller.response;
-  if (caller.kind === "browser") await requireCurrentUser();
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  const { membership, workspace } = caller.kind === "business_action" ? caller : await getCurrentWorkspaceSession();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const params = await context.params;
-  const session = await getCaptureSessionDetails(workspace.id, params.sessionId);
+  // Someone else's session answers as missing for members who may not read it.
+  const session = await getCaptureSessionDetails(workspace.id, params.sessionId, membership);
 
   if (!session) {
     if (caller.kind === "business_action") return businessActionNotFound();

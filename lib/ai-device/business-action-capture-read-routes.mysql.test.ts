@@ -1,9 +1,10 @@
+import { WorkspaceRole } from "@prisma/client";
 import { vi } from "vitest";
 
-// Call counters around the real session functions and the real read service.
+// Call counters around the real session function and the real read service.
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
-  return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace) };
+  return { ...actual, getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession) };
 });
 vi.mock("@/lib/conversation-capture/capture-session.service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/conversation-capture/capture-session.service")>();
@@ -12,7 +13,7 @@ vi.mock("@/lib/conversation-capture/capture-session.service", async (importOrigi
 
 import { GET as captureResultsRoute } from "@/app/api/conversation-capture/[sessionId]/results/route";
 import { GET as captureSessionRoute } from "@/app/api/conversation-capture/[sessionId]/route";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { getCaptureSessionDetails } from "@/lib/conversation-capture/capture-session.service";
 import { db } from "@/lib/db";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
@@ -37,7 +38,9 @@ const withheld = (marker: string) => [
 const missing = { captureSessionId: "missing-capture-session" };
 
 describeOperatorReadRoutes<Seeded>("operator terminal on the capture session read route", {
-  website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
+  website: { getCurrentWorkspaceSession: vi.mocked(getCurrentWorkspaceSession) },
+  // The seeded sessions have no initiator, so only an admin reads them (canReadWorkspaceActivityRecords).
+  readerRole: WorkspaceRole.ADMIN,
   async seed(workspaceId, marker) {
     const contact = await db.contact.create({ data: { workspaceId, name: `Contact ${marker}`, phone: `phone-${marker}` } });
     const meeting = await db.meeting.create({ data: {

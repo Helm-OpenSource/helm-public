@@ -1,9 +1,10 @@
+import { WorkspaceRole } from "@prisma/client";
 import { vi } from "vitest";
 
-// Call counters around the real session functions and the real read service.
+// Call counters around the real session function and the real read service.
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
-  return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace) };
+  return { ...actual, getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession) };
 });
 vi.mock("@/lib/observability/llm-metrics.service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/observability/llm-metrics.service")>();
@@ -11,14 +12,17 @@ vi.mock("@/lib/observability/llm-metrics.service", async (importOriginal) => {
 });
 
 import { GET as llmLogsRoute } from "@/app/api/llm/logs/route";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { getLLMOverview } from "@/lib/observability/llm-metrics.service";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
 
 // The terminal gets the website's answer: each call's member by ID and name, and its summaries as they are.
 describeOperatorReadRoutes<Record<string, never>>("operator terminal on the LLM call log read route", {
-  website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
+  website: { getCurrentWorkspaceSession: vi.mocked(getCurrentWorkspaceSession) },
+  // The call log is for workspace admins (canReadWorkspaceActivityRecords); an operator is refused.
+  readerRole: WorkspaceRole.ADMIN,
+  refusedRole: WorkspaceRole.OPERATOR,
   async seed(workspaceId, marker, suffix) {
     const caller = await db.user.create({ data: { name: `Caller ${marker}`, email: `llm-log-${marker}-${suffix}@example.test` } });
     await db.lLMCallLog.create({ data: {
