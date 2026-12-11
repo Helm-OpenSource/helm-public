@@ -65,6 +65,16 @@ describe("decideMemberConnectionApproval", () => {
     expect(decideMemberConnectionApproval(approver({ role: WorkspaceRole.OWNER }), target({ userId: "u-approver" }))).toEqual({ allowed: true, basis: "workspace_capability" });
   });
 
+  it("refuses any decision on one's own request where the owner exception is withdrawn", () => {
+    const own = target({ userId: "u-approver" });
+    for (const role of [WorkspaceRole.OWNER, WorkspaceRole.ADMIN]) {
+      for (const purpose of ["approve", "close"] as const) {
+        expect(decideMemberConnectionApproval(approver({ role }), own, purpose, "refused")).toEqual({ allowed: false, reason: "self_approval" });
+      }
+    }
+    expect(decideMemberConnectionApproval(approver({ role: WorkspaceRole.OWNER }), target(), "approve", "refused")).toEqual({ allowed: true, basis: "workspace_capability" });
+  });
+
   it("denies when either membership is not active", () => {
     expect(decideMemberConnectionApproval(approver({ role: WorkspaceRole.OWNER, membershipActive: false }), target())).toEqual({ allowed: false, reason: "approver_inactive" });
     expect(decideMemberConnectionApproval(approver({ role: WorkspaceRole.OWNER }), target({ membershipActive: false }))).toEqual({ allowed: false, reason: "target_inactive" });

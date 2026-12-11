@@ -30,14 +30,22 @@ const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 const MAX_REQUESTS_PER_BUCKET = 10;
 const MAX_REQUESTS_GLOBAL = 300;
 
-export async function requestAiDevicePairing(input: {
-  clientType: MemberMcpClientType;
-  deviceLabel: string;
-  source: string | null;
-  now?: Date;
-}) {
+type PairingInput = { deviceLabel: string; source: string | null; now?: Date };
+
+export async function requestAiDevicePairing(input: PairingInput & { clientType: MemberMcpClientType }) {
   const config = readAiDeviceConfig();
   if (!config) throw new AiDeviceError("disabled");
+  return createDevicePairing(config, () => mintAiDeviceSecret("poll"), input);
+}
+
+// Every credential family pairs through this table and shares its request
+// budget; the audience and client type written here fix the family, and each
+// family's bind and claim require both to match.
+export async function createDevicePairing(
+  config: { audience: string; verificationUri: string },
+  mintPoll: () => { value: string; digest: string },
+  input: PairingInput & { clientType: string },
+) {
   const label = normalizeDeviceLabel(input.deviceLabel);
   if (!label) throw new AiDeviceError("invalid_input");
   const now = input.now ?? new Date();
@@ -46,7 +54,7 @@ export async function requestAiDevicePairing(input: {
   const sourceDigest = digestAiDeviceSecret(`ai-device-source:${bucket}`);
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = generateSeatDevicePairingCode();
-    const polling = mintAiDeviceSecret("poll");
+    const polling = mintPoll();
     try {
       await runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
         // Retain spent rows until expiry so cancellation cannot evade the
