@@ -21,11 +21,14 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
+  "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
   "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
   "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
   "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
@@ -98,6 +101,11 @@ async function refuseIdentified(
     log("refusal_audit_failed", { route, error: errorForm(error) });
   }
   return answer(REFUSALS[reason]);
+}
+
+/** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
+export function businessActionNotFound(): Response {
+  return answer(null);
 }
 
 /**
