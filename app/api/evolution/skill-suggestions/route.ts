@@ -1,4 +1,4 @@
-import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import {
   canManageWorkspaceInsights,
@@ -15,6 +15,7 @@ export async function GET(request: Request) {
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
 
   if (!canManageWorkspaceInsights(membership.role)) {
+    if (caller.kind === "business_action") return refuseBusinessActionRole(caller);
     return errorResponse(
       getInsightGovernanceDeniedMessage(english),
       "INSIGHT_GOVERNANCE_REQUIRED",

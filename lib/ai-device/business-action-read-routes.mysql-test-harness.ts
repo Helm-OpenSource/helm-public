@@ -29,6 +29,13 @@ export type OperatorReadRoute<Seeded> = {
   reached: Mock;
   // Text the answer shows for one workspace's rows. Defaults to the marker itself.
   shows?: (marker: Marker) => string;
+  // For a route that hands the terminal a summary: the terminal's answer, given
+  // the website's to the same member. Defaults to the website's answer itself.
+  terminal?: (website: unknown) => unknown;
+  // Text the website shows for one workspace's rows and the terminal must not.
+  withheld?: (marker: Marker) => string[];
+  // For a route that reads one record: rows that name a record that is not there.
+  missing?: Seeded;
 };
 type Marker = "alpha" | "beta";
 // The session functions a route's website path calls, wrapped call-counters on the real ones.
@@ -36,32 +43,38 @@ export type WebsiteSession = Partial<Record<"requireCurrentUser" | "getCurrentWo
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const write = "fixture.record-change.submit";
+// Another read, offered but behind no route, so a one-route suite still has a read that is not the route's.
+const spareRead = "fixture.record.read";
 const site = "https://site.example.test";
 
 export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   routes: OperatorReadRoute<Seeded>[];
   seed: (workspaceId: string, marker: Marker, suffix: string) => Promise<Seeded>;
   website: WebsiteSession;
+  // A role the routes themselves refuse: its member, holding the reads, gets the closed set's refusal
+  // on the terminal and the route's own answer on the website.
+  refusedRole?: WorkspaceRole;
 }) {
   const { routes, website } = options;
   const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
-  const reads = routes.map((route) => route.capability);
+  // Several routes may share one capability.
+  const reads = [...new Set(routes.map((route) => route.capability))];
   const offer = (capabilities: string[]) => JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: capabilities });
 
   (databaseUrl ? describe.sequential : describe.skip)(title, () => {
     let home: string;
     let other: string;
     const seeded = {} as Record<Marker, Seeded>;
-    const member = {} as Record<"operator" | "approver" | "second" | "otherOperator" | "otherApprover", FixtureMember>;
-    const tokens = {} as Record<"full" | "writeOnly" | "firstOnly" | "secondOnly" | "revoked" | "aiClient" | "other", string>;
+    const member = {} as Record<"operator" | "approver" | "second" | "refused" | "otherOperator" | "otherApprover", FixtureMember>;
+    const tokens = {} as Record<"full" | "writeOnly" | "firstOnly" | "secondOnly" | "revoked" | "aiClient" | "refused" | "other", string>;
     const connections = {} as Record<keyof typeof tokens, string>;
 
     beforeAll(async () => {
       if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
       enableBusinessActionChannel(routes.map((route) => route.key));
       const now = await databaseNow();
-      home = await createBusinessWorkspace(`business-reads-home-${suffix}`, [...reads, write]);
-      other = await createBusinessWorkspace(`business-reads-other-${suffix}`, [...reads, write]);
+      home = await createBusinessWorkspace(`business-reads-home-${suffix}`, [...reads, spareRead, write]);
+      other = await createBusinessWorkspace(`business-reads-other-${suffix}`, [...reads, spareRead, write]);
       seeded.alpha = await options.seed(home, "alpha", suffix);
       seeded.beta = await options.seed(other, "beta", suffix);
       const email = (label: string) => `business-reads-${label}-${suffix}@example.test`;
@@ -79,13 +92,17 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       await claim("full", member.operator, member.approver, reads);
       await claim("writeOnly", member.operator, member.approver, [write]);
       await claim("firstOnly", member.operator, member.approver, [reads[0]!]);
-      await claim("secondOnly", member.operator, member.approver, [reads[1]!]);
+      await claim("secondOnly", member.operator, member.approver, [reads[1] ?? spareRead]);
       await claim("revoked", member.second, member.approver, reads);
       await revokeMemberAgentConnection({ workspaceId: home, connectionId: connections.revoked, actor: member.second.actor, now });
       // A business credential whose connection is not the operator terminal's.
       await claim("aiClient", member.second, member.approver, reads);
       await db.memberAgentConnection.update({ where: { id: connections.aiClient }, data: { clientType: "codex" } });
       await claim("other", member.otherOperator, member.otherApprover, [...reads, write]);
+      if (options.refusedRole) {
+        member.refused = await addBusinessMember(home, email("refused"), options.refusedRole, now);
+        await claim("refused", member.refused, member.approver, reads);
+      }
     });
     beforeEach(() => {
       for (const spy of [...Object.values(website), ...routes.map((route) => route.reached)]) spy?.mockClear();
@@ -136,7 +153,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
     };
 
     describe.each(routes)("$key", (route) => {
-      it("answers the terminal exactly what the website answers the same member, and writes the same rows", async () => {
+      it("answers the terminal what the website answers the same member, and writes the same rows", async () => {
         const beforeWebsite = await events(home);
         const browser = await asWebsite(member.operator, () => get(route, seeded.alpha, null));
         const websiteEvents = await eventsSince(home, beforeWebsite);
@@ -148,10 +165,27 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         expect(route.reached).toHaveBeenCalledTimes(2);
         expect([browser.status, terminal.status]).toEqual([200, 200]);
         const body = await terminal.json();
-        expect(body).toEqual(await browser.json());
+        const websiteBody = await browser.json();
+        expect(body).toEqual(route.terminal ? route.terminal(websiteBody) : websiteBody);
+        for (const text of route.withheld?.("alpha") ?? []) {
+          expect(JSON.stringify(websiteBody)).toContain(text);
+          expect(JSON.stringify(body)).not.toContain(text);
+        }
         expect(JSON.stringify(body)).toContain(shows(route, "alpha"));
         expect(JSON.stringify(body)).not.toContain(shows(route, "beta"));
         expect(terminalEvents).toEqual(websiteEvents);
+      });
+
+      const { missing: absent } = route;
+      if (absent) it("answers the terminal the closed set's bodiless 404 for a record that is not there", async () => {
+        const missing = (token: string | null) => get(route, absent, token);
+        const before = await auditRows(home);
+        const browser = await asWebsite(member.operator, () => missing(null));
+        expect(browser.status).toBe(404);
+        expect(await browser.text()).not.toBe("");
+        const terminal = await missing(tokens.full);
+        expect([terminal.status, terminal.headers.get("cache-control"), await terminal.text()]).toEqual([404, "no-store", ""]);
+        expect(await auditRows(home)).toBe(before);
       });
 
       it("reads only the credential's own workspace, and refuses there once its workspace stops offering the read", async () => {
@@ -172,7 +206,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
           expect(await auditRows(other)).toBe(audits + 1);
           expect(await events(other)).toHaveLength(eventsBefore);
         } finally {
-          await db.workspace.update({ where: { id: other }, data: { featureFlagsJson: offer([...reads, write]) } });
+          await db.workspace.update({ where: { id: other }, data: { featureFlagsJson: offer([...reads, spareRead, write]) } });
         }
       });
 
@@ -207,6 +241,28 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
           expect(rows).toHaveLength(rowsBefore + 1);
           expect(rows.filter((row) => row.route === route.key)).toEqual([{ route: route.key, capability: route.capability, code: "scope_missing" }]);
         }
+      });
+    });
+
+    // The route's own role check refuses the terminal as the entry refuses a missing
+    // capability: the closed set's 403 and one audit row. The website keeps the route's answer.
+    if (options.refusedRole) describe.each(routes)("$key for a role the route refuses", (route) => {
+      it("refuses the terminal from the closed set with one audit row, and keeps the website's own refusal", async () => {
+        const beforeWebsite = await auditRows(home);
+        const browser = await asWebsite(member.refused, () => get(route, seeded.alpha, null));
+        const websiteBody = await browser.text();
+        expect(browser.status).toBe(403);
+        expect(websiteBody).not.toContain("route_not_allowed");
+        expect(await auditRows(home)).toBe(beforeWebsite);
+        route.reached.mockClear();
+        const beforeTerminal = await auditRows(home);
+        const terminal = await get(route, seeded.alpha, tokens.refused);
+        expect([terminal.status, terminal.headers.get("cache-control"), await terminal.text()])
+          .toEqual([403, "no-store", JSON.stringify({ error: { code: "route_not_allowed" } })]);
+        neitherReached(route);
+        expect(await auditRows(home)).toBe(beforeTerminal + 1);
+        const rows = (await refusalRows(connections.refused)).map((row) => JSON.parse(row.payload ?? "null"));
+        expect(rows.filter((row) => row.route === route.key)).toEqual([{ route: route.key, capability: route.capability, code: "role_refused" }]);
       });
     });
 
