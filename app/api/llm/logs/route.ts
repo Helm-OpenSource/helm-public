@@ -1,5 +1,6 @@
 import { subDays } from "date-fns";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
+import { canReadWorkspaceActivityRecords } from "@/lib/auth/settings-governance";
 import { getLLMOverview } from "@/lib/observability/llm-metrics.service";
 import { serverErrorMessage } from "@/lib/http/server-error";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
@@ -8,13 +9,18 @@ export async function GET(request: Request) {
   let english = false;
 
   try {
-    await requireCurrentUser();
-    const workspace = await getCurrentWorkspace();
+    const { membership, workspace } = await getCurrentWorkspaceSession();
     english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
+    if (!canReadWorkspaceActivityRecords(membership.role)) {
+      return Response.json(
+        { success: false, message: english ? "Only workspace admins can read LLM call logs" : "只有工作区管理员可以查看 LLM 调用日志" },
+        { status: 403 },
+      );
+    }
     const { searchParams } = new URL(request.url);
     const days = Number(searchParams.get("days") ?? "7");
     const since = Number.isFinite(days) && days > 0 ? subDays(new Date(), days) : undefined;
-    const overview = await getLLMOverview(workspace.id, since);
+    const overview = await getLLMOverview(workspace.id, since, { recentLogs: true });
 
     return Response.json({
       success: true,

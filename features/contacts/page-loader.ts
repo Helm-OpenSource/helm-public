@@ -28,8 +28,10 @@ export async function loadContactDetailPageData(contactId: string) {
         where: { workspaceId: workspace.id },
         orderBy: { updatedAt: "desc" },
       }),
+      // Other contacts appear only as names to pick from.
       db.contact.findMany({
         where: { workspaceId: workspace.id, id: { not: contactId }, archivedAt: null },
+        select: { id: true, name: true },
         orderBy: { name: "asc" },
       }),
       generateRecommendationsForObject({

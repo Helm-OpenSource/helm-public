@@ -60,7 +60,8 @@ export async function getInboxViewerEmail(workspaceId: string, userId: string) {
  * slice here.
  */
 export const inboxThreadInclude = {
-  contact: true,
+  // The thread view shows the contact with how to reach them.
+  contact: { select: { id: true, name: true, email: true, phone: true } },
   company: true,
   opportunity: true,
   messages: {
