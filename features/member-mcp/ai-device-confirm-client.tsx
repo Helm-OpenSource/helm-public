@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { memberMcpClientLabel } from "@/lib/member-mcp/client-types";
 
 type Pairing = {
   pairingId: string;
@@ -97,13 +98,13 @@ export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, fa
         <label className="block">已批准的接入
           <select required className="block w-full rounded-md border p-2" disabled={pending || !!pair} value={connectionId} onChange={event => setConnectionId(event.target.value)}>
             <option value="">请选择</option>
-            {approved.map(row => <option key={row.id} value={row.id}>{row.label} · {row.clientType}</option>)}
+            {approved.map(row => <option key={row.id} value={row.id}>{row.label} · {memberMcpClientLabel(row.clientType)}</option>)}
           </select>
         </label>
         <label className="block">设备显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>
         {pair && <>
           <dl className="space-y-1 rounded-md border p-3 text-sm">
-            <dt className="font-medium">发起设备（客户端自报）</dt><dd>{pair.deviceLabel} · {pair.clientType}</dd>
+            <dt className="font-medium">发起设备（客户端自报）</dt><dd>{pair.deviceLabel} · {memberMcpClientLabel(pair.clientType)}</dd>
             <dt className="font-medium">发起时间</dt><dd><time dateTime={pair.requestedAt}>{new Date(pair.requestedAt).toLocaleString("zh-CN")}</time></dd>
             <dt className="font-medium">获批范围</dt><dd>{pair.scopes.join("、")}{pair.destinationPolicyRef ? ` · ${pair.destinationPolicyRef}` : ""}</dd>
           </dl>

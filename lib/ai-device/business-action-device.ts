@@ -168,14 +168,17 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
   }, TX), retries);
 }
 
-type BusinessRevokeReason = "device_logout" | "refresh_reuse" | "membership_inactive";
+type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";
+// Only these also end the approval; the rest end the device session alone.
+const APPROVAL_REVOKING: ReadonlySet<BusinessRevokeReason> = new Set(["refresh_reuse", "membership_inactive"]);
 
-// Logging out ends this device session only: the approval stays and the member
-// pairs again with their password. A replayed refresh credential is treated as
-// theft and also revokes the approval, as does the member leaving ACTIVE.
+// Logging out on the device, or ending the session on the website, ends this
+// device session only: the approval stays and the member pairs again with their
+// password. A replayed refresh credential is treated as theft and also revokes
+// the approval, as does the member leaving ACTIVE.
 // A session whose grant is not revoked here stops at its next request, since
 // every use re-reads the connection's status and version.
-async function endBusinessActionInTx(
+export async function endBusinessActionInTx(
   tx: Prisma.TransactionClient,
   row: ConnectionRow,
   input: { now: Date; reason: BusinessRevokeReason; by: { userId: string; name: string }; grant?: Grant },
@@ -187,7 +190,7 @@ async function endBusinessActionInTx(
       data: { revokedAt: now, version: { increment: 1 } },
     });
   }
-  const approvalRevoked = reason !== "device_logout" && (row.status === ACTION_REQUESTED || row.status === ACTION_APPROVED);
+  const approvalRevoked = APPROVAL_REVOKING.has(reason) && (row.status === ACTION_REQUESTED || row.status === ACTION_APPROVED);
   if (approvalRevoked) {
     await tx.memberAgentConnection.update({
       where: { id: row.id, status: row.status, version: row.version },
@@ -222,6 +225,16 @@ export async function revokeBusinessActionsOfDepartedMemberInTx(
   } });
   for (const row of rows) await endBusinessActionInTx(tx, row, { now: input.now, reason: "membership_inactive", by: input.by });
   return rows.length;
+}
+
+// Live device sessions by connection, for the connection list.
+export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
+  if (connectionIds.length === 0) return {};
+  const grants = await db.aiDeviceGrant.findMany({
+    where: { connectionId: { in: [...connectionIds] }, revokedAt: null, expiresAt: { gt: now } },
+    select: { connectionId: true, expiresAt: true },
+  });
+  return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
 }
 
 export async function refreshBusinessActionDevice(token: string, fixtureTime?: Date): Promise<BusinessActionGrantAnswer | null> {

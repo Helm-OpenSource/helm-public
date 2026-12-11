@@ -13,7 +13,7 @@ export async function getLLMOverview(workspaceId: string, since?: Date) {
         : {}),
     },
     include: {
-      user: true,
+      user: { select: { id: true, name: true } },
     },
     orderBy: [{ createdAt: "desc" }],
     take: 80,

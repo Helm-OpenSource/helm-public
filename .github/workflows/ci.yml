@@ -836,6 +836,9 @@ jobs:
       - name: Verify one-time auth code claims against MySQL
         run: npm run test:auth-verification-code:mysql
 
+      - name: Verify read routes return people by ID and name only against MySQL
+        run: npm run test:api-user-fields:mysql
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL
