@@ -24,7 +24,7 @@ export async function getCorrections(args: { workspaceId: string; memoryFactId: 
       memoryFactId: args.memoryFactId,
     },
     include: {
-      correctedByUser: true,
+      correctedByUser: { select: { id: true, name: true } },
     },
     orderBy: { createdAt: "desc" },
   });

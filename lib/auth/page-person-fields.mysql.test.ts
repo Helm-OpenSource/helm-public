@@ -17,6 +17,7 @@ import { loadContactDetailPageData } from "@/features/contacts/page-loader";
 import { getDashboardData } from "@/features/dashboard/queries";
 import { getInboxData } from "@/features/inbox/queries";
 import { getMeetingDetailData } from "@/features/meetings/queries";
+import { getWorkspaceLayoutData } from "@/features/workspace/queries";
 
 /**
  * Workspace pages hand client components only the contact and member fields
@@ -155,5 +156,18 @@ mysql("people in workspace page data", () => {
     expectAbsent(text, { ...shown, title: "Fixture title" }, "dashboard, shown contact");
     expectAbsent(text, other, "dashboard, other contact");
     expectAbsent(text, member, "dashboard, member");
+  });
+
+  it("hands the shell's quick-create pickers names and titles only", async () => {
+    const { quickCreateData } = await getWorkspaceLayoutData(workspaceId, userId);
+    expect(quickCreateData.memberships.map((membership) => membership.user)).toEqual([{ id: userId, name: "Fixture Member" }]);
+    expect.soft(quickCreateData.companies).toEqual([{ id: companyId, name: "Fixture Company" }]);
+    expect.soft(quickCreateData.contacts).toEqual([{ id: otherId, name: "Other Contact" }, named()]);
+    expect.soft(quickCreateData.opportunities.map((opportunity) => Object.keys(opportunity).sort())).toEqual([["id", "title"]]);
+    expect.soft(quickCreateData.opportunities.map((opportunity) => opportunity.title)).toEqual(["Fixture opportunity"]);
+    const text = JSON.stringify(quickCreateData);
+    expectAbsent(text, member, "quick-create, member");
+    expectAbsent(text, shown, "quick-create, shown contact");
+    expectAbsent(text, other, "quick-create, other contact");
   });
 });

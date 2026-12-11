@@ -1799,6 +1799,7 @@ export async function completeFirstLoginIdentityCompletionAction(
   const sessionUser = await requireCurrentUser();
   const user = await db.user.findUnique({
     where: { id: sessionUser.id },
+    omit: { passwordHash: true },
     include: {
       memberships: {
         where: {
@@ -1833,7 +1834,7 @@ export async function completeFirstLoginIdentityCompletionAction(
   const existingNormalizedPhone = normalizePhoneNumber(user.phone ?? "");
   const requiresEmailCompletion = !existingNormalizedEmail;
   const requiresPhoneCompletion = !existingNormalizedPhone;
-  const requiresPasswordSetup = !user.passwordHash;
+  const requiresPasswordSetup = !(await userHasPassword(user.id));
   const normalizedInputEmail = normalizeEmailAddress(parsed.data.email ?? "");
   const normalizedInputPhone = normalizePhoneNumber(parsed.data.phone ?? "");
 
