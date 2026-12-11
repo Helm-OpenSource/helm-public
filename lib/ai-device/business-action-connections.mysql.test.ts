@@ -3,11 +3,13 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import {
   decideMemberAgentConnection,
+  listApprovableMemberAgentConnections,
+  listMyMemberAgentConnections,
   requestMemberAgentConnection,
   revokeMemberAgentConnection,
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
-import type { MemberMcpClientType } from "@/lib/member-mcp/client-types";
+import { MEMBER_MCP_CLIENT_TYPES } from "@/lib/member-mcp/client-types";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -60,8 +62,13 @@ mysql("business action connection request and approval", () => {
       resourceType: "business_action", clientType: "operator_cli", status: "requested",
       scopes: offered.slice(0, 2), destinationPolicyRef: null,
     });
+    const listed = { id: requested.id, resourceType: "business_action", clientType: "operator_cli", scopes: offered.slice(0, 2) };
+    expect((await listApprovableMemberAgentConnections(workspaceId, members.admin.actor, now)).connections)
+      .toContainEqual(expect.objectContaining({ ...listed, status: "requested" }));
     const approved = await decide("admin", requested.id);
     expect(approved).toMatchObject({ status: "approved", decidedByUserId: members.admin.actor.userId });
+    expect(await listMyMemberAgentConnections(workspaceId, members.operator.actor.userId, now))
+      .toContainEqual(expect.objectContaining({ ...listed, status: "approved" }));
     const row = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
     expect(row.status).toBe("action_approved");
     expect(row.claimDeadlineAt?.getTime()).toBe(now.getTime() + 30 * 86_400_000);
@@ -96,8 +103,9 @@ mysql("business action connection request and approval", () => {
   });
 
   it("admits only the operator terminal to business actions, at request and at approval", async () => {
-    const codex = "codex" as MemberMcpClientType;
-    expect(await outcome(request("operator", { clientType: codex }))).toBe("CLIENT_NOT_APPROVED");
+    for (const clientType of MEMBER_MCP_CLIENT_TYPES) {
+      expect(await outcome(request("operator", { clientType })), clientType).toBe("CLIENT_NOT_APPROVED");
+    }
     for (const other of [
       { resourceType: "shared_business_read", scopeIds: ["identity.read"] },
       { resourceType: "member_collaboration", scopeIds: undefined },
@@ -107,18 +115,46 @@ mysql("business action connection request and approval", () => {
       workspaceId, userId: members.operator.actor.userId, membershipId: members.operator.membershipId,
       deviceLabel: "Fixture row", requestedAt: now,
     };
-    const aiOnBusiness = await db.memberAgentConnection.create({ data: {
-      ...base, clientType: "codex", deviceRef: `device:ai-on-business-${suffix}`, resourceType: "business_action",
+    const aiOnBusiness = await Promise.all(MEMBER_MCP_CLIENT_TYPES.map((clientType) => db.memberAgentConnection.create({ data: {
+      ...base, clientType, deviceRef: `device:${clientType}-on-business-${suffix}`, resourceType: "business_action",
       scopesJson: JSON.stringify(offered.slice(0, 1)), status: "action_requested",
-    } });
+    } })));
     const terminalOnShared = await db.memberAgentConnection.create({ data: {
       ...base, clientType: "operator_cli", deviceRef: `device:terminal-on-shared-${suffix}`, resourceType: "shared_business_read",
       destinationPolicyRef: "fixture.managed.v1", scopesJson: JSON.stringify(["identity.read"]), status: "shared_requested",
     } });
-    expect(await outcome(decide("admin", aiOnBusiness.id))).toBe("CLIENT_NOT_APPROVED");
-    expect(await outcome(decide("admin", terminalOnShared.id))).toBe("CLIENT_NOT_APPROVED");
-    for (const id of [aiOnBusiness.id, terminalOnShared.id]) {
+    for (const row of [...aiOnBusiness, terminalOnShared]) {
+      expect(await outcome(decide("admin", row.id)), row.clientType).toBe("CLIENT_NOT_APPROVED");
+    }
+    const ids = [...aiOnBusiness.map((row) => row.id), terminalOnShared.id];
+    for (const id of ids) {
       expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id } })).decidedAt).toBeNull();
+    }
+    // Directly written fixture rows; they would otherwise count against the member's open requests.
+    await db.memberAgentConnection.deleteMany({ where: { id: { in: ids } } });
+  });
+
+  it("stores and reads back 512 approved capabilities of 80 characters from a 1024-capability workspace list", async () => {
+    // Letters only (capability IDs take no digits), each padded to 80 characters.
+    const letters = (n: number): string => (n < 26 ? "" : letters(Math.floor(n / 26))) + String.fromCharCode(97 + (n % 26));
+    const ids = Array.from({ length: 1024 }, (_, index) => {
+      const tail = `.${letters(index)}`;
+      return `fixture.${"x".repeat(80 - "fixture.".length - tail.length)}${tail}`;
+    });
+    await db.workspace.update({ where: { id: workspaceId }, data: {
+      featureFlagsJson: JSON.stringify({ ...flags, businessActionCapabilities: ids }),
+    } });
+    try {
+      const requested = await request("operator", { scopeIds: ids.slice(0, 512) });
+      expect(await decide("admin", requested.id)).toMatchObject({ status: "approved" });
+      const row = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
+      expect(row.scopesJson.length).toBe(512 * 83 + 1);
+      expect(JSON.parse(row.scopesJson)).toEqual(ids.slice(0, 512));
+      expect(await listMyMemberAgentConnections(workspaceId, members.operator.actor.userId, now))
+        .toContainEqual(expect.objectContaining({ id: requested.id, status: "approved", scopes: ids.slice(0, 512) }));
+      await revokeMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: members.operator.actor, now });
+    } finally {
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify(flags) } });
     }
   });
 

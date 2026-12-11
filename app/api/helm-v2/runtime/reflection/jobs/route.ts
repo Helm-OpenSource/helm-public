@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { z } from "zod";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import {
@@ -16,9 +17,11 @@ const queueSchema = z.object({
   meetingId: z.string().min(1),
 });
 
-export async function GET() {
-  await requireCurrentUser();
-  const workspace = await getCurrentWorkspace();
+export async function GET(request: Request) {
+  const caller = await resolveBusinessActionCaller(request, "helm-v2/runtime/reflection/jobs:GET");
+  if (caller.kind === "refused") return caller.response;
+  if (caller.kind === "browser") await requireCurrentUser();
+  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const data = await listReflectionJobsForWorkspace(workspace.id);
   return Response.json({ success: true, data });
 }

@@ -48,7 +48,7 @@ const SHARED_READ: PairingFamily = {
   },
 };
 
-type BindingInput = {
+export type BindingInput = {
   authSessionId: string;
   userId: string;
   workspaceId: string;

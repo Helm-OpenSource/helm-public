@@ -8,9 +8,11 @@ import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { decideDevicePairing, lookupDevicePairing, type PairingFamily } from "./binding";
 import {
   ACTION_APPROVED,
+  ACTION_REQUESTED,
   BUSINESS_ACTION_ACCESS_TTL,
   BUSINESS_ACTION_RESOURCE,
   BUSINESS_ACTION_SESSION_TTL,
+  businessActionDeviceSchemas,
   grantedBusinessCapabilities,
   mintBusinessActionSecret,
   readBusinessActionConfig,
@@ -19,13 +21,14 @@ import {
 } from "./business-action-contract";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
-import { sameGenerations } from "./grants";
+import { findRefreshGrant, rotateDeviceGrant, sameGenerations } from "./grants";
 import { AiDeviceError, createDevicePairing } from "./pairing";
 import { readDeviceMemberStanding } from "./shared-device-standing";
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
 const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 type ConnectionRow = Prisma.MemberAgentConnectionGetPayload<object>;
+type Grant = Prisma.AiDeviceGrantGetPayload<object>;
 
 export type BusinessActionIdentity = {
   subjectId: string;
@@ -38,14 +41,19 @@ export type BusinessActionIdentity = {
 
 // What a business-action credential needs from its connection at this moment:
 // an approval still in force, the same active internal membership, and the
-// capabilities both approved and still offered by the workspace.
+// capabilities both approved and still offered by the workspace. Pairing does
+// not consume an approval, so one decided before the member's current joining
+// (they left and were re-activated since) no longer counts, even where the
+// departure did not revoke it. Bind, claim, refresh and classification all
+// read this.
 export async function readBusinessActionStanding(tx: Prisma.TransactionClient, row: ConnectionRow, audience: string, now: Date) {
   if (row.resourceType !== BUSINESS_ACTION_RESOURCE || row.clientType !== OPERATOR_CLI_CLIENT_TYPE
     || row.status !== ACTION_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
   const member = await readDeviceMemberStanding(tx, row);
-  const policy = member && readBusinessActionPolicy(member.featureFlagsJson);
+  if (!member || !row.decidedAt || row.decidedAt < member.generations.membershipJoinedAt) return null;
+  const policy = readBusinessActionPolicy(member.featureFlagsJson);
   const scopes = policy ? grantedBusinessCapabilities(readStoredBusinessActionScopes(row.scopesJson), policy) : [];
-  if (!member || scopes.length === 0) return null;
+  if (scopes.length === 0) return null;
   const identity: BusinessActionIdentity = {
     subjectId: row.userId, membershipId: row.membershipId, workspaceId: row.workspaceId,
     connectionId: row.id, audience, scopes,
@@ -98,8 +106,9 @@ export type BusinessActionGrantAnswer = {
 type Claim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 // One live session per approval. The approval is not consumed: once a session
-// has ended (expired or logged out) a new password-confirmed pairing replaces
-// its grant row, and the ended session's tokens can never match again.
+// has ended (expired, logged out, or invalidated by a password change or
+// membership re-entry) a new password-confirmed pairing replaces its grant row,
+// and the ended session's tokens can never match again.
 export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
@@ -124,7 +133,8 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       ? await readBusinessActionStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
-    if (previous && !previous.revokedAt && previous.expiresAt > now) throw new AiDeviceError("state_conflict");
+    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
+    if (previousLive) throw new AiDeviceError("state_conflict");
     const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
@@ -156,4 +166,141 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
     return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
   }, TX), retries);
+}
+
+type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";
+// Only these also end the approval; the rest end the device session alone.
+const APPROVAL_REVOKING: ReadonlySet<BusinessRevokeReason> = new Set(["refresh_reuse", "membership_inactive"]);
+
+// Logging out on the device, or ending the session on the website, ends this
+// device session only: the approval stays and the member pairs again with their
+// password. A replayed refresh credential is treated as theft and also revokes
+// the approval, as does the member leaving ACTIVE.
+// A session whose grant is not revoked here stops at its next request, since
+// every use re-reads the connection's status and version.
+export async function endBusinessActionInTx(
+  tx: Prisma.TransactionClient,
+  row: ConnectionRow,
+  input: { now: Date; reason: BusinessRevokeReason; by: { userId: string; name: string }; grant?: Grant },
+) {
+  const { now, reason, by, grant } = input;
+  if (grant) {
+    await tx.aiDeviceGrant.update({
+      where: { id: grant.id, version: grant.version, revokedAt: null },
+      data: { revokedAt: now, version: { increment: 1 } },
+    });
+  }
+  const approvalRevoked = APPROVAL_REVOKING.has(reason) && (row.status === ACTION_REQUESTED || row.status === ACTION_APPROVED);
+  if (approvalRevoked) {
+    await tx.memberAgentConnection.update({
+      where: { id: row.id, status: row.status, version: row.version },
+      data: { status: "revoked", revokedAt: now, revokedByUserId: by.userId, version: { increment: 1 } },
+    });
+  }
+  await writeAuditLog({
+    workspaceId: row.workspaceId, userId: by.userId, actor: by.name, actorType: "USER",
+    actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection", targetId: row.id,
+    summary: "撤销业务操作终端凭据", payload: { reason, approvalRevoked },
+  }, { client: tx });
+}
+
+// Grants of another family are untouched.
+async function revokeBusinessGrantInTx(tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "device_logout" | "refresh_reuse") {
+  if (grant.revokedAt) return;
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (row?.resourceType !== BUSINESS_ACTION_RESOURCE) return;
+  await endBusinessActionInTx(tx, row, { now, reason, by: { userId: row.userId, name: "Operator terminal" }, grant });
+}
+
+// Runs in the transaction that takes the member out of ACTIVE. Pairing does
+// not consume an approval, so without this a re-activated member (perhaps in
+// another role) would pair again on it without anyone deciding again.
+export async function revokeBusinessActionsOfDepartedMemberInTx(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; userId: string; by: { userId: string; name: string }; now: Date },
+) {
+  const rows = await tx.memberAgentConnection.findMany({ where: {
+    workspaceId: input.workspaceId, userId: input.userId, resourceType: BUSINESS_ACTION_RESOURCE,
+    status: { in: [ACTION_REQUESTED, ACTION_APPROVED] },
+  } });
+  for (const row of rows) await endBusinessActionInTx(tx, row, { now: input.now, reason: "membership_inactive", by: input.by });
+  return rows.length;
+}
+
+// Live device sessions by connection, for the connection list.
+export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
+  if (connectionIds.length === 0) return {};
+  const grants = await db.aiDeviceGrant.findMany({
+    where: { connectionId: { in: [...connectionIds] }, revokedAt: null, expiresAt: { gt: now } },
+    select: { connectionId: true, expiresAt: true },
+  });
+  return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
+}
+
+export async function refreshBusinessActionDevice(token: string, fixtureTime?: Date): Promise<BusinessActionGrantAnswer | null> {
+  const config = readBusinessActionConfig();
+  if (!config) return null;
+  return rotateDeviceGrant<BusinessActionIdentity>({
+    audience: config.audience,
+    standing: (tx, row, now) => readBusinessActionStanding(tx, row, config.audience, now),
+    ready: () => true,
+    mint: mintBusinessActionSecret,
+    accessTtl: BUSINESS_ACTION_ACCESS_TTL,
+    revoke: revokeBusinessGrantInTx,
+  }, token, fixtureTime);
+}
+
+export async function revokeBusinessActionDevice(token: string, now = new Date()) {
+  await runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const hit = await findRefreshGrant(tx, digestAiDeviceSecret(token));
+    if (hit) await revokeBusinessGrantInTx(tx, hit.grant, now, "device_logout");
+  }, TX), retries);
+}
+
+export type BusinessActionCaller = {
+  userId: string;
+  membershipId: string;
+  workspaceId: string;
+  connectionId: string;
+  grantId: string;
+  accessDigest: string;
+  // Capabilities approved for this connection and still offered, read now.
+  scopes: readonly string[];
+  expiresAt: Date;
+};
+
+export type BusinessActionAccessClassification =
+  | ({ ok: true } & BusinessActionCaller)
+  | { ok: false; code: "channel_disabled" | "token_invalid" | "token_expired" | "credential_revoked" | "standing_lost" };
+
+// Says which member and connection an access credential belongs to, and what
+// it may do right now. Read-only: it never writes. Pass the caller's business
+// transaction as `client` so this decision and the action read one snapshot.
+// Every call re-reads the grant, the connection (status, version, scopes), the
+// membership, the password and membership generations and the workspace
+// policy, so a revocation refuses the very next request.
+export async function classifyBusinessActionAccessToken(
+  accessToken: string,
+  options: { client?: Prisma.TransactionClient; now?: Date } = {},
+): Promise<BusinessActionAccessClassification> {
+  const config = readBusinessActionConfig();
+  if (!config) return { ok: false, code: "channel_disabled" };
+  if (!businessActionDeviceSchemas.accessToken.safeParse(accessToken).success) return { ok: false, code: "token_invalid" };
+  const reader: Prisma.TransactionClient = options.client ?? db;
+  const accessDigest = digestAiDeviceSecret(accessToken);
+  const grant = await reader.aiDeviceGrant.findUnique({ where: { accessDigest } });
+  if (!grant || grant.audience !== config.audience) return { ok: false, code: "token_invalid" };
+  if (grant.revokedAt) return { ok: false, code: "credential_revoked" };
+  const now = await aiDeviceNow(reader, options.now);
+  if (grant.expiresAt <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
+  const row = await reader.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (!row || row.version !== grant.connectionVersion || row.status !== ACTION_APPROVED) return { ok: false, code: "credential_revoked" };
+  const standing = await readBusinessActionStanding(reader, row, config.audience, now);
+  if (!standing || !sameGenerations(grant, standing.generations)) return { ok: false, code: "standing_lost" };
+  const { identity } = standing;
+  return {
+    ok: true, userId: identity.subjectId, membershipId: identity.membershipId, workspaceId: identity.workspaceId,
+    connectionId: identity.connectionId, grantId: grant.id, accessDigest, scopes: identity.scopes,
+    expiresAt: new Date(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter)),
+  };
 }

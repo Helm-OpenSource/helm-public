@@ -131,7 +131,7 @@ export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): P
   }, TX);
 }
 
-async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {
+export async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {
   const current = await tx.aiDeviceGrant.findUnique({ where: { refreshDigest: digest } });
   if (current) return { grant: current, retired: false } as const;
   const history = await tx.aiDeviceRetiredRefresh.findUnique({ where: { digest }, include: { grant: true } });
@@ -140,12 +140,14 @@ async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {
 
 async function revokeGrantInTx(tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "device_logout" | "refresh_reuse") {
   if (grant.revokedAt) return;
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  // Another credential family's grant shares this table; its own revoke path owns it.
+  if (row && row.resourceType !== SHARED_BUSINESS_READ_RESOURCE) return;
   await tx.aiDeviceGrant.update({
     where: { id: grant.id, version: grant.version, revokedAt: null },
     data: { revokedAt: now, version: { increment: 1 } },
   });
-  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
-  if (!row || row.resourceType !== SHARED_BUSINESS_READ_RESOURCE) return;
+  if (!row) return;
   if (row.status === SHARED_ACTIVE) {
     await tx.memberAgentConnection.update({
       where: { id: row.id, status: SHARED_ACTIVE, version: row.version },
@@ -159,17 +161,30 @@ async function revokeGrantInTx(tx: Prisma.TransactionClient, grant: Grant, now: 
   }, { client: tx });
 }
 
-export async function refreshAiDevice(token: string, fixtureTime?: Date): Promise<AiDeviceGrantAnswer | null> {
-  const config = readAiDeviceConfig();
-  if (!config) return null;
+// What a credential family supplies to the shared refresh rotation.
+export type RotatingFamily<Identity> = {
+  audience: string;
+  // The connection's live standing, including its family's own status check.
+  standing: (tx: Prisma.TransactionClient, row: Prisma.MemberAgentConnectionGetPayload<object>, now: Date) =>
+    Promise<{ identity: Identity; notAfter: number; generations: Generations } | null>;
+  ready: () => boolean;
+  mint: (kind: "access" | "refresh") => { value: string; digest: string };
+  accessTtl: number;
+  revoke: (tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "refresh_reuse") => Promise<void>;
+};
+
+// Rotation never extends a session: the new access credential is capped by the
+// grant's own expiry and the family's deadline. A retired refresh credential
+// presented again is treated as theft and revokes through the family.
+export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identity>, token: string, fixtureTime?: Date) {
   const digest = digestAiDeviceSecret(token);
   return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
     const hit = await findRefreshGrant(tx, digest);
     const now = await aiDeviceNow(tx, fixtureTime);
-    if (!hit || hit.grant.audience !== config.audience || hit.grant.revokedAt || hit.grant.expiresAt <= now) return null;
+    if (!hit || hit.grant.audience !== family.audience || hit.grant.revokedAt || hit.grant.expiresAt <= now) return null;
     if (hit.retired) {
       // Return (rather than throw) so the revocation and audit commit.
-      await revokeGrantInTx(tx, hit.grant, now, "refresh_reuse");
+      await family.revoke(tx, hit.grant, now, "refresh_reuse");
       return null;
     }
     const grant = hit.grant;
@@ -177,17 +192,17 @@ export async function refreshAiDevice(token: string, fixtureTime?: Date): Promis
       throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
     }
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
-    if (!connection || connection.status !== SHARED_ACTIVE || connection.version !== grant.connectionVersion) return null;
-    const standing = await readSharedDeviceStanding(tx, connection, config.audience, now);
+    if (!connection || connection.version !== grant.connectionVersion) return null;
+    const standing = await family.standing(tx, connection, now);
     if (!standing || !sameGenerations(grant, standing.generations)) return null;
     const { identity, notAfter } = standing;
-    if (!readAiDeviceIntrospectionCredential()) throw new AiDeviceError("unavailable", 1);
+    if (!family.ready()) throw new AiDeviceError("unavailable", 1);
     const deadline = Math.min(grant.expiresAt.getTime(), notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
-    const expiresIn = Math.min(AI_DEVICE_ACCESS_TTL, Math.floor((deadline - writeTime.getTime()) / 1000));
+    const expiresIn = Math.min(family.accessTtl, Math.floor((deadline - writeTime.getTime()) / 1000));
     if (expiresIn < 1) return null;
-    const access = mintAiDeviceSecret("access");
-    const refresh = mintAiDeviceSecret("refresh");
+    const access = family.mint("access");
+    const refresh = family.mint("refresh");
     await tx.aiDeviceGrant.update({
       where: { id: grant.id, version: grant.version, refreshDigest: digest, revokedAt: null },
       data: {
@@ -199,6 +214,19 @@ export async function refreshAiDevice(token: string, fixtureTime?: Date): Promis
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= deadline) throw new AiDeviceError("state_conflict");
     return { status: "claimed" as const, accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
   }, TX), retries);
+}
+
+export async function refreshAiDevice(token: string, fixtureTime?: Date): Promise<AiDeviceGrantAnswer | null> {
+  const config = readAiDeviceConfig();
+  if (!config) return null;
+  return rotateDeviceGrant<AiDeviceIdentity>({
+    audience: config.audience,
+    standing: async (tx, row, now) => row.status === SHARED_ACTIVE ? readSharedDeviceStanding(tx, row, config.audience, now) : null,
+    ready: () => readAiDeviceIntrospectionCredential() !== null,
+    mint: mintAiDeviceSecret,
+    accessTtl: AI_DEVICE_ACCESS_TTL,
+    revoke: revokeGrantInTx,
+  }, token, fixtureTime);
 }
 
 export async function revokeAiDevice(token: string, now = new Date()) {

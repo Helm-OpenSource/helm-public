@@ -2,13 +2,14 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { BUSINESS_ACTION_RESOURCE } from "./access-contract";
 import { digestAiDeviceSecret } from "./device-contract";
 
 // A business-action connection lets a member's own operator terminal call the
 // workspace's business actions, reads and writes alike, one capability at a
 // time. It is a separate resource from the AI-client resources: its own client
 // type, stored phases, workspace policy, audience and credential family.
-export const BUSINESS_ACTION_RESOURCE = "business_action";
+export { BUSINESS_ACTION_RESOURCE };
 
 // Stored phases unknown to earlier binaries: after a code rollback they can
 // neither approve nor issue anything for these rows.
@@ -19,9 +20,12 @@ export const ACTION_APPROVED = "action_approved";
 // member's password, and each credential lives at most a few hours.
 export const BUSINESS_ACTION_APPROVAL_DAYS = 30;
 
-// Input bounds, not product limits.
-export const MAX_REQUESTED_CAPABILITIES = 64;
-const MAX_OFFERED_CAPABILITIES = 256;
+// Input bounds, not product limits. One role may need several hundred
+// capabilities, one scope each. At the ID ceiling 512 approved IDs serialise to
+// 512 * 83 + 1 = 42,497 bytes of ASCII, inside the TEXT column (65,535) that
+// stores them; the offered list lives in the workspace's LONGTEXT flags.
+export const MAX_REQUESTED_CAPABILITIES = 512;
+const MAX_OFFERED_CAPABILITIES = 1024;
 const MAX_CAPABILITY_ID_LENGTH = 80;
 
 // <segment>.<segment>[.<segment>...], lowercase words joined by single hyphens.

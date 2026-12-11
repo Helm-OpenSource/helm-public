@@ -27,6 +27,7 @@ import {
   readStoredBusinessActionScopes,
   requestedCapabilitiesSchema,
 } from "@/lib/ai-device/business-action-contract";
+import { endBusinessActionInTx } from "@/lib/ai-device/business-action-device";
 import { OPERATOR_CLI_CLIENT_TYPE, type OperatorCliClientType } from "@/lib/member-mcp/client-types";
 import {
   MEMBER_MCP_CLAIM_WINDOW_DAYS,
@@ -527,6 +528,37 @@ export async function revokeMemberAgentConnection(input: {
       payload: { revokedBySelf: own, previousStatus: row.status },
     });
     return serializeMemberAgentConnection(updated, now);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
+}
+
+// Ends the live device session of a business-action connection and keeps the
+// approval: the member pairs again with their password. The member may end
+// their own; anyone else needs the same right as to revoke the connection.
+// Without a live session under a current approval there is nothing to end
+// (STATE_CONFLICT, no audit).
+export async function endBusinessActionSession(input: {
+  workspaceId: string;
+  connectionId: string;
+  actor: MemberMcpActor;
+  now?: Date;
+}) {
+  const now = input.now ?? new Date();
+  const row = await db.memberAgentConnection.findFirst({
+    where: { id: input.connectionId, workspaceId: input.workspaceId, resourceType: BUSINESS_ACTION_RESOURCE },
+  });
+  if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
+  if (row.userId !== input.actor.userId) {
+    const approval = await judgeApproval(input.workspaceId, input.actor, row.userId, "close");
+    if (!approval.allowed) throw new MemberAgentConnectionError("FORBIDDEN", approval.reason);
+  }
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const current = await tx.memberAgentConnection.findUniqueOrThrow({ where: { id: row.id } });
+    const grant = await tx.aiDeviceGrant.findUnique({ where: { connectionId: row.id } });
+    if (current.status !== ACTION_APPROVED || !grant || grant.revokedAt || grant.expiresAt <= now) conflict();
+    await endBusinessActionInTx(tx, current, {
+      now, reason: "session_ended", by: { userId: input.actor.userId, name: input.actor.name }, grant,
+    });
+    return serializeMemberAgentConnection(current, now);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
 }
 

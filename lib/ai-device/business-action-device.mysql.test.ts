@@ -1,9 +1,22 @@
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// The settings route reads the signed-in member; the tests sign in fixture members.
+vi.mock("@/lib/auth/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/session")>();
+  return { ...actual, getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession) };
+});
+
+import * as settingsRoute from "@/app/api/settings/member-agent-connections/route";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
+import { changeMemberPassword } from "@/lib/auth/password-management";
+import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
+import { mintBusinessActionSecret } from "./business-action-contract";
 import {
   decideMemberAgentConnection,
+  endBusinessActionSession,
   requestMemberAgentConnection,
   revokeMemberAgentConnection,
   type MemberMcpActor,
@@ -12,16 +25,26 @@ import { lookupAiDevicePairing } from "./binding";
 import {
   bindBusinessActionPairing,
   claimBusinessActionDevice,
+  classifyBusinessActionAccessToken,
   lookupBusinessActionPairing,
+  readLiveBusinessSessions,
+  refreshBusinessActionDevice,
   rejectBusinessActionPairing,
   requestBusinessActionPairing,
+  revokeBusinessActionDevice,
 } from "./business-action-device";
-import { digestAiDeviceSecret } from "./device-contract";
+import { handleBusinessActionDeviceRequest } from "./business-action-routes";
+import { digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
+import { introspectAiDeviceRequest } from "./introspection";
 import { requestAiDevicePairing } from "./pairing";
+import { handleBusinessActionWebsiteRequest } from "./website-routes";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
-const now = new Date("2026-12-10T08:00:00.000Z");
+// Relative to the wall clock, which the one-off database shares: password changes
+// judge the website session against the database clock.
+const now = new Date();
 const at = (seconds: number) => new Date(now.getTime() + seconds * 1000);
 const issuer = "https://issuer.example.test";
 const audience = "https://site.example.test/business-actions";
@@ -59,8 +82,9 @@ mysql("business action device pairing and claim", () => {
       passwordHash: hashPassword(fixturePassword), passwordSetAt: now,
     } });
     const admin = await db.user.create({ data: { name: "Fixture approver", email: `business-approver-${suffix}@example.test` } });
+    // Joined before every fixture approval, which the business standing requires.
     membershipId = (await db.membership.create({
-      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR },
+      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR, joinedAt: at(-86_400) },
     })).id;
     await db.membership.create({ data: { workspaceId, userId: admin.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.ADMIN } });
     member = { userId: user.id, name: user.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
@@ -71,21 +95,24 @@ mysql("business action device pairing and claim", () => {
     await db.$disconnect();
   });
 
-  async function approved(resource: "business_action" | "shared_business_read" = "business_action") {
+  async function approved(resource: "business_action" | "shared_business_read" = "business_action", when = now) {
     const requested = await requestMemberAgentConnection(resource === "business_action"
       ? { workspaceId, membershipId, actor: member, clientType: "operator_cli", deviceLabel: "Fixture terminal",
-        resourceType: resource, scopeIds: offered.slice(0, 2), now }
+        resourceType: resource, scopeIds: offered.slice(0, 2), now: when }
       : { workspaceId, membershipId, actor: member, clientType: "codex", deviceLabel: "Fixture AI client",
-        resourceType: resource, scopeIds: ["identity.read"], now });
-    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: approver, decision: "approve", now });
+        resourceType: resource, scopeIds: ["identity.read"], now: when });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor: approver, decision: "approve", now: when });
     return db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
   }
 
   const pairAt = (when: Date) => requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now: when });
+  const sharedPairAt = (when: Date) => requestAiDevicePairing({
+    clientType: "codex", deviceLabel: "Fixture AI client", source: `198.18.${++network}.9`, now: when,
+  });
 
   // Isolates claim from the website step, which has its own test below.
-  async function bound(connection: { id: string; version: number }, when = now) {
-    const pair = await pairAt(when);
+  async function bound(connection: { id: string; version: number }, when = now, pairing: typeof pairAt = pairAt) {
+    const pair = await pairing(when);
     const generations = {
       passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: member.userId } })).passwordSetAt,
       membershipJoinedAt: (await db.membership.findUniqueOrThrow({ where: { id: membershipId } })).joinedAt,
@@ -260,5 +287,339 @@ mysql("business action device pairing and claim", () => {
     for (const id of [recovered.id, rejoined.id, withdrawn.id, switchedOff.id]) {
       await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
     }
+  });
+
+  async function claimed(connection: { id: string; version: number }, when = now) {
+    const answer = await claimBusinessActionDevice((await bound(connection, when)).pollSecret, when);
+    if (answer.status !== "claimed") throw new Error(`Missing fixture session: ${answer.status}`);
+    return answer;
+  }
+  const classify = (token: string, when: Date) => classifyBusinessActionAccessToken(token, { now: when });
+  const setOffered = (capabilities: readonly string[]) => db.workspace.update({
+    where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({ ...flags, businessActionCapabilities: capabilities }) },
+  });
+
+  it("classifies a live access credential without writing, using the scopes the workspace offers now", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    const grant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } });
+    const audits = await db.auditLog.count({ where: { workspaceId } });
+    const live = {
+      ok: true, userId: member.userId, membershipId, workspaceId, connectionId: connection.id, grantId: grant.id,
+      accessDigest: digestAiDeviceSecret(session.accessToken), scopes: offered.slice(0, 2), expiresAt: at(900),
+    };
+    expect(await classify(session.accessToken, at(10))).toEqual(live);
+    expect(await db.$transaction((tx) => classifyBusinessActionAccessToken(session.accessToken, { client: tx, now: at(10) }))).toEqual(live);
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { id: grant.id } })).toEqual(grant);
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(audits);
+    try {
+      await setOffered([offered[0]!, offered[2]!]);
+      expect(await classify(session.accessToken, at(11))).toEqual({ ...live, scopes: [offered[0]] });
+      await setOffered(offered.slice(2));
+      expect(await classify(session.accessToken, at(12))).toEqual({ ok: false, code: "standing_lost" });
+    } finally {
+      await setOffered(offered);
+    }
+    expect(await classify(session.accessToken, at(900))).toEqual({ ok: false, code: "token_expired" });
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      expect(await classify(session.accessToken, at(13))).toEqual({ ok: false, code: "channel_disabled" });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("keeps business and read-only credentials apart in both directions", async () => {
+    const business = await approved();
+    const shared = await approved("shared_business_read");
+    const ours = await claimed(business);
+    const theirs = await claimAiDevice((await bound(shared, now, sharedPairAt)).pollSecret, now);
+    if (theirs.status !== "claimed") throw new Error(`Missing read-only fixture session: ${theirs.status}`);
+    for (const token of [theirs.accessToken, theirs.refreshToken, ours.refreshToken, mintSeatDeviceToken("access").token]) {
+      expect(await classify(token, at(10))).toEqual({ ok: false, code: "token_invalid" });
+    }
+    expect(await readAiDeviceIdentity(theirs.accessToken, at(10))).toMatchObject({ connectionId: shared.id });
+    expect(await readAiDeviceIdentity(ours.accessToken, at(10))).toBeNull();
+    const introspection = await introspectAiDeviceRequest(new Request("https://site.example.test/api/internal/ai-access/introspect", {
+      method: "POST", body: JSON.stringify({ token: ours.accessToken }),
+      headers: { authorization: `Bearer ${"a".repeat(43)}`, "content-type": "application/json" },
+    }));
+    expect(introspection.status).toBe(400);
+
+    const ids = [business.id, shared.id];
+    const snapshot = async () => ({
+      grants: await db.aiDeviceGrant.findMany({ where: { connectionId: { in: ids } }, orderBy: { connectionId: "asc" } }),
+      connections: await db.memberAgentConnection.findMany({ where: { id: { in: ids } }, orderBy: { id: "asc" } }),
+      audits: await db.auditLog.count({ where: { targetId: { in: ids } } }),
+    });
+    const before = await snapshot();
+    expect(await refreshAiDevice(ours.refreshToken, at(20))).toBeNull();
+    expect(await refreshBusinessActionDevice(theirs.refreshToken, at(20))).toBeNull();
+    await revokeAiDevice(ours.refreshToken, at(20));
+    await revokeBusinessActionDevice(theirs.refreshToken, at(20));
+    expect(await snapshot()).toEqual(before);
+    expect(await classify(ours.accessToken, at(21))).toMatchObject({ ok: true, connectionId: business.id });
+    for (const id of ids) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
+  });
+
+  it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const second = await refreshBusinessActionDevice(first.refreshToken, at(60));
+    if (!second) throw new Error("Missing rotation");
+    expect(second).toMatchObject({ status: "claimed", expiresIn: 900, identity: { connectionId: connection.id } });
+    expect(second.accessToken).toMatch(/^hba_/);
+    expect(second.refreshToken).toMatch(/^hbr_/);
+    expect(await classify(first.accessToken, at(61))).toEqual({ ok: false, code: "token_invalid" });
+    expect(await classify(second.accessToken, at(61))).toMatchObject({ ok: true, expiresAt: at(960) });
+    expect(await outcome(refreshBusinessActionDevice(second.refreshToken, at(65)))).toBe("rate_limited");
+    const sessionEnd = 12 * 3600;
+    const late = await refreshBusinessActionDevice(second.refreshToken, at(sessionEnd - 100));
+    if (!late) throw new Error("Missing late rotation");
+    expect(late).toMatchObject({ status: "claimed", expiresIn: 100 });
+    // The 12-hour session is absolute: nothing outlives it.
+    expect(await classify(late.accessToken, at(sessionEnd))).toEqual({ ok: false, code: "token_expired" });
+    expect(await refreshBusinessActionDevice(late.refreshToken, at(sessionEnd))).toBeNull();
+
+    expect(await refreshBusinessActionDevice(first.refreshToken, at(sessionEnd - 90))).toBeNull();
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(at(sessionEnd - 90));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("revoked");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "refresh_reuse", approvalRevoked: true });
+    expect(await classify(late.accessToken, at(sessionEnd - 89))).toEqual({ ok: false, code: "credential_revoked" });
+  });
+
+  it("refuses the very next request after logout or revocation; logout keeps the approval", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    await revokeBusinessActionDevice(session.refreshToken, at(30));
+    expect(await classify(session.accessToken, at(31))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await refreshBusinessActionDevice(session.refreshToken, at(40))).toBeNull();
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "device_logout", approvalRevoked: false });
+
+    const again = await claimed(connection, at(60));
+    expect(await classify(again.accessToken, at(61))).toMatchObject({ ok: true, connectionId: connection.id });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: approver, now: at(62) });
+    expect(await classify(again.accessToken, at(63))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await refreshBusinessActionDevice(again.refreshToken, at(80))).toBeNull();
+  });
+
+  it("serves the device routes only while the channel is on, except logout", async () => {
+    const call = async (operation: Parameters<typeof handleBusinessActionDeviceRequest>[0], body: unknown) => {
+      const response = await handleBusinessActionDeviceRequest(operation, new Request(`${issuer}/api/public-auth/business-action/${operation}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      }));
+      return { status: response.status, cache: response.headers.get("Cache-Control"), body: await response.text() };
+    };
+    const unknownRefresh = { refreshToken: mintBusinessActionSecret("refresh").value };
+    const pair = await call("pair", { clientType: "operator_cli", deviceLabel: "Fixture laptop" });
+    expect(pair).toMatchObject({ status: 200, cache: "no-store" });
+    const { pollSecret } = JSON.parse(pair.body) as { pollSecret: string };
+    expect(await call("claim", { pollSecret })).toMatchObject({ status: 200, body: JSON.stringify({ status: "pending" }) });
+    expect(await call("claim", { pollSecret: mintAiDeviceSecret("poll").value })).toMatchObject({ status: 400 });
+    expect(await call("pair", { clientType: "codex", deviceLabel: "Fixture laptop" })).toMatchObject({ status: 400 });
+    expect(await call("refresh", { refreshToken: mintAiDeviceSecret("refresh").value })).toMatchObject({ status: 400 });
+    expect(await call("refresh", unknownRefresh)).toMatchObject({ status: 401, cache: "no-store" });
+    expect(await call("revoke", unknownRefresh)).toMatchObject({ status: 200, body: "{}" });
+    expect(await call("cancel", { pollSecret })).toMatchObject({ status: 200 });
+
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      for (const [operation, body] of [
+        ["pair", { clientType: "operator_cli", deviceLabel: "Fixture laptop" }], ["claim", { pollSecret }],
+        ["cancel", { pollSecret }], ["refresh", unknownRefresh],
+      ] as const) expect(await call(operation, body)).toMatchObject({ status: 404 });
+      expect(await call("revoke", unknownRefresh)).toMatchObject({ status: 200 });
+      vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "false");
+      expect(await call("revoke", unknownRefresh)).toMatchObject({ status: 404 });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+      vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
+    }
+  });
+
+  it("answers every unusable code on the confirmation page alike, so a code's existence does not show", async () => {
+    // The website step reads the database clock, so this test does too.
+    const wall = new Date();
+    const connection = await approved();
+    const web = await db.authSession.create({ data: {
+      userId: member.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: digestAiDeviceSecret(`website-${suffix}`), expiresAt: new Date(wall.getTime() + 3_600_000),
+    } });
+    const claimedPair = await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: "198.19.250.7", now: wall });
+    await db.aiDevicePairing.update({ where: { pollDigest: digestAiDeviceSecret(claimedPair.pollSecret) }, data: { status: "claimed" } });
+    const codes = [
+      "BCDF-GHJK",
+      (await requestAiDevicePairing({ clientType: "codex", deviceLabel: "Fixture AI client", source: "198.18.250.7", now: wall })).userCode,
+      claimedPair.userCode,
+      (await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: "198.19.251.7", now: new Date(wall.getTime() - 700_000) })).userCode,
+    ];
+    const answers = [];
+    for (const userCode of codes) {
+      const response = await handleBusinessActionWebsiteRequest(new Request(`${issuer}/api/settings/operator-device`, {
+        method: "POST", body: JSON.stringify({ action: "lookup", workspaceId, connectionId: connection.id, userCode }),
+        headers: { "content-type": "application/json", origin: issuer, "sec-fetch-site": "same-origin" },
+      }), async () => ({ authSessionId: web.id, userId: member.userId }));
+      answers.push({ status: response.status, body: await response.text() });
+    }
+    expect(answers).toEqual(Array(4).fill({ status: 400, body: JSON.stringify({ error: { code: "pairing_code_invalid" } }) }));
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("ends a session from the website and keeps the approval; only the member or someone who may close it can", async () => {
+    const connection = await approved();
+    const shared = await approved("shared_business_read");
+    const session = await claimed(connection);
+    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(12 * 3600).toISOString() });
+    const bystanderUser = await db.user.create({ data: { name: "Fixture bystander", email: `business-bystander-${suffix}@example.test` } });
+    await db.membership.create({ data: { workspaceId, userId: bystanderUser.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR } });
+    const bystander: MemberMcpActor = { userId: bystanderUser.id, name: bystanderUser.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
+    const end = (actor: MemberMcpActor, connectionId = connection.id, when = at(20)) =>
+      outcome(endBusinessActionSession({ workspaceId, connectionId, actor, now: when }));
+
+    expect(await end(bystander)).toBe("FORBIDDEN");
+    expect(await end(member, shared.id)).toBe("NOT_FOUND");
+    expect(await end(member)).toBe("approved");
+    expect(await classify(session.accessToken, at(21))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await readLiveBusinessSessions([connection.id], at(21))).toEqual({});
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(audit.userId).toBe(member.userId);
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "session_ended", approvalRevoked: false });
+    expect(await end(member, connection.id, at(22))).toBe("STATE_CONFLICT");
+
+    const again = await claimed(connection, at(60));
+    expect(await end(approver, connection.id, at(61))).toBe("approved");
+    expect(await classify(again.accessToken, at(62))).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await db.auditLog.count({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } })).toBe(2);
+    // A revoked connection leaves its grant row; that is not a session to end.
+    await claimed(connection, at(90));
+    for (const id of [connection.id, shared.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
+    expect(await end(member, connection.id, at(92))).toBe("STATE_CONFLICT");
+    expect(await db.auditLog.count({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } })).toBe(2);
+  });
+
+  it("refuses an approval decided before the member's current joining at bind, claim, refresh and classification", async () => {
+    const connection = await approved();
+    const session = await claimed(connection);
+    const membership = await db.membership.findUniqueOrThrow({ where: { id: membershipId } });
+    const rejoinedAt = at(30);
+    await db.membership.update({ where: { id: membershipId }, data: { joinedAt: rejoinedAt } });
+    // A grant already carrying the new generation, as one issued on the old approval after re-entry would.
+    await db.aiDeviceGrant.update({ where: { connectionId: connection.id }, data: { membershipJoinedAt: rejoinedAt } });
+    try {
+      expect(await classify(session.accessToken, at(40))).toEqual({ ok: false, code: "standing_lost" });
+      expect(await refreshBusinessActionDevice(session.refreshToken, at(40))).toBeNull();
+      const pair = await pairAt(at(40));
+      const web = await passwordSession("rejoined-bind");
+      expect(await outcome(lookupBusinessActionPairing({
+        authSessionId: web.id, userId: member.userId, workspaceId, connectionId: connection.id,
+        userCode: pair.userCode, source: "203.0.113.32", now: at(40),
+      }))).toBe("forbidden");
+      expect(await claimBusinessActionDevice((await bound(connection, at(40))).pollSecret, at(41))).toEqual({ status: "expired" });
+    } finally {
+      await db.membership.update({ where: { id: membershipId }, data: { joinedAt: membership.joinedAt } });
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  async function signedIn(actor: MemberMcpActor) {
+    const [user, membership, workspace] = await Promise.all([
+      db.user.findUniqueOrThrow({ where: { id: actor.userId } }),
+      db.membership.findFirstOrThrow({ where: { workspaceId, userId: actor.userId } }),
+      db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+    ]);
+    vi.mocked(getCurrentWorkspaceSession).mockResolvedValue({ user, membership, workspace } as never);
+  }
+  // The route takes the time from the clock; only Date is faked.
+  async function atClock<T>(when: Date, run: () => Promise<T>) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(when);
+    try {
+      return await run();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it("lists a terminal session on the settings page only while its approval stands", async () => {
+    const live = await approved();
+    const gone = await approved();
+    await claimed(live, at(100));
+    await claimed(gone, at(100));
+    await revokeMemberAgentConnection({ workspaceId, connectionId: gone.id, actor: member, now: at(110) });
+    // Revoking leaves the grant row; the credential dies because every use re-reads the connection.
+    expect(Object.keys(await readLiveBusinessSessions([live.id, gone.id], at(120))).sort()).toEqual([live.id, gone.id].sort());
+
+    for (const actor of [member, approver]) {
+      await signedIn(actor);
+      const body = await atClock(at(200), async () => (await settingsRoute.GET()).json());
+      expect(body.businessSessions[live.id]).toBe(at(100 + 12 * 3600).toISOString());
+      expect(body.businessSessions).not.toHaveProperty(gone.id);
+    }
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      expect(await atClock(at(200), async () => (await settingsRoute.GET()).json()))
+        .toMatchObject({ businessAction: null, businessSessions: {} });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    await revokeMemberAgentConnection({ workspaceId, connectionId: live.id, actor: member, now: at(300) });
+  });
+
+  it("ends a live session through the settings route while the business channel is off, keeping the approval", async () => {
+    const connection = await approved();
+    const session = await claimed(connection, at(400));
+    await signedIn(member);
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    try {
+      const response = await atClock(at(410), () => settingsRoute.POST(new Request(`${issuer}/api/settings/member-agent-connections`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "end_session", connectionId: connection.id }),
+      })));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id: connection.id, status: "approved" });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    }
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(at(410));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
+    expect(audit.userId).toBe(member.userId);
+    expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "session_ended", approvalRevoked: false });
+    expect(await classify(session.accessToken, at(420))).toEqual({ ok: false, code: "credential_revoked" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now: at(430) });
+  });
+
+  // Runs last: it changes the member's password and joining time.
+  it("refuses credentials once the member leaves and rejoins or the password changes, and lets them pair again at once", async () => {
+    const connection = await approved();
+    const beforeLeaving = await claimed(connection);
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    expect(await classify(beforeLeaving.accessToken, at(10))).toEqual({ ok: false, code: "standing_lost" });
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.ACTIVE, joinedAt: at(30) } });
+    expect(await classify(beforeLeaving.accessToken, at(31))).toEqual({ ok: false, code: "standing_lost" });
+    expect(await refreshBusinessActionDevice(beforeLeaving.refreshToken, at(32))).toBeNull();
+    // The approval predates the re-entry: the member requests again and someone else decides.
+    expect(await claimBusinessActionDevice((await bound(connection, at(60))).pollSecret, at(60))).toEqual({ status: "expired" });
+    const renewed = await approved("business_action", at(60));
+
+    // A session invalidated by a password change does not hold the approval for the rest of its 12 hours.
+    const beforeReset = await claimed(renewed, at(60));
+    expect(await classify(beforeReset.accessToken, at(61))).toMatchObject({ ok: true });
+    const session = await passwordSession("password-change");
+    await changeMemberPassword(
+      { userId: member.userId, sessionId: session.id, workspaceId },
+      { currentPassword: fixturePassword, newPassword: "FIXTURE_NEW_PASSWORD_2_PLACEHOLDER" },
+    );
+    expect(await classify(beforeReset.accessToken, at(62))).toEqual({ ok: false, code: "standing_lost" });
+    expect(await refreshBusinessActionDevice(beforeReset.refreshToken, at(62))).toBeNull();
+    const afterReset = await claimed(renewed, at(120));
+    expect(await classify(afterReset.accessToken, at(121))).toMatchObject({ ok: true, connectionId: renewed.id });
+    expect(await classify(beforeReset.accessToken, at(121))).toEqual({ ok: false, code: "token_invalid" });
+    for (const id of [connection.id, renewed.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });
 });

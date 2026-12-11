@@ -34,6 +34,8 @@ export const WORKSPACE_PAGE_PREFIXES = [
   "/mobile",
   "/offers",
   "/operating",
+  // Operator terminal verification page: signed-out visitors log in and return here.
+  "/operator-device",
   "/opportunities",
   "/package-stage-variants",
   "/package-variants",

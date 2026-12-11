@@ -3,6 +3,8 @@ import { MEMBER_MCP_CLIENT_TYPES } from "@/lib/member-mcp/client-types";
 
 export const MEMBER_COLLABORATION_RESOURCE = "member_collaboration";
 export const SHARED_BUSINESS_READ_RESOURCE = "shared_business_read";
+// Defined here, with the other resource types, so client components can use it.
+export const BUSINESS_ACTION_RESOURCE = "business_action";
 export const SHARED_BUSINESS_SCOPES = [
   "identity.read",
   "principal.read",
