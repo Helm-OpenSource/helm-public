@@ -21,6 +21,15 @@ export function canReadWorkspaceAdminAudit(role: WorkspaceRole | null | undefine
   return workspaceRoleHasCapability(role, WORKSPACE_CAPABILITIES.READ_ADMIN_AUDIT);
 }
 
+/**
+ * Whether the viewer reads the workspace's model call logs and every capture
+ * session. Same roles as the admin audit read; everyone else sees only the
+ * capture sessions they started.
+ */
+export function canReadWorkspaceActivityRecords(role: WorkspaceRole | null | undefined) {
+  return canReadWorkspaceAdminAudit(role);
+}
+
 export function canExportWorkspaceAdminSupportPack(role: WorkspaceRole | null | undefined) {
   return workspaceRoleHasCapability(role, WORKSPACE_CAPABILITIES.EXPORT_ADMIN_SUPPORT_PACK);
 }

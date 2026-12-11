@@ -22,6 +22,10 @@ import { buildMemoryFactRetrievalPack } from "@/lib/memory/retrieval-pack-adapte
 import { safeParseJson } from "@/lib/utils";
 import { buildDingTalkWorkProgressList } from "@/lib/connectors/dingtalk-work-progress";
 
+// The meeting page lists attendees with how to reach them; elsewhere it only names contacts.
+const attendeeSelect = { id: true, name: true, title: true, email: true, phone: true } as const;
+const namedContactSelect = { id: true, name: true } as const;
+
 export async function getMeetingDetailData(workspaceId: string, meetingId: string) {
   const meeting = await db.meeting.findFirst({
     where: {
@@ -33,17 +37,16 @@ export async function getMeetingDetailData(workspaceId: string, meetingId: strin
       owner: { select: safeUserSelect },
       opportunity: {
         include: {
-          contacts: true,
           company: true,
         },
       },
-      contacts: true,
+      contacts: { select: attendeeSelect },
       note: true,
       actionItems: {
         orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
         include: {
           approvalTask: true,
-          contact: true,
+          contact: { select: namedContactSelect },
           owner: { select: safeUserSelect },
         },
       },
@@ -113,7 +116,7 @@ export async function getMeetingDetailData(workspaceId: string, meetingId: strin
         relatedMeetingId: meetingId,
       },
       include: {
-        relatedContact: true,
+        relatedContact: { select: namedContactSelect },
         relatedCompany: true,
         relatedOpportunity: true,
         ownerUser: { select: safeUserSelect },
@@ -126,7 +129,7 @@ export async function getMeetingDetailData(workspaceId: string, meetingId: strin
         relatedMeetingId: meetingId,
       },
       include: {
-        relatedContact: true,
+        relatedContact: { select: namedContactSelect },
         relatedCompany: true,
         relatedOpportunity: true,
       },

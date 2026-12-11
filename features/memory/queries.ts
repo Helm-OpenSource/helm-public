@@ -465,7 +465,7 @@ export async function getMemoryData(
       db.memoryEntry.findMany({
         where: memoryEntryWhere,
         include: {
-          contact: true,
+          contact: { select: { id: true, name: true } },
           company: true,
           opportunity: true,
           meeting: true,
@@ -507,11 +507,12 @@ export async function getMemoryData(
               ...(query ? { OR: [{ title: { contains: query } }, { commitmentText: { contains: query } }] } : {}),
             },
             include: {
-              relatedContact: true,
+              relatedContact: { select: { id: true, name: true } },
               relatedCompany: true,
               relatedOpportunity: true,
               relatedMeeting: true,
-              ownerUser: true,
+              // The memory page shows people by name; select only that.
+              ownerUser: { select: { id: true, name: true } },
             },
             orderBy: [{ dueDate: "asc" }, { createdAt: "desc" }],
           })
@@ -544,7 +545,7 @@ export async function getMemoryData(
                 : {}),
             },
             include: {
-              relatedContact: true,
+              relatedContact: { select: { id: true, name: true } },
               relatedCompany: true,
               relatedOpportunity: true,
               relatedMeeting: true,
@@ -567,7 +568,7 @@ export async function getMemoryData(
             },
             include: {
               memoryFact: true,
-              correctedByUser: true,
+              correctedByUser: { select: { id: true, name: true } },
             },
             orderBy: { createdAt: "desc" },
           })

@@ -7,9 +7,11 @@ import {
   ConversationInsightType,
   ObjectType,
   SourceType,
+  type WorkspaceRole,
 } from "@prisma/client";
 import { differenceInSeconds } from "date-fns";
 import { logEvent } from "@/lib/analytics";
+import { canReadWorkspaceActivityRecords } from "@/lib/auth/settings-governance";
 import { writeAuditLog } from "@/lib/audit";
 import { assertWorkspaceCaptureServiceAccess } from "@/lib/auth/service-governance";
 import { db } from "@/lib/db";
@@ -265,19 +267,27 @@ export async function stopCaptureSession(
   });
 }
 
-export async function getCaptureSessionDetails(workspaceId: string, captureSessionId: string) {
+/** Who is reading capture sessions: admins read all, everyone else only their own. */
+export type CaptureSessionViewer = { userId: string; role: WorkspaceRole };
+
+function captureSessionsVisibleTo(viewer: CaptureSessionViewer) {
+  return canReadWorkspaceActivityRecords(viewer.role) ? {} : { userId: viewer.userId };
+}
+
+export async function getCaptureSessionDetails(workspaceId: string, captureSessionId: string, viewer: CaptureSessionViewer) {
   const session = await db.captureSession.findFirst({
     where: {
       workspaceId,
       id: captureSessionId,
+      ...captureSessionsVisibleTo(viewer),
     },
     include: {
-      user: true,
+      user: { select: { id: true, name: true } },
       linkedMeeting: {
         include: {
           company: true,
           opportunity: true,
-          contacts: true,
+          contacts: { select: { id: true, name: true } },
         },
       },
         transcript: true,
@@ -300,7 +310,7 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
       },
       include: {
         approvalTask: true,
-        contact: true,
+        contact: { select: { id: true, name: true } },
         opportunity: true,
         meeting: true,
       },
@@ -476,10 +486,11 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
   };
 }
 
-export async function getRecentCaptureSessions(workspaceId: string, limit = 10) {
+export async function getRecentCaptureSessions(workspaceId: string, viewer: CaptureSessionViewer, limit = 10) {
   return db.captureSession.findMany({
     where: {
       workspaceId,
+      ...captureSessionsVisibleTo(viewer),
     },
     include: {
       linkedMeeting: {

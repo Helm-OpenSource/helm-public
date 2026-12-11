@@ -12,7 +12,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { logPageViewEvent } from "@/lib/analytics/session-events";
 import {
   getCaptureSessionDetails,
@@ -41,8 +41,7 @@ export default async function CapturePage({
 }: {
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const workspace = await getCurrentWorkspace();
-  const currentUser = await requireCurrentUser();
+  const { membership, user: currentUser, workspace } = await getCurrentWorkspaceSession();
   const requestLocale = await getRequestUiLocaleCandidate();
   const uiConfig = normalizeWorkspaceUiConfig({
     ...workspace,
@@ -60,7 +59,7 @@ export default async function CapturePage({
     typeof params.sessionId === "string" ? params.sessionId : null;
 
   const sessions: Awaited<ReturnType<typeof getRecentCaptureSessions>> =
-    await getRecentCaptureSessions(workspace.id, 12);
+    await getRecentCaptureSessions(workspace.id, membership, 12);
   const salesDailyCard = await getSalesDailyJudgementCardForUser({
     workspaceId: workspace.id,
     userId: currentUser.id,
@@ -69,7 +68,7 @@ export default async function CapturePage({
   });
   const selectedSessionId = requestedSessionId ?? sessions[0]?.id ?? null;
   const selectedSession = selectedSessionId
-    ? await getCaptureSessionDetails(workspace.id, selectedSessionId)
+    ? await getCaptureSessionDetails(workspace.id, selectedSessionId, membership)
     : null;
 
   await logPageViewEvent({

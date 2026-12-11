@@ -147,8 +147,11 @@ function resolveIpAddress(headerStore: { get(name: string): string | null }) {
   return normalizeHeaderValue(headerStore.get("x-real-ip"), 128);
 }
 
+// The stored credential stays with the sign-in and password flows, which read
+// it themselves; no session caller gets it.
 const authSessionUserInclude = {
   user: {
+    omit: { passwordHash: true as const },
     include: {
       memberships: {
         orderBy: {
@@ -638,6 +641,12 @@ export async function getCurrentUser() {
   };
 }
 
+// Session users carry no credential. Callers that only need to know whether
+// one is set ask the database for that fact.
+export async function userHasPassword(userId: string) {
+  return (await db.user.count({ where: { id: userId, passwordHash: { not: null } } })) > 0;
+}
+
 export async function getWorkspaceLoginPath() {
   return withLoginCallback("/login", (await headers()).get(WORKSPACE_REQUEST_PATH_HEADER));
 }
@@ -949,7 +958,7 @@ export async function getCurrentWorkspaceSessionOrNull() {
       },
     },
     include: {
-      user: true,
+      user: { omit: { passwordHash: true } },
       workspace: {
         include: {
           billingAccount: true,
