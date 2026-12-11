@@ -165,4 +165,24 @@ mysql("membership lifecycle revokes business-action approvals on MySQL", () => {
     await approve(again.id, later);
     expect(await claim(again.id, later)).toMatchObject({ status: "claimed", identity: { connectionId: again.id } });
   });
+
+  it("refuses an approval that outlived a departure while member connections were off", async () => {
+    const now = new Date();
+    const approved = await request("leaving", now);
+    await approve(approved.id, now);
+    const session = await claim(approved.id, now);
+    if (session.status !== "claimed") throw new Error(`Missing fixture session: ${session.status}`);
+    vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "false");
+    try {
+      expect(await lifecycle(MembershipStatus.INACTIVE)).toMatchObject({ ok: true, status: MembershipStatus.INACTIVE });
+      expect(await lifecycle(MembershipStatus.ACTIVE)).toMatchObject({ ok: true, status: MembershipStatus.ACTIVE });
+    } finally {
+      vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
+    }
+    // The switch was off, so the departure left the row as it was.
+    expect((await row(approved.id)).status).toBe("action_approved");
+    const later = new Date(Date.now() + 1000);
+    expect(await classifyBusinessActionAccessToken(session.accessToken, { now: later })).toEqual({ ok: false, code: "standing_lost" });
+    expect(await claim(approved.id, later)).toEqual({ status: "expired" });
+  });
 });

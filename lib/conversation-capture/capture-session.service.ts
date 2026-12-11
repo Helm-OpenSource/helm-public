@@ -272,12 +272,12 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
       id: captureSessionId,
     },
     include: {
-      user: true,
+      user: { select: { id: true, name: true } },
       linkedMeeting: {
         include: {
           company: true,
           opportunity: true,
-          contacts: true,
+          contacts: { select: { id: true, name: true } },
         },
       },
         transcript: true,
@@ -300,7 +300,7 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
       },
       include: {
         approvalTask: true,
-        contact: true,
+        contact: { select: { id: true, name: true } },
         opportunity: true,
         meeting: true,
       },
@@ -473,6 +473,35 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
     approvals,
     memoryWriteback,
     refreshedRecommendations,
+  };
+}
+
+/**
+ * What the operator terminal gets of a capture session: its title, states,
+ * times and counts. No transcript, insight text, people or linked records;
+ * whether the terminal may read the transcript is a separate decision.
+ */
+export function summarizeCaptureSessionForTerminal(
+  session: NonNullable<Awaited<ReturnType<typeof getCaptureSessionDetails>>>,
+) {
+  return {
+    id: session.id,
+    title: session.title,
+    status: session.status,
+    sourceType: session.sourceType,
+    transcriptStatus: session.transcriptStatus,
+    processingStatus: session.processingStatus,
+    startedAt: session.startedAt,
+    endedAt: session.endedAt,
+    durationSeconds: session.durationSeconds,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    counts: {
+      transcriptSegments: session.transcript?.segments.length ?? 0,
+      insights: session.insights.length,
+      actions: session.actions.length,
+      approvals: session.approvals.length,
+    },
   };
 }
 

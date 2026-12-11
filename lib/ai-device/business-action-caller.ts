@@ -1,0 +1,178 @@
+import "server-only";
+
+import { ActorType, MembershipStatus, type Membership, type User, type Workspace } from "@prisma/client";
+import { writeAuditLog } from "@/lib/audit";
+import { externalScopeOf } from "@/lib/auth/external-member-scope";
+import { db } from "@/lib/db";
+import { readBusinessActionConfig } from "./business-action-contract";
+import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./business-action-device";
+
+// The route-level entry of the operator terminal's business channel, and the
+// only Core caller of classifyBusinessActionAccessToken. A route opts in by
+// calling it with its literal key before it reads the browser session; the
+// session resolver itself never reads an Authorization header.
+//
+// Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
+// needs among the connection's scopes. Each key is admitted by its own review.
+export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  "evolution/insights:GET": "platform.evolution-insights.list",
+  "evolution/patterns:GET": "platform.evolution-patterns.list",
+  "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
+  "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+  "blockers:GET": "platform.blocker.list",
+  "commitments:GET": "platform.commitment.list",
+  "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
+  "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
+  "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
+  "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
+  "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+  "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "llm/logs:GET": "platform.llm-log.list",
+  "memory/facts:GET": "platform.memory-fact.list",
+  "memory/timeline:GET": "platform.memory.timeline",
+  "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+});
+
+// Outward codes, a closed set. A precise reason never leaves the server: it goes
+// to the refusal audit row once the caller is identified, else to one log line.
+const STATUS = { sign_in_required: 401, route_not_allowed: 403, cli_channel_misconfigured: 503, temporarily_unavailable: 503 } as const;
+type OutwardCode = keyof typeof STATUS;
+// null answers a bodiless 404: the channel or the route is off.
+const REFUSALS = {
+  channel_disabled: null, route_not_listed: null,
+  token_invalid: "sign_in_required", token_expired: "sign_in_required", credential_revoked: "sign_in_required",
+  standing_lost: "sign_in_required", malformed: "sign_in_required",
+  route_unknown: "route_not_allowed", browser_context: "route_not_allowed", scope_missing: "route_not_allowed",
+  role_refused: "route_not_allowed",
+  misconfigured: "cli_channel_misconfigured",
+} as const satisfies Record<string, OutwardCode | null>;
+type RefusalReason = keyof typeof REFUSALS;
+const BROWSER_CONTEXTS = new Set(["same-origin", "same-site", "cross-site"]);
+
+export type BusinessActionRouteCaller =
+  | { kind: "browser" }
+  // The session's three records, read now; nothing else of the session (no
+  // auth session, no access state), so a route needing more fails to compile.
+  | { kind: "business_action"; user: Pick<User, "id" | "name">; membership: Membership; workspace: Workspace; connectionId: string; capability: string; route: string }
+  | { kind: "refused"; response: Response };
+
+const BROWSER: BusinessActionRouteCaller = { kind: "browser" };
+
+// HELM_BUSINESS_ACTION_ROUTES: comma-separated route keys, empty by default. A
+// value that is not a key misconfigures the entry instead of being ignored.
+export function readBusinessActionRoutes(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  table: Readonly<Record<string, string>> = BUSINESS_ACTION_ROUTES,
+): readonly string[] | null {
+  const list = (env.HELM_BUSINESS_ACTION_ROUTES ?? "").split(",").map((value) => value.trim()).filter(Boolean);
+  return list.every((value) => Object.hasOwn(table, value)) ? list : null;
+}
+
+function answer(code: OutwardCode | null) {
+  const headers = { "Cache-Control": "no-store" };
+  if (code === null) return new Response(null, { status: 404, headers });
+  return Response.json({ error: { code } }, { status: STATUS[code], headers });
+}
+
+// Fixed fields only: never a token, a request value or an error message.
+function log(event: string, fields: Record<string, string>) {
+  console.warn("[business-action]", JSON.stringify({ event, ...fields }));
+}
+
+function refuse(reason: RefusalReason, route: string): BusinessActionRouteCaller {
+  log("call_refused", { reason, route });
+  return { kind: "refused", response: answer(REFUSALS[reason]) };
+}
+
+// After the caller is identified a refusal leaves one audit row. A failed row
+// is logged and never turns the refusal into something else.
+async function refuseIdentified(
+  reason: "scope_missing" | "standing_lost" | "role_refused",
+  caller: Pick<BusinessActionCaller, "workspaceId" | "userId" | "connectionId">, route: string, capability: string,
+): Promise<Response> {
+  try {
+    await writeAuditLog({
+      workspaceId: caller.workspaceId, userId: caller.userId, actor: "Operator terminal", actorType: ActorType.USER,
+      actionType: "BUSINESS_ACTION_CALL_REFUSED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
+      summary: "拒绝业务操作终端调用", payload: { route, capability, code: reason },
+    });
+  } catch (error) {
+    log("refusal_audit_failed", { route, error: errorForm(error) });
+  }
+  return answer(REFUSALS[reason]);
+}
+
+/** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
+export function businessActionNotFound(): Response {
+  return answer(null);
+}
+
+/**
+ * A route's own role check turned down an operator terminal caller. The
+ * terminal gets the closed set's 403 and one audit row, as for a missing
+ * capability; a browser caller keeps the route's own refusal.
+ */
+export function refuseBusinessActionRole(
+  caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+): Promise<Response> {
+  const identified = { workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId };
+  return refuseIdentified("role_refused", identified, caller.route, caller.capability);
+}
+
+// The class name and a driver code such as P2024 only, both fixed shapes.
+function errorForm(error: unknown) {
+  const name = error instanceof Error && /^[A-Za-z]{1,64}$/.test(error.name) ? error.name : "unknown";
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,16}$/.test(code) ? `${name}:${code}` : name;
+}
+
+/**
+ * Who is calling a route. With the channel off, or without an Authorization
+ * header, the caller is the browser and the route resolves its session as
+ * before. With one, the request is a business-action call and never falls back
+ * to the browser session: the key must be both in the code's table and on the
+ * deployment's list, a browser context (Cookie, Origin, or sec-fetch-site
+ * same-origin / same-site / cross-site) is refused, and only `Bearer hba_…` is
+ * classified. The connection must hold the key's capability, and the member's
+ * records, role included, are read at this moment.
+ *
+ * `table` replaces the code's route table in tests only.
+ */
+export async function resolveBusinessActionCaller(
+  request: Request, route: string, options: { table?: Readonly<Record<string, string>> } = {},
+): Promise<BusinessActionRouteCaller> {
+  if (!readBusinessActionConfig()) return BROWSER;
+  const header = request.headers.get("authorization");
+  if (header === null) return BROWSER;
+  const table = options.table ?? BUSINESS_ACTION_ROUTES;
+  const routes = readBusinessActionRoutes(process.env, table);
+  if (routes === null) return refuse("misconfigured", route);
+  if (!Object.hasOwn(table, route)) return refuse("route_unknown", route);
+  if (!routes.includes(route)) return refuse("route_not_listed", route);
+  if (request.headers.has("cookie") || request.headers.has("origin")
+    || BROWSER_CONTEXTS.has(request.headers.get("sec-fetch-site") ?? "")) return refuse("browser_context", route);
+  const bearer = /^Bearer (hba_\S+)$/.exec(header);
+  if (!bearer) return refuse("malformed", route);
+  const capability = table[route];
+  try {
+    const caller = await classifyBusinessActionAccessToken(bearer[1]);
+    if (!caller.ok) return refuse(caller.code, route);
+    if (!caller.scopes.includes(capability)) {
+      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
+    }
+    const membership = await db.membership.findUnique({
+      // Handlers name the caller by ID and name; nothing more of the user is loaded.
+      where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
+    });
+    // The same live re-read the browser session makes before it seats a member.
+    if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
+      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability) };
+    }
+    const { user, workspace, ...member } = membership;
+    return { kind: "business_action", user, membership: member, workspace, connectionId: caller.connectionId, capability, route };
+  } catch (error) {
+    console.error("[business-action]", JSON.stringify({ event: "call_failed", route, error: errorForm(error) }));
+    return { kind: "refused", response: answer("temporarily_unavailable") };
+  }
+}

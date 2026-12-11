@@ -88,6 +88,38 @@ describe("business action workspace policy", () => {
   });
 });
 
+// Capability IDs take no digits, so the index is spelled in letters; every ID is
+// padded to the 80-character ceiling.
+function capabilityIds(count: number) {
+  const letters = (n: number) => {
+    let word = "";
+    do { word = String.fromCharCode(97 + (n % 26)) + word; n = Math.floor(n / 26); } while (n > 0);
+    return word;
+  };
+  return Array.from({ length: count }, (_, index) => {
+    const tail = `.${letters(index)}`;
+    return `fixture.${"x".repeat(80 - "fixture.".length - tail.length)}${tail}`;
+  });
+}
+
+describe("business action capacity", () => {
+  it("takes up to 512 requested capabilities and refuses 513", () => {
+    const ids = capabilityIds(513);
+    expect(ids.every(isCapabilityId) && new Set(ids).size === 513 && ids.every((id) => id.length === 80)).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids.slice(0, 512) }).success).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids }).success).toBe(false);
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids.slice(0, 512)))).toEqual(ids.slice(0, 512));
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids))).toEqual([]);
+  });
+
+  it("takes up to 1024 offered capabilities and refuses 1025", () => {
+    const ids = capabilityIds(1025);
+    const raw = (capabilities: string[]) => JSON.stringify({ ...policy, businessActionCapabilities: capabilities });
+    expect(readBusinessActionPolicy(raw(ids.slice(0, 1024)))).toEqual({ capabilities: ids.slice(0, 1024) });
+    expect(readBusinessActionPolicy(raw(ids))).toBeNull();
+  });
+});
+
 describe("business action deployment switch", () => {
   const env = {
     HELM_MEMBER_MCP_ENABLED: "true",
