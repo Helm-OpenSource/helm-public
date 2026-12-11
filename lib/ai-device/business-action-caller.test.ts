@@ -12,10 +12,12 @@ vi.mock("@/lib/audit", async (importOriginal) => {
   return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
 });
 
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { writeAuditLog } from "@/lib/audit";
 import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
 import { BUSINESS_ACTION_ROUTES, readBusinessActionRoutes, resolveBusinessActionCaller } from "./business-action-caller";
-import { mintBusinessActionSecret } from "./business-action-contract";
+import { isCapabilityId, mintBusinessActionSecret } from "./business-action-contract";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import { mintAiDeviceSecret } from "./device-contract";
 
@@ -25,6 +27,9 @@ const url = "https://site.example.test/api/fixture/records";
 const access = mintBusinessActionSecret("access").value;
 const classify = vi.mocked(classifyBusinessActionAccessToken);
 const audit = vi.mocked(writeAuditLog);
+const root = path.resolve(__dirname, "..", "..");
+const routeFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((item) =>
+  item.isDirectory() ? routeFiles(path.join(dir, item.name)) : item.name === "route.ts" ? [path.join(dir, item.name)] : []);
 
 function channelOn(routes = route) {
   vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
@@ -59,14 +64,79 @@ afterEach(() => {
 });
 
 describe("business action route entry: configuration", () => {
-  it("admits no route in code and lists none by default", () => {
-    expect(BUSINESS_ACTION_ROUTES).toEqual({});
+  it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
+    expect(BUSINESS_ACTION_ROUTES).toEqual({
+      "evolution/insights:GET": "platform.evolution-insights.list",
+      "evolution/patterns:GET": "platform.evolution-patterns.list",
+      "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
+      "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+      "blockers:GET": "platform.blocker.list",
+      "commitments:GET": "platform.commitment.list",
+      "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
+      "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
+      "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
+      "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+      "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
+      "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+      "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "llm/logs:GET": "platform.llm-log.list",
+      "memory/facts:GET": "platform.memory-fact.list",
+      "memory/timeline:GET": "platform.memory.timeline",
+      "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+    });
+    for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
+      expect(isCapabilityId(capability), capability).toBe(true);
+      const [routePath, method] = key.split(":");
+      const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
+      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+    }
+    // And no route passes a key the table does not admit.
+    const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+    expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
+    expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "" }, table)).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: " fixture/records:GET , " }, table)).toEqual([route]);
     // A listed key the code does not know misconfigures the whole entry.
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "fixture/records:GET,fixture/other:GET" }, table)).toBeNull();
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: route })).toBeNull();
+  });
+
+  it("has every admitted handler that refuses on its own answer a terminal caller through the entry", () => {
+    // A handler body with a 403 or a role check must hand a terminal caller to
+    // refuseBusinessActionRole, or that caller would get the route's own answer
+    // and leave no audit row.
+    //
+    // Recognised role checks: a 403, a `.role` read, can*(), and require*/assert*/
+    // ensure*/is*/has* calls whose name speaks of a role, admin, owner, capability,
+    // permission or access. Not recognised: checks made inside services or helpers
+    // the handler calls, and differently named predicates. Ownership asserts
+    // (assertWorkspaceObjectOwnership) answer "not found", not a role refusal, and
+    // are deliberately not matched.
+    const roleCheck = new RegExp([
+      String.raw`\b403\b`,
+      String.raw`\.role\b`,
+      String.raw`\bcan[A-Z]\w*\(`,
+      String.raw`\b(?:require|assert|ensure)\w*(?:Role|Admin|Owner(?!ship)|Capabilit|Permission|Access)\w*\(`,
+      String.raw`\b(?:is|has)[A-Z]\w*(?:Role|Admin|Owner(?!ship)|Capabilit|Permission|Allowed|Permitted)\w*\(`,
+    ].join("|"));
+    const refusing: string[] = [];
+    for (const key of Object.keys(BUSINESS_ACTION_ROUTES)) {
+      const [routePath, method] = key.split(":");
+      const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      const start = source.indexOf(`export async function ${method}(`);
+      const next = source.indexOf("\nexport ", start + 1);
+      const body = source.slice(start, next === -1 ? undefined : next);
+      if (!roleCheck.test(body)) continue;
+      refusing.push(key);
+      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+    }
+    // The handlers known to refuse on their own; a key added here is checked above.
+    expect(refusing.sort()).toEqual([
+      "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
+    ]);
   });
 });
 
