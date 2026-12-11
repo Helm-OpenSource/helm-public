@@ -18,6 +18,12 @@ describe("workspace route guard", () => {
     })).toBe(true);
   });
 
+  it("carries the operator terminal page back through login after an anonymous navigation", () => {
+    const response = proxy(new NextRequest("https://fixture.example.test/operator-device"));
+    expect(response.headers.get("location")).toBe("https://fixture.example.test/login?callback=%2Foperator-device");
+    expect(response.status).toBe(307);
+  });
+
   it("treats workspace shell pages as protected page navigations", () => {
     expect(isWorkspacePagePathname("/dashboard")).toBe(true);
     expect(isWorkspacePagePathname("/reports")).toBe(true);

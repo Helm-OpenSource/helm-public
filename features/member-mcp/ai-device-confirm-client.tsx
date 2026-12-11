@@ -3,15 +3,32 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { memberMcpClientLabel } from "@/lib/member-mcp/client-types";
 
 type Pairing = {
   pairingId: string;
   clientType: string;
   deviceLabel: string;
   requestedAt: string;
-  destinationPolicyRef: string;
+  destinationPolicyRef?: string;
   scopes: string[];
 };
+
+// One confirmation flow for both device families; only the endpoint and wording differ.
+const FAMILIES = {
+  shared: {
+    endpoint: "/api/settings/ai-device",
+    title: "确认共享 AI 设备",
+    empty: "没有已批准且尚未配对的共享只读申请。",
+    bound: "已确认配对。请返回发起的客户端领取；这不代表已经通过业务权限核验。",
+  },
+  business: {
+    endpoint: "/api/settings/operator-device",
+    title: "确认业务操作终端",
+    empty: "没有已批准的业务操作终端申请。",
+    bound: "已确认配对。请返回发起的终端领取；每次操作仍按获批能力和工作区当前设置核验。",
+  },
+} as const;
 
 const messages: Record<string, string> = {
   forbidden: "当前工作区、成员身份或申请不匹配。",
@@ -21,11 +38,13 @@ const messages: Record<string, string> = {
   rate_limited: "尝试次数过多。请按客户端提示稍后重试。",
 };
 
-export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved }: {
+export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, family = "shared" }: {
   workspaceId: string;
   workspaceName: string;
   approved: { id: string; clientType: string; label: string }[];
+  family?: keyof typeof FAMILIES;
 }) {
+  const copy = FAMILIES[family];
   const [connectionId, setConnectionId] = useState("");
   const [userCode, setUserCode] = useState("");
   const [password, setPassword] = useState("");
@@ -39,7 +58,7 @@ export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved }: 
     setPending(true);
     setMessage("");
     try {
-      const response = await fetch("/api/settings/ai-device", {
+      const response = await fetch(copy.endpoint, {
         method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
         body: JSON.stringify(pair
           ? { action: reject ? "reject" : "bind", workspaceId, connectionId, userCode, pairingId: pair.pairingId, ...(reject ? {} : { password }) }
@@ -70,24 +89,24 @@ export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved }: 
   }
 
   return <div className="space-y-4">
-    <h1 className="text-xl font-semibold">确认共享 AI 设备</h1>
+    <h1 className="text-xl font-semibold">{copy.title}</h1>
     <p>当前工作区：{workspaceName}</p>
     <p className="text-sm text-muted-foreground">只输入你刚在自己设备上发起的配对码。不要批准别人通过聊天发来的码。本页面不显示任何访问凭据。</p>
-    {bound ? <p role="status">已确认配对。请返回发起的客户端领取；这不代表已经通过业务权限核验。</p>
-      : approved.length === 0 ? <p>没有已批准且尚未配对的共享只读申请。<a className="underline" href="/settings/ai-access">返回 AI 接入</a></p>
+    {bound ? <p role="status">{copy.bound}</p>
+      : approved.length === 0 ? <p>{copy.empty}<a className="underline" href="/settings/ai-access">返回 AI 接入</a></p>
       : <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
         <label className="block">已批准的接入
           <select required className="block w-full rounded-md border p-2" disabled={pending || !!pair} value={connectionId} onChange={event => setConnectionId(event.target.value)}>
             <option value="">请选择</option>
-            {approved.map(row => <option key={row.id} value={row.id}>{row.label} · {row.clientType}</option>)}
+            {approved.map(row => <option key={row.id} value={row.id}>{row.label} · {memberMcpClientLabel(row.clientType)}</option>)}
           </select>
         </label>
         <label className="block">设备显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>
         {pair && <>
           <dl className="space-y-1 rounded-md border p-3 text-sm">
-            <dt className="font-medium">发起设备（客户端自报）</dt><dd>{pair.deviceLabel} · {pair.clientType}</dd>
+            <dt className="font-medium">发起设备（客户端自报）</dt><dd>{pair.deviceLabel} · {memberMcpClientLabel(pair.clientType)}</dd>
             <dt className="font-medium">发起时间</dt><dd><time dateTime={pair.requestedAt}>{new Date(pair.requestedAt).toLocaleString("zh-CN")}</time></dd>
-            <dt className="font-medium">获批范围</dt><dd>{pair.scopes.join("、")} · {pair.destinationPolicyRef}</dd>
+            <dt className="font-medium">获批范围</dt><dd>{pair.scopes.join("、")}{pair.destinationPolicyRef ? ` · ${pair.destinationPolicyRef}` : ""}</dd>
           </dl>
           <label className="block">重新输入登录密码<Input required type="password" autoComplete="current-password" maxLength={256} value={password} onChange={event => setPassword(event.target.value)} /></label>
         </>}

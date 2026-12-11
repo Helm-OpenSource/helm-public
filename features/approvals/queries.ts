@@ -39,16 +39,17 @@ export async function getApprovalTasksData(
   const tasks = await db.approvalTask.findMany({
     where: { workspaceId },
     include: {
-      approver: true,
-      reviewedBy: true,
+      // The approvals page shows people by name; select only that.
+      approver: { select: { id: true, name: true } },
+      reviewedBy: { select: { id: true, name: true } },
       actionItem: {
         include: {
           opportunity: {
             include: { company: true },
           },
-          contact: true,
+          contact: { select: { id: true, name: true } },
           meeting: true,
-          owner: true,
+          owner: { select: { id: true, name: true } },
           createdBy: {
             select: { id: true, name: true, email: true },
           },
@@ -100,7 +101,7 @@ export async function getApprovalTasksData(
             id: { in: Array.from(new Set(blockerIds)) },
           },
           include: {
-            relatedContact: true,
+            relatedContact: { select: { id: true, name: true } },
             relatedCompany: true,
             relatedOpportunity: true,
             relatedMeeting: true,
@@ -114,11 +115,11 @@ export async function getApprovalTasksData(
             id: { in: Array.from(new Set(commitmentIds)) },
           },
           include: {
-            relatedContact: true,
+            relatedContact: { select: { id: true, name: true } },
             relatedCompany: true,
             relatedOpportunity: true,
             relatedMeeting: true,
-            ownerUser: true,
+            ownerUser: { select: { id: true, name: true } },
           },
         })
       : Promise.resolve([]),

@@ -1,12 +1,15 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { BUSINESS_ACTION_RESOURCE } from "./access-contract";
+import { digestAiDeviceSecret } from "./device-contract";
 
 // A business-action connection lets a member's own operator terminal call the
 // workspace's business actions, reads and writes alike, one capability at a
 // time. It is a separate resource from the AI-client resources: its own client
 // type, stored phases, workspace policy, audience and credential family.
-export const BUSINESS_ACTION_RESOURCE = "business_action";
+export { BUSINESS_ACTION_RESOURCE };
 
 // Stored phases unknown to earlier binaries: after a code rollback they can
 // neither approve nor issue anything for these rows.
@@ -17,9 +20,12 @@ export const ACTION_APPROVED = "action_approved";
 // member's password, and each credential lives at most a few hours.
 export const BUSINESS_ACTION_APPROVAL_DAYS = 30;
 
-// Input bounds, not product limits.
-export const MAX_REQUESTED_CAPABILITIES = 64;
-const MAX_OFFERED_CAPABILITIES = 256;
+// Input bounds, not product limits. One role may need several hundred
+// capabilities, one scope each. At the ID ceiling 512 approved IDs serialise to
+// 512 * 83 + 1 = 42,497 bytes of ASCII, inside the TEXT column (65,535) that
+// stores them; the offered list lives in the workspace's LONGTEXT flags.
+export const MAX_REQUESTED_CAPABILITIES = 512;
+const MAX_OFFERED_CAPABILITIES = 1024;
 const MAX_CAPABILITY_ID_LENGTH = 80;
 
 // <segment>.<segment>[.<segment>...], lowercase words joined by single hyphens.
@@ -103,4 +109,31 @@ export function readBusinessActionConfig(env: Readonly<Record<string, string | u
   } catch {
     return null;
   }
+}
+
+// Device credentials. Access 900 seconds; a device session ends 12 hours after
+// its pairing began, and the member pairs again with their password.
+export const BUSINESS_ACTION_ACCESS_TTL = 900;
+export const BUSINESS_ACTION_SESSION_TTL = 12 * 3600;
+
+// A credential family of its own: no shared-read, member or seat credential
+// parses as one of these, and none of these parses as theirs.
+const prefix = { poll: "hbp_", access: "hba_", refresh: "hbr_" } as const;
+type SecretKind = keyof typeof prefix;
+const secret = (kind: SecretKind) => z.string().regex(new RegExp(`^${prefix[kind]}[A-Za-z0-9_-]{43}$`));
+const poll = z.object({ pollSecret: secret("poll") }).strict();
+const refresh = z.object({ refreshToken: secret("refresh") }).strict();
+
+export const businessActionDeviceSchemas = {
+  pair: z.object({ clientType: z.literal(OPERATOR_CLI_CLIENT_TYPE), deviceLabel: z.string().min(2).max(80) }).strict(),
+  claim: poll,
+  cancel: poll,
+  refresh,
+  revoke: refresh,
+  accessToken: secret("access"),
+} as const;
+
+export function mintBusinessActionSecret(kind: SecretKind) {
+  const value = `${prefix[kind]}${randomBytes(32).toString("base64url")}`;
+  return { value, digest: digestAiDeviceSecret(value) };
 }

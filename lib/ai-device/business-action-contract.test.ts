@@ -1,16 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { MEMBER_MCP_CLIENT_TYPES, OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
+import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
 import { aiAccessRequestSchema } from "./access-contract";
 import {
   BUSINESS_ACTION_RESOURCE,
+  businessActionDeviceSchemas,
   businessActionRequestSchema,
   grantedBusinessCapabilities,
   isCapabilityId,
+  mintBusinessActionSecret,
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionScopes,
 } from "./business-action-contract";
-import { aiDeviceSchemas, readAiDeviceConfig } from "./device-contract";
+import { aiDeviceSchemas, digestAiDeviceSecret, mintAiDeviceSecret, readAiDeviceConfig } from "./device-contract";
 
 const request = {
   action: "request", resourceType: "business_action", clientType: "operator_cli",
@@ -84,6 +88,38 @@ describe("business action workspace policy", () => {
   });
 });
 
+// Capability IDs take no digits, so the index is spelled in letters; every ID is
+// padded to the 80-character ceiling.
+function capabilityIds(count: number) {
+  const letters = (n: number) => {
+    let word = "";
+    do { word = String.fromCharCode(97 + (n % 26)) + word; n = Math.floor(n / 26); } while (n > 0);
+    return word;
+  };
+  return Array.from({ length: count }, (_, index) => {
+    const tail = `.${letters(index)}`;
+    return `fixture.${"x".repeat(80 - "fixture.".length - tail.length)}${tail}`;
+  });
+}
+
+describe("business action capacity", () => {
+  it("takes up to 512 requested capabilities and refuses 513", () => {
+    const ids = capabilityIds(513);
+    expect(ids.every(isCapabilityId) && new Set(ids).size === 513 && ids.every((id) => id.length === 80)).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids.slice(0, 512) }).success).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids }).success).toBe(false);
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids.slice(0, 512)))).toEqual(ids.slice(0, 512));
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids))).toEqual([]);
+  });
+
+  it("takes up to 1024 offered capabilities and refuses 1025", () => {
+    const ids = capabilityIds(1025);
+    const raw = (capabilities: string[]) => JSON.stringify({ ...policy, businessActionCapabilities: capabilities });
+    expect(readBusinessActionPolicy(raw(ids.slice(0, 1024)))).toEqual({ capabilities: ids.slice(0, 1024) });
+    expect(readBusinessActionPolicy(raw(ids))).toBeNull();
+  });
+});
+
 describe("business action deployment switch", () => {
   const env = {
     HELM_MEMBER_MCP_ENABLED: "true",
@@ -115,5 +151,40 @@ describe("business action deployment switch", () => {
     expect(readAiDeviceConfig(both)?.audience).toBe(shared);
     expect(readBusinessActionConfig({ ...both, HELM_BUSINESS_ACTION_RESOURCE: shared })).toBeNull();
     expect(readBusinessActionConfig(both)?.audience).not.toBe(readAiDeviceConfig(both)?.audience);
+  });
+});
+
+describe("business action credential family", () => {
+  it("parses only its own purpose-specific secrets and none of the other families'", () => {
+    const poll = mintBusinessActionSecret("poll");
+    const access = mintBusinessActionSecret("access");
+    const refresh = mintBusinessActionSecret("refresh");
+    expect(poll.digest).toBe(digestAiDeviceSecret(poll.value));
+    expect(businessActionDeviceSchemas.claim.safeParse({ pollSecret: poll.value }).success).toBe(true);
+    expect(businessActionDeviceSchemas.refresh.safeParse({ refreshToken: refresh.value }).success).toBe(true);
+    expect(businessActionDeviceSchemas.accessToken.safeParse(access.value).success).toBe(true);
+    const others = [
+      mintAiDeviceSecret("poll").value, mintAiDeviceSecret("access").value, mintAiDeviceSecret("refresh").value,
+      mintSeatDeviceToken("access").token, mintSeatDeviceToken("refresh").token, `${MEMBER_MCP_TOKEN_PREFIX}${"A".repeat(43)}`,
+    ];
+    for (const value of [...others, refresh.value, poll.value]) {
+      expect(businessActionDeviceSchemas.accessToken.safeParse(value).success, value.slice(0, 5)).toBe(false);
+    }
+    for (const value of [...others, access.value]) {
+      expect(businessActionDeviceSchemas.refresh.safeParse({ refreshToken: value }).success, value.slice(0, 5)).toBe(false);
+      expect(businessActionDeviceSchemas.claim.safeParse({ pollSecret: value }).success, value.slice(0, 5)).toBe(false);
+    }
+    expect(aiDeviceSchemas.introspect.safeParse({ token: access.value }).success).toBe(false);
+    expect(aiDeviceSchemas.refresh.safeParse({ refreshToken: refresh.value }).success).toBe(false);
+    expect(aiDeviceSchemas.claim.safeParse({ pollSecret: poll.value }).success).toBe(false);
+  });
+
+  it("pairs only the operator terminal and refuses client-supplied scope or audience", () => {
+    const base = { clientType: "operator_cli", deviceLabel: "Fixture terminal" };
+    expect(businessActionDeviceSchemas.pair.safeParse(base).success).toBe(true);
+    for (const body of [
+      { ...base, clientType: "codex" }, { ...base, scopeIds: ["fixture.record.read"] },
+      { ...base, audience: "https://site.example.test/business-actions" }, { ...base, connectionId: "other" },
+    ]) expect(businessActionDeviceSchemas.pair.safeParse(body).success).toBe(false);
   });
 });

@@ -14,9 +14,12 @@ export const sharedDeviceStandingSelect = {
 
 type StandingConnection = Prisma.MemberAgentConnectionGetPayload<{ select: typeof sharedDeviceStandingSelect }>;
 
-// This shared check only uses the caller's transaction; it does not instantiate a database client.
-export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date) {
-  if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !row.destinationPolicyRef) return null;
+// The member side of every device credential: a live deployment workspace, the
+// same active internal membership, and the password and membership generations
+// a grant must still match. Uses only the caller's client.
+export async function readDeviceMemberStanding(
+  tx: Prisma.TransactionClient, row: Pick<StandingConnection, "workspaceId" | "membershipId" | "userId">,
+) {
   const [workspace, membership, user] = await Promise.all([
     tx.workspace.findUnique({ where: { id: row.workspaceId }, select: { status: true, slug: true, systemKey: true, featureFlagsJson: true } }),
     tx.membership.findUnique({
@@ -27,8 +30,19 @@ export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row
   ]);
   if (!user || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace) || membership?.status !== MembershipStatus.ACTIVE
     || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScopeOf(membership) !== null) return null;
-  const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
-  const policy = readSharedBusinessAccessPolicy(workspace.featureFlagsJson);
+  return {
+    featureFlagsJson: workspace.featureFlagsJson,
+    generations: { passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
+  };
+}
+
+// This shared check only uses the caller's transaction; it does not instantiate a database client.
+export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date) {
+  if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !row.destinationPolicyRef) return null;
+  const member = await readDeviceMemberStanding(tx, row);
+  if (!member) return null;
+  const flags = readMemberMcpWorkspaceFlags(member.featureFlagsJson);
+  const policy = readSharedBusinessAccessPolicy(member.featureFlagsJson);
   const client = row.clientType as MemberMcpClientType;
   const scopes = readStoredSharedBusinessScopes(row.scopesJson);
   if (!flags.enabled || !flags.approvedClients.includes(client) || !policy ||
@@ -40,6 +54,6 @@ export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row
   };
   return {
     identity, notAfter: policy.notAfter?.getTime() ?? Number.POSITIVE_INFINITY,
-    generations: { passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
+    generations: member.generations,
   };
 }
