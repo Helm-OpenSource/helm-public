@@ -174,7 +174,8 @@ export async function getDiagnosticsData(
     }),
     getRecommendationQualityOverview(workspaceId, since),
     getMemoryExtractionQualityOverview(workspaceId, since),
-    getLLMOverview(workspaceId, since),
+    // The diagnostics page shows call totals, never the calls themselves.
+    getLLMOverview(workspaceId, since, { recentLogs: false }),
     getCaptureObservabilityOverview(workspaceId, since),
     getMemoryObservabilityOverview(workspaceId, since),
     db.importSource.findMany({

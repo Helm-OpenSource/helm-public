@@ -1851,11 +1851,11 @@ describe("first-login identity completion action", () => {
       const value = cookieValues[name];
       return value ? { value } : undefined;
     });
+    mocks.session.userHasPassword.mockResolvedValueOnce(false);
     mocks.db.user.findUnique.mockResolvedValue({
       id: "user-1",
       email: "owner@example.com",
       phone: null,
-      passwordHash: null,
       memberships: [
         {
           workspaceId: "workspace-1",
@@ -1917,7 +1917,6 @@ describe("first-login identity completion action", () => {
       id: "user-1",
       email: "owner@example.com",
       phone: null,
-      passwordHash: "hashed",
       memberships: [
         {
           workspaceId: "workspace-1",
@@ -1957,7 +1956,6 @@ describe("first-login identity completion action", () => {
       id: "user-1",
       email: "owner@example.com",
       phone: "+8613800000000",
-      passwordHash: "hashed",
       memberships: [
         {
           workspaceId: "workspace-1",
