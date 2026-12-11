@@ -10,6 +10,10 @@ import {
 import { queueSkillFormalReview } from "@/lib/evolution/skill-suggestion.service";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
+import {
+  getHelmReservedWorkspaceDeniedMessage,
+  isOperationalHelmReservedWorkspace,
+} from "@/lib/workspace-reserved";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 export async function POST(_: Request, context: { params: Promise<{ id: string }> }) {
@@ -21,6 +25,14 @@ export async function POST(_: Request, context: { params: Promise<{ id: string }
     return errorResponse(
       getWorkspaceGovernanceDeniedMessage(english),
       "WORKSPACE_POLICY_REQUIRED",
+      403,
+    );
+  }
+
+  if (!isOperationalHelmReservedWorkspace(workspace)) {
+    return errorResponse(
+      getHelmReservedWorkspaceDeniedMessage(english, "skill_formal_review"),
+      "HELM_RESERVED_WORKSPACE_REQUIRED",
       403,
     );
   }
