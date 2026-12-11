@@ -66,6 +66,20 @@ describe("workspace choices", () => {
     expect(groups[0].workspaces[2].status).toBe("INVITED");
   });
 
+  it("uses a detail supplied by a later member of a same-named organization", () => {
+    const [a, b, c] = getWorkspaceChoices(
+      [member("a", "Same name"), member("b", "Same name"), member("c", "Same name")], "en-US",
+    );
+    expect(groupLoginWorkspaceChoices([
+      { ...a, organizationKey: "one" },
+      { ...b, organizationKey: "one", organizationDetail: "First company" },
+      { ...c, organizationKey: "two" },
+    ])).toEqual([
+      { name: "Same name", detail: "First company", workspaces: [a, b] },
+      { name: "Same name", workspaces: [c] },
+    ]);
+  });
+
   it("distinguishes individually listed same-named workspaces using provider details", async () => {
     const choices = getWorkspaceChoices([member("a", "Unit A"), member("b", "Unit B"), member("c", "Unit C")], "en-US");
     const labeled = await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => [

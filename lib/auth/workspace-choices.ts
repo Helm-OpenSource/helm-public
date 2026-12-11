@@ -82,6 +82,7 @@ export function groupLoginWorkspaceChoices(choices: WorkspaceChoice[]): LoginOrg
   for (const { organizationKey, organizationDetail, ...choice } of choices) {
     const existing = organizationKey && byOrganization.get(organizationKey);
     if (existing) {
+      existing.detail ??= organizationDetail;
       existing.workspaces.push(choice);
       continue;
     }

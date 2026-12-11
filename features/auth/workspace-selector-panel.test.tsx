@@ -33,7 +33,7 @@ it("shows one organization entry and lets the member select an authorized unit",
   mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/dashboard" });
   const common = { workspaceName: "Shared company", roleLabel: "Member", status: "ACTIVE" as const };
   render(<WorkspaceSelectorPanel locale="en-US" organizations={groupLoginWorkspaceChoices([
-    { ...common, organizationKey: "company-a", organizationDetail: "ID A", workspaceId: "direct" },
+    { ...common, organizationKey: "company-a", workspaceId: "direct" },
     { ...common, organizationKey: "company-a", organizationDetail: "ID A", workspaceId: "unit-1", detailLabel: "Unit 1" },
     { ...common, organizationKey: "company-a", organizationDetail: "ID A", workspaceId: "unit-2", detailLabel: "Unit 2" },
     { ...common, organizationKey: "company-b", organizationDetail: "ID B", workspaceId: "other" },
