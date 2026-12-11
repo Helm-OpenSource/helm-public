@@ -50,7 +50,7 @@ export async function labelLoginWorkspaceChoices(
         workspaceName: title,
         ...(detail && { detailLabel: detail }),
         ...(organizationKey && { organizationKey }),
-        ...(organizationKey && organizationDetail && { organizationDetail }),
+        ...(organizationDetail && { organizationDetail }),
       };
     }).sort((a, b) => {
       if (a.status !== b.status) return a.status === "ACTIVE" ? -1 : 1;
