@@ -1,23 +1,27 @@
 import { db } from "@/lib/db";
 
-export async function getLLMOverview(workspaceId: string, since?: Date) {
-  const logs = await db.lLMCallLog.findMany({
-    where: {
-      workspaceId,
-      ...(since
-        ? {
-            createdAt: {
-              gte: since,
-            },
-          }
-        : {}),
-    },
-    include: {
-      user: { select: { id: true, name: true } },
-    },
-    orderBy: [{ createdAt: "desc" }],
-    take: 80,
-  });
+/**
+ * Call totals for the window. The calls themselves (who called, with what
+ * input) are listed only when `recentLogs` is set; callers set it for viewers
+ * who may read them.
+ */
+export async function getLLMOverview(workspaceId: string, since: Date | undefined, options: { recentLogs: boolean }) {
+  const where = { workspaceId, ...(since ? { createdAt: { gte: since } } : {}) };
+  const orderBy = [{ createdAt: "desc" as const }];
+  const [logs, recentLogs] = await Promise.all([
+    db.lLMCallLog.findMany({
+      where,
+      select: {
+        provider: true, model: true, taskType: true, promptKey: true, promptVersion: true, success: true,
+        latencyMs: true, fallbackReason: true, tokenUsagePrompt: true, tokenUsageCompletion: true,
+      },
+      orderBy,
+      take: 80,
+    }),
+    options.recentLogs
+      ? db.lLMCallLog.findMany({ where, include: { user: { select: { id: true, name: true } } }, orderBy, take: 16 })
+      : null,
+  ]);
 
   const totalPromptTokens = logs.reduce((sum, item) => sum + (item.tokenUsagePrompt ?? 0), 0);
   const totalCompletionTokens = logs.reduce((sum, item) => sum + (item.tokenUsageCompletion ?? 0), 0);
@@ -80,6 +84,6 @@ export async function getLLMOverview(workspaceId: string, since?: Date) {
     promptBreakdown,
     fallbackBreakdown,
     providerBreakdown,
-    recentLogs: logs.slice(0, 16),
+    recentLogs,
   };
 }

@@ -14,6 +14,11 @@ export async function getContactDetailData(
       workspaceId,
       id: contactId,
     },
+    // The page shows the contact's own details; import bookkeeping stays behind.
+    omit: {
+      externalSource: true, externalObjectType: true, externalObjectId: true, externalOwnerId: true,
+      externalSyncedAt: true, mergedIntoId: true,
+    },
     include: {
       company: true,
       owner: { select: safeUserSelect },
