@@ -19,6 +19,19 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
+  "blockers:GET": "platform.blocker.list",
+  "commitments:GET": "platform.commitment.list",
+  "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
+  "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
+  "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
+  "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
+  "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+  "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "llm/logs:GET": "platform.llm-log.list",
+  "memory/facts:GET": "platform.memory-fact.list",
+  "memory/timeline:GET": "platform.memory.timeline",
+  "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes
@@ -31,6 +44,7 @@ const REFUSALS = {
   token_invalid: "sign_in_required", token_expired: "sign_in_required", credential_revoked: "sign_in_required",
   standing_lost: "sign_in_required", malformed: "sign_in_required",
   route_unknown: "route_not_allowed", browser_context: "route_not_allowed", scope_missing: "route_not_allowed",
+  role_refused: "route_not_allowed",
   misconfigured: "cli_channel_misconfigured",
 } as const satisfies Record<string, OutwardCode | null>;
 type RefusalReason = keyof typeof REFUSALS;
@@ -40,7 +54,7 @@ export type BusinessActionRouteCaller =
   | { kind: "browser" }
   // The session's three records, read now; nothing else of the session (no
   // auth session, no access state), so a route needing more fails to compile.
-  | { kind: "business_action"; user: Pick<User, "id" | "name">; membership: Membership; workspace: Workspace; connectionId: string; capability: string }
+  | { kind: "business_action"; user: Pick<User, "id" | "name">; membership: Membership; workspace: Workspace; connectionId: string; capability: string; route: string }
   | { kind: "refused"; response: Response };
 
 const BROWSER: BusinessActionRouteCaller = { kind: "browser" };
@@ -74,8 +88,9 @@ function refuse(reason: RefusalReason, route: string): BusinessActionRouteCaller
 // After the caller is identified a refusal leaves one audit row. A failed row
 // is logged and never turns the refusal into something else.
 async function refuseIdentified(
-  reason: "scope_missing" | "standing_lost", caller: BusinessActionCaller, route: string, capability: string,
-): Promise<BusinessActionRouteCaller> {
+  reason: "scope_missing" | "standing_lost" | "role_refused",
+  caller: Pick<BusinessActionCaller, "workspaceId" | "userId" | "connectionId">, route: string, capability: string,
+): Promise<Response> {
   try {
     await writeAuditLog({
       workspaceId: caller.workspaceId, userId: caller.userId, actor: "Operator terminal", actorType: ActorType.USER,
@@ -85,7 +100,24 @@ async function refuseIdentified(
   } catch (error) {
     log("refusal_audit_failed", { route, error: errorForm(error) });
   }
-  return { kind: "refused", response: answer(REFUSALS[reason]) };
+  return answer(REFUSALS[reason]);
+}
+
+/** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
+export function businessActionNotFound(): Response {
+  return answer(null);
+}
+
+/**
+ * A route's own role check turned down an operator terminal caller. The
+ * terminal gets the closed set's 403 and one audit row, as for a missing
+ * capability; a browser caller keeps the route's own refusal.
+ */
+export function refuseBusinessActionRole(
+  caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+): Promise<Response> {
+  const identified = { workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId };
+  return refuseIdentified("role_refused", identified, caller.route, caller.capability);
 }
 
 // The class name and a driver code such as P2024 only, both fixed shapes.
@@ -126,17 +158,19 @@ export async function resolveBusinessActionCaller(
   try {
     const caller = await classifyBusinessActionAccessToken(bearer[1]);
     if (!caller.ok) return refuse(caller.code, route);
-    if (!caller.scopes.includes(capability)) return await refuseIdentified("scope_missing", caller, route, capability);
+    if (!caller.scopes.includes(capability)) {
+      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
+    }
     const membership = await db.membership.findUnique({
       // Handlers name the caller by ID and name; nothing more of the user is loaded.
       where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
     });
     // The same live re-read the browser session makes before it seats a member.
     if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
-      return await refuseIdentified("standing_lost", caller, route, capability);
+      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability) };
     }
     const { user, workspace, ...member } = membership;
-    return { kind: "business_action", user, membership: member, workspace, connectionId: caller.connectionId, capability };
+    return { kind: "business_action", user, membership: member, workspace, connectionId: caller.connectionId, capability, route };
   } catch (error) {
     console.error("[business-action]", JSON.stringify({ event: "call_failed", route, error: errorForm(error) }));
     return { kind: "refused", response: answer("temporarily_unavailable") };

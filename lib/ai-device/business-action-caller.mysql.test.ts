@@ -15,7 +15,7 @@ vi.mock("@/lib/audit", async (importOriginal) => {
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
-import { resolveBusinessActionCaller } from "./business-action-caller";
+import { refuseBusinessActionRole, resolveBusinessActionCaller } from "./business-action-caller";
 import { mintBusinessActionSecret } from "./business-action-contract";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import {
@@ -156,6 +156,27 @@ mysql("business action route entry against MySQL", () => {
       warn.mockRestore();
     }
     expect(await refusals(connectionId)).toEqual([]);
+    await revokeMemberAgentConnection({ workspaceId: operator.workspaceId, connectionId, actor: operator.actor, now });
+  });
+
+  it("refuses for a route's own role check with one audit row, and keeps that refusal when the row cannot be written", async () => {
+    const { accessToken, connectionId } = await claimBusinessAccessToken(operator, admin, [read], now);
+    const caller = await resolve(accessToken);
+    if (caller.kind !== "business_action") throw new Error(`Expected a business action caller, got ${caller.kind}`);
+    expect(await outward({ kind: "refused", response: await refuseBusinessActionRole(caller) })).toEqual(notAllowed);
+    const rows = await refusals(connectionId);
+    expect(rows).toEqual([{ workspaceId: operator.workspaceId, userId: operator.actor.userId, payload: expect.any(String) }]);
+    expect(JSON.parse(rows[0]?.payload ?? "null")).toEqual({ route, capability: read, code: "role_refused" });
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      vi.mocked(writeAuditLog).mockRejectedValueOnce(Object.assign(new Error("fixture audit failure"), { code: "P1001" }));
+      expect(await outward({ kind: "refused", response: await refuseBusinessActionRole(caller) })).toEqual(notAllowed);
+      expect(warn).toHaveBeenCalledWith("[business-action]", JSON.stringify({ event: "refusal_audit_failed", route, error: "Error:P1001" }));
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await refusals(connectionId)).toHaveLength(1);
     await revokeMemberAgentConnection({ workspaceId: operator.workspaceId, connectionId, actor: operator.actor, now });
   });
 });
