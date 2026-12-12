@@ -108,14 +108,15 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     } });
     await assignment(own, "Fixture local assignee", now);
     await assignment(other, "Fixture inaccessible assignee", new Date(now.getTime() + 1000));
-    const brief = (tag: string, order: number, runtimeSessionId: string, problemSpaceId?: string) => db.edgeBrief.create({ data: {
+    const brief = (tag: string, order: number, runtimeSessionId: string, problemSpaceId?: string, summary = "Fixture stored summary") => db.edgeBrief.create({ data: {
       workspaceId: own, runtimeSessionId, problemSpaceId, audience: "PLAYER_COACH", briefKey: `coach-brief-${tag}-${suffix}`,
-      title: tag, summary: "Fixture stored summary", markdown: "Fixture Markdown", updatedAt: new Date(now.getTime() + order * 1000),
+      title: tag, summary, markdown: "Fixture Markdown", updatedAt: new Date(now.getTime() + order * 1000),
     } });
     const legitimate = await brief("Fixture linked brief", 3, ownSession.id, homeProblem.id);
-    const mismatched = await brief("Fixture unlinked brief", 2, ownSession.id, otherProblem.id);
+    const mismatched = await brief(otherProblem.title, 2, ownSession.id, otherProblem.id, "Fixture unrelated stored summary");
     const mismatchedSession = await brief("Fixture sessionless brief", 1, otherSession.id);
     const fallback = await brief("Fixture fallback brief", 0, fallbackSession.id, unrelatedMeeting.id);
+    const unlinked = await brief("Fixture unlinked brief", -1, ownSession.id);
     const snapshot = () => db.edgeBrief.findMany({ where: scope, orderBy: { id: "asc" } });
     const before = await snapshot();
 
@@ -126,23 +127,22 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
       expect(json).toEqual([
         { id: legitimate.id, title: legitimate.title, summary: legitimate.summary,
           problemSpaceId: homeProblem.id, problemSpaceTitle: homeProblem.title },
-        { id: mismatched.id, title: mismatched.title, summary: mismatched.summary, problemSpaceId: null, problemSpaceTitle: null },
-        { id: mismatchedSession.id, title: mismatchedSession.title, summary: mismatchedSession.summary,
-          problemSpaceId: null, problemSpaceTitle: null },
         { id: fallback.id, title: fallback.title, summary: fallback.summary,
           problemSpaceId: unrelatedMeeting.id, problemSpaceTitle: unrelatedMeeting.title },
+        { id: unlinked.id, title: unlinked.title, summary: unlinked.summary, problemSpaceId: null, problemSpaceTitle: null },
       ]);
 
       const rows = (await getInternalOperatingRuntimeOverview(own)).playerCoachQueue;
-      expect(rows.map((row) => row.id)).toEqual([legitimate.id, mismatched.id, mismatchedSession.id, fallback.id]);
+      expect(rows.map((row) => row.id)).toEqual([legitimate.id, fallback.id, unlinked.id]);
       expect(rows[0]).toMatchObject({ problemSpaceId: homeProblem.id, problemSpaceTitle: homeProblem.title,
         href: `/meetings/${ownMeeting.id}`, driSummary: expect.stringContaining("Fixture local assignee") });
-      expect(rows[1]).toMatchObject({
+      expect(rows[1]?.href).toBe(`/meetings/${ownMeeting.id}`);
+      expect(rows[2]).toMatchObject({
         problemSpaceId: null, problemSpaceTitle: null, groundingSummary: null, truthPosture: null, driSummary: null, href: "/operating",
       });
-      expect(rows[2]?.href).toBe("/operating");
-      expect(rows[3]?.href).toBe(`/meetings/${ownMeeting.id}`);
-      for (const withheld of [otherProblem.id, otherProblem.title, otherMeeting.id, "Fixture inaccessible assignee"]) {
+      for (const withheld of [mismatched.id, mismatched.title, mismatched.summary, mismatchedSession.id,
+        otherProblem.id, otherMeeting.id, "Fixture inaccessible assignee"]) {
+        expect(JSON.stringify(json)).not.toContain(withheld);
         expect(JSON.stringify(rows)).not.toContain(withheld);
       }
     });

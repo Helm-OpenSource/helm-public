@@ -14849,7 +14849,12 @@ export async function getProblemSpaceEdgeBrief(input: {
 
 function readStoredPlayerCoachBriefs(workspaceId: string, take: number) {
   return db.edgeBrief.findMany({
-    where: { workspaceId, audience: "PLAYER_COACH" },
+    where: {
+      workspaceId,
+      audience: "PLAYER_COACH",
+      runtimeSession: { is: { workspaceId } },
+      OR: [{ problemSpaceId: null }, { problemSpace: { is: { workspaceId } } }],
+    },
     select: { id: true, title: true, summary: true, updatedAt: true, problemSpaceId: true, runtimeSessionId: true },
     orderBy: { updatedAt: "desc" },
     take,
