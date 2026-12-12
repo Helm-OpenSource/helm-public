@@ -66,6 +66,7 @@ afterEach(() => {
 describe("business action route entry: configuration", () => {
   it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
     expect(BUSINESS_ACTION_ROUTES).toEqual({
+      "evolution/delta-events:GET": "platform.evolution-delta-events.list",
       "evolution/insights:GET": "platform.evolution-insights.list",
       "evolution/patterns:GET": "platform.evolution-patterns.list",
       "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
@@ -135,6 +136,7 @@ describe("business action route entry: configuration", () => {
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
+      "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
       "llm/logs:GET",
     ]);

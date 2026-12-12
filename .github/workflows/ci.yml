@@ -773,6 +773,7 @@ jobs:
           root_password="$(openssl rand -hex 24)"
           echo "::add-mask::${app_password}"
           echo "::add-mask::${root_password}"
+          (umask 077; printf '%s\n' "${root_password}" >"${RUNNER_TEMP}/helm-delta-events-root")
           bootstrap_sql="$(mktemp)"
           chmod 600 "${bootstrap_sql}"
           {
@@ -789,7 +790,7 @@ jobs:
             # application user stays scoped to its own database.
             #
             # This is safe HERE and nowhere else: the container is ephemeral,
-            # loopback-only, and has exactly one non-root user. Do not copy this
+            # loopback-only, and uses isolated fixture users. Do not copy this
             # line to a server that outlives a job or serves anyone else.
             printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"
             printf "ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n" \
@@ -840,11 +841,31 @@ jobs:
         run: npm run test:api-user-fields:mysql
 
       - name: Verify terminal workspace reads against MySQL
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
           set -euo pipefail
           : "${DATABASE_URL:?Isolated MySQL database URL is required}"
+          IFS= read -r root_password <"${RUNNER_TEMP}/helm-delta-events-root"
+          reader_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${reader_password}"
+          {
+            printf "CREATE USER 'helm_delta_reader'@'%%' IDENTIFIED BY '%s';\n" "${reader_password}"
+            printf "GRANT SELECT (workspaceId, eventType, objectType, createdAt) ON \`%s\`.DeltaEvent TO 'helm_delta_reader'@'%%';\n" \
+              "${HELM_CI_MYSQL_DATABASE}"
+          } | MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          reader_credential="helm_delta_reader:${reader_password}"
+          export DELTA_EVENT_READER_DATABASE_URL="mysql://${reader_credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          unset root_password reader_password reader_credential
           export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"
-          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-workspace-read-routes.mysql.test.ts
+          npx --no-install vitest run --config vitest.public.config.ts \
+            lib/ai-device/business-action-workspace-read-routes.mysql.test.ts \
+            lib/ai-device/business-action-delta-events.mysql.test.ts
+
+      - name: Remove isolated delta event bootstrap credential
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/helm-delta-events-root"
 
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
