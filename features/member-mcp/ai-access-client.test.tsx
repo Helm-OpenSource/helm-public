@@ -61,7 +61,7 @@ describe("member connection settings", () => {
     data.approvable.connections.push(external);
     const view = await render(true, data);
     const approval = [...view.approvals.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("external-terminal"));
-    expect(approval?.textContent).toContain("External member · fixture-surface");
+    expect(approval?.cells[0]?.querySelector("div")?.textContent).toBe("外部成员 · fixture-surface");
     expect(approval?.textContent).toContain("fixture.record.read");
     expect(view.names("external-terminal")).toEqual(["批准", "驳回"]);
     await view.done();

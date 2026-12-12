@@ -350,7 +350,7 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
     {showMember && <th>成员</th>}<th>客户端</th><th>设备</th><th>状态</th><th>申请时间</th><th>到期</th><th>最近使用</th><th /></tr></thead>
     <tbody>{rows.map(row => <tr key={row.id} className="border-t align-top">
       {showMember && <td>{row.memberName ?? row.memberEmail ?? "—"}
-        {row.externalMemberScope && <div className="text-xs text-muted-foreground">External member · {row.externalMemberScope}</div>}
+        {row.externalMemberScope && <div className="text-xs text-muted-foreground">外部成员 · {row.externalMemberScope}</div>}
       </td>}
       <td>{clientLabel(row.clientType)}</td>
       <td>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
