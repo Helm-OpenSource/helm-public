@@ -185,12 +185,13 @@ export function ImportsClient({
       let recovery: { operationKey: string; expectedHash: string; expectedScope: string } | undefined;
       if (activeType === "contacts" && preview?.recoveryScope) {
         const checked = await previewCsvImportAction({ type: "contacts", csvText: resolvedCsvText, mapping, locale });
-        if (!checked.ok || !checked.preview || !("contentHash" in checked.preview)
-            || checked.preview.recoveryScope !== preview.recoveryScope) {
+        const revalidated: PreviewState | undefined = checked.preview;
+        if (!checked.ok || !revalidated?.contentHash || !revalidated.recoveryScope
+            || revalidated.recoveryScope !== preview.recoveryScope) {
           toast.error(checked.error ?? (english ? "Preview the contact import again" : "请重新预览联系人导入"));
           return;
         }
-        const { contentHash, recoveryScope } = checked.preview;
+        const { contentHash, recoveryScope } = revalidated;
         const operationKey = `contact-csv:${contentHash}`;
         try {
           localStorage.setItem(contactRecoveryKey(recoveryScope), JSON.stringify({ operationKey, contentHash }));
