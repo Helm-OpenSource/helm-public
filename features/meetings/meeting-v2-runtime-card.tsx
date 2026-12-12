@@ -1900,7 +1900,7 @@ export function MeetingV2RuntimeCard({
                           </div>
                         ))}
                         {!runtime.v21.edgeBriefs.length ? (
-                          <p className="text-sm text-[color:var(--muted-foreground)]">{english ? "No edge brief yet." : "当前还没有边缘简报。"}</p>
+                          <p className="text-sm text-[color:var(--muted-foreground)]">{english ? "No problem-space brief has been generated yet." : "问题空间简报尚未生成。"}</p>
                         ) : null}
                       </div>
                     </div>

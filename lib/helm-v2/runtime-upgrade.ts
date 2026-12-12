@@ -14794,57 +14794,23 @@ export async function assignProblemSpaceDri(input: {
   return assignment;
 }
 
-export async function getProblemSpaceEdgeBrief(input: {
+export async function readProblemSpaceEdgeBrief(input: {
   workspaceId: string;
   problemSpaceId: string;
   audience: HelmV21EdgeBriefAudience;
 }) {
+  const { workspaceId, problemSpaceId, audience } = input;
   const problemSpace = await db.problemSpace.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      id: input.problemSpaceId,
-    },
+    where: { workspaceId, id: problemSpaceId, runtimeSession: { workspaceId } },
+    select: { runtimeSessionId: true, status: true },
   });
-  if (!problemSpace) {
-    throw new Error("Problem space not found.");
-  }
+  if (!problemSpace) return null;
 
-  const briefKey = `${input.workspaceId}:edge-brief:${problemSpace.id}:${input.audience}`;
-  const assignment = await db.driAssignment.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      problemSpaceId: problemSpace.id,
-    },
-    orderBy: { createdAt: "desc" },
+  const brief = await db.edgeBrief.findFirst({
+    where: { workspaceId, problemSpaceId, runtimeSessionId: problemSpace.runtimeSessionId, audience },
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
   });
-  const briefContent = buildProblemSpaceBriefContent({
-    audience: input.audience,
-    problemSpace,
-    evidenceRefs: parseRuntimeStringList(problemSpace.evidenceRefs),
-    coordinationOutcome: mapProblemSpaceStatusToCoordinationOutcome(problemSpace.status),
-    assignedUserName: assignment?.assignedUserName ?? problemSpace.ownerHint,
-    assignedByName: assignment?.assignedByName ?? null,
-    assignmentNote: assignment?.note ?? null,
-  });
-  return db.edgeBrief.upsert({
-    where: { briefKey },
-    update: {
-      audience: input.audience,
-      title: `${problemSpace.title} (${input.audience})`,
-      summary: briefContent.summary,
-      markdown: briefContent.markdown,
-    },
-    create: {
-      workspaceId: input.workspaceId,
-      runtimeSessionId: problemSpace.runtimeSessionId,
-      problemSpaceId: problemSpace.id,
-      briefKey,
-      audience: input.audience,
-      title: `${problemSpace.title} (${input.audience})`,
-      summary: briefContent.summary,
-      markdown: briefContent.markdown,
-    },
-  });
+  return { problemStatus: problemSpace.status, brief };
 }
 
 export async function getPlayerCoachQueue(workspaceId: string) {
