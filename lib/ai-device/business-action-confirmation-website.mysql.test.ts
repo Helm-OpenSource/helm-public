@@ -8,9 +8,16 @@ import { hashPassword } from "@/lib/auth/formal-auth";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { ACTIVE_WORKSPACE_COOKIE, SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
+import { __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
 import { UI_LOCALE_COOKIE } from "@/lib/i18n/config";
+import { endBusinessActionSession, type MemberMcpActor } from "@/lib/member-mcp/connection-service";
 import { prepareBusinessActionConfirmation } from "./business-action-confirmation";
 import { businessActionConfirmationApiPath } from "./business-action-confirmation-paths";
+import { BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA } from "./business-action-contract";
+import {
+  bindBusinessActionPairing, claimBusinessActionDevice, classifyBusinessActionAccessToken,
+  lookupBusinessActionPairing, requestBusinessActionPairing,
+} from "./business-action-device";
 import { addBusinessMember, claimBusinessAccessToken, createBusinessWorkspace, databaseNow, enableBusinessActionChannel } from "./business-action.mysql-test-fixtures";
 
 const cookie = vi.hoisted(() => ({ sessionKey: "", workspaceId: "" }));
@@ -38,7 +45,8 @@ const password = `Fixture-${randomUUID()}`;
 mysql("operator terminal action confirmation website against MySQL", () => {
   let workspaceId: string, otherWorkspaceId: string, userId: string, membershipId: string, connectionId: string;
   let ownerKey: string, otherUserKey: string, wrongWorkspaceKey: string, nonPasswordKey: string, unseatedKey: string;
-  let unseatedSessionId: string;
+  let unseatedSessionId: string, ownerSessionId: string;
+  let operatorActor: MemberMcpActor;
 
   beforeAll(async () => {
     if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
@@ -50,6 +58,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     otherWorkspaceId = await createBusinessWorkspace(`website-other-${suffix}`, [capability]);
     const operator = await addBusinessMember(workspaceId, email, WorkspaceRole.OPERATOR, now);
     const admin = await addBusinessMember(workspaceId, `website-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    operatorActor = operator.actor;
     await addBusinessMember(otherWorkspaceId, email, WorkspaceRole.OPERATOR, now);
     userId = operator.actor.userId;
     membershipId = operator.membershipId;
@@ -66,7 +75,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       } });
       return { key, id: row.id };
     }
-    ownerKey = (await session(userId, workspaceId)).key;
+    ({ key: ownerKey, id: ownerSessionId } = await session(userId, workspaceId));
     otherUserKey = (await session(admin.actor.userId, workspaceId)).key;
     wrongWorkspaceKey = (await session(userId, otherWorkspaceId)).key;
     nonPasswordKey = (await session(userId, workspaceId, AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY)).key;
@@ -207,5 +216,52 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     expect(answer.status).toBe(200);
     expect(await answer.json()).toEqual({ state: "rejected" });
     expect((await stored(ref)).status).toBe("rejected");
+  });
+
+  it("refuses a registered external approval on the public website while its named surface can classify it", async () => {
+    const ref = await ticket(true);
+    const scope = "fixture-review";
+    const where = { id: connectionId };
+    const original = await db.memberAgentConnection.findUniqueOrThrow({ where });
+    registerPackContributions("fixture-review-pack", { externalMemberSurfaces: [{
+      scope, landingPath: "/fixture/review", pathPrefixes: ["/fixture/review"], businessActionCapabilities: [capability],
+    }] });
+    try {
+      // The fixture stands for a later authorized approval and a ticket from its surface.
+      await endBusinessActionSession({ workspaceId, connectionId, actor: operatorActor });
+      await db.memberAgentConnection.update({ where, data: { version: { increment: 1 }, scopesJson: JSON.stringify({
+        schema: BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA, externalScope: scope, capabilities: [capability],
+      }) } });
+      await db.membership.update({ where: { id: membershipId }, data: { accessScope: scope } });
+      const pair = await requestBusinessActionPairing({ deviceLabel: "Fixture external laptop", source: "198.18.195.9" });
+      const input = { authSessionId: ownerSessionId, userId, workspaceId, connectionId, userCode: pair.userCode, source: null };
+      const preview = await lookupBusinessActionPairing(input);
+      await bindBusinessActionPairing({ ...input, pairingId: preview.pairingId, password });
+      const session = await claimBusinessActionDevice(pair.pollSecret);
+      if (session.status !== "claimed") throw new Error("Expected an external fixture credential.");
+      const named = await classifyBusinessActionAccessToken(session.accessToken, { externalScope: scope });
+      if (!named.ok) throw new Error("Expected the named surface to classify the fixture credential.");
+      expect(named).toMatchObject({ externalScope: scope, scopes: [capability], connectionId });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { grantId: named.grantId } });
+      const before = await stored(ref);
+      const auditWhere = { workspaceId, targetType: "BusinessActionConfirmation", targetId: ref };
+      const auditCount = await db.auditLog.count({ where: auditWhere });
+      const missing = await decide(randomUUID(), { kind: "confirm", password });
+      expect(missing.status).toBe(404);
+      await expect(Page(routeContext(ref))).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
+      for (const decision of [{ kind: "confirm", password }, { kind: "reject" }]) {
+        const answer = await decide(ref, decision);
+        expect([answer.status, await answer.text(), answer.headers.get("cache-control")]).toEqual([
+          missing.status, "", "no-store",
+        ]);
+      }
+      expect(await stored(ref)).toEqual(before);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(auditCount);
+      expect(await classifyBusinessActionAccessToken(session.accessToken)).toEqual({ ok: false, code: "standing_lost" });
+    } finally {
+      __resetPackRegistryForTest();
+      await db.membership.update({ where: { id: membershipId }, data: { accessScope: null } });
+      await db.memberAgentConnection.update({ where, data: { scopesJson: original.scopesJson, version: { increment: 1 } } });
+    }
   });
 });

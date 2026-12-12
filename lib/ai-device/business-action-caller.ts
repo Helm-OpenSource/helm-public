@@ -158,9 +158,6 @@ export async function resolveBusinessActionCaller(
   try {
     const caller = await classifyBusinessActionAccessToken(bearer[1]);
     if (!caller.ok) return refuse(caller.code, route);
-    if (caller.externalScope !== null) {
-      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability) };
-    }
     if (!caller.scopes.includes(capability)) {
       return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
     }

@@ -4,14 +4,14 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { db } from "@/lib/db";
 import { __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
-import { decideMemberAgentConnection, requestMemberAgentConnection, serializeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
+import { decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection, serializeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 import { loadMemberContext } from "@/lib/seat-device/store-authorize";
 import { bindAiDevicePairing, lookupAiDevicePairing } from "./binding";
 import { resolveBusinessActionCaller } from "./business-action-caller";
-import { BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA } from "./business-action-contract";
+import { BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA, readBusinessActionConfig } from "./business-action-contract";
 import {
   bindBusinessActionPairing, claimBusinessActionDevice, classifyBusinessActionAccessToken,
-  lookupBusinessActionPairing, refreshBusinessActionDevice, requestBusinessActionPairing, revokeBusinessActionsOfDepartedMemberInTx,
+  lookupBusinessActionPairing, readBusinessActionStanding, refreshBusinessActionDevice, requestBusinessActionPairing, revokeBusinessActionsOfDepartedMemberInTx,
 } from "./business-action-device";
 import { addBusinessMember, businessRequest, createBusinessWorkspace, databaseNow, enableBusinessActionChannel, type FixtureMember } from "./business-action.mysql-test-fixtures";
 import { claimAiDevice, readAiDeviceIdentity } from "./grants";
@@ -71,6 +71,8 @@ mysql("external member business action standing against MySQL", () => {
   afterAll(() => db.$disconnect());
 
   const at = (seconds: number) => new Date(now.getTime() + 1000 * seconds);
+  const classifyOnSurface = (token: string, seconds = 3) =>
+    classifyBusinessActionAccessToken(token, { now: at(seconds), externalScope: surface });
   const setOffered = (businessActionCapabilities: readonly string[]) => db.workspace.update({
     where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({
       memberMcp: true, memberMcpApprovedClients: ["codex"],
@@ -130,6 +132,7 @@ mysql("external member business action standing against MySQL", () => {
     const grant = await claim(id);
     expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3) })).toMatchObject({ ok: true, externalScope: null });
     registerSurface([read, update]);
+    expect(await classifyOnSurface(grant.accessToken)).toEqual({ ok: false, code: "standing_lost" });
     await setScope(surface);
     await expect(lookup(id)).rejects.toMatchObject({ code: "forbidden" });
     expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3) })).toEqual({ ok: false, code: "standing_lost" });
@@ -150,8 +153,19 @@ mysql("external member business action standing against MySQL", () => {
     expect(receipt).toMatchObject({ scopes: [read, update, list], destinationPolicyRef: null });
     expect(receipt).not.toHaveProperty("externalScope");
     expect(receipt).not.toHaveProperty("scopesJson");
-    const classified = await db.$transaction(tx => classifyBusinessActionAccessToken(grant.accessToken, { client: tx, now: at(3) }));
-    expect(classified).toMatchObject({ ok: true, externalScope: surface, scopes: [read] });
+    const refused = { ok: false, code: "standing_lost" };
+    registerSurface([read], alternateSurface);
+    expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3) })).toEqual(refused);
+    expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3), externalScope: alternateSurface })).toEqual(refused);
+    const config = readBusinessActionConfig();
+    if (!config) throw new Error("Expected a fixture channel.");
+    await db.$transaction(async tx => {
+      expect(await readBusinessActionStanding(tx, row, config.audience, at(3))).toBeNull();
+      expect(await classifyBusinessActionAccessToken(grant.accessToken, { client: tx, now: at(3) })).toEqual(refused);
+      expect(await classifyBusinessActionAccessToken(grant.accessToken, { client: tx, now: at(3), externalScope: surface })).toMatchObject({
+        ok: true, externalScope: surface, scopes: [read],
+      });
+    });
     const denied = await resolveBusinessActionCaller(
       businessRequest("https://site.example.test/api/fixture/records", grant.accessToken), route, { table: { [route]: read } },
     );
@@ -185,16 +199,16 @@ mysql("external member business action standing against MySQL", () => {
     // Replace the process registration to represent a new deployment declaration.
     __resetPackRegistryForTest();
     registerSurface([update]);
-    expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3) })).toMatchObject({ ok: true, scopes: [update] });
+    expect(await classifyOnSurface(grant.accessToken)).toMatchObject({ ok: true, scopes: [update] });
     const rotated = await refreshBusinessActionDevice(grant.refreshToken, at(3));
     if (!rotated) throw new Error("Expected a narrowed fixture grant.");
     expect(rotated.identity.scopes).toEqual([update]);
     await setOffered([read, list]);
-    expect(await classifyBusinessActionAccessToken(rotated.accessToken, { now: at(4) })).toEqual({ ok: false, code: "standing_lost" });
+    expect(await classifyOnSurface(rotated.accessToken, 4)).toEqual({ ok: false, code: "standing_lost" });
     expect(await refreshBusinessActionDevice(rotated.refreshToken, at(14))).toBeNull();
     await setOffered(offered);
     __resetPackRegistryForTest();
-    expect(await classifyBusinessActionAccessToken(rotated.accessToken, { now: at(4) })).toEqual({ ok: false, code: "standing_lost" });
+    expect(await classifyOnSurface(rotated.accessToken, 4)).toEqual({ ok: false, code: "standing_lost" });
     expect(await refreshBusinessActionDevice(rotated.refreshToken, at(14))).toBeNull();
   });
 
@@ -206,7 +220,7 @@ mysql("external member business action standing against MySQL", () => {
     for (const changed of [null, alternateSurface]) {
       await setScope(changed);
       await expect(lookup(id)).rejects.toMatchObject({ code: "forbidden" });
-      expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(3) })).toEqual({ ok: false, code: "standing_lost" });
+      expect(await classifyOnSurface(grant.accessToken)).toEqual({ ok: false, code: "standing_lost" });
       expect(await refreshBusinessActionDevice(grant.refreshToken, at(3))).toBeNull();
     }
   });
@@ -226,8 +240,18 @@ mysql("external member business action standing against MySQL", () => {
     expect(revoked).toBe(1);
     expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id } })).status).toBe("revoked");
     await db.membership.update({ where, data: { status: MembershipStatus.ACTIVE, joinedAt: at(5) } });
-    expect(await classifyBusinessActionAccessToken(grant.accessToken, { now: at(6) })).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await classifyOnSurface(grant.accessToken, 6)).toEqual({ ok: false, code: "credential_revoked" });
     expect(await refreshBusinessActionDevice(grant.refreshToken, at(6))).toBeNull();
+  });
+
+  it("permanently closes standing when the external member withdraws their connection", async () => {
+    const id = await approveExternalFixture();
+    registerSurface([read]);
+    const grant = await claim(id);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: operator.actor, now: at(4) });
+    expect(await classifyOnSurface(grant.accessToken, 5)).toEqual({ ok: false, code: "credential_revoked" });
+    expect(await refreshBusinessActionDevice(grant.refreshToken, at(5))).toBeNull();
+    await expect(lookup(id)).rejects.toMatchObject({ code: "forbidden" });
   });
 
   it("still refuses external members on the shared-read and seat device families", async () => {
