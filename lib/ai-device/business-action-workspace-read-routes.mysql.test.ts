@@ -394,8 +394,9 @@ const readElsewhere = "fixture.other.read";
       title: privateText, summary: privateText, nextStep: privateText, evidenceRefs: JSON.stringify([privateText]), status: "WAITING_ON_AUTHORITY" } });
   }
 
-  async function read(id: string, token = writer.accessToken) {
-    const response = await problemSpaceBriefRoute(businessRequest(`${url(id)}?audience=${audience}`, token), context(id));
+  async function read(id: string, structured = false) {
+    const query = new URLSearchParams({ audience, ...(structured && { projection: "structured-v1" }) });
+    const response = await problemSpaceBriefRoute(businessRequest(`${url(id)}?${query}`, writer.accessToken), context(id));
     expect(response.status).toBe(200);
     const revision = response.headers.get(PROBLEM_SPACE_BRIEF_REVISION_HEADER);
     expect(revision).toMatch(/^[a-f0-9]{64}$/);
@@ -470,7 +471,10 @@ const readElsewhere = "fixture.other.read";
     expect(next).toMatchObject({ state: "refreshed", createdAt: data.createdAt, points: { generatedAt: next.updatedAt } });
     expect(next.revision).not.toBe(data.revision);
     expect(await (await original(id, generate.operationKey)).json()).toEqual(response);
-    expect((await read(id)).data).toMatchObject({ state: "available", projection: "structured", points: next.points });
+    const compatible = (await read(id)).data;
+    expect(compatible).toMatchObject({ state: "available", projection: "metadata_only" });
+    expect(compatible).not.toHaveProperty("points");
+    expect((await read(id, true)).data).toMatchObject({ state: "available", projection: "structured", points: next.points });
     expect(await db.edgeBrief.count({ where: { problemSpaceId: id } })).toBe(1);
     expect(await db.edgeBriefGenerationReceipt.count({ where: { problemSpaceId: id } })).toBe(2);
     const writes = await db.auditLog.findMany({ where: { targetId: id, actionType: { in: ["PROBLEM_SPACE_BRIEF_GENERATED", "PROBLEM_SPACE_BRIEF_REFRESHED"] } } });

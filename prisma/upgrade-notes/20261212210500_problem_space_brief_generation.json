@@ -24,8 +24,8 @@
   "rollback": {
     "kind": "forward-only",
     "reason": {
-      "zh": "停用新的写能力后可回退应用，保留已提交的收据与可空字段。",
-      "en": "Disable the new write capability and roll back the application while preserving committed receipts and the nullable projection."
+      "zh": "停用新终端路由并回退应用可撤下网页写入口。保留已提交的收据与可空字段。",
+      "en": "Disable the terminal write route and roll back the application to remove browser write controls. Preserve committed receipts and the nullable projection."
     }
   },
   "order": "independent",

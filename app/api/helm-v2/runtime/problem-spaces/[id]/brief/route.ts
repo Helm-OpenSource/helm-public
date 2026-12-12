@@ -23,8 +23,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { id } = await params;
+  const { searchParams } = new URL(request.url);
   const audience = problemSpaceBriefAudienceSchema.safeParse(
-    new URL(request.url).searchParams.get("audience") ?? DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE,
+    searchParams.get("audience") ?? DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE,
   );
   if (!audience.success) {
     return Response.json(
@@ -39,6 +40,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const target = { workspaceId: workspace.id, problemSpaceId: id, audience: audience.data };
   const read = () => readProblemSpaceEdgeBrief(target);
   if (caller.kind === "business_action") {
+    const structured = searchParams.get("projection") === "structured-v1";
     let revision: string | undefined;
     const response = await auditedBusinessActionRead(caller, async () => {
       const record = await read();
@@ -49,7 +51,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       // Stored text can include source excerpts, contact details and assignment notes.
       const webPath = /^c[a-z0-9]{24}$/.test(id)
         ? problemSpaceBriefPath(id, audience.data) : null;
-      const points = readProblemSpaceBriefProjection(brief.projectionJson, brief.updatedAt);
+      const points = structured ? readProblemSpaceBriefProjection(brief.projectionJson, brief.updatedAt) : null;
       return { state: "available", projection: points ? "structured" : "metadata_only", audience: brief.audience, problemStatus,
         createdAt: brief.createdAt, updatedAt: brief.updatedAt, webPath, ...(points ? { points } : {}) };
     }, () => Response.json({ error: { code: "problem_space_not_found" } }, { status: 404, headers }));
