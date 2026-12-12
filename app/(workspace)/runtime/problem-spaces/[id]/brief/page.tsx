@@ -1,5 +1,14 @@
 import { notFound } from "next/navigation";
-import { getCurrentWorkspace } from "@/lib/auth/session";
+import { getCurrentWorkspaceSession } from "@/lib/auth/session";
+import { canManageWorkspaceRuntime } from "@/lib/auth/capture-runtime-governance";
+import {
+  browserProblemSpaceBriefScope,
+  generateBrowserProblemSpaceBrief,
+  problemSpaceBriefRevision,
+  readBrowserProblemSpaceBriefResult,
+  type BriefGenerationInput,
+} from "@/lib/helm-v2/problem-space-brief-generation";
+import { BriefGenerationControls } from "./generation-controls";
 import { readProblemSpaceEdgeBrief } from "@/lib/helm-v2/runtime-upgrade";
 import {
   DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE,
@@ -13,13 +22,22 @@ export default async function ProblemSpaceBriefPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<{ audience?: string | string[] }>;
 }) {
-  const workspace = await getCurrentWorkspace();
+  const { workspace, user, membership } = await getCurrentWorkspaceSession();
   const [{ id }, query, requestLocale] = await Promise.all([params, searchParams, getRequestUiLocaleCandidate()]);
   const audience = problemSpaceBriefAudienceSchema.safeParse(query.audience ?? DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE);
   if (!audience.success) notFound();
 
   const result = await readProblemSpaceEdgeBrief({ workspaceId: workspace.id, problemSpaceId: id, audience: audience.data });
   if (!result) notFound();
+  const revision = problemSpaceBriefRevision({ workspaceId: workspace.id, problemSpaceId: id, audience: audience.data }, result);
+  async function generate(value: BriefGenerationInput) {
+    "use server";
+    return generateBrowserProblemSpaceBrief(id, value);
+  }
+  async function readResult(operationKey: string) {
+    "use server";
+    return readBrowserProblemSpaceBriefResult(id, operationKey);
+  }
   const english = isEnglishLocale(resolveWorkspaceUiLocale({
     requestLocale, workspaceDefaultLocale: workspace.defaultLocale,
     deploymentProfileDefaultLocale: getDeploymentProfileDefaultLocaleCandidate(),
@@ -46,6 +64,12 @@ export default async function ProblemSpaceBriefPage({ params, searchParams }: {
       ) : <p role="status" className="text-sm text-[color:var(--muted-foreground)]">
         {english ? "This brief has not been generated." : "这份问题空间简报尚未生成。"}
       </p>}
+      {canManageWorkspaceRuntime(membership.role) ? (
+        <BriefGenerationControls key={`${id}:${audience.data}`} english={english}
+          slot={`problem-space-brief:${browserProblemSpaceBriefScope(workspace.id, user.id)}:${id}:${audience.data}`}
+          snapshot={{ audience: audience.data, action: result.brief ? "refresh" : "generate", expectedRevision: revision }}
+          submit={generate} review={readResult} />
+      ) : null}
     </section>
   );
 }

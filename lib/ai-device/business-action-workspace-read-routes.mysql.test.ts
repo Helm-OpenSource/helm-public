@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -36,12 +37,14 @@ import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as cacheHealthRoute } from "@/app/api/helm-v2/runtime/cache-health/route";
 import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consolidation/jobs/route";
 import { GET as playerCoachQueueRoute } from "@/app/api/helm-v2/runtime/player-coach/queue/route";
+import { GET as briefGenerationResult, POST as generateBrief } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/generate/route";
 import { GET as problemSpaceBriefRoute } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
 import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
+import { PROBLEM_SPACE_BRIEF_REVISION_HEADER } from "@/lib/helm-v2/problem-space-brief-generation";
 import {
   getPlayerCoachQueue,
   getRuntimeCacheHealth,
@@ -299,7 +302,7 @@ const readElsewhere = "fixture.other.read";
     expect(queueBefore.map(({ id }) => id)[0]).toBe(stored);
     const page = await browser(own);
     expect([page.status, await page.json()]).toEqual([200, { success: true,
-      data: JSON.parse(JSON.stringify(rowsBefore.find(({ id }) => id === stored))) }]);
+      data: JSON.parse(JSON.stringify({ ...rowsBefore.find(({ id }) => id === stored), projectionJson: undefined })) }]);
     expect(await audits()).toEqual([]);
     const result = await terminal();
     expect([result.status, result.headers.get("cache-control"), await result.json()]).toEqual([200, "no-store", {
@@ -363,5 +366,158 @@ const readElsewhere = "fixture.other.read";
       expect(await audits()).toEqual(successBefore);
       expect(warn.mock.calls.flat().join(" ")).not.toContain(privateText);
     } finally { warn.mockRestore(); }
+  });
+});
+
+(databaseUrl ? describe.sequential : describe.skip)("explicit problem-space brief operations against MySQL", () => {
+  const writeRoute = "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST";
+  const resultRoute = "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET";
+  const writeScope = "platform.runtime-problem-space.brief-generate";
+  const resultScope = "platform.runtime-problem-space.brief-generation-result";
+  const allScopes = [briefCapability, writeScope, resultScope];
+  const audience = "PLAYER_COACH";
+  const privateText = "Synthetic raw problem and assignment narrative";
+  let workspaceId: string;
+  let operator: FixtureMember;
+  let writer: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let alternate: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let readOnly: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let reviewer: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let sessionId: string;
+  let foreign: string;
+  const routes = [briefKey, writeRoute, resultRoute];
+  const url = (id: string) => `https://site.example.test/api/helm-v2/runtime/problem-spaces/${id}/brief`;
+  const context = (id: string) => ({ params: Promise.resolve({ id }) });
+
+  async function createProblem() {
+    return db.problemSpace.create({ data: { workspaceId, runtimeSessionId: sessionId, problemKey: randomUUID(),
+      title: privateText, summary: privateText, nextStep: privateText, evidenceRefs: JSON.stringify([privateText]), status: "WAITING_ON_AUTHORITY" } });
+  }
+
+  async function read(id: string, token = writer.accessToken) {
+    const response = await problemSpaceBriefRoute(businessRequest(`${url(id)}?audience=${audience}`, token), context(id));
+    expect(response.status).toBe(200);
+    const revision = response.headers.get(PROBLEM_SPACE_BRIEF_REVISION_HEADER);
+    expect(revision).toMatch(/^[a-f0-9]{64}$/);
+    return { revision, data: (await response.json()).data };
+  }
+
+  async function request(id: string, payload: object, token: string | null = writer.accessToken) {
+    return generateBrief(new Request(`${url(id)}/generate`, { method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : {}, body: JSON.stringify(payload) }), context(id));
+  }
+
+  async function original(id: string, operationKey: string, token = writer.accessToken) {
+    return briefGenerationResult(businessRequest(`${url(id)}/generate?operationKey=${operationKey}`, token), context(id));
+  }
+
+  async function input(id: string, action: "generate" | "refresh" = "generate") {
+    return { operationKey: randomUUID(), action, audience, expectedRevision: (await read(id)).revision };
+  }
+
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    enableBusinessActionChannel(routes);
+    const now = await databaseNow();
+    const suffix = randomUUID();
+    workspaceId = await createBusinessWorkspace(`brief-write-${suffix}`, allScopes);
+    const otherWorkspace = await createBusinessWorkspace(`brief-other-write-${suffix}`, allScopes);
+    const admin = await addBusinessMember(workspaceId, `brief-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    operator = await addBusinessMember(workspaceId, `brief-write-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const reviewerMember = await addBusinessMember(workspaceId, `brief-review-${suffix}@example.test`, WorkspaceRole.REVIEWER, now);
+    const session = (ws: string) => db.runtimeSession.create({ data: { workspaceId: ws, sessionKey: randomUUID(),
+      label: "fixture", currentStage: "fixture", boundaryNote: "fixture" } });
+    sessionId = (await session(workspaceId)).id;
+    const otherSession = await session(otherWorkspace);
+    foreign = (await db.problemSpace.create({ data: { workspaceId: otherWorkspace, runtimeSessionId: otherSession.id, problemKey: randomUUID(),
+      title: "Fixture", summary: "Fixture", nextStep: "Fixture", status: "WATCHING" } })).id;
+    writer = await claimBusinessAccessToken(operator, admin, allScopes, now);
+    alternate = await claimBusinessAccessToken(operator, admin, allScopes, now);
+    readOnly = await claimBusinessAccessToken(operator, admin, [briefCapability], now);
+    reviewer = await claimBusinessAccessToken(reviewerMember, admin, allScopes, now);
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("generates only the approved audience, exposes versioned points, and preserves the original operation receipt across refresh", async () => {
+    const { id, updatedAt } = await createProblem();
+    expect((await read(id)).data).toEqual({ state: "not_generated", audience, problemStatus: "WAITING_ON_AUTHORITY" });
+    expect(await db.edgeBrief.count({ where: { problemSpaceId: id } })).toBe(0);
+    const generate = await input(id);
+    expect((await original(id, generate.operationKey)).status).toBe(404);
+    const first = await request(id, generate);
+    expect(first.status).toBe(200);
+    const response = await first.json();
+    const { data } = response;
+    expect(data).toEqual({ operationKey: generate.operationKey, state: "generated", audience, revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+      createdAt: data.updatedAt, updatedAt: expect.any(String), points: { version: 1, source: "explicit_generation",
+        problemStatusAtGeneration: "WAITING_ON_AUTHORITY", coordinationOutcome: "waiting_on_authority",
+        sourceProblemUpdatedAt: updatedAt.toISOString(), generatedAt: data.updatedAt } });
+    const selected = await db.edgeBrief.findFirstOrThrow({ where: { problemSpaceId: id } });
+    expect(selected).toMatchObject({ workspaceId, runtimeSessionId: sessionId, audience, title: expect.stringContaining(privateText) });
+    expect(JSON.stringify(response)).not.toContain(privateText);
+    expect(await (await request(id, generate)).json()).toEqual(response);
+    expect(await (await original(id, generate.operationKey)).json()).toEqual(response);
+    expect((await original(id, generate.operationKey, alternate.accessToken)).status).toBe(404);
+    const conflict = await request(id, { ...generate, audience: "DRI" });
+    expect([conflict.status, await conflict.json()]).toEqual([409, { error: { code: "idempotency_conflict" } }]);
+    const refreshed = await request(id, await input(id, "refresh"));
+    expect(refreshed.status).toBe(200);
+    const next = (await refreshed.json()).data;
+    expect(next).toMatchObject({ state: "refreshed", createdAt: data.createdAt, points: { generatedAt: next.updatedAt } });
+    expect(next.revision).not.toBe(data.revision);
+    expect(await (await original(id, generate.operationKey)).json()).toEqual(response);
+    expect((await read(id)).data).toMatchObject({ state: "available", projection: "structured", points: next.points });
+    expect(await db.edgeBrief.count({ where: { problemSpaceId: id } })).toBe(1);
+    expect(await db.edgeBriefGenerationReceipt.count({ where: { problemSpaceId: id } })).toBe(2);
+    const writes = await db.auditLog.findMany({ where: { targetId: id, actionType: { in: ["PROBLEM_SPACE_BRIEF_GENERATED", "PROBLEM_SPACE_BRIEF_REFRESHED"] } } });
+    expect(writes).toHaveLength(2);
+    for (const write of writes) {
+      expect([write.workspaceId, write.userId]).toEqual([workspaceId, operator.actor.userId]);
+      expect(JSON.parse(write.payload ?? "null")).toEqual({ audience, receiptId: expect.any(String) });
+    }
+  });
+
+  it("denies other scopes, roles, bindings and objects without creating a new brief or receipt", async () => {
+    const { id } = await createProblem();
+    const value = await input(id);
+    const reject = async (object: string, body: object, token: string | null, status: number, code?: string) => {
+      const response = await request(object, body, token);
+      expect(response.status).toBe(status);
+      if (code) expect(await response.json()).toEqual({ error: { code } });
+    };
+    await reject(id, value, null, 404);
+    await reject(id, value, readOnly.accessToken, 403, "route_not_allowed");
+    await reject(id, value, reviewer.accessToken, 403, "route_not_allowed");
+    await reject(foreign, value, writer.accessToken, 404, "problem_space_not_found");
+    await reject(id, { ...value, title: privateText }, writer.accessToken, 400, "invalid_input");
+    vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", briefKey);
+    try { await reject(id, value, writer.accessToken, 404); }
+    finally { vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", routes.join(",")); }
+    expect((await original(id, value.operationKey, readOnly.accessToken)).status).toBe(403);
+    expect(await db.edgeBrief.count({ where: { problemSpaceId: { in: [id, foreign] } } })).toBe(0);
+    expect(await db.edgeBriefGenerationReceipt.count({ where: { problemSpaceId: { in: [id, foreign] } } })).toBe(0);
+  });
+
+  it("rolls back a failed audit, accepts the original retry, and serializes competing refreshes", async () => {
+    const { id } = await createProblem();
+    const generate = await input(id);
+    vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error(privateText));
+    const failure = await request(id, generate);
+    expect([failure.status, await failure.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+    expect((await original(id, generate.operationKey)).status).toBe(404);
+    expect(await db.edgeBrief.count({ where: { problemSpaceId: id } })).toBe(0);
+    expect(await db.edgeBriefGenerationReceipt.count({ where: { problemSpaceId: id } })).toBe(0);
+    expect((await request(id, generate)).status).toBe(200);
+    const refresh = await input(id, "refresh");
+    const competitor = { ...refresh, operationKey: randomUUID() };
+    const responses = await Promise.all([request(id, refresh), request(id, competitor)]);
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
+    expect(await responses.find(({ status }) => status === 409)?.json()).toEqual({ error: { code: "revision_changed" } });
+    expect(await db.edgeBrief.count({ where: { problemSpaceId: id } })).toBe(1);
+    expect(await db.edgeBriefGenerationReceipt.count({ where: { problemSpaceId: id } })).toBe(2);
   });
 });

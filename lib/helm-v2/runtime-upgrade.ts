@@ -7,6 +7,8 @@ import {
   RuntimeEventStatus,
   type ArtifactBundle,
   type MemoryItem,
+  type Prisma,
+  type ProblemSpaceStatus,
 } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { writeAuditLog } from "@/lib/audit";
@@ -120,6 +122,7 @@ import {
   mapCoordinationOutcomeToProblemSpaceStatus,
   mapProblemSpaceStatusToCoordinationOutcome,
 } from "@/lib/helm-v2/runtime-upgrade-problem-space";
+import { buildProblemSpaceBriefProjection } from "@/lib/helm-v2/problem-space-brief-projection";
 import {
   buildMetricDate,
   buildRuntimeHandoffPacketContract,
@@ -2429,6 +2432,8 @@ async function syncProblemSpaceRuntimeObjects(input: {
     summary: string;
     nextStep: string;
     ownerHint?: string | null;
+    status: ProblemSpaceStatus;
+    updatedAt: Date;
   };
   meetingId?: string | null;
   assignedUserId?: string | null;
@@ -2438,6 +2443,7 @@ async function syncProblemSpaceRuntimeObjects(input: {
   assignmentNote?: string | null;
   evidenceRefs: string[];
   coordinationOutcome: HelmV21CoordinationOutcome;
+  briefSource: "problem_space_creation" | "meeting_review";
 }) {
   const assignmentKey = `${input.workspaceId}:dri:${input.problemSpace.id}`;
   const assignment = await db.driAssignment.upsert({
@@ -2478,6 +2484,8 @@ async function syncProblemSpaceRuntimeObjects(input: {
     triggeredBy: "handoff-manager",
   });
 
+  const generatedAt = new Date();
+  const projectionJson = JSON.stringify(buildProblemSpaceBriefProjection(input.problemSpace, input.coordinationOutcome, input.briefSource, generatedAt));
   for (const audience of ["IC", "DRI", "PLAYER_COACH"] as const) {
     const briefKey = `${input.workspaceId}:edge-brief:${input.problemSpace.id}:${audience}`;
     const briefContent = buildProblemSpaceBriefContent({
@@ -2496,6 +2504,8 @@ async function syncProblemSpaceRuntimeObjects(input: {
         title: `${input.problemSpace.title} (${audience})`,
         summary: briefContent.summary,
         markdown: briefContent.markdown,
+        projectionJson,
+        updatedAt: generatedAt,
       },
       create: {
         workspaceId: input.workspaceId,
@@ -2506,6 +2516,9 @@ async function syncProblemSpaceRuntimeObjects(input: {
         title: `${input.problemSpace.title} (${audience})`,
         summary: briefContent.summary,
         markdown: briefContent.markdown,
+        projectionJson,
+        createdAt: generatedAt,
+        updatedAt: generatedAt,
       },
     });
     await createRuntimeUpgradeEvent({
@@ -9600,6 +9613,7 @@ export async function syncMeetingRuntimeUpgradeReview(input: {
       workspaceId: input.workspaceId,
       runtimeSessionId: session.id,
       problemSpace: problem,
+      briefSource: "meeting_review",
       meetingId: input.meeting.id,
       assignedUserId: input.meeting.ownerId ?? input.meeting.opportunity?.ownerId ?? null,
       assignedUserName: input.reviewerName,
@@ -14384,6 +14398,7 @@ export async function createRuntimeProblemSpace(input: {
     workspaceId: input.workspaceId,
     runtimeSessionId: runtimeSession.id,
     problemSpace,
+    briefSource: "problem_space_creation",
     meetingId: runtimeSession.meetingId,
     assignedUserId: input.assignedUserId ?? null,
     assignedUserName: input.assignedUserName ?? input.ownerHint ?? null,
@@ -14757,6 +14772,8 @@ export async function assignProblemSpaceDri(input: {
 
   const evidenceRefs = parseRuntimeStringList(problemSpace.evidenceRefs);
   const coordinationOutcome = mapProblemSpaceStatusToCoordinationOutcome(problemSpace.status);
+  const generatedAt = new Date();
+  const projectionJson = JSON.stringify(buildProblemSpaceBriefProjection(problemSpace, coordinationOutcome, "dri_assignment", generatedAt));
   for (const audience of ["IC", "DRI", "PLAYER_COACH"] as const) {
     const briefKey = `${input.workspaceId}:edge-brief:${problemSpace.id}:${audience}`;
     const briefContent = buildProblemSpaceBriefContent({
@@ -14775,6 +14792,8 @@ export async function assignProblemSpaceDri(input: {
         title: `${problemSpace.title} (${audience})`,
         summary: briefContent.summary,
         markdown: briefContent.markdown,
+        projectionJson,
+        updatedAt: generatedAt,
       },
       create: {
         workspaceId: input.workspaceId,
@@ -14785,6 +14804,9 @@ export async function assignProblemSpaceDri(input: {
         title: `${problemSpace.title} (${audience})`,
         summary: briefContent.summary,
         markdown: briefContent.markdown,
+        projectionJson,
+        createdAt: generatedAt,
+        updatedAt: generatedAt,
       },
     });
   }
@@ -14798,19 +14820,19 @@ export async function readProblemSpaceEdgeBrief(input: {
   workspaceId: string;
   problemSpaceId: string;
   audience: HelmV21EdgeBriefAudience;
-}) {
+}, client: Prisma.TransactionClient = db) {
   const { workspaceId, problemSpaceId, audience } = input;
-  const problemSpace = await db.problemSpace.findFirst({
+  const problemSpace = await client.problemSpace.findFirst({
     where: { workspaceId, id: problemSpaceId, runtimeSession: { workspaceId } },
-    select: { runtimeSessionId: true, status: true },
+    select: { runtimeSessionId: true, status: true, updatedAt: true },
   });
   if (!problemSpace) return null;
 
-  const brief = await db.edgeBrief.findFirst({
+  const brief = await client.edgeBrief.findFirst({
     where: { workspaceId, problemSpaceId, runtimeSessionId: problemSpace.runtimeSessionId, audience },
     orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
   });
-  return { problemStatus: problemSpace.status, brief };
+  return { problemStatus: problemSpace.status, problemUpdatedAt: problemSpace.updatedAt, brief };
 }
 
 export async function getPlayerCoachQueue(workspaceId: string) {

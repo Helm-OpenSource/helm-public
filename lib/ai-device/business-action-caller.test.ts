@@ -79,6 +79,8 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST": "platform.runtime-problem-space.brief-generate",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET": "platform.runtime-problem-space.brief-generation-result",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
       "llm/logs:GET": "platform.llm-log.list",
       "memory/facts:GET": "platform.memory-fact.list",
@@ -90,11 +92,11 @@ describe("business action route entry: configuration", () => {
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
       expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
-      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}"`);
     }
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
-      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"(?=[,)])/g)].map((match) => match[1]));
     expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
@@ -132,11 +134,16 @@ describe("business action route entry: configuration", () => {
       const body = source.slice(start, next === -1 ? undefined : next);
       if (!roleCheck.test(body)) continue;
       refusing.push(key);
-      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      if (body.includes('if (caller.kind === "browser") return new Response(null, { status: 404, headers });')) {
+        expect(body, key).toMatch(/if \(!canManageWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, client\);/);
+      } else {
+        expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      }
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET", "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST",
       "llm/logs:GET",
     ]);
   });

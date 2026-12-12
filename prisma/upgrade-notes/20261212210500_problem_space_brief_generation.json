@@ -1,0 +1,39 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261212210500_problem_space_brief_generation",
+  "summary": {
+    "zh": "简报增加可空的受控投影，新增独立生成与刷新收据。历史行无需回填。",
+    "en": "Adds an optional controlled projection to edge briefs and an independent receipt for explicit generation and refresh. Existing rows do not need a backfill."
+  },
+  "ddl": [
+    {
+      "table": "EdgeBrief",
+      "existingTable": true,
+      "algorithm": "INSTANT",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "EdgeBriefGenerationReceipt",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "停用新的写能力后可回退应用，保留已提交的收据与可空字段。",
+      "en": "Disable the new write capability and roll back the application while preserving committed receipts and the nullable projection."
+    }
+  },
+  "order": "independent",
+  "env": [],
+  "verification": [
+    {
+      "zh": "先迁移，再部署应用。确认旧简报投影为 NULL，新表具备工作区、主体绑定与操作摘要的唯一索引。",
+      "en": "Apply the migration before deploying the application. Confirm legacy briefs have a NULL projection and that the receipt key is unique over the workspace, actor binding, and operation digest."
+    }
+  ]
+}
