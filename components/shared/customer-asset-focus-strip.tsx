@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { ArrowRight, Quote } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -19,6 +20,7 @@ export function CustomerAssetFocusStrip({
   items,
   primaryAction,
   secondaryAction,
+  actions,
   className,
 }: {
   eyebrow: string;
@@ -27,6 +29,7 @@ export function CustomerAssetFocusStrip({
   items: CustomerAssetFocusItem[];
   primaryAction?: { label: string; href: string } | null;
   secondaryAction?: { label: string; href: string } | null;
+  actions?: ReactNode;
   className?: string;
 }) {
   return (
@@ -58,24 +61,28 @@ export function CustomerAssetFocusStrip({
           ) : null}
         </div>
 
-        {primaryAction || secondaryAction ? (
+        {actions || primaryAction || secondaryAction ? (
           <div className="flex flex-wrap gap-2 xl:justify-end">
-            {primaryAction ? (
-              <Button asChild>
-                <Link href={primaryAction.href}>
-                  {primaryAction.label}
-                  <ArrowRight className="h-4 w-4" />
-                </Link>
-              </Button>
-            ) : null}
-            {secondaryAction ? (
-              <Button asChild variant="secondary">
-                <Link href={secondaryAction.href}>
-                  {secondaryAction.label}
-                  <ArrowRight className="h-4 w-4" />
-                </Link>
-              </Button>
-            ) : null}
+            {actions ?? (
+              <>
+                {primaryAction ? (
+                  <Button asChild>
+                    <Link href={primaryAction.href}>
+                      {primaryAction.label}
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                  </Button>
+                ) : null}
+                {secondaryAction ? (
+                  <Button asChild variant="secondary">
+                    <Link href={secondaryAction.href}>
+                      {secondaryAction.label}
+                      <ArrowRight className="h-4 w-4" />
+                    </Link>
+                  </Button>
+                ) : null}
+              </>
+            )}
           </div>
         ) : null}
       </div>
