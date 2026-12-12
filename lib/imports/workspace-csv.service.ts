@@ -589,7 +589,9 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
           ...(commitmentPhase && commitmentPhase.stage !== "pending" && {
             commitments: { ...commitmentPhase, ...(nextAction && { nextAction }) },
           }),
-          ...(timeline && { timeline }),
+          ...(timeline && { timeline: {
+            ...timeline, ...(timeline.stage === "contact_unproven" && { nextAction: "review_meeting_contact" as const }),
+          } }),
         } as const;
       }
       return { rowNumber, status: "failed", error: meetingCsvErrors.find(code => code === item.errorMessage) ?? "row_failed" } as const;
@@ -898,10 +900,10 @@ export async function runMeetingCsvTimelineStage(actor: Actor, operationKey: str
           await recordMeetingTimelinePhase(tx, actor.workspaceId, row, { stage: "source_changed" });
           return;
         }
-        const counts = await stageMeetingCsvTimeline(
+        const timeline = await stageMeetingCsvTimeline(
           tx, source, { workspaceId: actor.workspaceId, userId: actor.userId, name: row.actorName }, row.item.id,
         );
-        await recordMeetingTimelinePhase(tx, actor.workspaceId, row, { stage: "ready", ...counts });
+        await recordMeetingTimelinePhase(tx, actor.workspaceId, row, timeline);
       });
     } catch (error) {
       if (error instanceof WorkspaceCsvError) throw error;

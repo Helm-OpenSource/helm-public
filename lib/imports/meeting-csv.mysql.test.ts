@@ -832,11 +832,13 @@ async function inTimezone<T>(
       `Historical meeting only,${date},Historical recap.,,,,会议结束`,
       `Timeline edited,${date},Edited fixture.`,
       `Timeline awaiting an owner review,${date},Needs review.,${links},同步方案`,
+      `Prior website contact,${date},Legacy active contact slot.,${links}`,
+      `Conflicting prior website contacts,${date},Legacy conflicting contact slots.,${links}`,
     ));
     const imported = await importMeetingCsvRows(admin, input);
     const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
-    expect(refs).toHaveLength(5);
-    const [first, second, historical, edited, awaiting] = refs;
+    expect(refs).toHaveLength(7);
+    const [first, second, historical, edited, awaiting, legacyActive, ambiguous] = refs;
     const timelineWhere = { workspaceId, meetingId: { in: refs }, source: meetingTimelineSource };
     const timeline = () => db.memoryEntry.findMany({ where: timelineWhere, orderBy: { id: "asc" } });
     const facts = await runMeetingCsvFactStage(admin, input.operationKey);
@@ -859,9 +861,16 @@ async function inTimezone<T>(
         correctedAt: softDeleted,
       } }),
       db.memoryEntry.create({ data: {
-        ...context, contactId: primary.id, entityType: "CONTACT", memoryType: "RELATIONSHIP",
+        ...context, contactId: secondary.id, entityType: "CONTACT", memoryType: "RELATIONSHIP",
         title: "Previous contact timeline", content: "Removed by a workspace member", deletedAt: softDeleted,
       } }),
+    ]);
+    const oldContact = { ...context, entityType: "CONTACT", memoryType: "RELATIONSHIP",
+      title: "Prior website contact timeline", content: "Original website projection" } as const;
+    const [activeContact, ...ambiguousContacts] = await Promise.all([
+      db.memoryEntry.create({ data: { ...oldContact, meetingId: legacyActive, contactId: secondary.id } }),
+      db.memoryEntry.create({ data: { ...oldContact, meetingId: ambiguous, contactId: primary.id } }),
+      db.memoryEntry.create({ data: { ...oldContact, meetingId: ambiguous, contactId: secondary.id } }),
     ]);
     await expect(runMeetingCsvTimelineStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
     await expect(runMeetingCsvTimelineStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
@@ -888,16 +897,18 @@ async function inTimezone<T>(
         { timeline: { stage: "ready", created: 2, preserved: 2 } }, { timeline: { stage: "failed" } },
         { timeline: { stage: "ready", created: 1, preserved: 0 } }, { timeline: { stage: "source_changed" } },
         { commitments: { stage: "owner_unproven" } },
+        { timeline: { stage: "ready", created: 3, preserved: 1 } },
+        { timeline: { stage: "contact_unproven", nextAction: "review_meeting_contact" } },
       ]);
       expect(partial.rows[4]).not.toHaveProperty("timeline");
       expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
       expect(JSON.stringify(partial)).not.toContain(summary);
       prior = await timeline();
-      expect(prior).toHaveLength(5);
-      expect(prior).toEqual(expect.arrayContaining([corrected, deleted]));
+      expect(prior).toHaveLength(11);
+      expect(prior).toEqual(expect.arrayContaining([corrected, deleted, activeContact, ...ambiguousContacts]));
       expect(prior.some(entry => entry.meetingId === second)).toBe(false);
-      expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
-      expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(3);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(3);
     } finally {
       await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_timeline_event_test`");
     }
@@ -918,7 +929,7 @@ async function inTimezone<T>(
     expect(concurrent).toEqual(resumed);
     expect(resumed.rows[1]).toMatchObject({ timeline: { stage: "ready", created: 4, preserved: 0 } });
     const final = await timeline();
-    expect(final).toHaveLength(9);
+    expect(final).toHaveLength(15);
     expect(final).toEqual(expect.arrayContaining(prior));
     expect(final.filter(entry => entry.meetingId === first && entry.id !== corrected.id && entry.id !== deleted.id)
       .every(entry => entry.content === summary)).toBe(true);
@@ -931,11 +942,15 @@ async function inTimezone<T>(
     ]));
     const companySlot = recovered.find(entry => entry.entityType === "COMPANY");
     expect(companySlot?.title).toBe(`${"一".repeat(181)}📆一 会议记忆已更新`);
-    expect(final.some(entry => entry.contactId === secondary.id || [edited, awaiting].includes(entry.meetingId ?? ""))).toBe(false);
+    expect(final.some(entry => [edited, awaiting].includes(entry.meetingId ?? ""))).toBe(false);
+    expect(final.filter(entry => entry.meetingId === first && entry.entityType === "CONTACT")).toEqual([deleted]);
+    expect(final.filter(entry => entry.meetingId === legacyActive && entry.entityType === "CONTACT")).toEqual([activeContact]);
+    expect(final.filter(entry => entry.meetingId === ambiguous)).toEqual(expect.arrayContaining(ambiguousContacts));
+    expect(final.filter(entry => entry.meetingId === ambiguous)).toHaveLength(2);
     expect(final.filter(entry => entry.meetingId === historical)).toMatchObject([{ entityType: "MEETING", content: "Historical recap." }]);
-    expect(await db.memoryEntry.count({ where: { workspaceId, meetingId: { in: refs }, source: "CSV 导入" } })).toBe(5);
-    expect(await db.auditLog.count({ where: auditWhere })).toBe(3);
-    expect(await db.eventLog.count({ where: eventWhere })).toBe(3);
+    expect(await db.memoryEntry.count({ where: { workspaceId, meetingId: { in: refs }, source: "CSV 导入" } })).toBe(7);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(4);
+    expect(await db.eventLog.count({ where: eventWhere })).toBe(4);
     expect(await untouched()).toEqual(priorObjects);
     expect(await runMeetingCsvTimelineStage(admin, input.operationKey)).toEqual(resumed);
     expect(await timeline()).toEqual(final);
