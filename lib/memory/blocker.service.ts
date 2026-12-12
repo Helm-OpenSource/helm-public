@@ -1,4 +1,4 @@
-import { ActorType, BlockerStatus, MemoryFactType, ObjectType, SourceType } from "@prisma/client";
+import { ActorType, BlockerStatus, MemoryFactType, ObjectType, SourceType, type Blocker, type Prisma } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
   assertWorkspaceBlockerOwnership,
@@ -27,6 +27,46 @@ export type CreateBlockerInput = MemoryActorContext & {
   relatedOpportunityId?: string | null;
   relatedMeetingId?: string | null;
 };
+
+export function blockerData(input: CreateBlockerInput): Prisma.BlockerUncheckedCreateInput {
+  return {
+    workspaceId: input.workspaceId,
+    title: input.title,
+    blockerType: input.blockerType,
+    blockerText: input.blockerText,
+    severity: input.severity ?? 70,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    relatedContactId: input.relatedContactId ?? undefined,
+    relatedCompanyId: input.relatedCompanyId ?? undefined,
+    relatedOpportunityId: input.relatedOpportunityId ?? undefined,
+    relatedMeetingId: input.relatedMeetingId ?? undefined,
+  };
+}
+
+export function blockerMemoryFactInput(
+  actor: MemoryActorContext,
+  blocker: Pick<Blocker, "id" | "title" | "blockerText" | "severity" | "sourceType" | "relatedOpportunityId">,
+) {
+  if (!blocker.relatedOpportunityId) return null;
+  return {
+    workspaceId: actor.workspaceId,
+    actorName: actor.actorName,
+    actorUserId: actor.actorUserId,
+    actorType: actor.actorType ?? ActorType.SYSTEM,
+    sourcePage: actor.sourcePage,
+    objectType: ObjectType.OPPORTUNITY,
+    objectId: blocker.relatedOpportunityId,
+    factType: MemoryFactType.BLOCKER,
+    title: blocker.title,
+    content: blocker.blockerText,
+    sourceType: blocker.sourceType,
+    sourceId: blocker.id,
+    confidence: 78,
+    importance: Math.max(blocker.severity, 70),
+    freshnessScore: Math.max(blocker.severity, 70),
+  };
+}
 
 export async function getBlockers(input: {
   workspaceId: string;
@@ -79,21 +119,7 @@ export async function createBlocker(input: CreateBlockerInput) {
     meetingId: input.relatedMeetingId,
   });
 
-  const created = await db.blocker.create({
-    data: {
-      workspaceId: input.workspaceId,
-      title: input.title,
-      blockerType: input.blockerType,
-      blockerText: input.blockerText,
-      severity: input.severity ?? 70,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      relatedContactId: input.relatedContactId ?? undefined,
-      relatedCompanyId: input.relatedCompanyId ?? undefined,
-      relatedOpportunityId: input.relatedOpportunityId ?? undefined,
-      relatedMeetingId: input.relatedMeetingId ?? undefined,
-    },
-  });
+  const created = await db.blocker.create({ data: blockerData(input) });
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,
@@ -115,25 +141,8 @@ export async function createBlocker(input: CreateBlockerInput) {
     },
   });
 
-  if (created.relatedOpportunityId) {
-    await createMemoryFact({
-      workspaceId: input.workspaceId,
-      actorName: input.actorName,
-      actorUserId: input.actorUserId,
-      actorType: input.actorType ?? ActorType.SYSTEM,
-      sourcePage: input.sourcePage,
-      objectType: ObjectType.OPPORTUNITY,
-      objectId: created.relatedOpportunityId,
-      factType: MemoryFactType.BLOCKER,
-      title: created.title,
-      content: created.blockerText,
-      sourceType: created.sourceType,
-      sourceId: created.id,
-      confidence: 78,
-      importance: Math.max(created.severity, 70),
-      freshnessScore: Math.max(created.severity, 70),
-    }).catch(() => null);
-  }
+  const fact = blockerMemoryFactInput(input, created);
+  if (fact) await createMemoryFact(fact).catch(() => null);
 
   try {
     await recordBlockerDelta({

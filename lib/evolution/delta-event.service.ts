@@ -1,4 +1,4 @@
-import { ActorType, RecommendationFeedbackType } from "@prisma/client";
+import { ActorType, RecommendationFeedbackType, type Prisma } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";
@@ -34,8 +34,10 @@ function asActorType(value?: ActorType | string | null) {
   return String(value);
 }
 
-export async function createDeltaEvent(input: CreateDeltaEventInput) {
-  const created = await db.deltaEvent.create({
+type DeltaWriteOptions = { client: Pick<Prisma.TransactionClient, "deltaEvent"> };
+
+export async function createDeltaEvent(input: CreateDeltaEventInput, options?: DeltaWriteOptions) {
+  const created = await (options?.client ?? db).deltaEvent.create({
     data: {
       workspaceId: input.workspaceId,
       actorType: asActorType(input.actorType),
@@ -50,6 +52,8 @@ export async function createDeltaEvent(input: CreateDeltaEventInput) {
     },
   });
 
+  // Transactional callers record their own batch event and must not write analytics outside that transaction.
+  if (options?.client) return created;
   await logEvent({
     workspaceId: input.workspaceId,
     userId: input.actorId ?? undefined,
@@ -162,10 +166,10 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
   relatedOpportunityId?: string | null;
   eventType: "blocker_created" | "blocker_resolved" | "blocker_status_updated";
   blockerType: string;
-  title: string;
+  title?: string;
   severity?: number;
   resolutionNote?: string | null;
-}) {
+}, options?: DeltaWriteOptions) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -189,7 +193,7 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
       resolutionNote: input.resolutionNote ?? null,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, options);
 }
 
 export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {

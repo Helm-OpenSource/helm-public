@@ -6,10 +6,12 @@ import { type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
 import { db } from "@/lib/db";
+import { createBlocker } from "@/lib/memory/blocker.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import {
-  importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress, runMeetingCsvFactStage, type WorkspaceCsvActor,
+  importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
+  runMeetingCsvBlockerStage, runMeetingCsvFactStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -29,7 +31,7 @@ it("runs the meeting suite after migration and does not register a public meetin
 });
 
 async function inTimezone<T>(
-  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts",
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers",
   actor: WorkspaceCsvActor, input: object, referenceTime?: string,
 ) {
   const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
@@ -40,7 +42,7 @@ async function inTimezone<T>(
     import { text } from "node:stream/consumers";
     const service = await import(${JSON.stringify(service)});
     const database = await import(${JSON.stringify(dbPath)});
-    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage } = service.default ?? service;
+    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage, runMeetingCsvBlockerStage } = service.default ?? service;
     const { db } = database.default ?? database;
     try {
       const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
@@ -54,6 +56,8 @@ async function inTimezone<T>(
           .find(draft => draft.content === input.sentence)?.freshnessScore;
       } else if (operation === "facts") {
         result = await runMeetingCsvFactStage(actor, input.operationKey);
+      } else if (operation === "blockers") {
+        result = await runMeetingCsvBlockerStage(actor, input.operationKey);
       } else {
         result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
       }
@@ -439,4 +443,129 @@ async function inTimezone<T>(
     expect([70, 85]).toContain(facts[0].freshnessScore);
     expect(facts[1].freshnessScore).toBe(facts[0].freshnessScore);
   }, 45_000);
+
+  it("resumes authorized blocker derivation by original row and rolls back every effect before its receipt", async () => {
+    const opportunity = await db.opportunity.create({ data: {
+      workspaceId, title: "Blocker fixture opportunity", type: "CLIENT", stage: "NEW", ownerId: admin.userId,
+    } });
+    const duplicate = "预算需要审批";
+    const firstRisk = "法务审批尚未完成";
+    const secondRisk = "资源冲突需要处理";
+    const input = await command(meet(
+      `Blockers committed,${date},${duplicate}。${firstRisk}。,,,${opportunity.title}`,
+      `Blockers rolled back,${date},${secondRisk}。,,,${opportunity.title}`,
+      `Blockers source changed,${date},预算有风险。,,,${opportunity.title}`,
+      `Blockers empty,${date},No relevant phrases.`,
+    ));
+    const initial = await importMeetingCsvRows(admin, input);
+    const refs = initial.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(4);
+    const [first, second, changed, empty] = refs;
+    const baseWhere = { workspaceId, sourceId: { in: refs }, sourceType: "MEETING_NOTE" } as const;
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_BLOCKERS_STAGED" };
+    const eventWhere = { workspaceId, eventName: "meeting_csv_blockers_staged" };
+    const blockers = () => db.blocker.findMany({
+      where: baseWhere, orderBy: { blockerText: "asc" },
+      select: { id: true, blockerText: true, blockerType: true, severity: true, relatedMeetingId: true, relatedOpportunityId: true },
+    });
+    const signals = () => db.deltaEvent.findMany({ where: { workspaceId, eventType: "blocker_created" }, orderBy: { id: "asc" } });
+    const companionFacts = () => db.memoryFact.findMany({
+      where: { workspaceId, factType: "BLOCKER", objectType: "OPPORTUNITY", objectId: opportunity.id }, orderBy: { id: "asc" },
+    });
+    expect(await runMeetingCsvBlockerStage(admin, input.operationKey)).toEqual(initial);
+    expect(await blockers()).toEqual([]);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(0);
+
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "Edited after the fact stage" } });
+    const seeded = await createBlocker({
+      workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic actor", suppressEvolutionRefresh: true,
+      title: duplicate, blockerType: "budget", blockerText: duplicate, severity: 80, sourceType: "MEETING_NOTE", sourceId: first,
+      relatedMeetingId: first, relatedOpportunityId: opportunity.id,
+    });
+    await expect(runMeetingCsvBlockerStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvBlockerStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(runMeetingCsvBlockerStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    expect(await blockers()).toHaveLength(1);
+
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const originalRows = () => db.importItem.findMany({
+      where: { importJobId: job.id, workspaceId, externalType: "meeting" }, orderBy: { externalId: "asc" },
+    });
+    const base = await originalRows();
+    // In this serial fixture, reject row three's receipt after its blocker, fact, delta, audit and event writes.
+    await db.$executeRawUnsafe(`ALTER TABLE \`ImportItem\` ADD CONSTRAINT \`csv_meeting_blocker_receipt_test\`
+      CHECK (externalType <> 'meeting_blockers' OR externalId <> '3' OR normalizedPayload NOT LIKE '%"ready"%')`);
+    let priorBlockers: Awaited<ReturnType<typeof blockers>>, priorFacts: Awaited<ReturnType<typeof companionFacts>>,
+      priorSignals: Awaited<ReturnType<typeof signals>>;
+    try {
+      const partial = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvBlockerStage>>>(
+        "UTC", "blockers", admin, input, "2026-01-08T20:00:00Z",
+      );
+      expect(partial.rows).toMatchObject([
+        { blockers: { stage: "ready", created: 1, duplicates: 1 } }, { blockers: { stage: "failed" } },
+        { blockers: { stage: "source_changed" } }, { blockers: { stage: "ready", created: 0, duplicates: 0 } },
+      ]);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(JSON.stringify(partial)).not.toContain(firstRisk);
+      priorBlockers = await blockers();
+      priorFacts = await companionFacts();
+      priorSignals = await signals();
+      expect(priorBlockers).toHaveLength(2);
+      expect(priorBlockers).toContainEqual(expect.objectContaining({ id: seeded.id, blockerText: duplicate }));
+      expect(priorBlockers).toContainEqual(expect.objectContaining({ blockerText: firstRisk, relatedMeetingId: first }));
+      expect(priorFacts).toHaveLength(2);
+      expect(priorSignals).toHaveLength(2);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+      expect(await originalRows()).toEqual(base);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `ImportItem` DROP CHECK `csv_meeting_blocker_receipt_test`");
+    }
+
+    if (admin.channel !== "browser") throw new Error("Expected a browser session");
+    await db.authSession.update({ where: { id: admin.sessionId }, data: { revokedAt: new Date() } });
+    try {
+      await expect(runMeetingCsvBlockerStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await blockers()).toEqual(priorBlockers);
+      expect(await companionFacts()).toEqual(priorFacts);
+      expect(await signals()).toEqual(priorSignals);
+    } finally {
+      await db.authSession.update({ where: { id: admin.sessionId }, data: { revokedAt: null } });
+    }
+    const renewed = await db.authSession.create({ data: {
+      userId: admin.userId, providerType: "PASSWORD", sessionKeyHash: randomUUID(), activeWorkspaceId: workspaceId,
+      expiresAt: new Date(Date.now() + 600_000),
+    } });
+    const resumedActor = { ...admin, channel: "browser", sessionId: renewed.id } as const;
+    const [resumed, concurrent] = await Promise.all([
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvBlockerStage>>>("Asia/Shanghai", "blockers", resumedActor, input, "2026-01-10T09:00:00Z"),
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvBlockerStage>>>("UTC", "blockers", resumedActor, input, "2026-01-10T09:00:00Z"),
+    ]);
+    expect(concurrent).toEqual(resumed);
+    expect(resumed.rows).toMatchObject([
+      { blockers: { stage: "ready", created: 1, duplicates: 1 } }, { blockers: { stage: "ready", created: 1, duplicates: 0 } },
+      { blockers: { stage: "source_changed" } }, { blockers: { stage: "ready", created: 0, duplicates: 0 } },
+    ]);
+    const finalBlockers = await blockers();
+    expect(finalBlockers).toHaveLength(3);
+    expect(finalBlockers.filter(row => row.relatedMeetingId === first)).toEqual(priorBlockers);
+    expect(finalBlockers).toContainEqual(expect.objectContaining({
+      blockerText: secondRisk, relatedMeetingId: second, relatedOpportunityId: opportunity.id, blockerType: "resource_conflict", severity: 84,
+    }));
+    expect(finalBlockers.some(row => row.relatedMeetingId === changed || row.relatedMeetingId === empty)).toBe(false);
+    expect(await companionFacts()).toEqual(expect.arrayContaining(priorFacts));
+    expect(await companionFacts()).toHaveLength(3);
+    expect(await signals()).toEqual(expect.arrayContaining(priorSignals));
+    expect(await signals()).toHaveLength(3);
+    const audits = await db.auditLog.findMany({ where: auditWhere, select: { payload: true } });
+    expect(audits).toHaveLength(3);
+    expect(audits.map(entry => JSON.parse(entry.payload ?? "{}"))).toEqual(expect.arrayContaining([
+      { created: 1, duplicates: 0 }, { created: 1, duplicates: 1 }, { created: 0, duplicates: 0 },
+    ]));
+    expect(await db.eventLog.count({ where: eventWhere })).toBe(3);
+    expect(await originalRows()).toEqual(base);
+    expect(await runMeetingCsvBlockerStage(resumedActor, input.operationKey)).toEqual(resumed);
+    expect(await blockers()).toEqual(finalBlockers);
+  }, 60_000);
 });
