@@ -839,6 +839,13 @@ jobs:
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 
+      - name: Verify terminal workspace reads against MySQL
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?Isolated MySQL database URL is required}"
+          export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-workspace-read-routes.mysql.test.ts
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL
