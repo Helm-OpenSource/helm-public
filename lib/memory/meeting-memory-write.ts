@@ -101,26 +101,30 @@ async function completeEvolution(receipt: MeetingMemoryWriteReceipt, actor: Acto
   if (receipt.evolutionRefreshedAt) return receipt;
   const attempt = randomUUID();
   try {
-    const claim = await transaction(async tx => {
-      const now = await aiDeviceNow(tx);
-      return tx.meetingMemoryWriteReceipt.updateMany({ where: { id: receipt.id, evolutionRefreshedAt: null,
-        OR: [{ evolutionLeaseUntil: null }, { evolutionLeaseUntil: { lte: now } }] },
-      data: { evolutionAttemptId: attempt, evolutionLeaseUntil: new Date(+now + 120_000) } });
-    });
-    if (claim.count === 0) return await db.meetingMemoryWriteReceipt.findUnique({ where: { id: receipt.id } }) ?? receipt;
-    await refreshEvolutionState({ ...actorContext(actor, receipt.meetingId), trigger: receipt.kind === "BLOCKER" ? "blocker_created" : "commitment_created" });
-    const finished = await transaction(async tx => {
-      const now = await aiDeviceNow(tx);
-      const write = await tx.meetingMemoryWriteReceipt.updateMany({ where: { id: receipt.id, evolutionAttemptId: attempt, evolutionRefreshedAt: null },
-        data: { evolutionAttemptId: null, evolutionLeaseUntil: null, evolutionRefreshedAt: now } });
-      return write.count === 1 ? now : null;
-    });
-    if (finished) return { ...receipt, evolutionRefreshedAt: finished };
+    // Keep the lease predicate in the MySQL UPDATE, including when an old attempt
+    // finishes or releases its claim after a newer attempt has taken over.
+    const claimed = await db.$executeRaw`
+      UPDATE MeetingMemoryWriteReceipt
+      SET evolutionAttemptId = ${attempt}, evolutionLeaseUntil = TIMESTAMPADD(SECOND, 120, UTC_TIMESTAMP(3))
+      WHERE id = ${receipt.id} AND evolutionRefreshedAt IS NULL
+        AND (evolutionLeaseUntil IS NULL OR evolutionLeaseUntil <= UTC_TIMESTAMP(3))
+    `;
+    if (claimed === 1) {
+      await refreshEvolutionState({ ...actorContext(actor, receipt.meetingId), trigger: receipt.kind === "BLOCKER" ? "blocker_created" : "commitment_created" });
+      await db.$executeRaw`
+        UPDATE MeetingMemoryWriteReceipt
+        SET evolutionAttemptId = NULL, evolutionLeaseUntil = NULL, evolutionRefreshedAt = UTC_TIMESTAMP(3)
+        WHERE id = ${receipt.id} AND evolutionAttemptId = ${attempt} AND evolutionRefreshedAt IS NULL
+      `;
+    }
+    return await db.meetingMemoryWriteReceipt.findUnique({ where: { id: receipt.id } }) ?? receipt;
   } catch {
-    await db.meetingMemoryWriteReceipt.updateMany({ where: { id: receipt.id, evolutionAttemptId: attempt },
-      data: { evolutionAttemptId: null, evolutionLeaseUntil: null } }).catch(() => {});
+    await db.$executeRaw`
+      UPDATE MeetingMemoryWriteReceipt SET evolutionAttemptId = NULL, evolutionLeaseUntil = NULL
+      WHERE id = ${receipt.id} AND evolutionAttemptId = ${attempt} AND evolutionRefreshedAt IS NULL
+    `.catch(() => {});
+    return receipt;
   }
-  return receipt;
 }
 
 async function lookup(tx: Prisma.TransactionClient, actor: Actor, meetingId: string, key: string) {
