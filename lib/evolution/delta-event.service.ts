@@ -1,4 +1,4 @@
-import { ActorType, RecommendationFeedbackType } from "@prisma/client";
+import { ActorType, RecommendationFeedbackType, type Prisma } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";
@@ -34,8 +34,8 @@ function asActorType(value?: ActorType | string | null) {
   return String(value);
 }
 
-export async function createDeltaEvent(input: CreateDeltaEventInput) {
-  const created = await db.deltaEvent.create({
+export async function createDeltaEvent(input: CreateDeltaEventInput, client?: Prisma.TransactionClient) {
+  const created = await (client ?? db).deltaEvent.create({
     data: {
       workspaceId: input.workspaceId,
       actorType: asActorType(input.actorType),
@@ -50,6 +50,9 @@ export async function createDeltaEvent(input: CreateDeltaEventInput) {
     },
   });
 
+  // Callers composing a durable transaction already record their primary audit.
+  // The separate best-effort analytics client must stay outside that transaction.
+  if (client) return created;
   await logEvent({
     workspaceId: input.workspaceId,
     userId: input.actorId ?? undefined,
@@ -136,7 +139,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
   previousStatus?: string | null;
   nextStatus: string;
   title: string;
-}) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -154,7 +157,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
       nextStatus: input.nextStatus,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, client);
 }
 
 export async function recordBlockerDelta(input: DeltaActorContext & {
@@ -165,7 +168,7 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
   title: string;
   severity?: number;
   resolutionNote?: string | null;
-}) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -189,7 +192,7 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
       resolutionNote: input.resolutionNote ?? null,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, client);
 }
 
 export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {
