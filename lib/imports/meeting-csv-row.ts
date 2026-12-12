@@ -119,7 +119,10 @@ export async function createMeetingCsvRow(
     },
   });
   const suggestions: MeetingCsvSuggestionReceipt = {
-    origin: { originalActions: row.actionTexts.length, opportunityType: opportunity?.type ?? null, riskLevel: opportunity?.riskLevel ?? "MEDIUM" },
+    origin: {
+      originalActions: row.actionTexts.length, opportunityType: opportunity?.type ?? null,
+      riskLevel: opportunity?.riskLevel ?? "MEDIUM", primaryContactId: participants[0]?.id ?? null,
+    },
     phase: { stage: "pending" },
   };
   await tx.importItem.create({

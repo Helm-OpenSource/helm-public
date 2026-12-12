@@ -1154,4 +1154,63 @@ async function inTimezone<T>(
     await expect(registerAutomaticMeetingSuggestions({ workspaceId, meetingId: manual, ownerId: other.userId }, suggestions)).resolves.toEqual([]);
     expect(await actions(manual)).toEqual([manualAction]);
   }, 60_000);
+
+  it("uses the first resolved CSV participant and leaves unverifiable historical contact choices for review", async () => {
+    const participants = await Promise.all(["first-participant", "second-participant", "archived-participant"].map(name =>
+      db.contact.create({ data: { workspaceId, name, email: email(name) } })));
+    const [first, second] = participants.slice(0, 2).sort((a, b) => a.id.localeCompare(b.id));
+    const archived = participants[2];
+    // The file deliberately names the participant that sorts second by database ID first.
+    const emails = `"${second.email},${first.email}"`;
+    const input = await command(meet(
+      `First contact from input,${date},市场情况,${emails}`,
+      `Historical live contact timeline,${date},市场情况,${emails}`,
+      `Historical deleted contact timeline,${date},市场情况,${emails}`,
+      `Preserve an existing action owner,${date},市场情况,${emails}`,
+      `Source contact is no longer available,${date},市场情况,"${archived.email},${first.email}"`,
+    ));
+    const { rows } = await importMeetingCsvRows(admin, input);
+    const [fresh, legacy, deleted, retained, unavailable] = rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await prepareSuggestionStage(input.operationKey);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const scoped = { importJobId: job.id, workspaceId, externalType: "meeting_suggestions" };
+    const initial = await db.importItem.findFirstOrThrow({ where: { ...scoped, externalId: "2" } });
+    expect(JSON.parse(initial.normalizedPayload ?? "")).toMatchObject({ origin: { primaryContactId: second.id } });
+    await db.importItem.deleteMany({ where: { ...scoped, externalId: "3" } });
+    await db.importItem.updateMany({ where: { ...scoped, externalId: "4" }, data: {
+      normalizedPayload: JSON.stringify({ origin: { originalActions: 0, opportunityType: null, riskLevel: "MEDIUM" },
+        phase: { stage: "pending" } }),
+    } });
+
+    const oldEntries = await Promise.all([legacy, deleted].map((meetingId, index) => db.memoryEntry.create({ data: {
+      workspaceId, meetingId, contactId: second.id, entityType: "CONTACT", memoryType: "RELATIONSHIP",
+      source: meetingTimelineSource, title: "Prior meeting timeline", content: "Retained historical contact",
+      deletedAt: index ? new Date("2026-11-01T12:00:00Z") : null,
+    } })));
+    const note = await db.meetingNote.findUniqueOrThrow({ where: { meetingId: retained } });
+    const [oldAction] = await registerAutomaticMeetingSuggestions({
+      workspaceId, meetingId: retained, contactId: first.id, ownerId: other.userId,
+    }, generatePostMeetingActionSuggestions({ note }));
+    await db.contact.update({ where: { id: archived.id }, data: { archivedAt: new Date() } });
+
+    const result = await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey);
+    const reviewContact = { suggestions: { stage: "contact_unproven", nextAction: "review_meeting_contact" } };
+    expect(result.rows).toMatchObject([
+      { suggestions: { stage: "ready", created: 1, preservedExisting: false } },
+      reviewContact, reviewContact,
+      { suggestions: { stage: "ready", created: 0, preservedExisting: true } },
+      { suggestions: { stage: "source_changed" } },
+    ]);
+    const meetingIds = [fresh, legacy, deleted, retained, unavailable];
+    const actionItems = await db.actionItem.findMany({ where: { workspaceId, meetingId: { in: meetingIds } } });
+    expect(actionItems).toHaveLength(2);
+    expect(actionItems).toEqual(expect.arrayContaining([oldAction,
+      expect.objectContaining({ meetingId: fresh, contactId: second.id, status: "SUGGESTED", requiresApproval: false })]));
+    expect(await db.memoryEntry.findMany({ where: { workspaceId, meetingId: { in: meetingIds }, source: meetingTimelineSource } }))
+      .toEqual(expect.arrayContaining(oldEntries));
+    expect(await db.memoryEntry.count({ where: { workspaceId, meetingId: { in: meetingIds }, source: meetingTimelineSource } })).toBe(2);
+    expect(JSON.stringify(result)).not.toContain(second.id);
+    expect(await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)).toEqual(result);
+    expect(await db.actionItem.count({ where: { workspaceId, meetingId: { in: meetingIds } } })).toBe(2);
+  }, 60_000);
 });
