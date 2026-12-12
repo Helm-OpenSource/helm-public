@@ -839,6 +839,12 @@ jobs:
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 
+      - name: Verify operator terminal action confirmation against MySQL
+        env:
+          MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
+          HELM_CONFIRMATION_MYSQL_TEST: '1'
+        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts --config vitest.public.config.ts
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL
