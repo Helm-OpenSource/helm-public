@@ -13,6 +13,7 @@ import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
 import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
@@ -353,8 +354,8 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
 
   if (meeting.companyId) {
     await db.company
-      .update({
-        where: { id: meeting.companyId },
+      .updateMany({
+        where: { workspaceId: input.workspaceId, id: meeting.companyId, ...olderMeetingInteraction(meeting.startsAt) },
         data: {
           lastInteractionAt: meeting.startsAt,
         },
@@ -363,20 +364,25 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
   }
 
   if (meeting.opportunityId) {
-    await db.opportunity
-      .update({
-        where: { id: meeting.opportunityId },
-        data: {
-          lastProgressAt: meeting.startsAt,
-          nextStepSummary: createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined,
-        },
-      })
-      .catch(() => null);
+    const target = { workspaceId: input.workspaceId, id: meeting.opportunityId };
+    const advance = db.opportunity.updateMany({
+      where: { ...target, ...olderMeetingProgress(meeting.startsAt) },
+      data: { lastProgressAt: meeting.startsAt },
+    });
+    const nextStepSummary = createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined;
+    // The ordinary summary is due even when a newer meeting already set the activity date.
+    const update = nextStepSummary === undefined ? advance : db.$transaction([
+      advance,
+      db.opportunity.update({ where: target, data: { nextStepSummary } }),
+    ]);
+    await update.catch(() => null);
   }
 
   if (meeting.contacts.length) {
     await db.contact.updateMany({
       where: {
+        workspaceId: input.workspaceId,
+        ...olderMeetingInteraction(meeting.startsAt),
         id: {
           in: meeting.contacts.map((contact) => contact.id),
         },

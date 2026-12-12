@@ -4,6 +4,7 @@ import { ActorType, type Prisma } from "@prisma/client";
 import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
 import { type readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
+import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
 
 export const meetingCsvActivityItemType = "meeting_activity";
 
@@ -33,21 +34,19 @@ export async function stageMeetingCsvActivity(
 ): Promise<MeetingCsvActivityPhase> {
   const { workspaceId, userId, name } = actor;
   const { companyId, opportunityId, contacts, startsAt } = source.meeting;
-  const interactionDue = [{ lastInteractionAt: null }, { lastInteractionAt: { lt: startsAt } }];
-
   const company = companyId ? await tx.company.updateMany({
-    where: { workspaceId, id: companyId, OR: interactionDue },
+    where: { workspaceId, id: companyId, ...olderMeetingInteraction(startsAt) },
     data: { lastInteractionAt: startsAt },
   }) : null;
   const contactUpdates = contacts.length ? await tx.contact.updateMany({
     where: {
       workspaceId, id: { in: contacts.map(contact => contact.id) },
-      archivedAt: null, mergedIntoId: null, OR: interactionDue,
+      archivedAt: null, mergedIntoId: null, ...olderMeetingInteraction(startsAt),
     },
     data: { lastInteractionAt: startsAt },
   }) : { count: 0 };
   const opportunity = opportunityId ? await tx.opportunity.updateMany({
-    where: { workspaceId, id: opportunityId, OR: [{ lastProgressAt: null }, { lastProgressAt: { lt: startsAt } }] },
+    where: { workspaceId, id: opportunityId, ...olderMeetingProgress(startsAt) },
     data: { lastProgressAt: startsAt },
   }) : null;
 

@@ -1662,4 +1662,64 @@ async function inTimezone<T>(
     expect(JSON.parse(telemetry.metadata ?? "")).toEqual(outcome);
     expect(JSON.stringify(resumed)).not.toContain(company.name);
   }, 60_000);
+
+  it("keeps the latest activity dates when ordinary meeting processing and CSV touch the same records", async () => {
+    const earlier = new Date("2026-12-01T09:00:00Z");
+    const later = new Date("2026-12-03T09:00:00Z");
+    for (const order of ["csv-first", "ordinary-first", "concurrent"] as const) {
+      const company = await db.company.create({ data: { workspaceId, name: `Shared activity company ${order}` } });
+      const contact = await db.contact.create({
+        data: { workspaceId, companyId: company.id, name: `Shared activity participant ${order}`, email: email(`shared-${order}`) },
+      });
+      const nextAction = "Call to discuss the current requirements";
+      const previousSummary = "Existing maintained next step";
+      const opportunity = await db.opportunity.create({ data: {
+        workspaceId, companyId: company.id, title: `Shared activity opportunity ${order}`, type: "CLIENT", stage: "NEW",
+        nextAction, nextStepSummary: previousSummary,
+      } });
+      const meeting = await db.meeting.create({ data: {
+        workspaceId, companyId: company.id, opportunityId: opportunity.id, ownerId: admin.userId,
+        status: "COMPLETED", title: `Older ordinary meeting ${order}`, startsAt: earlier, endsAt: new Date(earlier.getTime() + 1_800_000),
+        contacts: { connect: { id: contact.id } },
+        note: { create: { workspaceId, summary: "市场情况", keyDecisions: "会议结束" } },
+      } });
+      const input = await command(meet(
+        `Newer CSV meeting,${later.toISOString()},市场情况,${contact.email},${company.name},${opportunity.title}`,
+      ));
+      await importMeetingCsvRows(admin, input);
+      await runMeetingCsvFactStage(admin, input.operationKey);
+      const asOrdinary = async () => {
+        const result = await processMeetingMemory({
+          workspaceId, meetingId: meeting.id, actorUserId: admin.userId, actorType: "USER",
+          actorName: "Synthetic meeting owner", sourcePage: "/meetings", suppressEvolutionRefresh: true,
+        });
+        expect(result.commitments).toEqual([]);
+      };
+      const asCsv = async () => {
+        const result = await runMeetingCsvActivityStage(admin, input.operationKey);
+        expect(result.rows).toMatchObject([{ activity: { stage: "ready" } }]);
+      };
+      const check = async (startsAt: Date, summary: string) => {
+        expect(await db.company.findUniqueOrThrow({ where: { id: company.id } })).toMatchObject({ lastInteractionAt: startsAt });
+        expect(await db.contact.findUniqueOrThrow({ where: { id: contact.id } })).toMatchObject({ lastInteractionAt: startsAt });
+        expect(await db.opportunity.findUniqueOrThrow({ where: { id: opportunity.id } })).toMatchObject({
+          lastProgressAt: startsAt, nextStepSummary: summary,
+        });
+      };
+      if (order === "csv-first") {
+        await asCsv();
+        await check(later, previousSummary);
+        await asOrdinary();
+      } else if (order === "ordinary-first") {
+        await asOrdinary();
+        await check(earlier, nextAction);
+        await asCsv();
+      } else {
+        await Promise.all([asOrdinary(), asCsv()]);
+      }
+      await check(later, nextAction);
+      expect(await db.auditLog.count({ where: { workspaceId, targetId: meeting.id, actionType: "MEETING_MEMORY_PROCESSED" } })).toBe(1);
+      expect(await db.eventLog.count({ where: { workspaceId, targetId: meeting.id, eventName: "meeting_memory_processed" } })).toBe(1);
+    }
+  }, 60_000);
 });
