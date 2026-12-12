@@ -347,6 +347,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       const website = await getCurrentBusinessActionConfirmationSessionOrNull();
       if (!website) throw new Error("Expected the fixture website session.");
       expect(await readBusinessActionConfirmationForWebsite(website, ref, first)).toMatchObject({ state: "pending", capability, summary });
+      await expect(readBusinessActionConfirmationForWebsite(website, ref, second)).rejects.toMatchObject(notFound);
+      const wrongSurface = await post(second, ref, { kind: "confirm", password });
+      expect([wrongSurface.status, await wrongSurface.text()]).toEqual([404, ""]);
+      expect((await stored(ref)).status).toBe("pending");
       __resetPackRegistryForTest();
       expect((await post(first, ref, { kind: "confirm", password })).status).toBe(404);
       await expect(readBusinessActionConfirmation(a.actor, ref, first)).rejects.toMatchObject(notFound);
@@ -356,10 +360,28 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       register(first);
       expect(await (await post(first, ref, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
       expect((await post(first, ref, { kind: "confirm", password })).status).toBe(409);
+      const grantWhere = { id: a.actor.grantId };
+      const expiration = await db.aiDeviceGrant.findUniqueOrThrow({ where: grantWhere, select: { accessExpiresAt: true, expiresAt: true } });
+      for (const field of ["accessExpiresAt", "expiresAt"] as const) {
+        await db.aiDeviceGrant.update({ where: grantWhere, data: { [field]: await databaseNow() } });
+        try {
+          await expect(readBusinessActionConfirmation(a.actor, ref, first)).rejects.toMatchObject(notFound);
+          await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).rejects.toMatchObject(notFound);
+          expect((await stored(ref)).status).toBe("confirmed");
+        } finally {
+          await db.aiDeviceGrant.update({ where: grantWhere, data: { [field]: expiration[field] } });
+        }
+      }
       expect(await transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).toMatchObject({ confirmationRef: ref, method: "website" });
       await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).rejects.toMatchObject({ code: "confirmation_consumed" });
       const pending = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary, first));
       expect(await transact(tx => cancelBusinessActionConfirmation(tx, a.actor, pending.confirmationRef, first))).toMatchObject({ state: "cancelled" });
+      const abandoned = intent();
+      const rejected = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, abandoned, summary, first));
+      expect(await (await post(first, rejected.confirmationRef, { kind: "reject" })).json()).toEqual({ state: "rejected" });
+      await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, rejected.confirmationRef, abandoned, first)))
+        .rejects.toMatchObject({ code: "confirmation_rejected" });
+      expect((await stored(rejected.confirmationRef)).status).toBe("rejected");
       const noPassword = intent(false);
       const signed = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, noPassword, summary, first));
       expect((await post(first, signed.confirmationRef, { kind: "confirm" })).status).toBe(200);
