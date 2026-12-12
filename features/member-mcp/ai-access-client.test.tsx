@@ -99,6 +99,17 @@ describe("member connection settings", () => {
     await off.done();
   });
 
+  it("names every shared read scope in Chinese on the request form", async () => {
+    const view = await render(false);
+    const form = view.container.querySelector("form")!;
+    const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
+    await act(async () => setValue(purpose, "shared_business_read"));
+    const labels = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent ?? "");
+    expect(labels).toHaveLength(9);
+    for (const label of labels) expect(label).toMatch(/^[\u4e00-\u9fff、]+$/);
+    await view.done();
+  });
+
   it("clears the requested capabilities once a terminal request is submitted", async () => {
     const view = await render(true);
     const form = view.container.querySelector("form")!;
