@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -23,6 +25,38 @@ it("runs the meeting suite after migration and does not register a public meetin
   expect(isWorkspaceCsvType("meetings")).toBe(false);
   expect(Object.keys(BUSINESS_ACTION_ROUTES).some(route => route.startsWith("imports/csv/meetings"))).toBe(false);
 });
+
+async function inTimezone<T>(zone: string, operation: "preview" | "import", actor: WorkspaceCsvActor, input: object) {
+  const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
+  const dbPath = new URL("../db.ts", import.meta.url).href;
+  const script = `
+    import { writeFileSync } from "node:fs";
+    import { text } from "node:stream/consumers";
+    const service = await import(${JSON.stringify(service)});
+    const database = await import(${JSON.stringify(dbPath)});
+    const { previewMeetingCsvRows, importMeetingCsvRows } = service.default ?? service;
+    const { db } = database.default ?? database;
+    try {
+      const { operation, actor, input } = JSON.parse(await text(process.stdin));
+      const result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
+      writeFileSync(3, JSON.stringify(result));
+    } finally {
+      await db.$disconnect();
+    }
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", "./scripts/node-hooks/allow-server-only.mjs",
+    "--input-type=module", "--eval", script], {
+    env: { ...process.env, TZ: zone, LLM_ENABLED: "false" }, timeout: 15_000, stdio: ["pipe", "ignore", "pipe", "pipe"],
+  });
+  let output = "", diagnostic = "";
+  child.stdio[3].on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  child.stderr.on("data", (chunk: Buffer) => { diagnostic += chunk.toString(); });
+  child.stdin.on("error", () => {});
+  child.stdin.end(JSON.stringify({ operation, actor, input }));
+  const [code] = await once(child, "close");
+  if (code !== 0) throw new Error(diagnostic || "CSV timezone fixture exited early");
+  return JSON.parse(output) as T;
+}
 
 (databaseUrl ? describe.sequential : describe.skip)("meeting CSV row staging on MySQL", () => {
   const suffix = randomUUID().slice(0, 8);
@@ -189,4 +223,44 @@ it("runs the meeting suite after migration and does not register a public meetin
     ] });
     expect(await counts()).toEqual(before.map((value, index) => value + Number(index === 4)));
   });
+  it.each([
+    { start: "UTC", retry: "Asia/Shanghai", label: "from-utc",
+      dates: ["2026-03-18 10:00", "2026-12-01", "2026-03-18T10:00:00+08:00"],
+      instants: ["2026-03-18T10:00:00.000Z", "2026-12-01T09:00:00.000Z", "2026-03-18T02:00:00.000Z"] },
+    { start: "Asia/Shanghai", retry: "UTC", label: "from-shanghai",
+      dates: ["2026-03-18 10:00", "2026-12-01", "2026-03-18T10:00:00+08:00"],
+      instants: ["2026-03-18T02:00:00.000Z", "2026-12-01T01:00:00.000Z", "2026-03-18T02:00:00.000Z"] },
+    { start: "America/New_York", retry: "UTC", label: "from-new-york",
+      dates: ["2026-03-18 10:00", "2026-03-08 02:30", "2026-11-01 01:30", "2026-11-01T01:30:00-05:00"],
+      instants: ["2026-03-18T14:00:00.000Z", "2026-03-08T07:30:00.000Z", "2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000Z"] },
+  ])("retains the first host's meeting instants when retrying from $start in $retry", async ({ start, retry, label, dates, instants }) => {
+    const titles = dates.map((_, index) => `Synthetic ${label} ${index}`);
+    const marker = `Retry dated row ${label}`;
+    const csvText = meet(...dates.map((date, index) => `${titles[index]},${date},${index === 0 ? "Preserved date fixture" : marker}`));
+    const { contentHash: expectedHash } = await inTimezone<Awaited<ReturnType<typeof previewMeetingCsvRows>>>(
+      start, "preview", admin, { csvText },
+    );
+    const input = { csvText, expectedHash, operationKey: randomUUID() };
+    // The first row commits; all other actual row transactions roll back.
+    await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_timezone_test\` CHECK (content <> '${marker}')`);
+    let originalRef: string;
+    try {
+      const partial = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>(start, "import", admin, input);
+      expect(partial).toMatchObject({ created: 1, failed: dates.length - 1 });
+      const first = partial.rows[0];
+      if (first.status !== "created") throw new Error("The original fixture row did not commit");
+      originalRef = first.meetingRef;
+      const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+      expect(JSON.parse(job.summaryJson ?? "null")).toEqual({ meetingStartsAt: instants });
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_timezone_test`");
+    }
+    const restored = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>(retry, "import", admin, input);
+    expect(restored).toMatchObject({ created: dates.length, memoryPending: dates.length, failed: 0 });
+    expect(restored.rows[0]).toMatchObject({ meetingRef: originalRef });
+    const found = await db.meeting.findMany({ where: { workspaceId, title: { in: titles } }, orderBy: { title: "asc" } });
+    expect(found.map(row => row.startsAt.toISOString())).toEqual(instants);
+    expect(found.every(row => row.endsAt.getTime() - row.startsAt.getTime() === 3_600_000)).toBe(true);
+  }, 45_000);
+
 });

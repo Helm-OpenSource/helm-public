@@ -3,7 +3,7 @@ import "server-only";
 import { addHours } from "date-fns";
 import { ImportMatchStatus, type Prisma } from "@prisma/client";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
-import { createCsvCompany, generateMeetingActionTexts, parseDateValue } from "@/lib/imports";
+import { createCsvCompany, generateMeetingActionTexts } from "@/lib/imports";
 
 export const meetingCsvErrors = [
   "missing_title", "invalid_date", "missing_notes", "value_too_long", "owner_unavailable", "contact_unavailable",
@@ -19,10 +19,9 @@ export class InvalidMeetingCsvRow extends Error {
 // pipeline has external and non-transactional steps and has not started.
 export const meetingCsvMemoryPending = '{"memoryStage":"pending"}';
 
-export function readMeetingCsvRow(mapped: Record<string, string>) {
-  const { title, date, notes, actionItems, companyName, opportunityTitle, participantEmails } = mapped;
+export function readMeetingCsvRow(mapped: Record<string, string>, startsAt: Date | null) {
+  const { title, notes, actionItems, companyName, opportunityTitle, participantEmails } = mapped;
   if (!title) throw new InvalidMeetingCsvRow("missing_title");
-  const startsAt = parseDateValue(date);
   if (!startsAt) throw new InvalidMeetingCsvRow("invalid_date");
   if (!notes) throw new InvalidMeetingCsvRow("missing_notes");
 
@@ -35,9 +34,9 @@ export function readMeetingCsvRow(mapped: Record<string, string>) {
 }
 
 export async function createMeetingCsvRow(
-  tx: Prisma.TransactionClient, workspaceId: string, mapped: Record<string, string>,
+  tx: Prisma.TransactionClient, workspaceId: string, mapped: Record<string, string>, startsAt: Date | null,
 ) {
-  const row = readMeetingCsvRow(mapped);
+  const row = readMeetingCsvRow(mapped, startsAt);
   const opportunities = row.opportunityTitle ? await tx.opportunity.findMany({
     where: { workspaceId, title: row.opportunityTitle }, take: 2,
     select: { id: true, companyId: true, ownerId: true, riskLevel: true },

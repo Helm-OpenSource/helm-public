@@ -16,7 +16,7 @@ import { recordIdempotentUsageInTransaction } from "@/lib/billing/usage-ledger";
 import { db } from "@/lib/db";
 import { isWriteConflictError, runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { readBoundedRequestBytes } from "@/lib/http/bounded-request-bytes";
-import { buildSuggestedMapping, createCsvCompany, getImportConfig, mapRows, parseCsv } from "@/lib/imports";
+import { buildSuggestedMapping, createCsvCompany, getImportConfig, mapRows, parseCsv, parseDateValue } from "@/lib/imports";
 import {
   createMeetingCsvRow, InvalidMeetingCsvRow, meetingCsvErrors, meetingCsvMemoryPending, readMeetingCsvRow, type MeetingCsvIssue,
 } from "@/lib/imports/meeting-csv-row";
@@ -213,7 +213,24 @@ async function findJob(tx: Tx, actor: Actor, type: DurableCsvType, operationKey:
   });
 }
 
-async function begin(actor: Actor, type: DurableCsvType, operationKey: string, contentHash: string, totalRecords: number) {
+const meetingCsvInputContext = z.object({ meetingStartsAt: z.array(z.string().nullable()) }).strict();
+
+function readMeetingStarts(summaryJson: string | null, totalRows: number) {
+  try {
+    const { meetingStartsAt } = meetingCsvInputContext.parse(JSON.parse(summaryJson ?? "null"));
+    if (meetingStartsAt.length !== totalRows) throw new Error();
+    return meetingStartsAt.map(instant => {
+      if (instant === null) return null;
+      const date = new Date(instant);
+      if (date.toISOString() !== instant) throw new Error();
+      return date;
+    });
+  } catch {
+    throw new WorkspaceCsvError("processing_closed");
+  }
+}
+
+async function begin(actor: Actor, type: DurableCsvType, operationKey: string, contentHash: string, rows: CsvRow[]) {
   return transaction(async tx => {
     await authorize(tx, actor, type, "import");
     const occupied = await tx.importJob.findUnique({
@@ -243,7 +260,12 @@ async function begin(actor: Actor, type: DurableCsvType, operationKey: string, c
     return tx.importJob.create({
       data: {
         ...workspaceOwner(actor, operationKey), sourceId, contentHash, jobType: "INITIAL_IMPORT",
-        status: ImportJobStatus.RUNNING, totalRecords,
+        status: ImportJobStatus.RUNNING, totalRecords: rows.length,
+        // The original host's legacy date interpretation is part of the job.
+        // A worker in another timezone must use these instants when retrying.
+        ...(type === "meetings" && { summaryJson: JSON.stringify({
+          meetingStartsAt: rows.map(row => parseDateValue(row.mapped.date)?.toISOString() ?? null),
+        }) }),
       },
     });
   });
@@ -339,12 +361,12 @@ async function writeContactOrOpportunityRow(tx: Tx, actor: Actor, type: Workspac
   return outcome;
 }
 
-async function writeRow(tx: Tx, actor: Actor, type: DurableCsvType, jobId: string, { rowNumber, mapped }: CsvRow) {
+async function writeRow(tx: Tx, actor: Actor, type: DurableCsvType, jobId: string, { rowNumber, mapped }: CsvRow, meetingStart: Date | null) {
   const key = itemKey(type, jobId, rowNumber);
   const previous = await tx.importItem.findUnique({ where: { importJobId_externalType_externalId: key } });
   if (wasCommitted(previous?.matchStatus)) return;
   await assertProcessing(tx, actor.workspaceId);
-  const outcome = type === "meetings" ? await createMeetingCsvRow(tx, actor.workspaceId, mapped)
+  const outcome = type === "meetings" ? await createMeetingCsvRow(tx, actor.workspaceId, mapped, meetingStart)
     : await writeContactOrOpportunityRow(tx, actor, type, mapped);
   await tx.importItem.upsert({
     where: { importJobId_externalType_externalId: key },
@@ -437,14 +459,15 @@ async function applyCsvRows(actor: Actor, type: DurableCsvType, input: CsvSubmis
   await authorize(db, actor, type, "import");
   const { contentHash, rows } = prepare(type, input);
   if (input.expectedHash !== undefined && input.expectedHash !== contentHash) throw new WorkspaceCsvError("operation_conflict");
-  const job = await begin(actor, type, input.operationKey, contentHash, rows.length);
+  const job = await begin(actor, type, input.operationKey, contentHash, rows);
   if (job.status === ImportJobStatus.COMPLETED) return true;
-  for (const row of rows) {
+  const meetingStarts = type === "meetings" ? readMeetingStarts(job.summaryJson, job.totalRecords) : null;
+  for (const [index, row] of rows.entries()) {
     try {
       await transaction(async tx => {
         await authorize(tx, actor, type, "import");
         if (!(await findJob(tx, actor, type, input.operationKey))) throw new WorkspaceCsvError("not_found");
-        await writeRow(tx, actor, type, job.id, row);
+        await writeRow(tx, actor, type, job.id, row, meetingStarts?.[index] ?? null);
       });
     } catch (error) {
       if (error instanceof WorkspaceCsvError) throw error;
@@ -473,7 +496,7 @@ export async function previewMeetingCsvRows(actor: Actor, input: Csv) {
   await authorize(db, actor, "meetings", "preview");
   const { contentHash, rows } = prepare("meetings", input);
   return { contentHash, totalRows: rows.length, rows: rows.map(({ rowNumber, mapped }) => {
-    try { readMeetingCsvRow(mapped); return { rowNumber, issue: null }; }
+    try { readMeetingCsvRow(mapped, parseDateValue(mapped.date)); return { rowNumber, issue: null }; }
     catch (error) {
       if (!(error instanceof InvalidMeetingCsvRow)) throw error;
       return { rowNumber, issue: error.code };
