@@ -368,7 +368,7 @@ export async function getRelevantMemoryFacts(args: {
   workspaceId: string;
   objectRefs: ObjectReference[];
   limit?: number;
-}) {
+}, client: Pick<Prisma.TransactionClient, "memoryFact"> = db) {
   const byObject = args.objectRefs.map((item) => ({
     objectType: item.objectType,
     objectId: item.objectId,
@@ -379,7 +379,7 @@ export async function getRelevantMemoryFacts(args: {
     maxLimit: MEMORY_OBJECT_RETRIEVAL_LIMIT.max,
   });
 
-  const facts = await db.memoryFact.findMany({
+  const facts = await client.memoryFact.findMany({
     where: {
       workspaceId: args.workspaceId,
       OR: byObject,
