@@ -69,7 +69,7 @@ const imports = {
     targetType: "ContactCsvImportJob", capabilities: CONTACT_CSV_CAPABILITIES },
   opportunities: { prefix: "opportunity-csv", entityType: "opportunity", sourceName: "Opportunity CSV",
     targetType: "OpportunityCsvImportJob", capabilities: OPPORTUNITY_CSV_CAPABILITIES },
-  meetings: { prefix: "meeting-csv", entityType: "meeting", sourceName: "Meeting CSV", capabilities: null },
+  meetings: { prefix: "meeting-csv", entityType: "meeting", sourceName: "Meeting CSV", targetType: "MeetingCsvImportJob", capabilities: null },
 } as const;
 
 export const isWorkspaceCsvType = (type: unknown): type is WorkspaceCsvType => type === "contacts" || type === "opportunities";
@@ -484,31 +484,46 @@ async function finish(actor: Actor, type: WorkspaceCsvType, operationKey: string
     const ended = new Date();
     const result = await resultOf(tx, type, { ...job, finishedAt: ended });
     if (result.state === "in_progress") return result;
-    const counters = { successRecords: result.created + result.updated, failedRecords: result.failed };
-    if (!job.finishedAt) {
-      await recordIdempotentUsageInTransaction(tx, {
-        workspaceId: actor.workspaceId, userId: actor.userId, usageType: UsageType.CRM_IMPORT,
-        operationKey: `${imports[type].prefix}:${job.id}`, sourcePage: "/imports", metadata: { importType: type, channel: "csv" },
-      });
-      await writeAuditLog({
-        workspaceId: actor.workspaceId, userId: actor.userId, actor: actorName, actorType: ActorType.USER,
-        actionType: "CSV_IMPORT_COMPLETED", targetType: imports[type].targetType, targetId: job.id,
-        summary: `${imports[type].sourceName} import processed`, payload: { importType: type },
-      }, { client: tx });
-      await tx.eventLog.create({
-        data: {
-          workspaceId: actor.workspaceId, userId: actor.userId, eventName: "csv_import_completed", eventCategory: "import",
-          targetType: imports[type].targetType, targetId: job.id, sourcePage: "/imports",
-          metadata: JSON.stringify({ type }),
-        },
-      });
-    }
-    await tx.importJob.update({
-      where: { id: job.id },
-      data: { ...counters, finishedAt: job.finishedAt ?? ended, status: result.failed ? "COMPLETED_WITH_WARNINGS" : "COMPLETED" },
-    });
+    await persistCsvCompletion(tx, actor, actorName, type, job, ended, result.created + result.updated, result.failed);
     return result;
   });
+}
+
+async function persistCsvCompletion(
+  tx: Tx, actor: Actor, actorName: string, type: DurableCsvType,
+  job: { id: string; finishedAt: Date | null }, ended: Date, successRecords: number, failedRecords: number,
+) {
+  if (!job.finishedAt) {
+    await recordIdempotentUsageInTransaction(tx, {
+      workspaceId: actor.workspaceId, userId: actor.userId, usageType: UsageType.CRM_IMPORT,
+      operationKey: `${imports[type].prefix}:${job.id}`, sourcePage: "/imports", metadata: { importType: type, channel: "csv" },
+    });
+    await writeAuditLog({
+      workspaceId: actor.workspaceId, userId: actor.userId, actor: actorName, actorType: ActorType.USER,
+      actionType: "CSV_IMPORT_COMPLETED", targetType: imports[type].targetType, targetId: job.id,
+      summary: `${imports[type].sourceName} import processed`, payload: { importType: type },
+    }, { client: tx });
+    await tx.eventLog.create({
+      data: {
+        workspaceId: actor.workspaceId, userId: actor.userId, eventName: "csv_import_completed", eventCategory: "import",
+        targetType: imports[type].targetType, targetId: job.id, sourcePage: "/imports",
+        metadata: JSON.stringify({ type }),
+      },
+    });
+  }
+  await tx.importJob.update({
+    where: { id: job.id },
+    data: { successRecords, failedRecords, finishedAt: job.finishedAt ?? ended, status: failedRecords ? "COMPLETED_WITH_WARNINGS" : "COMPLETED" },
+  });
+}
+
+function isSettledMeetingCsv(job: { status: ImportJobStatus; finishedAt: Date | null }) {
+  if (job.status === ImportJobStatus.COMPLETED || job.status === ImportJobStatus.COMPLETED_WITH_WARNINGS) {
+    if (!job.finishedAt) throw new WorkspaceCsvError("processing_closed");
+    return true;
+  }
+  if (job.finishedAt) throw new WorkspaceCsvError("processing_closed");
+  return false;
 }
 
 async function applyCsvRows(actor: Actor, type: DurableCsvType, input: CsvSubmission) {
@@ -517,13 +532,15 @@ async function applyCsvRows(actor: Actor, type: DurableCsvType, input: CsvSubmis
   const { contentHash, rows } = prepare(type, input);
   if (input.expectedHash !== undefined && input.expectedHash !== contentHash) throw new WorkspaceCsvError("operation_conflict");
   const job = await begin(actor, type, input.operationKey, contentHash, rows);
-  if (job.status === ImportJobStatus.COMPLETED) return true;
+  if (type === "meetings" ? isSettledMeetingCsv(job) : job.status === ImportJobStatus.COMPLETED) return true;
   const meetingStarts = type === "meetings" ? readMeetingInputContext(job.summaryJson, job.totalRecords).starts : null;
   for (const [index, row] of rows.entries()) {
     try {
       await transaction(async tx => {
         await authorize(tx, actor, type, "import");
-        if (!(await findJob(tx, actor, type, input.operationKey))) throw new WorkspaceCsvError("not_found");
+        const liveJob = await findJob(tx, actor, type, input.operationKey);
+        if (!liveJob) throw new WorkspaceCsvError("not_found");
+        if (type === "meetings" && isSettledMeetingCsv(liveJob)) return;
         await writeRow(tx, actor, type, job.id, row, meetingStarts?.[index] ?? null);
       });
     } catch (error) {
@@ -531,7 +548,9 @@ async function applyCsvRows(actor: Actor, type: DurableCsvType, input: CsvSubmis
       const code = error instanceof InvalidCsvRow || error instanceof InvalidMeetingCsvRow ? error.code : "row_failed";
       await transaction(async tx => {
         await authorize(tx, actor, type, "import");
-        if (!(await findJob(tx, actor, type, input.operationKey))) throw new WorkspaceCsvError("not_found");
+        const liveJob = await findJob(tx, actor, type, input.operationKey);
+        if (!liveJob) throw new WorkspaceCsvError("not_found");
+        if (type === "meetings" && isSettledMeetingCsv(liveJob)) return;
         await recordFailure(tx, actor, type, job.id, row.rowNumber, code);
       });
     }
@@ -566,10 +585,10 @@ export async function importMeetingCsvRows(actor: Actor, input: CsvSubmission & 
   return meetingCsvResult(actor, input.operationKey, "import");
 }
 
-async function meetingCsvResult(actor: Actor, operationKey: string, operation: "import" | "result" | "facts") {
+async function meetingCsvResult(actor: Actor, operationKey: string, operation: "import" | "result" | "facts" | "settle") {
   assertOperation(operationKey);
   return transaction(async tx => {
-    await authorize(tx, actor, "meetings", operation);
+    const actorName = await authorize(tx, actor, "meetings", operation === "settle" ? "facts" : operation);
     const job = await findJob(tx, actor, "meetings", operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
     const [items, phaseReceipts] = await Promise.all([
@@ -656,17 +675,46 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
       }
       return { rowNumber, status: "failed", error: meetingCsvErrors.find(code => code === item.errorMessage) ?? "row_failed" } as const;
     });
-    const memoryPending = rows.filter(row => row.status === "created").length;
+    const created = rows.filter(row => row.status === "created").length;
     const failed = rows.filter(row => row.status === "failed").length;
-    return { state: failed === job.totalRecords ? "partial" : "in_progress", totalRows: job.totalRecords, created: memoryPending,
-      memoryPending, failed, rows } as const;
+    const settled = isSettledMeetingCsv(job);
+    if (settled && (created !== job.successRecords || failed !== job.failedRecords || created + failed !== job.totalRecords)) {
+      throw new WorkspaceCsvError("processing_closed");
+    }
+    const ready = operation === "settle" && rows.every(row => {
+      if (row.status === "failed") {
+        const item = recorded.get(row.rowNumber);
+        return item?.matchStatus === ImportMatchStatus.SKIPPED
+          && meetingCsvErrors.some(code => code !== "row_failed" && code === item.errorMessage);
+      }
+      return row.status === "created" && row.memoryStage === "facts_ready"
+        && row.blockers?.stage === "ready" && row.commitments?.stage === "ready"
+        && row.timeline?.stage === "ready" && row.suggestions?.stage === "ready"
+        && row.summary?.stage === "ready" && row.factLinks?.stage === "ready"
+        && row.activity?.stage === "ready" && row.distillation?.stage === "ready"
+        && row.briefing?.stage === "ready";
+    });
+    if (!settled && ready) {
+      if (job.status !== ImportJobStatus.RUNNING) throw new WorkspaceCsvError("processing_closed");
+      await assertProcessing(tx, actor.workspaceId);
+      await persistCsvCompletion(tx, actor, actorName, "meetings", job, new Date(), created, failed);
+    }
+    const finished = settled || ready;
+    const state = finished ? (failed ? "partial" : "complete")
+      : operation !== "settle" && failed === job.totalRecords ? "partial" : "in_progress";
+    return { state, totalRows: job.totalRecords, created, memoryPending: finished ? 0 : created, failed, rows } as const;
   });
+}
+
+export function settleMeetingCsvImport(actor: Actor, operationKey: string) {
+  return meetingCsvResult(actor, operationKey, "settle");
 }
 
 async function openMeetingMemoryRow(tx: Tx, actor: Actor, operationKey: string, jobId: string, rowNumber: number) {
   const actorName = await authorize(tx, actor, "meetings", "facts");
   const job = await findJob(tx, actor, "meetings", operationKey);
   if (job?.id !== jobId) throw new WorkspaceCsvError("not_found");
+  if (isSettledMeetingCsv(job)) return null;
   const item = await tx.importItem.findFirst({
     where: { ...itemKey("meetings", jobId, rowNumber), workspaceId: actor.workspaceId },
     select: { id: true, matchStatus: true, mappedObjectId: true, normalizedPayload: true },
@@ -694,10 +742,11 @@ async function advanceMeetingFactRow(
 
 export async function runMeetingCsvFactStage(actor: Actor, operationKey: string) {
   assertOperation(operationKey);
-  const { job, overdueHints } = await transaction(async tx => {
+  const run = await transaction(async tx => {
     await authorize(tx, actor, "meetings", "facts");
     const job = await findJob(tx, actor, "meetings", operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
+    if (isSettledMeetingCsv(job)) return null;
     const { context, starts } = readMeetingInputContext(job.summaryJson, job.totalRecords);
     if (context.factsOverdueHints) return { job, overdueHints: context.factsOverdueHints };
     await assertProcessing(tx, actor.workspaceId);
@@ -710,6 +759,8 @@ export async function runMeetingCsvFactStage(actor: Actor, operationKey: string)
     });
     return { job, overdueHints };
   });
+  if (!run) return meetingCsvResult(actor, operationKey, "facts");
+  const { job, overdueHints } = run;
   for (let rowNumber = 2; rowNumber < job.totalRecords + 2; rowNumber++) {
     try {
       await transaction(async tx => {
@@ -852,10 +903,11 @@ async function recordMeetingCommitmentPhase(
 
 export async function runMeetingCsvCommitmentStage(actor: Actor, operationKey: string) {
   assertOperation(operationKey);
-  const { job, deadlines, referenceTime } = await transaction(async tx => {
+  const run = await transaction(async tx => {
     await authorize(tx, actor, "meetings", "facts");
     const job = await findJob(tx, actor, "meetings", operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
+    if (isSettledMeetingCsv(job)) return null;
     const key = meetingCsvCommitmentKey(job.id, meetingCsvCommitmentCalendar);
     const prior = await tx.importItem.findUnique({
       where: { importJobId_externalType_externalId: key },
@@ -881,6 +933,8 @@ export async function runMeetingCsvCommitmentStage(actor: Actor, operationKey: s
     }
     return { job, deadlines: calendar.deadlines, referenceTime };
   });
+  if (!run) return meetingCsvResult(actor, operationKey, "facts");
+  const { job, deadlines, referenceTime } = run;
   for (let rowNumber = 2; rowNumber < job.totalRecords + 2; rowNumber++) {
     try {
       await transaction(async tx => {
@@ -1373,10 +1427,11 @@ async function recordMeetingBriefingPhase(
 
 export async function runMeetingCsvBriefingStage(actor: Actor, operationKey: string) {
   assertOperation(operationKey);
-  const { job, referenceTime } = await transaction(async tx => {
+  const run = await transaction(async tx => {
     await authorize(tx, actor, "meetings", "facts");
     const job = await findJob(tx, actor, "meetings", operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
+    if (isSettledMeetingCsv(job)) return null;
     const key = meetingCsvBriefingKey(job.id, meetingCsvBriefingClock);
     const clock = await tx.importItem.findFirst({
       where: { ...key, workspaceId: actor.workspaceId }, select: { normalizedPayload: true },
@@ -1394,6 +1449,8 @@ export async function runMeetingCsvBriefingStage(actor: Actor, operationKey: str
     });
     return { job, referenceTime: stamp.now };
   });
+  if (!run) return meetingCsvResult(actor, operationKey, "facts");
+  const { job, referenceTime } = run;
   for (let rowNumber = 2; rowNumber < job.totalRecords + 2; rowNumber++) {
     try {
       await transaction(async tx => {

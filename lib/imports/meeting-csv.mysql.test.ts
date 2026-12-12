@@ -28,7 +28,7 @@ import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
   runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvBriefingStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
   runMeetingCsvDistillationStage,
-  runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
+  runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, settleMeetingCsvImport, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
 // The web action uses a real MySQL session, membership and policy. Only the Next.js request context is supplied here.
@@ -150,6 +150,16 @@ async function inTimezone<T>(
     await runMeetingCsvFactStage(admin, operationKey);
     await runMeetingCsvCommitmentStage(admin, operationKey);
     await runMeetingCsvBlockerStage(admin, operationKey);
+  }
+
+  async function prepareSettlementStage(operationKey: string) {
+    await prepareSuggestionStage(operationKey);
+    await runMeetingCsvTimelineStage(admin, operationKey);
+    await runMeetingCsvDeterministicSuggestionStage(admin, operationKey);
+    await runMeetingCsvSummaryStage(admin, operationKey);
+    await runMeetingCsvFactLinksStage(admin, operationKey);
+    await runMeetingCsvActivityStage(admin, operationKey);
+    await runMeetingCsvDistillationStage(admin, operationKey);
   }
 
   beforeAll(async () => {
@@ -2016,5 +2026,134 @@ async function inTimezone<T>(
     expect(await runMeetingCsvBriefingStage(admin, input.operationKey)).toEqual(csv);
     expect(await db.meeting.findUniqueOrThrow({ where: { id: meetingId } })).toMatchObject({ briefingSnapshotId: refreshed.snapshot.id });
     expect(await db.briefingSnapshot.findUniqueOrThrow({ where: { id: open[0].id } })).toMatchObject({ expiresAt: expect.any(Date) });
+  }, 60_000);
+  it("settles a fully staged original job once and rolls back a failed usage write", async () => {
+    const input = await command(meet(
+      `Ready for settlement,${date},Market update`,
+      `,${date},A row with a permanent validation error`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const billing = { workspaceId, operationKey: `meeting-csv:${job.id}` };
+    const audit = { workspaceId, targetId: job.id, actionType: "CSV_IMPORT_COMPLETED" };
+    const event = { workspaceId, targetId: job.id, eventName: "csv_import_completed" };
+    const completions = () => Promise.all([
+      db.usageLedger.count({ where: billing }), db.auditLog.count({ where: audit }), db.eventLog.count({ where: event }),
+    ]);
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toEqual(imported);
+    await expect(settleMeetingCsvImport(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(settleMeetingCsvImport(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await prepareSettlementStage(input.operationKey);
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toMatchObject({ state: "in_progress" });
+    expect(await completions()).toEqual([0, 0, 0]);
+    const staged = await runMeetingCsvBriefingStage(admin, input.operationKey);
+    expect(staged.rows).toMatchObject([{
+      status: "created", memoryStage: "facts_ready", blockers: { stage: "ready" }, commitments: { stage: "ready" },
+      timeline: { stage: "ready" }, suggestions: { stage: "ready" }, summary: { stage: "ready" },
+      factLinks: { stage: "ready" }, activity: { stage: "ready" }, distillation: { stage: "ready" }, briefing: { stage: "ready" },
+    }, { status: "failed", error: "missing_title" }]);
+
+    const member = { workspaceId_userId: { workspaceId, userId: admin.userId } };
+    await db.membership.update({ where: member, data: { role: "MEMBER" } });
+    try {
+      await expect(settleMeetingCsvImport(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await completions()).toEqual([0, 0, 0]);
+    } finally {
+      await db.membership.update({ where: member, data: { role: "ADMIN" } });
+    }
+
+    const before = await db.importJob.findUniqueOrThrow({ where: { id: job.id } });
+    await db.$executeRawUnsafe(`ALTER TABLE \`UsageLedger\` ADD CONSTRAINT \`csv_meeting_usage_test\`
+      CHECK (operationKey <> '${billing.operationKey}')`);
+    try {
+      await expect(settleMeetingCsvImport(admin, input.operationKey)).rejects.toThrow();
+      expect(await completions()).toEqual([0, 0, 0]);
+      expect(await db.importJob.findUniqueOrThrow({ where: { id: job.id } })).toEqual(before);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(staged);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `UsageLedger` DROP CHECK `csv_meeting_usage_test`");
+    }
+
+    const parallel = await Promise.all(Array.from({ length: 3 }, () => settleMeetingCsvImport(admin, input.operationKey)));
+    const finished = { ...staged, state: "partial", memoryPending: 0 };
+    expect(parallel).toEqual([finished, finished, finished]);
+    expect(await completions()).toEqual([1, 1, 1]);
+    const settledJob = await db.importJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(settledJob).toMatchObject({ status: "COMPLETED_WITH_WARNINGS", successRecords: 1, failedRecords: 1, finishedAt: expect.any(Date) });
+    expect(await db.usageLedger.findFirstOrThrow({ where: billing })).toMatchObject({
+      userId: admin.userId, usageType: "CRM_IMPORT", quantity: 1, sourcePage: "/imports",
+    });
+    expect(await importMeetingCsvRows(admin, input)).toEqual(finished);
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toEqual(finished);
+    expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(finished);
+    expect(await db.importJob.findUniqueOrThrow({ where: { id: job.id } })).toEqual(settledJob);
+    expect(await db.meeting.count({ where: { workspaceId, id: meetingId } })).toBe(1);
+    expect(await completions()).toEqual([1, 1, 1]);
+  }, 60_000);
+
+  it("records one completed import when every original row failed validation", async () => {
+    const input = await command(meet(`,${date},Missing title`, `Bad date,invalid,Invalid date detail`));
+    const staged = await importMeetingCsvRows(admin, input);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const billing = { workspaceId, operationKey: `meeting-csv:${job.id}` };
+    expect(await db.usageLedger.count({ where: billing })).toBe(0);
+    expect(staged).toMatchObject({ state: "partial", created: 0, failed: 2, rows: [
+      { status: "failed", error: "missing_title" }, { status: "failed", error: "invalid_date" },
+    ] });
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toEqual(staged);
+    const settled = await db.importJob.findUniqueOrThrow({ where: { id: job.id } });
+    expect(settled).toMatchObject({ status: "COMPLETED_WITH_WARNINGS", successRecords: 0, failedRecords: 2, finishedAt: expect.any(Date) });
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toEqual(staged);
+    expect(await importMeetingCsvRows(admin, input)).toEqual(staged);
+    const receipts = await db.importItem.findMany({ where: { workspaceId, importJobId: job.id }, orderBy: { id: "asc" } });
+    expect(await runMeetingCsvFactStage(admin, input.operationKey)).toEqual(staged);
+    expect(await runMeetingCsvCommitmentStage(admin, input.operationKey)).toEqual(staged);
+    expect(await runMeetingCsvBriefingStage(admin, input.operationKey)).toEqual(staged);
+    expect(await db.importJob.findUniqueOrThrow({ where: { id: job.id } })).toEqual(settled);
+    expect(await db.importItem.findMany({ where: { workspaceId, importJobId: job.id }, orderBy: { id: "asc" } })).toEqual(receipts);
+    expect(await db.usageLedger.count({ where: { ...billing, usageType: "CRM_IMPORT", quantity: 1 } })).toBe(1);
+  }, 60_000);
+
+  it("does not settle an unproven stage and completes a fresh all-success job", async () => {
+    const input = await command(meet(`Single successful row,${date},Market update`));
+    await importMeetingCsvRows(admin, input);
+    await prepareSettlementStage(input.operationKey);
+    const staged = await runMeetingCsvBriefingStage(admin, input.operationKey);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const where = { workspaceId, importJobId: job.id, externalType: "meeting_briefing", externalId: "2" };
+    const briefing = await db.importItem.findFirstOrThrow({ where });
+    await db.importItem.updateMany({ where, data: { normalizedPayload: JSON.stringify({ stage: "link_unproven" }) } });
+    try {
+      expect(await settleMeetingCsvImport(admin, input.operationKey)).toMatchObject({
+        state: "in_progress", memoryPending: 1, rows: [{ briefing: { stage: "link_unproven", nextAction: "review_meeting_briefing" } }],
+      });
+      expect(await db.usageLedger.count({ where: { workspaceId, operationKey: `meeting-csv:${job.id}` } })).toBe(0);
+    } finally {
+      await db.importItem.updateMany({ where, data: { normalizedPayload: briefing.normalizedPayload } });
+    }
+    const finished = { ...staged, state: "complete", memoryPending: 0 };
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toEqual(finished);
+    expect(await importMeetingCsvRows(admin, input)).toEqual(finished);
+    expect(await db.importJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+      status: "COMPLETED", successRecords: 1, failedRecords: 0, finishedAt: expect.any(Date),
+    });
+  }, 60_000);
+  it("keeps an unknown base write failure resumable without charging", async () => {
+    const input = await command(meet(`Transient settlement fixture,${date},Market update`));
+    await db.$executeRawUnsafe("ALTER TABLE `Meeting` ADD CONSTRAINT `csv_meeting_settle_retry_test` CHECK (title <> 'Transient settlement fixture')");
+    try {
+      expect(await importMeetingCsvRows(admin, input)).toMatchObject({ failed: 1, rows: [{ status: "failed", error: "row_failed" }] });
+      expect(await settleMeetingCsvImport(admin, input.operationKey)).toMatchObject({ state: "in_progress", failed: 1 });
+      const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+      expect(job).toMatchObject({ status: "RUNNING", finishedAt: null });
+      expect(await db.usageLedger.count({ where: { workspaceId, operationKey: `meeting-csv:${job.id}` } })).toBe(0);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `Meeting` DROP CHECK `csv_meeting_settle_retry_test`");
+    }
+    expect(await importMeetingCsvRows(admin, input)).toMatchObject({ state: "in_progress", created: 1, failed: 0 });
+    await prepareSettlementStage(input.operationKey);
+    await runMeetingCsvBriefingStage(admin, input.operationKey);
+    expect(await settleMeetingCsvImport(admin, input.operationKey)).toMatchObject({ state: "complete", created: 1, failed: 0 });
   }, 60_000);
 });
