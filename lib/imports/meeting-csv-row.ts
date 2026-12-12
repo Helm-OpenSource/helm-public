@@ -4,6 +4,7 @@ import { addHours } from "date-fns";
 import { ImportMatchStatus, type Prisma } from "@prisma/client";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { createCsvCompany, generateMeetingActionTexts } from "@/lib/imports";
+import { readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
 
 export const meetingCsvErrors = [
   "missing_title", "invalid_date", "missing_notes", "value_too_long", "owner_unavailable", "contact_unavailable",
@@ -110,9 +111,11 @@ export async function createMeetingCsvRow(
       title: "会议纪要已导入", content: row.notes, source: "CSV 导入",
     },
   });
+  const factSource = await readMeetingCsvFactSource(tx, workspaceId, meeting.id);
+  if (!factSource) throw new InvalidMeetingCsvRow("row_failed");
   return {
     mappedObjectType: "meeting", mappedObjectId: meeting.id, matchStatus: ImportMatchStatus.CREATED,
-    normalizedPayload: meetingCsvMemoryPending, errorMessage: null,
+    normalizedPayload: JSON.stringify({ memoryStage: "pending", sourceRevision: factSource.revision }), errorMessage: null,
     warningMessage: company ? (linkedCompany ? "company_linked" : "company_created") : null,
   };
 }
