@@ -34,10 +34,8 @@ function asActorType(value?: ActorType | string | null) {
   return String(value);
 }
 
-type DeltaWriteOptions = { client: Pick<Prisma.TransactionClient, "deltaEvent"> };
-
-export async function createDeltaEvent(input: CreateDeltaEventInput, options?: DeltaWriteOptions) {
-  const created = await (options?.client ?? db).deltaEvent.create({
+export async function createDeltaEvent(input: CreateDeltaEventInput, client?: Prisma.TransactionClient) {
+  const created = await (client ?? db).deltaEvent.create({
     data: {
       workspaceId: input.workspaceId,
       actorType: asActorType(input.actorType),
@@ -52,8 +50,9 @@ export async function createDeltaEvent(input: CreateDeltaEventInput, options?: D
     },
   });
 
-  // Transactional callers record their own batch event and must not write analytics outside that transaction.
-  if (options?.client) return created;
+  // Callers composing a durable transaction already record their primary audit.
+  // The separate best-effort analytics client must stay outside that transaction.
+  if (client) return created;
   await logEvent({
     workspaceId: input.workspaceId,
     userId: input.actorId ?? undefined,
@@ -166,10 +165,10 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
   relatedOpportunityId?: string | null;
   eventType: "blocker_created" | "blocker_resolved" | "blocker_status_updated";
   blockerType: string;
-  title?: string;
+  title: string;
   severity?: number;
   resolutionNote?: string | null;
-}, options?: DeltaWriteOptions) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -193,7 +192,7 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
       resolutionNote: input.resolutionNote ?? null,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  }, options);
+  }, client);
 }
 
 export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {

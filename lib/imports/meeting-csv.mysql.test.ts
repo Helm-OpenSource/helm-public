@@ -472,6 +472,9 @@ async function inTimezone<T>(
       select: { id: true, title: true, blockerText: true, blockerType: true, severity: true, relatedMeetingId: true, relatedOpportunityId: true },
     });
     const signals = () => db.deltaEvent.findMany({ where: { workspaceId, eventType: "blocker_created" }, orderBy: { id: "asc" } });
+    const analytics = () => db.eventLog.findMany({
+      where: { workspaceId, eventName: "delta_event_created" }, select: { targetId: true },
+    });
     const companionFacts = () => db.memoryFact.findMany({
       where: { workspaceId, factType: "BLOCKER", objectType: "OPPORTUNITY", objectId: opportunity.id }, orderBy: { id: "asc" },
     });
@@ -491,6 +494,8 @@ async function inTimezone<T>(
       title: duplicate, blockerType: "budget", blockerText: duplicate, severity: 80, sourceType: "MEETING_NOTE", sourceId: first,
       relatedMeetingId: first, relatedOpportunityId: opportunity.id,
     });
+    const seedSignal = await db.deltaEvent.findFirstOrThrow({ where: { workspaceId, sourceId: seeded.id, eventType: "blocker_created" } });
+    expect(await analytics()).toEqual([{ targetId: seedSignal.id }]);
     await expect(runMeetingCsvBlockerStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
     await expect(runMeetingCsvBlockerStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
     await expect(runMeetingCsvBlockerStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
@@ -526,6 +531,7 @@ async function inTimezone<T>(
       expect(priorSignals).toHaveLength(2);
       expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
       expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+      expect(await analytics()).toEqual([{ targetId: seedSignal.id }]);
       expect(await originalRows()).toEqual(base);
     } finally {
       await db.$executeRawUnsafe("ALTER TABLE `ImportItem` DROP CHECK `csv_meeting_blocker_receipt_test`");
@@ -575,6 +581,7 @@ async function inTimezone<T>(
       { created: 1, duplicates: 0 }, { created: 1, duplicates: 1 }, { created: 0, duplicates: 0 },
     ]));
     expect(await db.eventLog.count({ where: eventWhere })).toBe(3);
+    expect(await analytics()).toEqual([{ targetId: seedSignal.id }]);
     expect(await originalRows()).toEqual(base);
     expect(await runMeetingCsvBlockerStage(resumedActor, input.operationKey)).toEqual(resumed);
     expect(await blockers()).toEqual(finalBlockers);

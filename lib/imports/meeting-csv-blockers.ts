@@ -47,8 +47,8 @@ export async function stageMeetingCsvBlockers(
     await recordBlockerDelta({
       workspaceId, actorId: userId, actorType: ActorType.USER, blockerId: blocker.id,
       relatedOpportunityId: blocker.relatedOpportunityId, eventType: "blocker_created",
-      blockerType: blocker.blockerType, severity: blocker.severity,
-    }, { client: tx });
+      blockerType: blocker.blockerType, severity: blocker.severity, title: "Imported meeting blocker",
+    }, tx);
   }
 
   const counts = { created: missing.length, duplicates: drafts.length - missing.length };
