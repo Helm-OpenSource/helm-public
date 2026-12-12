@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { previewCsvImportAction, runCsvImportAction, workspaceCsvBrowserStateAction } from "@/features/imports/actions";
 import { generateMeetingActionItemsAction } from "@/features/meetings/actions";
 import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
 import { generatePostMeetingActionSuggestions } from "@/lib/ai";
@@ -2155,5 +2156,48 @@ async function inTimezone<T>(
     await prepareSettlementStage(input.operationKey);
     await runMeetingCsvBriefingStage(admin, input.operationKey);
     expect(await settleMeetingCsvImport(admin, input.operationKey)).toMatchObject({ state: "complete", created: 1, failed: 0 });
+  }, 60_000);
+  it("uses the website preview, original operation and settled meeting receipt", async () => {
+    await expect(workspaceCsvBrowserStateAction("meetings")).resolves.toEqual({ ok: true, enabled: false });
+    vi.stubEnv("HELM_MEETING_CSV_WEB_IMPORT", "1");
+    web.sessionKey = randomUUID();
+    const session = await db.authSession.create({ data: {
+      userId: operator.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: createHash("sha256").update(web.sessionKey).digest("hex"),
+      expiresAt: new Date(Date.now() + 600_000),
+    } });
+    try {
+      const csvText = meet(`Website meeting,${date},Synthetic meeting note`, `,${date},Missing title`);
+      const mapping = { title: "title", date: "date", notes: "notes" };
+      const input = { type: "meetings", csvText, mapping, locale: "en-US" } as const;
+      const before = await counts();
+      const preview = await previewCsvImportAction(input);
+      if (!preview.preview || !("contentHash" in preview.preview)) throw new Error("Expected the durable meeting preview");
+      const { contentHash: expectedHash, recoveryScope: expectedScope } = preview.preview;
+      const operationKey = `meeting-csv:${randomUUID()}`;
+      const submission = { ...input, operationKey, expectedHash, expectedScope };
+      expect(await counts()).toEqual(before);
+      expect(await runCsvImportAction({ ...submission, expectedHash: "a".repeat(64) })).toMatchObject({ ok: false });
+      expect(await counts()).toEqual(before);
+      const completed = await runCsvImportAction(submission);
+      expect(completed).toMatchObject({
+        ok: true, result: { importedCount: 1, failedCount: 1 },
+        meetingReceipt: { state: "partial", memoryPending: 0, rows: [
+          { status: "created", summary: { stage: "ready" }, briefing: { stage: "ready" } },
+          { status: "failed", error: "missing_title" },
+        ] },
+      });
+      const finished = await counts();
+      expect(finished[0]).toBe(before[0] + 1);
+      expect(finished[6]).toBe(before[6] + 1);
+      expect(await workspaceCsvBrowserStateAction("meetings", operationKey)).toMatchObject({ ok: true, state: "partial" });
+      expect(await runCsvImportAction(submission)).toEqual(completed);
+      expect(await counts()).toEqual(finished);
+      await db.authSession.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+      expect(await workspaceCsvBrowserStateAction("meetings", operationKey)).toEqual({ ok: false });
+    } finally {
+      web.sessionKey = "";
+      vi.unstubAllEnvs();
+    }
   }, 60_000);
 });
