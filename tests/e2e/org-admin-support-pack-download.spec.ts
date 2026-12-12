@@ -7,6 +7,7 @@ import {
   ORG_ADMIN_SUPPORT_PACK_FILENAME as filename,
   ORG_ADMIN_SUPPORT_PACK_PATH as exportPath,
   ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER as receiptHeader,
+  ORG_ADMIN_SUPPORT_PACK_WORKSPACE_PARAM as workspaceParam,
 } from "@/lib/auth/org-admin-support-pack-download";
 
 async function openSupportPackSettings(page: Page) {
@@ -124,7 +125,7 @@ test("never fabricates a receipt for an older response or an interrupted downloa
   let requests = 0;
   const downloads: string[] = [];
   page.on("download", download => downloads.push(download.suggestedFilename()));
-  await page.route(exportPath, async route => {
+  await page.route(url => url.pathname === exportPath, async route => {
     requests += 1;
     if (requests === 1) {
       await route.fulfill({
@@ -151,7 +152,7 @@ test("never fabricates a receipt for an older response or an interrupted downloa
   }).click();
   await page.evaluate(({ exportPath, disposition, receiptHeader }) => {
     const fetchResponse = window.fetch.bind(window);
-    window.fetch = (input, init) => input === exportPath
+    window.fetch = (input, init) => typeof input === "string" && new URL(input, location.href).pathname === exportPath
       ? Promise.resolve(new Response(new ReadableStream({
           start(controller) {
             controller.error(new Error("synthetic interruption while reading the attachment"));
@@ -169,4 +170,74 @@ test("never fabricates a receipt for an older response or an interrupted downloa
   await expect(field).toHaveCount(0);
   expect(downloads).toEqual([filename]);
   expect(requests).toBe(2);
+});
+
+test("an old settings tab cannot export the newly selected workspace", async ({ page }) => {
+  const user = await db.user.findUniqueOrThrow({ where: { email: "founder@demo.com" } });
+  const second = await db.workspace.findUniqueOrThrow({ where: { slug: "helm-sales-demo" } });
+  const membership = await db.membership.create({
+    data: { workspaceId: second.id, userId: user.id, role: WorkspaceRole.ADMIN },
+  });
+  const events = { actionType: "ORGANIZATION_SUPPORT_PACK_EXPORTED", userId: user.id };
+  const button = page.getByTestId("organization-support-pack-download");
+  const field = page.getByTestId("organization-support-pack-receipt");
+  const disclosure = page.getByRole("button", {
+    name: /Governance support pack and sessions|组织治理支持包与认证会话/,
+  });
+
+  try {
+    await openSupportPackSettings(page);
+    const [originalDownload] = await Promise.all([page.waitForEvent("download"), button.click()]);
+    const original = JSON.parse(await readFile((await originalDownload.path())!, "utf8"));
+    expect(original.workspaceId).not.toBe(second.id);
+    await expect(field).toBeVisible();
+
+    const switchTab = await page.context().newPage();
+    await switchTab.goto("/dashboard");
+    await switchTab.getByRole("combobox", { name: /Switch organization, current:|切换租户，当前/ }).click();
+    await switchTab.getByRole("option").filter({ hasText: second.name }).click();
+    await expect(switchTab.getByRole("combobox", { name: /Switch organization, current:|切换租户，当前/ }))
+      .toContainText(second.name);
+    await expect.poll(() => db.auditLog.count({
+      where: { actionType: "AUTH_SESSION_WORKSPACE_SWITCHED", workspaceId: second.id, userId: user.id },
+    })).toBe(1);
+
+    const before = await db.auditLog.count({ where: events });
+    const downloads: string[] = [];
+    page.on("download", download => downloads.push(download.suggestedFilename()));
+    const [rejected] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === exportPath),
+      button.click(),
+    ]);
+    expect(new URL(rejected.url()).searchParams.get(workspaceParam)).toBe(original.workspaceId);
+    const staleReceipt = rejected.headers()[receiptHeader.toLowerCase()];
+    const staleAudit = staleReceipt ? await db.auditLog.findUnique({
+      where: { id: staleReceipt },
+      select: { workspaceId: true },
+    }) : null;
+    expect({ status: rejected.status(), exportedIntoSecondWorkspace: staleAudit?.workspaceId === second.id })
+      .toEqual({ status: 409, exportedIntoSecondWorkspace: false });
+    expect(rejected.headers()[receiptHeader.toLowerCase()]).toBeUndefined();
+    expect(rejected.headers()["content-disposition"]).toBeUndefined();
+    await expect(page.getByText(/Active workspace changed|当前工作区已切换/)).toBeVisible();
+    await expect(field).toHaveCount(0);
+    expect(downloads).toEqual([]);
+    expect(await db.auditLog.count({ where: events })).toBe(before);
+
+    await page.reload();
+    await disclosure.click();
+    const [newDownload] = await Promise.all([page.waitForEvent("download"), button.click()]);
+    const current = JSON.parse(await readFile((await newDownload.path())!, "utf8"));
+    expect(current.workspaceId).toBe(second.id);
+    await expect(field).toBeVisible();
+    const receipt = await field.inputValue();
+    expect(await db.auditLog.findUnique({ where: { id: receipt } })).toMatchObject({
+      ...events,
+      workspaceId: second.id,
+      targetId: second.id,
+    });
+    expect(await db.auditLog.count({ where: events })).toBe(before + 1);
+  } finally {
+    await db.membership.delete({ where: { id: membership.id } });
+  }
 });

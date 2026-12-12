@@ -64,6 +64,7 @@ type RecentOrgAdminAuditProps = {
 };
 
 type OrgAdminGovernanceSupportPackProps = {
+  workspaceId: string;
   capabilities: OrgAdminGovernanceCapabilities;
   currentAuthSessionId: string | null;
   english: boolean;
@@ -162,6 +163,7 @@ export function OrgAdminGovernanceSupportPack({
   revokeAuthSession,
   revokeAuthSessionsByScope,
   rotateCurrentAuthSession,
+  workspaceId,
 }: OrgAdminGovernanceSupportPackProps) {
   return (
     <div className="space-y-3 border-t border-[color:var(--border)] pt-4">
@@ -177,7 +179,7 @@ export function OrgAdminGovernanceSupportPack({
           </p>
         </div>
         {capabilities.canReadOrganizationAudit && capabilities.canExportOrganizationSupportPack ? (
-          <OrgAdminSupportPackDownload english={english} />
+          <OrgAdminSupportPackDownload english={english} workspaceId={workspaceId} />
         ) : null}
       </div>
       {capabilities.canReadOrganizationAudit && organizationGovernance ? (

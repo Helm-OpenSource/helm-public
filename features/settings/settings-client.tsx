@@ -2782,6 +2782,7 @@ export function SettingsClient({
                 data.organizationSummary.currentAuthSessionId,
               ])}
               capabilities={orgAdminGovernanceCapabilities}
+              workspaceId={data.organizationSummary.activeWorkspaceId}
               currentAuthSessionId={
                 data.organizationSummary.currentAuthSessionId
               }

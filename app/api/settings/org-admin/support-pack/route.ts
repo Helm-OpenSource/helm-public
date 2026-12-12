@@ -12,15 +12,25 @@ import {
 import {
   ORG_ADMIN_SUPPORT_PACK_DISPOSITION,
   ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER,
+  ORG_ADMIN_SUPPORT_PACK_WORKSPACE_PARAM,
 } from "@/lib/auth/org-admin-support-pack-download";
 import { writeAuditLog } from "@/lib/audit";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { resolveSettingsApiMessage } from "@/lib/i18n/api-settings-messages";
 
-export async function GET() {
+export async function GET(request: Request) {
   const session = await getCurrentWorkspaceSession();
   const { user, membership, workspace } = session;
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
+
+  const requestedWorkspaceIds = new URL(request.url).searchParams.getAll(ORG_ADMIN_SUPPORT_PACK_WORKSPACE_PARAM);
+  if (requestedWorkspaceIds.length > 0 &&
+      (requestedWorkspaceIds.length !== 1 || requestedWorkspaceIds[0] !== workspace.id)) {
+    return NextResponse.json(
+      { success: false },
+      { status: 409, headers: { "Cache-Control": "private, no-store, max-age=0" } },
+    );
+  }
 
   if (!canExportWorkspaceAdminSupportPack(membership.role)) {
     return NextResponse.json(

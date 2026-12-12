@@ -7,13 +7,17 @@ import {
   ORG_ADMIN_SUPPORT_PACK_FILENAME,
   ORG_ADMIN_SUPPORT_PACK_PATH,
   ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER,
+  ORG_ADMIN_SUPPORT_PACK_WORKSPACE_PARAM,
 } from "@/lib/auth/org-admin-support-pack-download";
 
 type DownloadResult =
   | { kind: "receipt"; id: string }
-  | { kind: "missing-receipt" | "denied" | "unknown" };
+  | { kind: "missing-receipt" | "denied" | "workspace-changed" | "unknown" };
 
-export function OrgAdminSupportPackDownload({ english }: { english: boolean }) {
+export function OrgAdminSupportPackDownload({ english, workspaceId }: {
+  english: boolean;
+  workspaceId: string;
+}) {
   const [downloading, setDownloading] = useState(false);
   const [result, setResult] = useState<DownloadResult | null>(null);
   const request = useRef<AbortController | null>(null);
@@ -29,7 +33,8 @@ export function OrgAdminSupportPackDownload({ english }: { english: boolean }) {
     setResult(null);
 
     try {
-      const response = await fetch(ORG_ADMIN_SUPPORT_PACK_PATH, {
+      const query = new URLSearchParams({ [ORG_ADMIN_SUPPORT_PACK_WORKSPACE_PARAM]: workspaceId });
+      const response = await fetch(`${ORG_ADMIN_SUPPORT_PACK_PATH}?${query}`, {
         cache: "no-store",
         credentials: "same-origin",
         redirect: "manual",
@@ -38,6 +43,10 @@ export function OrgAdminSupportPackDownload({ english }: { english: boolean }) {
 
       if (response.status === 401 || response.status === 403 || response.type === "opaqueredirect") {
         setResult({ kind: "denied" });
+        return;
+      }
+      if (response.status === 409) {
+        setResult({ kind: "workspace-changed" });
         return;
       }
       if (!response.ok || response.headers.get("Content-Disposition") !== ORG_ADMIN_SUPPORT_PACK_DISPOSITION) {
@@ -70,11 +79,13 @@ export function OrgAdminSupportPackDownload({ english }: { english: boolean }) {
   const messages = english
     ? {
         denied: "Download denied. Check your session and export permissions.",
+        "workspace-changed": "Active workspace changed. Refresh this page before downloading.",
         unknown: "Download interrupted. Export registration could not be confirmed.",
         "missing-receipt": "Download started. No export receipt was returned.",
       }
     : {
         denied: "下载被拒绝，请检查登录状态和导出权限。",
+        "workspace-changed": "当前工作区已切换，请刷新页面后再下载。",
         unknown: "下载中断，无法确认本次导出是否已登记。",
         "missing-receipt": "已发起下载，服务器未返回导出回执。",
       };
