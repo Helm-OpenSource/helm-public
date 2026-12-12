@@ -93,7 +93,17 @@ test("settings preserves tenant feature differences and tab placement", async ({
   const invited = await db.user.create({ data: { name: "Synthetic invitation", email: `pending-${randomUUID()}@example.test` } });
   users.push(invited.id);
   await db.membership.create({ data: { workspaceId: ws, userId: invited.id, role: "MEMBER", status: "INVITED" } });
-  await page.goto("/settings");
+  await page.setViewportSize({ width: 1280, height: 520 });
+  const settings = await page.goto("/settings");
+  expect(settings?.status()).toBe(200);
+  // Inspect the response before client-side style insertion can mask an SSR regression.
+  expect(await settings?.text()).toMatch(/<style[^>]+id="antd-cssinjs"[^>]*>[^<]*\.ant-tabs/);
+  const sidebar = page.locator("aside .workspace-shell-panel");
+  await expect(sidebar).toHaveCSS("position", "fixed");
+  const nav = sidebar.getByRole("navigation");
+  await nav.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  expect(await nav.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
   const tabs = page.getByRole("tablist").first().getByRole("tab");
   await expect(tabs.first()).toHaveText("团队管理");
   await page.evaluate(() => { document.documentElement.dataset.settingsNavigationProbe = "same-document"; });

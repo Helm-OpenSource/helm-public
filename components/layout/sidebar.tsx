@@ -507,6 +507,12 @@ export function Sidebar({
               {brandLabel ?? messages.shell.brand}
             </p>
             <p className="text-xs demo-mode-soft-text">{workspaceName}</p>
+            {pilotMode || demoProfile ? (
+              <div className="mt-1 flex flex-wrap gap-1">
+                {pilotMode ? <Badge variant="neutral" className="demo-mode-badge">{messages.shell.pilotBadge}</Badge> : null}
+                {demoProfile ? <Badge variant="neutral" className="demo-mode-badge">{demoProfile.badge}</Badge> : null}
+              </div>
+            ) : null}
           </div>
         </Link>
 
@@ -534,18 +540,6 @@ export function Sidebar({
                     ? "Operating layer"
                     : "经营控制层"}
               </p>
-              {pilotMode ? (
-                <Badge
-                  variant="neutral"
-                  className={cn(
-                    demoProfile
-                      ? "bg-white/22 text-white ring-1 ring-white/40"
-                      : "demo-mode-badge",
-                  )}
-                >
-                  {messages.shell.pilotBadge}
-                </Badge>
-              ) : null}
             </div>
             <p
               className={cn(

@@ -450,7 +450,6 @@ function SetupWizardSurface({
               children: <WorkspaceSurfacePreferences inline />,
             }]} />
             <WorkspaceFormAssistPanel
-              antDesignActions
               eyebrow={english ? "Setup assist" : "初始化辅助"}
               title={
                 english
@@ -473,7 +472,11 @@ function SetupWizardSurface({
                   ? "Use teammate invites before setup completes so the first handoff is not delayed."
                   : "在完成初始化前就邀请团队，避免第一轮经营交接被延后。",
               ]}
-              actions={setupAssistActions}
+              actionButtons={setupAssistActions.map((action) => (
+                <AntButton key={action.label} onClick={action.onClick} autoInsertSpace={false}>
+                  {action.label}
+                </AntButton>
+              ))}
               boundary={
                 english
                   ? "Assist stays recommendation-first. Final defaults are still confirmed by the operator."
