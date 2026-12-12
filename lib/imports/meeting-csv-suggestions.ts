@@ -23,13 +23,16 @@ const phase = z.discriminatedUnion("stage", [
   z.object({ stage: z.literal("source_changed") }).strict(),
   z.object({ stage: z.literal("original_actions_missing") }).strict(),
   z.object({ stage: z.literal("context_unproven") }).strict(),
+  z.object({ stage: z.literal("contact_unproven") }).strict(),
   z.object({ stage: z.literal("context_changed") }).strict(),
   z.object({ stage: z.literal("ready"), mode: z.literal("deterministic"), created: z.number().int().min(0).max(3),
     preservedExisting: z.boolean() }).strict(),
 ]);
 const receipt = z.object({
-  origin: z.object({ originalActions: z.number().int().nonnegative(), opportunityType: z.enum(OpportunityType).nullable(),
-    riskLevel: z.enum(RiskLevel) }).strict().optional(),
+  origin: z.object({
+    originalActions: z.number().int().nonnegative(), opportunityType: z.enum(OpportunityType).nullable(),
+    riskLevel: z.enum(RiskLevel), primaryContactId: z.string().min(1).nullable().optional(),
+  }).strict().optional(),
   phase,
 }).strict();
 export type MeetingCsvSuggestionReceipt = z.infer<typeof receipt>;
@@ -71,8 +74,14 @@ export async function stageMeetingCsvDeterministicSuggestions(
       return { stage: "context_changed" };
     }
     const suggestions = [...new Set(generatePostMeetingActionSuggestions({ opportunity: meeting.opportunity, note: meeting.note }))];
+    const primaryContactId = origin?.primaryContactId;
+    const contactUnproven = primaryContactId === undefined ? meeting.contacts.length > 1
+      : primaryContactId === null ? meeting.contacts.length > 0
+        : !meeting.contacts.some(contact => contact.id === primaryContactId);
+    if (suggestions.length && contactUnproven) return { stage: "contact_unproven" };
     const items = await createMeetingFallbackSuggestions(tx, {
-      workspaceId, meetingId: meeting.id, opportunityId: meeting.opportunityId, contactId: meeting.contacts[0]?.id,
+      workspaceId, meetingId: meeting.id, opportunityId: meeting.opportunityId,
+      contactId: primaryContactId ?? meeting.contacts[0]?.id,
       ownerId: assignedOwner ?? userId, actorUserId: userId, riskLevel: currentRisk,
     }, suggestions);
     created = items.length;

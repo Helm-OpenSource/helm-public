@@ -609,7 +609,9 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
             ...timeline, ...(timeline.stage === "contact_unproven" && { nextAction: "review_meeting_contact" as const }),
           } }),
           ...(suggestions && suggestions.stage !== "pending" && { suggestions: {
-            ...suggestions, ...(["original_actions_missing", "context_unproven", "context_changed"].includes(suggestions.stage)
+            ...suggestions,
+            ...(suggestions.stage === "contact_unproven" && { nextAction: "review_meeting_contact" as const }),
+            ...(["original_actions_missing", "context_unproven", "context_changed"].includes(suggestions.stage)
               && { nextAction: "review_meeting_suggestions" as const }),
           } }),
           ...(summary && summary.stage !== "pending" && { summary: {
