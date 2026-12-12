@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useMemo, useState, useSyncExternalStore, useTransition, type ReactNode } from "react";
+import { Fragment, useMemo, useRef, useState, useSyncExternalStore, useTransition, type ReactNode } from "react";
 import { Download, FileUp, RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 import { useWorkspaceUi } from "@/components/providers/workspace-ui-provider";
@@ -98,6 +98,7 @@ export function ImportsClient({
   const [fileName, setFileName] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [csvText, setCsvText] = useState("");
+  const contactOperation = useRef<{ digest: string; key: string } | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [result, setResult] = useState<{
     importedCount: number;
@@ -162,10 +163,19 @@ export function ImportsClient({
   const runImport = () => {
     startTransition(async () => {
       const resolvedCsvText = await resolveCsvText();
+      let operationKey: string | undefined;
+      if (activeType === "contacts" && crypto.subtle && typeof crypto.randomUUID === "function") {
+        const bytes = new TextEncoder().encode(JSON.stringify([resolvedCsvText, Object.entries(mapping).sort()]));
+        const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+          .map(value => value.toString(16).padStart(2, "0")).join("");
+        if (contactOperation.current?.digest !== digest) contactOperation.current = { digest, key: crypto.randomUUID() };
+        operationKey = contactOperation.current.key;
+      }
       const response = await runCsvImportAction({
         type: activeType,
         csvText: resolvedCsvText,
         mapping,
+        operationKey,
       });
 
       if (!response.ok || !response.result) {
@@ -179,6 +189,7 @@ export function ImportsClient({
   };
 
   const resetCurrent = () => {
+    contactOperation.current = null;
     setFileName("");
     setSelectedFile(null);
     setCsvText("");

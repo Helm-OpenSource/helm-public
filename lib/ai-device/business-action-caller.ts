@@ -4,6 +4,7 @@ import { ActorType, MembershipStatus, type Membership, type User, type Workspace
 import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
+import { CONTACT_CSV_CAPABILITIES, CONTACT_CSV_ROUTES } from "@/lib/imports/contact-csv-contract";
 import { readBusinessActionConfig } from "./business-action-contract";
 import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./business-action-device";
 
@@ -15,6 +16,9 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
+  [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
+  [CONTACT_CSV_ROUTES.result]: CONTACT_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",

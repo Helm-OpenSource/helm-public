@@ -1,0 +1,41 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261212132100_contact_csv_import_operation",
+  "summary": {
+    "zh": "联系人 CSV 导入复用导入作业与行回执。为导入作业增加可空的原操作号、内容摘要以及按工作区和操作者限定的唯一索引。",
+    "en": "Contact CSV imports reuse import jobs and row receipts. Add a nullable operation key, content hash and a unique index scoped to the workspace and actor."
+  },
+  "ddl": [
+    { "table": "ImportJob", "existingTable": true, "algorithm": "INPLACE", "lock": "NONE", "rebuild": true }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "关闭网页联系人入口的切换并移除终端路由允许项即可停用新流程。保留增量结构和原号回执，便于重新开放后查询和恢复。",
+      "en": "Disable the website switch and remove the terminal entries from the route allowlist. Keep the additive schema and original receipts for readback and recovery after re-enabling."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_CONTACT_CSV_WEB_IMPORT",
+      "codeDefault": "",
+      "enablePrerequisites": [{
+        "zh": "迁移已应用，工作区的网页数据库身份具备联系人、关联公司、记忆、导入源、作业与行、审计、事件以及带原号用量的必要权限。",
+        "en": "Apply the migration and verify the website database role has the required access for contacts, companies, memory, import sources, jobs and items, audit, events and keyed usage."
+      }]
+    },
+    {
+      "key": "HELM_BUSINESS_ACTION_ROUTES",
+      "codeDefault": "",
+      "enablePrerequisites": [{
+        "zh": "逐项核对联系人预览、执行、原号查询的路由许可，使用独立业务能力；允许清单缺省为空。",
+        "en": "Check route authorization independently for contact preview, apply and original result. They use separate capabilities and the route allowlist is empty by default."
+      }]
+    }
+  ],
+  "verification": [{
+    "zh": "在同版本合成数据库演练迁移并核对 ImportJob 新列和索引。以两种角色分别验证零业务写预览、逐行回执、同文重放、部分失败恢复和一次用量。",
+    "en": "Rehearse on the matching MySQL version and verify the new ImportJob columns and index. Use two fixture roles to verify a write-free preview, row receipts, same-input replay, partial-failure recovery and one keyed usage observation."
+  }]
+}

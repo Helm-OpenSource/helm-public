@@ -71,7 +71,7 @@ export async function rerunImportWarmup(input: {
     },
   });
 
-  if (!job || job.workspaceId !== input.workspaceId) {
+  if (!job || job.workspaceId !== input.workspaceId || (job.source.sourceType === "CSV" && job.operationKey !== null)) {
     throw new Error("导入任务不存在");
   }
 
