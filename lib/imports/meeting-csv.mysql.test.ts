@@ -13,14 +13,17 @@ import { EXECUTION_SECTION_MARKER, mergeManagedSummarySection, OFFICIAL_WRITE_SE
 import { createBlocker } from "@/lib/memory/blocker.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
+import { correctMemoryFact, deleteMemoryFact, invalidateMemoryFact } from "@/lib/memory/correction.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/memory/meeting-fact-links";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
+import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
   runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
-  runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
+  runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
 // The web action uses a real MySQL session, membership and policy. Only the Next.js request context is supplied here.
@@ -1320,5 +1323,167 @@ async function inTimezone<T>(
       expect(closedProjection).not.toContain(text);
     }
     expect(await db.importJob.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({ status: "RUNNING", finishedAt: null });
+  }, 60_000);
+
+  it("replays only the original ordered fact selection and preserves history through rollback and corrections", async () => {
+    const input = await command(meet(
+      `Historical duplicate links,${date},市场情况`,
+      `Links interrupted after insert,${date},核对验收方案📆。`,
+      `A fact was invalidated,${date},市场情况`,
+      `A fact was corrected,${date},市场情况`,
+      `A fact was archived,${date},市场情况`,
+      `A legacy operation without a selection,${date},市场情况`,
+      `Only one fact,${date},。,,,,。`,
+      `Changed meeting source,${date},市场情况`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(8);
+    const [duplicate, failed, invalid, corrected, archived, legacy, single, revised] = refs;
+    const fixtureFact = (meetingId: string, title: string, createdAt: Date) => db.memoryFact.create({
+      data: { workspaceId, objectType: "MEETING", objectId: meetingId, sourceType: "MEETING_NOTE", sourceId: meetingId,
+        factType: "NEXT_STEP", title, content: title, createdAt },
+    });
+    const support = await fixtureFact(duplicate, "Independently recorded support", new Date("2026-01-02T09:00:00Z"));
+    const root = await fixtureFact(duplicate, "Earlier source conclusion", new Date("2026-01-01T09:00:00Z"));
+    const editable = await fixtureFact(corrected, "Short verified fact", new Date("2026-01-01T09:00:00Z"));
+    expect(await runMeetingCsvFactLinksStage(admin, input.operationKey)).toEqual(imported);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const phaseRows = await db.importItem.findMany({
+      where: { importJobId: job.id, workspaceId, externalType: "meeting_fact_links" },
+    });
+    const selection = (rowNumber: number) => {
+      const row = phaseRows.find(item => item.externalId === String(rowNumber));
+      const selected = row && readMeetingCsvFactLinksReceipt(row.normalizedPayload)?.sourceFacts;
+      if (!selected) throw new Error("Expected an original fact selection");
+      return selected.map(fact => fact.id);
+    };
+    const historicalSelection = selection(2);
+    const failedSelection = selection(3);
+    expect(historicalSelection.slice(0, 2)).toEqual([root.id, support.id]);
+    expect(selection(8)).toHaveLength(1);
+    expect(await db.importItem.deleteMany({
+      where: { importJobId: job.id, workspaceId, externalType: "meeting_fact_links", externalId: "7" },
+    })).toMatchObject({ count: 1 });
+
+    const historicalLinks = await Promise.all([
+      db.memoryLink.create({ data: { workspaceId, fromFactId: support.id, toFactId: root.id, relationType: "DERIVED_FROM", weight: 60 } }),
+      db.memoryLink.create({ data: { workspaceId, fromFactId: support.id, toFactId: root.id, relationType: "DERIVED_FROM", weight: 83 } }),
+      db.memoryLink.create({ data: { workspaceId, fromFactId: support.id, toFactId: root.id, relationType: "SUPPORTS", weight: 72 } }),
+      db.memoryLink.create({ data: { workspaceId, fromFactId: root.id, toFactId: support.id, relationType: "DERIVED_FROM", weight: 63 } }),
+    ]);
+    const actorContext = { workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic correction actor", sourcePage: "/memory" } as const;
+    expect(await invalidateMemoryFact({ ...actorContext, memoryFactId: selection(4)[0] })).toMatchObject({ fact: { status: "INVALID" } });
+    const humanText = "Human-corrected source fact 📆";
+    expect(selection(5)[0]).toBe(editable.id);
+    expect(await correctMemoryFact({
+      ...actorContext, memoryFactId: editable.id, correctionType: "CONTENT_UPDATE", afterValue: { content: humanText },
+    })).toMatchObject({ fact: { content: humanText }, correction: { correctionType: "CONTENT_UPDATE" } });
+    expect(await deleteMemoryFact({ ...actorContext, memoryFactId: selection(6)[0] })).toMatchObject({ fact: { status: "ARCHIVED" } });
+    await db.meetingNote.update({ where: { meetingId: revised }, data: { summary: "Edited after selection." } });
+    const added = await fixtureFact(failed, "Added after original selection", new Date("2026-01-01T09:00:00Z"));
+
+    await expect(runMeetingCsvFactLinksStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvFactLinksStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(runMeetingCsvFactLinksStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    const links = () => db.memoryLink.findMany({ where: { workspaceId, fromFact: { sourceId: { in: refs } } }, orderBy: { id: "asc" } });
+    expect(await links()).toEqual(expect.arrayContaining(historicalLinks));
+    expect(await links()).toHaveLength(4);
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_FACT_LINKS_STAGED" };
+    const eventWhere = { workspaceId, eventName: "meeting_csv_fact_links_staged" };
+    const item = await db.importItem.findFirstOrThrow({ where: { workspaceId, externalType: "meeting", mappedObjectId: failed } });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_fact_links_event_test\`
+      CHECK (eventName <> 'meeting_csv_fact_links_staged' OR targetId <> '${item.id}')`);
+    let previousLinks: Awaited<ReturnType<typeof links>>;
+    try {
+      const partial = await runMeetingCsvFactLinksStage(admin, input.operationKey);
+      expect(partial.rows).toMatchObject([
+        { factLinks: { stage: "ready", created: historicalSelection.length - 2, preserved: 1 } },
+        { factLinks: { stage: "failed" } },
+        ...[invalid, corrected, archived].map(meetingRef => ({ meetingRef, factLinks: {
+          stage: "facts_changed", nextAction: "review_meeting_fact_links",
+        } })),
+        { meetingRef: legacy, factLinks: { stage: "selection_unproven", nextAction: "review_meeting_fact_links" } },
+        { meetingRef: single, factLinks: { stage: "ready", created: 0, preserved: 0 } },
+        { factLinks: { stage: "source_changed" } },
+      ]);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      previousLinks = await links();
+      expect(previousLinks).toEqual(expect.arrayContaining(historicalLinks));
+      expect(previousLinks).toHaveLength(historicalLinks.length + historicalSelection.length - 2);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_fact_links_event_test`");
+    }
+
+    const session = { id: admin.sessionId };
+    await db.authSession.update({ where: session, data: { revokedAt: new Date() } });
+    try {
+      await expect(runMeetingCsvFactLinksStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await links()).toEqual(previousLinks);
+    } finally {
+      await db.authSession.update({ where: session, data: { revokedAt: null } });
+    }
+
+    const [resumed, concurrent] = await Promise.all(Array.from({ length: 2 }, () => runMeetingCsvFactLinksStage(admin, input.operationKey)));
+    expect(concurrent).toEqual(resumed);
+    expect(resumed.rows[1]).toMatchObject({ factLinks: { stage: "ready", created: failedSelection.length - 1, preserved: 0 } });
+    const final = await links();
+    expect(final).toEqual(expect.arrayContaining(previousLinks));
+    expect(final.filter(link => !previousLinks.some(previous => previous.id === link.id))).toEqual(
+      expect.arrayContaining(failedSelection.slice(1).map(fromFactId => expect.objectContaining({
+        fromFactId, toFactId: failedSelection[0], relationType: "DERIVED_FROM", weight: 60,
+      }))),
+    );
+    expect(final).toHaveLength(previousLinks.length + failedSelection.length - 1);
+    expect(final.some(link => link.fromFactId === added.id || link.toFactId === added.id)).toBe(false);
+    const audits = await db.auditLog.findMany({ where: auditWhere });
+    const events = await db.eventLog.findMany({ where: eventWhere });
+    expect(audits).toHaveLength(3);
+    expect(events).toHaveLength(3);
+    const closedProjection = JSON.stringify({ resumed, audits, events });
+    for (const secret of [...historicalSelection, ...failedSelection, added.id, humanText]) expect(closedProjection).not.toContain(secret);
+    expect(await runMeetingCsvFactLinksStage(admin, input.operationKey)).toEqual(resumed);
+    expect(await links()).toEqual(final);
+  }, 60_000);
+
+  it("serializes the ordinary meeting writer and CSV recovery on one relation tuple", async () => {
+    const input = await command(meet(`Shared meeting link write,${date},Review was completed📆。Next check is scheduled。`));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const origin = await db.importItem.findFirstOrThrow({
+      where: { importJobId: job.id, externalType: "meeting_fact_links", externalId: "2" },
+    });
+    const source = readMeetingCsvFactLinksReceipt(origin.normalizedPayload)?.sourceFacts;
+    if (!source || source.length < 2) throw new Error("Expected two or more fact references");
+    const [toFact, fromFact] = source;
+    const ordinary = { workspaceId, meetingId, fromFact, toFact };
+    const [result] = await Promise.all([
+      runMeetingCsvFactLinksStage(admin, input.operationKey),
+      registerOrdinaryMeetingFactLink(ordinary),
+      registerOrdinaryMeetingFactLink(ordinary),
+    ]);
+    const where = { workspaceId, fromFact: { sourceId: meetingId } };
+    const stored = await db.memoryLink.findMany({ where, orderBy: { id: "asc" } });
+    expect(stored).toHaveLength(source.length - 1);
+    expect(stored.filter(link => link.fromFactId === fromFact.id && link.toFactId === toFact.id)).toHaveLength(1);
+    expect(result.rows[0]).toMatchObject({ factLinks: { stage: "ready" } });
+    expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(result);
+    const later = await db.memoryFact.create({ data: {
+      workspaceId, objectType: "MEETING", objectId: meetingId, sourceType: "MEETING_NOTE", sourceId: meetingId,
+      factType: "NEXT_STEP", title: "Another candidate", content: "Awaiting verification",
+    } });
+    await invalidateMemoryFact({
+      workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic correction actor",
+      sourcePage: "/memory", memoryFactId: later.id,
+    });
+    await registerOrdinaryMeetingFactLink({ ...ordinary, fromFact: meetingFactLinkVersion(later) });
+    expect(await db.memoryLink.findMany({ where, orderBy: { id: "asc" } })).toEqual(stored);
+    expect(await runMeetingCsvFactLinksStage(admin, input.operationKey)).toEqual(result);
   }, 60_000);
 });

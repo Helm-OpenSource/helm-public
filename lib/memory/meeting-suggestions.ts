@@ -1,17 +1,11 @@
 import { ActionExecutionMode, ActionStatus, ActionType, ActorType, RiskLevel, SourceType, type Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { lockWorkspaceMeeting } from "@/lib/memory/meeting-write-lock";
 
 export function meetingSuggestionTitle(text: string) {
   // Keep existing stored title matches while avoiding a split surrogate pair.
   return text.length > 26 ? `${text.slice(0, 26).replace(/[\uD800-\uDBFF]$/, "")}...` : text;
-}
-
-export async function lockMeetingActionItems(tx: Prisma.TransactionClient, workspaceId: string, meetingId: string) {
-  const rows = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM Meeting WHERE id = ${meetingId} AND workspaceId = ${workspaceId} FOR UPDATE
-  `;
-  return rows.length === 1;
 }
 
 export class MeetingSuggestionAlreadyRegisteredError extends Error {
@@ -75,7 +69,7 @@ export async function createMeetingFallbackSuggestions(
 export async function registerAutomaticMeetingSuggestions(context: MeetingSuggestionContext, suggestions: readonly string[]) {
   if (!suggestions.length) return [];
   return runWithWriteConflictRetry(() => db.$transaction(async tx => {
-    if (!await lockMeetingActionItems(tx, context.workspaceId, context.meetingId)) throw new Error("Meeting is no longer available");
+    if (!await lockWorkspaceMeeting(tx, context.workspaceId, context.meetingId)) throw new Error("Meeting is no longer available");
     if (await findMeetingAction(tx, context.workspaceId, context.meetingId)) return [];
     return createMeetingFallbackSuggestions(tx, context, suggestions);
   }, { isolationLevel: "Serializable" }));

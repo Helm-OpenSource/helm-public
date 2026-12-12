@@ -33,7 +33,8 @@ import {
 } from "@/lib/bi-report-skill/handoff-receipt";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
-import { lockMeetingActionItems, MeetingSuggestionAlreadyRegisteredError } from "@/lib/memory/meeting-suggestions";
+import { MeetingSuggestionAlreadyRegisteredError } from "@/lib/memory/meeting-suggestions";
+import { lockWorkspaceMeeting } from "@/lib/memory/meeting-write-lock";
 import { resolvePolicyDecision } from "@/lib/policies";
 import { getRejectionReasonLabel } from "@/lib/policies/rejection-reason";
 import {
@@ -252,7 +253,7 @@ export async function createGovernedAction(
   const created = options?.skipExistingMeetingSuggestion && meetingId
     ? await runWithWriteConflictRetry(() => db.$transaction(async tx => {
         // Only the initial insert is locked. Approval and execution keep their ordinary workflow.
-        if (!await lockMeetingActionItems(tx, input.workspaceId, meetingId)) throw new Error("Meeting is no longer available");
+        if (!await lockWorkspaceMeeting(tx, input.workspaceId, meetingId)) throw new Error("Meeting is no longer available");
         const existing = await tx.actionItem.findMany({
           where: { workspaceId: input.workspaceId, meetingId }, select: { title: true },
         });

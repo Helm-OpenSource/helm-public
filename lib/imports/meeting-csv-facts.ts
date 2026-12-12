@@ -5,6 +5,7 @@ import { ActorType, SourceType, type Prisma } from "@prisma/client";
 import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { meetingFactLinkLimit, meetingFactLinkVersion, meetingLinkableFactStatuses } from "@/lib/memory/meeting-fact-links";
 import { memoryFactData } from "@/lib/memory/memory-fact.service";
 import { type DueDateHint } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
@@ -76,11 +77,21 @@ export async function stageMeetingCsvFacts(
     where: { workspaceId, sourceType: SourceType.MEETING_NOTE, sourceId: source.meeting.id },
     select: {
       id: true, workspaceId: true, objectType: true, objectId: true, factType: true, title: true, content: true,
-      normalizedValue: true, sourceType: true, sourceId: true,
+      normalizedValue: true, sourceType: true, sourceId: true, status: true, createdAt: true, updatedAt: true,
     },
   });
   const { createDrafts, duplicateSuppressions, conflictCandidates } = buildMemoryFactWritePlan({ drafts, existingFacts: originalFacts });
-  for (const draft of createDrafts) await tx.memoryFact.create({ data: memoryFactData(draft) });
+  const createdFacts = [];
+  for (const draft of createDrafts) {
+    createdFacts.push(await tx.memoryFact.create({
+      data: memoryFactData(draft), select: { id: true, status: true, updatedAt: true },
+    }));
+  }
+  // Stability belongs to the relationship selection and does not change the earlier fact deduplication plan.
+  const orderedExisting = [...originalFacts].sort((left, right) =>
+    left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id, "en-US"));
+  const sourceFacts = [...orderedExisting, ...createdFacts].filter(fact => meetingLinkableFactStatuses.includes(fact.status))
+    .slice(0, meetingFactLinkLimit + 1).map(meetingFactLinkVersion);
 
   const counts = { created: createDrafts.length, duplicates: duplicateSuppressions.length, conflicts: conflictCandidates.length };
   await writeAuditLog({
@@ -91,5 +102,5 @@ export async function stageMeetingCsvFacts(
     data: { workspaceId, userId, eventName: "meeting_csv_facts_staged", eventCategory: "memory", targetType: "ImportItem",
       targetId: importItemId, sourcePage: "/imports", metadata: JSON.stringify(counts) },
   });
-  return counts;
+  return { counts, sourceFacts };
 }
