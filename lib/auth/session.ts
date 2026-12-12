@@ -4,7 +4,7 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { createHash, randomUUID } from "node:crypto";
 import { AccessState, ActorType, MembershipStatus, WorkspaceStatus, Prisma } from "@prisma/client";
-import type { AuthSessionProviderType } from "@/lib/auth/provider-seam";
+import { AUTH_SESSION_PROVIDER_TYPES, type AuthSessionProviderType } from "@/lib/auth/provider-seam";
 import {
   hasAuthSessionMissingSourcePage,
   hasAuthSessionMissingWorkspaceSwitchMarker,
@@ -314,6 +314,16 @@ async function readCurrentSession<T>(read: (key: string) => Promise<T>) {
 
     return null;
   }
+}
+
+// Use the cookie's exact active workspace. The confirmation service checks
+// live membership and grant; a lookup here must never reseat the session.
+export async function getCurrentBusinessActionConfirmationSessionOrNull() {
+  const key = (await cookies()).get(SESSION_ID_COOKIE)?.value;
+  if (!key) return null;
+  const session = await getAuthSessionForReplacementByKey(key);
+  if (!session?.activeWorkspaceId || session.providerType !== AUTH_SESSION_PROVIDER_TYPES.PASSWORD) return null;
+  return { authSessionId: session.id, userId: session.userId, workspaceId: session.activeWorkspaceId };
 }
 
 async function rotateAuthSessionRecord(input: {
