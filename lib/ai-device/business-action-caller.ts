@@ -1,6 +1,6 @@
 import "server-only";
 
-import { ActorType, MembershipStatus, type Membership, type User, type Workspace } from "@prisma/client";
+import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
@@ -31,6 +31,7 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
+  "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
@@ -90,17 +91,46 @@ function refuse(reason: RefusalReason, route: string): BusinessActionRouteCaller
 async function refuseIdentified(
   reason: "scope_missing" | "standing_lost" | "role_refused",
   caller: Pick<BusinessActionCaller, "workspaceId" | "userId" | "connectionId">, route: string, capability: string,
+  client?: Prisma.TransactionClient,
 ): Promise<Response> {
   try {
-    await writeAuditLog({
+    const input = {
       workspaceId: caller.workspaceId, userId: caller.userId, actor: "Operator terminal", actorType: ActorType.USER,
       actionType: "BUSINESS_ACTION_CALL_REFUSED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: "拒绝业务操作终端调用", payload: { route, capability, code: reason },
-    });
+    };
+    if (client) await writeAuditLog(input, { client });
+    else await writeAuditLog(input);
   } catch (error) {
     log("refusal_audit_failed", { route, error: errorForm(error) });
   }
   return answer(REFUSALS[reason]);
+}
+
+/** Return a terminal read only after recording its identified access. */
+export async function auditedBusinessActionRead(
+  caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  read: () => Promise<unknown>,
+  notFound?: () => Response,
+  client?: Prisma.TransactionClient,
+): Promise<Response> {
+  let event = "read_failed";
+  try {
+    const data = await read();
+    if (data === null && notFound) return notFound();
+    event = "read_audit_failed";
+    const input = {
+      workspaceId: caller.workspace.id, userId: caller.user.id, actor: "Operator terminal", actorType: ActorType.USER,
+      actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
+      summary: "Operator terminal read", payload: { route: caller.route, capability: caller.capability },
+    };
+    if (client) await writeAuditLog(input, { client });
+    else await writeAuditLog(input);
+    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    log(event, { route: caller.route, error: errorForm(error) });
+    return answer("temporarily_unavailable");
+  }
 }
 
 /** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
@@ -140,7 +170,7 @@ function errorForm(error: unknown) {
  * `table` replaces the code's route table in tests only.
  */
 export async function resolveBusinessActionCaller(
-  request: Request, route: string, options: { table?: Readonly<Record<string, string>> } = {},
+  request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},
 ): Promise<BusinessActionRouteCaller> {
   if (!readBusinessActionConfig()) return BROWSER;
   const header = request.headers.get("authorization");
@@ -156,18 +186,19 @@ export async function resolveBusinessActionCaller(
   if (!bearer) return refuse("malformed", route);
   const capability = table[route];
   try {
-    const caller = await classifyBusinessActionAccessToken(bearer[1]);
+    const caller = options.client ? await classifyBusinessActionAccessToken(bearer[1], { client: options.client })
+      : await classifyBusinessActionAccessToken(bearer[1]);
     if (!caller.ok) return refuse(caller.code, route);
     if (!caller.scopes.includes(capability)) {
-      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
+      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability, options.client) };
     }
-    const membership = await db.membership.findUnique({
+    const membership = await (options.client ?? db).membership.findUnique({
       // Handlers name the caller by ID and name; nothing more of the user is loaded.
-      where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
+      where: { id: caller.membershipId, workspaceId: caller.workspaceId, userId: caller.userId }, include: { user: { select: { id: true, name: true } }, workspace: true },
     });
     // The same live re-read the browser session makes before it seats a member.
     if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
-      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability) };
+      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability, options.client) };
     }
     const { user, workspace, ...member } = membership;
     return { kind: "business_action", user, membership: member, workspace, connectionId: caller.connectionId, capability, route };

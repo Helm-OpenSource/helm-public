@@ -30,6 +30,12 @@ const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 type ConnectionRow = Prisma.MemberAgentConnectionGetPayload<object>;
 type Grant = Prisma.AiDeviceGrantGetPayload<object>;
 
+const businessActionStandingColumns = {
+  id: true, userId: true, membershipId: true, workspaceId: true, clientType: true,
+  resourceType: true, scopesJson: true, status: true, claimDeadlineAt: true, decidedAt: true,
+} as const satisfies Prisma.MemberAgentConnectionSelect;
+type StandingConnection = Prisma.MemberAgentConnectionGetPayload<{ select: typeof businessActionStandingColumns }>;
+
 export type BusinessActionIdentity = {
   subjectId: string;
   membershipId: string;
@@ -46,7 +52,7 @@ export type BusinessActionIdentity = {
 // (they left and were re-activated since) no longer counts, even where the
 // departure did not revoke it. Bind, claim, refresh and classification all
 // read this.
-export async function readBusinessActionStanding(tx: Prisma.TransactionClient, row: ConnectionRow, audience: string, now: Date) {
+export async function readBusinessActionStanding(tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date) {
   if (row.resourceType !== BUSINESS_ACTION_RESOURCE || row.clientType !== OPERATOR_CLI_CLIENT_TYPE
     || row.status !== ACTION_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
   const member = await readDeviceMemberStanding(tx, row);
@@ -288,12 +294,18 @@ export async function classifyBusinessActionAccessToken(
   if (!businessActionDeviceSchemas.accessToken.safeParse(accessToken).success) return { ok: false, code: "token_invalid" };
   const reader: Prisma.TransactionClient = options.client ?? db;
   const accessDigest = digestAiDeviceSecret(accessToken);
-  const grant = await reader.aiDeviceGrant.findUnique({ where: { accessDigest } });
+  const grant = await reader.aiDeviceGrant.findUnique({
+    where: { accessDigest },
+    select: { id: true, audience: true, revokedAt: true, expiresAt: true, accessExpiresAt: true,
+      connectionId: true, connectionVersion: true, passwordSetAt: true, membershipJoinedAt: true },
+  });
   if (!grant || grant.audience !== config.audience) return { ok: false, code: "token_invalid" };
   if (grant.revokedAt) return { ok: false, code: "credential_revoked" };
   const now = await aiDeviceNow(reader, options.now);
   if (grant.expiresAt <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
-  const row = await reader.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  const row = await reader.memberAgentConnection.findUnique({
+    where: { id: grant.connectionId }, select: { ...businessActionStandingColumns, version: true },
+  });
   if (!row || row.version !== grant.connectionVersion || row.status !== ACTION_APPROVED) return { ok: false, code: "credential_revoked" };
   const standing = await readBusinessActionStanding(reader, row, config.audience, now);
   if (!standing || !sameGenerations(grant, standing.generations)) return { ok: false, code: "standing_lost" };
