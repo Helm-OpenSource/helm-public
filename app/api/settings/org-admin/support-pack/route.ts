@@ -9,6 +9,10 @@ import {
   canExportWorkspaceAdminSupportPack,
   getAdminSupportPackExportDeniedMessage,
 } from "@/lib/auth/settings-governance";
+import {
+  ORG_ADMIN_SUPPORT_PACK_DISPOSITION,
+  ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER,
+} from "@/lib/auth/org-admin-support-pack-download";
 import { writeAuditLog } from "@/lib/audit";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { resolveSettingsApiMessage } from "@/lib/i18n/api-settings-messages";
@@ -29,7 +33,7 @@ export async function GET() {
     currentAuthSessionId: session.authSessionId,
   });
 
-  await writeAuditLog({
+  const audit = await writeAuditLog({
     workspaceId: workspace.id,
     userId: user.id,
     actor: user.name,
@@ -242,7 +246,8 @@ export async function GET() {
     headers: {
       "Cache-Control": "private, no-store, max-age=0",
       "Content-Type": "application/json; charset=utf-8",
-      "Content-Disposition": 'attachment; filename="helm-org-admin-support-pack.json"',
+      "Content-Disposition": ORG_ADMIN_SUPPORT_PACK_DISPOSITION,
+      [ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER]: audit.id,
       Vary: "Cookie",
       "X-Robots-Tag": "noindex, nofollow",
     },

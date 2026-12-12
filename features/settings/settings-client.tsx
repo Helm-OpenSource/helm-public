@@ -2776,6 +2776,11 @@ export function SettingsClient({
               <Collapse size="small" items={[{ key: "details", label: <>{english ? "Governance support pack and sessions" : "组织治理支持包与认证会话"}</>, children: <>
 
             <OrgAdminGovernanceSupportPack
+              key={JSON.stringify([
+                data.organizationSummary.activeWorkspaceId,
+                data.organizationSummary.currentUserId,
+                data.organizationSummary.currentAuthSessionId,
+              ])}
               capabilities={orgAdminGovernanceCapabilities}
               currentAuthSessionId={
                 data.organizationSummary.currentAuthSessionId
