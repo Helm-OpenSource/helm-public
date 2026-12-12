@@ -166,6 +166,26 @@ const cacheHealthUrl = "https://site.example.test/api/helm-v2/runtime/cache-heal
     expect(audit[1]).toEqual(audit[0]);
   });
 
+  it("returns unavailable when the cache read fails, without attempting a success audit", async () => {
+    const baseline = await reads();
+    const audits = vi.mocked(writeAuditLog).mock.calls.length;
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(getRuntimeCacheHealth).mockRejectedValueOnce(Object.assign(new Error("fixture-only cache read error"), { code: "P2024" }));
+    try {
+      const response = await access();
+      expect([response.status, response.headers.get("cache-control"), await response.json()]).toEqual([
+        503, "no-store", { error: { code: "temporarily_unavailable" } },
+      ]);
+      expect(writeAuditLog).toHaveBeenCalledTimes(audits);
+      expect(await reads()).toEqual(baseline);
+      expect(log).toHaveBeenCalledWith("[business-action]", JSON.stringify({
+        event: "read_failed", route: cacheHealthKey, error: "Error:P2024",
+      }));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("withholds the summary when the audit write fails, leaving no success row", async () => {
     const baseline = await reads();
     const log = vi.spyOn(console, "warn").mockImplementation(() => {});
