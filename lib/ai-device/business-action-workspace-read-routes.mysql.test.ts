@@ -347,4 +347,36 @@ const cacheHealthUrl = "https://site.example.test/api/helm-v2/runtime/cache-heal
     expect(await db.meetingMemoryWriteReceipt.count({ where: { meetingId: second } })).toBe(1);
     expect(await db.auditLog.count({ where: { targetId: firstReceipt.recordId, actionType: "BLOCKER_CREATED" } })).toBe(1);
   });
+
+  it("does not let an expired attempt release a newer claim for the same committed operation", async () => {
+    const input = blocker();
+    const firstStarted = Promise.withResolvers<void>(), secondStarted = Promise.withResolvers<void>();
+    const firstFinished = Promise.withResolvers<never>(), secondFinished = Promise.withResolvers<Awaited<ReturnType<typeof refreshEvolutionState>>>();
+    vi.mocked(refreshEvolutionState)
+      .mockImplementationOnce(() => { firstStarted.resolve(); return firstFinished.promise; })
+      .mockImplementationOnce(() => { secondStarted.resolve(); return secondFinished.promise; });
+    const firstRequest = write(second, input, "blockers");
+    let secondRequest: Promise<Response> | undefined;
+    const select = { where: { workspaceId, operationDigest: createHash("sha256").update(input.operationKey).digest("hex") } };
+    try {
+      await firstStarted.promise;
+      const abandoned = await db.meetingMemoryWriteReceipt.findFirstOrThrow(select);
+      await db.meetingMemoryWriteReceipt.update({ where: { id: abandoned.id }, data: { evolutionLeaseUntil: new Date(0) } });
+      secondRequest = write(second, input, "blockers");
+      await secondStarted.promise;
+      const claimed = await db.meetingMemoryWriteReceipt.findFirstOrThrow(select);
+      expect(claimed.evolutionAttemptId).not.toBe(abandoned.evolutionAttemptId);
+      firstFinished.reject(new Error("Synthetic late failure"));
+      expect((await (await firstRequest).json()).data.evolution).toBe("pending");
+      expect((await db.meetingMemoryWriteReceipt.findFirstOrThrow(select)).evolutionAttemptId).toBe(claimed.evolutionAttemptId);
+      secondFinished.resolve([]);
+      expect((await (await secondRequest).json()).data.evolution).toBe("complete");
+      expect(await db.deltaEvent.count({ where: { objectId: abandoned.recordId } })).toBe(1);
+      expect(await db.auditLog.count({ where: { targetId: abandoned.recordId, actionType: "BLOCKER_CREATED" } })).toBe(1);
+    } finally {
+      firstFinished.reject(new Error("Synthetic cleanup"));
+      secondFinished.resolve([]);
+      await Promise.allSettled([firstRequest, secondRequest]);
+    }
+  });
 });

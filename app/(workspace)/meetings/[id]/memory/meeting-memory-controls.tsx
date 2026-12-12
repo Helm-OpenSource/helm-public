@@ -74,7 +74,11 @@ function RecordForm({ kind, english, slot, submit, recovered }: {
         setSaved(original);
         setReference(original.operationKey);
         const result = await submit({ ...body, operationKey: original.operationKey });
-        if (result.state === "committed" && result.data.evolution === "complete") {
+        if (result.state === "invalid_input" && !active) {
+          sessionStorage.removeItem(slot);
+          setSaved(null);
+          setReference("");
+        } else if (result.state === "committed" && result.data.evolution === "complete") {
           sessionStorage.removeItem(slot);
           setSaved(null);
           form.reset();
