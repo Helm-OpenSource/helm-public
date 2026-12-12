@@ -130,26 +130,34 @@ const snapshot = (fact: MemoryFact) => ({
         normalizedValue: null, extension }, expected: snapshot(structured) },
       { fact: nullable, afterValue: { content: "Updated nullable fact 📆", normalizedValue: null, extension },
         expected: { ...snapshot(nullable), content: "Updated nullable fact 📆" } },
+      { fact: nullable, afterValue: { content: "Updated nullable fact using the original default" },
+        expected: { ...snapshot(nullable), content: "Updated nullable fact using the original default", normalizedValue: {} } },
       { fact: legacy, afterValue: { content: "Updated array-valued fact", normalizedValue: arrayValue, extension },
         expected: { ...snapshot(legacy), content: "Updated array-valued fact", normalizedValue: arrayValue } },
     ];
     for (const { fact, afterValue, expected } of cases) {
+      const before = snapshot(await db.memoryFact.findUniqueOrThrow({ where: { id: fact.id } }));
       const request = new Request(`https://example.test/api/memory/facts/${fact.id}/correct`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ correctionType: "CONTENT_UPDATE", afterValue }),
       });
       const response = await correctFactRequest(request, { params: Promise.resolve({ id: fact.id }) });
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ success: true, data: { updatedContent: expected.content } });
+      const responseBody = await response.json();
+      expect(responseBody).toMatchObject({ success: true, data: { updatedContent: expected.content, correctionId: expect.any(String) } });
+      const correctionId: string = responseBody.data.correctionId;
       const current = await db.memoryFact.findUniqueOrThrow({ where: { id: fact.id } });
       expect(snapshot(current)).toEqual(expected);
-      const [correction] = await getCorrections({ workspaceId, memoryFactId: fact.id });
+      const correction = await db.memoryCorrection.findUniqueOrThrow({ where: { id: correctionId, workspaceId, memoryFactId: fact.id } });
       const audit = await db.auditLog.findFirstOrThrow({
-        where: { workspaceId, targetId: fact.id, actionType: "MEMORY_FACT_CORRECTED" },
+        where: { workspaceId, targetId: fact.id, actionType: "MEMORY_FACT_CORRECTED", payload: { contains: correctionId } },
       });
       const event = await db.eventLog.findFirstOrThrow({
-        where: { workspaceId, targetId: fact.id, eventName: "memory_fact_corrected" },
+        where: { workspaceId, targetId: fact.id, eventName: "memory_fact_corrected", metadata: { contains: correctionId } },
       });
+      expect.soft(JSON.parse(correction.beforeValue ?? "")).toEqual(before);
+      expect.soft(JSON.parse(audit.payload ?? "").beforeValue).toEqual(before);
+      expect.soft(JSON.parse(event.metadata ?? "").beforeValue).toEqual(before);
       expect.soft(JSON.parse(correction.afterValue ?? "")).toEqual(expected);
       expect.soft(JSON.parse(audit.payload ?? "").afterValue).toEqual(expected);
       expect.soft(JSON.parse(event.metadata ?? "").afterValue).toEqual(expected);

@@ -124,20 +124,24 @@ export async function confirmMemoryFact(input: FactCorrectionInput) {
   return { fact: updated, correction };
 }
 
-function factCorrectionSnapshot(fact: MemoryFact, fallback: unknown = fact.normalizedValue) {
+function factCorrectionSnapshot(fact: MemoryFact) {
   return {
     title: fact.title,
     content: fact.content,
     status: fact.status,
     confidence: fact.confidence,
-    normalizedValue: safeParseJson<unknown>(fact.normalizedValue, fallback),
+    normalizedValue: safeParseJson<unknown>(fact.normalizedValue, fact.normalizedValue),
   };
 }
 
 export async function correctMemoryFact(input: CorrectInput) {
   const { fact, updated, correction, previous, next } = await writeFactCorrection(input, async (tx, fact) => {
-    const previous = factCorrectionSnapshot(fact, {});
-    const requested = { ...previous, ...input.afterValue };
+    const previous = factCorrectionSnapshot(fact);
+    // Keep the legacy update default for missing normalized content.
+    const requested: Record<string, unknown> = {
+      normalizedValue: safeParseJson<unknown>(fact.normalizedValue, {}),
+      ...input.afterValue,
+    };
 
     // The status effect must follow the correctionType, not just an optional
     // afterValue.status. Previously an INVALIDATE/DELETE correction submitted
@@ -146,9 +150,6 @@ export async function correctMemoryFact(input: CorrectInput) {
     // feeding briefings/retrieval. An explicit afterValue.status still wins (e.g.
     // STATUS_CHANGE); otherwise INVALIDATE -> INVALID and DELETE -> ARCHIVED,
     // consistent with the dedicated invalidate/delete paths.
-    // Check the EXPLICITLY-supplied afterValue.status (not requested.status, which
-    // always inherits the fact's current status via the spread and would make the
-    // correctionType branch unreachable).
     const correctedStatus: MemoryStatus =
       typeof input.afterValue?.status === "string"
         ? (input.afterValue.status as MemoryStatus)
