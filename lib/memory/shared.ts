@@ -132,6 +132,11 @@ export function splitIntoSentences(...values: Array<string | null | undefined>) 
   return Array.from(new Set(source));
 }
 
+export function meetingMemoryDraftTitle(text: string) {
+  const characters = Array.from(text);
+  return characters.length > 18 ? `${characters.slice(0, 18).join("")}...` : text;
+}
+
 const dueDateHints = {
   next_wednesday: {
     pattern: /下周三前|下周三/,

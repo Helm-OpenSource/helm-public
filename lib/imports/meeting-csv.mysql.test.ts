@@ -450,7 +450,8 @@ async function inTimezone<T>(
     } });
     const duplicate = "预算需要审批";
     const firstRisk = "法务审批尚未完成";
-    const secondRisk = "资源冲突需要处理";
+    const secondRisk = `资源${"一".repeat(15)}📆冲突`;
+    const secondTitle = `资源${"一".repeat(15)}📆...`;
     const input = await command(meet(
       `Blockers committed,${date},${duplicate}。${firstRisk}。,,,${opportunity.title}`,
       `Blockers rolled back,${date},${secondRisk}。,,,${opportunity.title}`,
@@ -466,7 +467,7 @@ async function inTimezone<T>(
     const eventWhere = { workspaceId, eventName: "meeting_csv_blockers_staged" };
     const blockers = () => db.blocker.findMany({
       where: baseWhere, orderBy: { blockerText: "asc" },
-      select: { id: true, blockerText: true, blockerType: true, severity: true, relatedMeetingId: true, relatedOpportunityId: true },
+      select: { id: true, title: true, blockerText: true, blockerType: true, severity: true, relatedMeetingId: true, relatedOpportunityId: true },
     });
     const signals = () => db.deltaEvent.findMany({ where: { workspaceId, eventType: "blocker_created" }, orderBy: { id: "asc" } });
     const companionFacts = () => db.memoryFact.findMany({
@@ -477,6 +478,11 @@ async function inTimezone<T>(
     expect(await db.auditLog.count({ where: auditWhere })).toBe(0);
 
     await runMeetingCsvFactStage(admin, input.operationKey);
+    const extracted = await db.memoryFact.findFirstOrThrow({
+      where: { workspaceId, sourceType: "MEETING_NOTE", sourceId: second, factType: "RISK_SIGNAL" },
+      select: { title: true, content: true },
+    });
+    expect(extracted).toEqual({ title: secondTitle, content: secondRisk });
     await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "Edited after the fact stage" } });
     const seeded = await createBlocker({
       workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic actor", suppressEvolutionRefresh: true,
@@ -550,12 +556,15 @@ async function inTimezone<T>(
     const finalBlockers = await blockers();
     expect(finalBlockers).toHaveLength(3);
     expect(finalBlockers.filter(row => row.relatedMeetingId === first)).toEqual(priorBlockers);
-    expect(finalBlockers).toContainEqual(expect.objectContaining({
-      blockerText: secondRisk, relatedMeetingId: second, relatedOpportunityId: opportunity.id, blockerType: "resource_conflict", severity: 84,
-    }));
+    const resumedBlocker = finalBlockers.find(row => row.relatedMeetingId === second);
+    expect(resumedBlocker).toMatchObject({
+      title: secondTitle, blockerText: secondRisk, relatedOpportunityId: opportunity.id, blockerType: "resource_conflict", severity: 84,
+    });
     expect(finalBlockers.some(row => row.relatedMeetingId === changed || row.relatedMeetingId === empty)).toBe(false);
-    expect(await companionFacts()).toEqual(expect.arrayContaining(priorFacts));
-    expect(await companionFacts()).toHaveLength(3);
+    const finalFacts = await companionFacts();
+    expect(finalFacts).toEqual(expect.arrayContaining(priorFacts));
+    expect(finalFacts).toHaveLength(3);
+    expect(finalFacts.find(row => row.sourceId === resumedBlocker?.id)).toMatchObject({ title: secondTitle, content: secondRisk });
     expect(await signals()).toEqual(expect.arrayContaining(priorSignals));
     expect(await signals()).toHaveLength(3);
     const audits = await db.auditLog.findMany({ where: auditWhere, select: { payload: true } });
