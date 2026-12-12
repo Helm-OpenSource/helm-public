@@ -17,6 +17,7 @@ import {
   useId,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ComponentPropsWithoutRef,
   type Dispatch,
   type SetStateAction,
@@ -419,6 +420,8 @@ export function PermissionsRoleGuideCard({
   );
 }
 
+const subscribeToHydration = () => () => {};
+
 export function TeamPermissionsCard({
   passwordResetMemberIds = [],
   activationMemberIds = [],
@@ -445,6 +448,8 @@ export function TeamPermissionsCard({
   updateMemberLifecycle,
   updateMemberRole,
 }: TeamPermissionsCardProps) {
+  // The modal actions cannot handle clicks until the member table hydrates.
+  const credentialActionsReady = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const [credentialAction, setCredentialAction] = useState<{
     kind: "reset" | "activate";
     member: SettingsMembership;
@@ -952,12 +957,12 @@ export function TeamPermissionsCard({
       render: (_: unknown, member: SettingsMembership) => (
         <div className="flex items-center justify-end gap-2 whitespace-nowrap">
           {passwordResetMemberIds.includes(member.id) && (
-            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} onClick={() => setCredentialAction({ kind: "reset", member })}>
+            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "reset", member })}>
               {english ? "Reset password" : "重置密码"}
             </AntButton>
           )}
           {activationMemberIds.includes(member.id) && (
-            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} onClick={() => setCredentialAction({ kind: "activate", member })}>
+            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "activate", member })}>
               {english ? "First activation" : "首次激活"}
             </AntButton>
           )}

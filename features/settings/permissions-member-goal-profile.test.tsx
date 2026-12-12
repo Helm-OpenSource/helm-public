@@ -147,6 +147,25 @@ afterEach(() => {
 });
 
 describe("team permissions member goal profile", () => {
+  it("opens an English password reset dialog with a labeled password input", async () => {
+    const user = userEvent.setup();
+    render(
+      <TeamPermissionsCard
+        {...baseProps}
+        canManageMembers
+        english
+        passwordResetMemberIds={["m-1"]}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Reset member password", { exact: true })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(dialog).getByLabelText("My current password", { exact: true })).toBeVisible(),
+    );
+  });
+
   it("opens the selected member from a read-only table", async () => {
     render(
       createElement(TeamPermissionsCard, {

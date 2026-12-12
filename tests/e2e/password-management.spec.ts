@@ -79,8 +79,12 @@ test("admin sees only permitted members and resets selected member", async ({ pa
   expect(verifyPassword(next, (await db.user.findUniqueOrThrow({ where: { id: target.user.id } })).passwordHash)).toBe(true);
   await context.addCookies([{ name: "helm-ui-locale", value: "en-US", url: baseURL! }]);
   await page.reload();
-  await page.getByRole("row", { name: new RegExp(target.user.email) }).getByRole("button", { name: "Reset password" }).click();
-  await expect(page.getByLabel("My current password", { exact: true })).toBeVisible();
+  const resetPassword = page.getByRole("row", { name: new RegExp(target.user.email) })
+    .getByRole("button", { name: "Reset password", exact: true });
+  await expect(resetPassword).toBeEnabled();
+  await resetPassword.click();
+  const resetDialog = page.getByRole("dialog").filter({ hasText: "Reset member password" });
+  await expect(resetDialog.getByLabel("My current password", { exact: true })).toBeVisible();
 });
 
 test("settings preserves tenant feature differences and tab placement", async ({ page, context, baseURL }) => {
