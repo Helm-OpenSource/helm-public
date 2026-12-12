@@ -8,6 +8,7 @@ import {
 } from "@/lib/imports/meeting-csv-commitments";
 import { readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
 import { meetingCsvSuggestionKey, type MeetingCsvSuggestionReceipt } from "@/lib/imports/meeting-csv-suggestions";
+import { meetingCsvSummaryKey, type MeetingCsvSummaryReceipt } from "@/lib/imports/meeting-csv-summary";
 
 export const meetingCsvErrors = [
   "missing_title", "invalid_date", "missing_notes", "value_too_long", "owner_unavailable", "contact_unavailable",
@@ -83,7 +84,7 @@ export async function createMeetingCsvRow(
       startsAt: row.startsAt, endsAt: addHours(row.startsAt, 1), status: "COMPLETED",
       contacts: { connect: contacts.map(({ id }) => ({ id })) },
     },
-    select: { id: true },
+    select: { id: true, updatedAt: true },
   });
   await tx.meetingNote.create({
     data: {
@@ -126,6 +127,15 @@ export async function createMeetingCsvRow(
     data: {
       ...meetingCsvSuggestionKey(importRow.jobId, importRow.rowNumber), workspaceId,
       matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(suggestions),
+    },
+  });
+  const summary: MeetingCsvSummaryReceipt = {
+    initialMeetingUpdatedAt: meeting.updatedAt.toISOString(), phase: { stage: "pending" },
+  };
+  await tx.importItem.create({
+    data: {
+      ...meetingCsvSummaryKey(importRow.jobId, importRow.rowNumber), workspaceId,
+      matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(summary),
     },
   });
   return {
