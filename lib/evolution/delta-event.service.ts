@@ -1,4 +1,4 @@
-import { ActorType, type RecommendationFeedbackType } from "@prisma/client";
+import { ActorType, RecommendationFeedbackType } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";

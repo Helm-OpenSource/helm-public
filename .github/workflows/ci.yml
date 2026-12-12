@@ -855,6 +855,7 @@ jobs:
               "${HELM_CI_MYSQL_DATABASE}"
           } | MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
               mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          rm -f "${RUNNER_TEMP}/helm-delta-events-root"
           reader_credential="helm_delta_reader:${reader_password}"
           export DELTA_EVENT_READER_DATABASE_URL="mysql://${reader_credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
           unset root_password reader_password reader_credential

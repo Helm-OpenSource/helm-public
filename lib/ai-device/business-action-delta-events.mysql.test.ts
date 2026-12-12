@@ -1,4 +1,4 @@
-import { PrismaClient, WorkspaceRole } from "@prisma/client";
+import { ObjectType, PrismaClient, RecommendationFeedbackType, WorkspaceRole } from "@prisma/client";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -7,6 +7,7 @@ import EvolutionEventsPage from "@/app/(workspace)/reports/evolution/page";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { parseDeltaEventPage, readDeltaEventPage } from "@/lib/evolution/delta-event-read";
+import { recordRecommendationFeedbackDelta } from "@/lib/evolution/delta-event.service";
 import {
   addBusinessMember, businessRequest, claimBusinessAccessToken, createBusinessWorkspace,
   databaseNow, enableBusinessActionChannel,
@@ -171,5 +172,22 @@ const earlier = new Date("2026-01-02T08:29:00.123Z");
     const other = renderToStaticMarkup(await EvolutionEventsPage({ searchParams: Promise.resolve({}) }));
     expect(other).toContain("policy_changed");
     expect(other).not.toContain("blocker_created");
+  });
+
+  it("records ordinary recommendation feedback through the existing writer with its priority", async () => {
+    for (const [feedbackType, eventType, importance] of [
+      [RecommendationFeedbackType.APPROVED, "recommendation_approved", 64],
+      [RecommendationFeedbackType.REJECTED, "recommendation_rejected", 78],
+      [RecommendationFeedbackType.EDITED_AND_APPROVED, "recommendation_edited_and_approved", 72],
+    ] as const) {
+      const row = await recordRecommendationFeedbackDelta({
+        workspaceId: alpha, actorId: alphaMember.actor.userId, recommendationId: "synthetic-recommendation",
+        recommendationObjectType: ObjectType.OPPORTUNITY, recommendationObjectId: "synthetic-opportunity",
+        actionType: "fixture-feedback", feedbackType,
+      });
+      expect(await db.deltaEvent.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({
+        eventType, importance, objectType: ObjectType.OPPORTUNITY, sourceType: "RecommendationFeedback",
+      });
+    }
   });
 });
