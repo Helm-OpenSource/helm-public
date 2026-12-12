@@ -55,6 +55,11 @@ type SettingsRiskThreshold = keyof typeof import("@/data/constants").riskLabels;
 type SettingsRole = keyof typeof import("@/data/constants").roleLabels;
 
 export type SettingsClientProps = {
+  showSeatDevices?: boolean;
+  showMailboxEntry?: boolean;
+  showAiAccess?: boolean;
+  passwordResetMemberIds?: string[];
+  activationMemberIds?: string[];
   data: {
     workspace: {
       id: string;

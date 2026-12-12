@@ -28,6 +28,7 @@ type AppShellProps = {
   canAccessTenantHealth: boolean;
   isHelmReserved: boolean;
   pendingApprovals: number;
+  hasUnreadReminders: boolean;
   notificationCount: number;
   alerts: Array<{
     id: string;
@@ -75,6 +76,7 @@ export function AppShell({
   canAccessTenantHealth,
   isHelmReserved,
   pendingApprovals,
+  hasUnreadReminders,
   notificationCount,
   alerts,
   quickCreateData,
@@ -112,6 +114,7 @@ export function AppShell({
             workspaceName={workspaceName}
             brandLabel={brandLabel}
             pendingApprovals={pendingApprovals}
+            hasUnreadReminders={hasUnreadReminders}
             navExtensionClusters={navExtensionClusters}
             basePresetKey={basePresetKey}
             showCaioPrimaryNavigation={showCaioPrimaryNavigation}
@@ -126,6 +129,7 @@ export function AppShell({
               workspaceName={workspaceName}
               brandLabel={brandLabel}
               pendingApprovals={pendingApprovals}
+              hasUnreadReminders={hasUnreadReminders}
               navExtensionClusters={navExtensionClusters}
               basePresetKey={basePresetKey}
               showCaioPrimaryNavigation={showCaioPrimaryNavigation}

@@ -4,11 +4,17 @@ import { db } from "@/lib/db";
 export async function getWorkspaceLayoutData(workspaceId: string, userId: string) {
   const dayStart = startOfDay(new Date());
   const dayEnd = endOfDay(new Date());
+  const unreadNotificationScope = {
+    workspaceId,
+    OR: [{ userId }, { userId: null }],
+    readAt: null,
+  };
 
   const [
     membership,
     pendingApprovals,
     notifications,
+    unreadReminder,
     pendingTasks,
     todayMeetings,
     highRiskOpportunities,
@@ -28,13 +34,13 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
       },
     }),
     db.notification.findMany({
-      where: {
-        workspaceId,
-        OR: [{ userId }, { userId: null }],
-        readAt: null,
-      },
+      where: unreadNotificationScope,
       orderBy: { createdAt: "desc" },
       take: 6,
+    }),
+    db.notification.findFirst({
+      where: { ...unreadNotificationScope, type: "REMINDER" },
+      select: { id: true },
     }),
     db.approvalTask.findMany({
       where: {
@@ -173,6 +179,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
   return {
     membership,
     pendingApprovals,
+    hasUnreadReminders: unreadReminder !== null,
     notificationCount: alerts.length,
     alerts,
     quickCreateData: {

@@ -1,4 +1,14 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+
+/* Scan application sources, excluding generated bundles, fixtures and caches. */
+@source "../app/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../components/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../features/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../extensions/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../hooks/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../lib/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../data/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../integrations/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
 
 :root {
   --font-plex-sans:

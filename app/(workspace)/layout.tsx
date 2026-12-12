@@ -58,6 +58,7 @@ export default async function WorkspaceLayout({
     canAccessTenantHealth: boolean;
     isHelmReserved: boolean;
     pendingApprovals: number;
+    hasUnreadReminders: boolean;
     notificationCount: number;
     alerts: Awaited<ReturnType<typeof getWorkspaceLayoutData>>["alerts"];
     quickCreateData: Awaited<
@@ -159,6 +160,7 @@ export default async function WorkspaceLayout({
       canAccessTenantHealth: canAccessTenantHealthWorkspace(workspace),
       isHelmReserved: isHelmReservedWorkspace(workspace),
       pendingApprovals: layoutData.pendingApprovals,
+      hasUnreadReminders: layoutData.hasUnreadReminders,
       notificationCount: layoutData.notificationCount,
       alerts: layoutData.alerts,
       quickCreateData: layoutData.quickCreateData,

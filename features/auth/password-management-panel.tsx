@@ -1,18 +1,17 @@
 "use client";
 import { useState } from "react";
 import { changePasswordAction } from "./password-actions";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-export function PasswordManagementPanel({ english, account, canReset, members }: {
-  english: boolean; account: string; canReset: boolean; members: Array<{ id: string; label: string }>;
+import { Button } from "@/components/ui/antd-action-button";
+import { Input } from "antd";
+export function PasswordManagementPanel({ english, account, membershipId }: {
+  english: boolean; account: string; membershipId?: string;
 }) {
-  const [target, setTarget] = useState("");
+  const target = membershipId;
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [done, setDone] = useState(false);
   const t = (zh: string, en: string) => english ? en : zh;
   return <section className="mx-auto w-full max-w-xl space-y-6 p-6">
-    <h1 className="text-xl font-semibold">{t("账号安全", "Account security")}</h1>
     <p className="break-all">{account}</p>
     <form method="post" className="space-y-4" onSubmit={async event => {
       event.preventDefault();
@@ -32,11 +31,6 @@ export function PasswordManagementPanel({ english, account, canReset, members }:
       finally { setPending(false); }
     }}>
       <fieldset disabled={pending || done} className="space-y-4">
-        {canReset && <label className="block">{t("操作账号", "Account to change")}
-          <select className="mt-1 w-full rounded-md border bg-background p-2" value={target} onChange={e => { setTarget(e.target.value); setMessage(""); e.currentTarget.form?.reset(); }}>
-            <option value="">{t("我自己", "My account")}</option>{members.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-          </select>
-        </label>}
         <label className="block">{t("我的当前密码", "My current password")}<Input name="currentPassword" type="password" autoComplete="current-password" required maxLength={256} /></label>
         <label className="block">{t("新密码（8–256 位，包含字母和数字）", "New password (8–256 characters, letters and digits)")}<Input name="newPassword" type="password" autoComplete="new-password" required minLength={8} maxLength={256} /></label>
         <label className="block">{t("确认新密码", "Confirm new password")}<Input name="confirmation" type="password" autoComplete="new-password" required minLength={8} maxLength={256} /></label>

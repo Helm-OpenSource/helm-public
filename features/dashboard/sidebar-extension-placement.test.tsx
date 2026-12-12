@@ -110,13 +110,16 @@ function renderSidebar(input: {
   clusters: ReadonlyArray<WorkspaceNavExtensionCluster>;
   workstation?: MemberRoleHomeWorkstation | null;
   canReviewGovernedActions?: boolean;
+  pendingApprovals?: number;
+  hasUnreadReminders?: boolean;
   memberMailEnabled?: boolean;
 }) {
   uiState.controlTowerHome = input.controlTowerHome;
   return render(
     <Sidebar
       workspaceName="Sample workspace"
-      pendingApprovals={0}
+      pendingApprovals={input.pendingApprovals ?? 0}
+      hasUnreadReminders={input.hasUnreadReminders ?? false}
       navExtensionClusters={input.clusters}
       showCaioPrimaryNavigation={false}
       canReviewGovernedActions={input.canReviewGovernedActions ?? false}
@@ -146,6 +149,26 @@ function extensionHrefs(cluster: WorkspaceNavExtensionCluster) {
 afterEach(() => {
   cleanup();
   uiState.controlTowerHome = false;
+});
+
+describe("sidebar attention cards", () => {
+  it.each([
+    { hasUnreadReminders: false, pendingApprovals: 0, canReviewGovernedActions: true, showReview: false },
+    { hasUnreadReminders: true, pendingApprovals: 0, canReviewGovernedActions: true, showReview: false },
+    { hasUnreadReminders: false, pendingApprovals: 2, canReviewGovernedActions: true, showReview: true },
+    { hasUnreadReminders: true, pendingApprovals: 2, canReviewGovernedActions: true, showReview: true },
+    { hasUnreadReminders: false, pendingApprovals: 2, canReviewGovernedActions: false, showReview: false },
+  ])("uses unread reminders and authorized pending reviews independently (%o)", ({
+    hasUnreadReminders, pendingApprovals, canReviewGovernedActions, showReview,
+  }) => {
+    renderSidebar({
+      controlTowerHome: false, clusters: [], hasUnreadReminders, pendingApprovals, canReviewGovernedActions,
+    });
+
+    expect(Boolean(screen.queryByText("经营控制层"))).toBe(hasUnreadReminders);
+    expect(Boolean(screen.queryByText("待你点的复核"))).toBe(showReview);
+    expect(Boolean(screen.queryByRole("link", { name: "去复核" }))).toBe(showReview);
+  });
 });
 
 describe("getSidebarExtensionPlacement", () => {

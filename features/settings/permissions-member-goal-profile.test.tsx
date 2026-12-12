@@ -3,11 +3,19 @@
  */
 
 import "@testing-library/jest-dom/vitest";
-import { createElement } from "react";
-import { render, screen, within } from "@testing-library/react";
+import { ConfigProvider } from "antd";
+import { createElement, type PropsWithChildren, type ReactElement } from "react";
+import { render as testRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamPermissionsCard } from "@/features/settings/components/permissions-settings";
+
+function render(element: ReactElement) {
+  return testRender(element, {
+    wrapper: ({ children }: PropsWithChildren) =>
+      createElement(ConfigProvider, { theme: { token: { motion: false } } }, children),
+  });
+}
 
 const baseProps = {
   activeMembershipRole: "OWNER" as const,
@@ -117,6 +125,23 @@ beforeEach(() => {
   });
 });
 
+beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: false,
+    media: query,
+    addListener() {},
+    removeListener() {},
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+  })));
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
 });
@@ -132,9 +157,13 @@ describe("team permissions member goal profile", () => {
 
     const table = screen.getByRole("table", { name: "成员列表" });
     expect(within(table).queryByRole("textbox")).not.toBeInTheDocument();
+    expect(within(table).getAllByRole("columnheader").map(header => header.textContent?.trim()).filter(Boolean)).toEqual(
+      ["成员", "职位", "角色", "分组", "状态", "操作"],
+    );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await userEvent.click(within(table).getByRole("button", { name: "编辑" }));
-    expect(screen.getByRole("dialog", { name: "编辑成员 · 管理员" })).toBeVisible();
+    await userEvent.click(within(table).getByRole("button", { name: "更多操作" }));
+    await userEvent.click(await screen.findByRole("menuitem", { name: "编辑成员" }));
+    await waitFor(() => expect(within(screen.getByRole("dialog")).getByText("编辑成员 · 管理员")).toBeVisible());
     expect(screen.getByText("目标与职责")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "保存目标与职责" })).toBeInTheDocument();
     expect(screen.getByDisplayValue("本月销售推进")).toBeInTheDocument();
@@ -148,12 +177,13 @@ describe("team permissions member goal profile", () => {
     }));
     const trigger = screen.getByRole("button", { name: "添加成员" });
     await userEvent.click(trigger);
-    const dialog = screen.getByRole("dialog", { name: "添加成员" });
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByText("添加成员", { exact: true })).toBeVisible());
     expect(within(dialog).getByPlaceholderText("成员邮箱或手机号")).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "添加团队成员" })).toBeDisabled();
     await userEvent.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
   it("hides goal profile editor when canManageMembers is false", () => {
@@ -164,7 +194,7 @@ describe("team permissions member goal profile", () => {
       }),
     );
 
-    expect(screen.queryByRole("button", { name: "编辑" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "添加成员" })).not.toBeInTheDocument();
     expect(screen.queryByText("目标与职责")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "保存目标与职责" })).not.toBeInTheDocument();
@@ -190,6 +220,7 @@ describe("team permissions member goal profile", () => {
       }),
     );
 
+    await userEvent.click(screen.getByText("成员邀请与坐席绑定"));
     expect(
       await screen.findByRole("button", { name: "绑定坐席" }),
     ).toBeInTheDocument();
@@ -237,6 +268,7 @@ describe("team permissions member goal profile", () => {
       }),
     );
 
+    await user.click(screen.getByText("成员邀请与坐席绑定"));
     await user.click(await screen.findByRole("button", { name: "绑定坐席" }));
     const provisionButton = await screen.findByRole("button", { name: "自动开通" });
     expect(provisionButton).toBeDisabled();

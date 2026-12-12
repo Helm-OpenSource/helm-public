@@ -1,15 +1,14 @@
 "use client";
 
-import Link from "next/link";
+import { Collapse } from "antd";
 import type { Dispatch, SetStateAction } from "react";
 import type { UiLocale } from "@/lib/i18n/config";
 import type { UiMessages } from "@/lib/i18n/messages";
 import type { WorkspaceFeatureFlags } from "@/lib/workspace-ops";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { TabsContent } from "@/components/ui/tabs";
+import { Select } from "antd";
+import { Card as AntCard, Switch } from "antd";
 import { StatusHint } from "./settings-display";
 
 const workspaceFeatureFlagLabels = {
@@ -57,14 +56,9 @@ export function PilotSettingsTab({
   setPilotDraft,
 }: PilotSettingsTabProps) {
   return (
-    <TabsContent value="pilot">
-      <div className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]">
-        <Card>
-          <CardHeader>
-            <CardTitle>{pilotMessages.title}</CardTitle>
-            <CardDescription>{pilotMessages.description}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
+    <div className="flex min-w-0 flex-col gap-4">
+        <AntCard size="small" title={english ? "Operating settings" : "运行设置"}>
+          <div className="flex min-w-0 flex-col gap-4">
             {!canManageOperationalControls ? (
               <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
                 {english
@@ -75,48 +69,22 @@ export function PilotSettingsTab({
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
                 <label className="text-sm font-medium text-[color:var(--foreground)]">{pilotMessages.locale}</label>
-                <Select
-                  disabled={!canManageOperationalControls || pending}
-                  value={pilotDraft.defaultLocale}
-                  onValueChange={(value) =>
+                <Select virtual={false} disabled={!canManageOperationalControls || pending} value={pilotDraft.defaultLocale} onChange={(value) =>
                     setPilotDraft((current) => ({
                       ...current,
                       defaultLocale: value === "en-US" ? "en-US" : "zh-CN",
                     }))
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="zh-CN">{english ? "Chinese" : "中文"}</SelectItem>
-                    <SelectItem value="en-US">English</SelectItem>
-                  </SelectContent>
-                </Select>
+                  } options={[{ value: "zh-CN", label: english ? "Chinese" : "中文" }, { value: "en-US", label: "English" }]} />
               </div>
 
               <div className="space-y-2">
                 <label className="text-sm font-medium text-[color:var(--foreground)]">{pilotMessages.retention}</label>
-                <Select
-                  disabled={!canManageOperationalControls || pending}
-                  value={String(pilotDraft.dataRetentionDays)}
-                  onValueChange={(value) =>
+                <Select virtual={false} disabled={!canManageOperationalControls || pending} value={String(pilotDraft.dataRetentionDays)} onChange={(value) =>
                     setPilotDraft((current) => ({
                       ...current,
                       dataRetentionDays: Number(value),
                     }))
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="30">{english ? "30 days" : "30 天"}</SelectItem>
-                    <SelectItem value="60">{english ? "60 days" : "60 天"}</SelectItem>
-                    <SelectItem value="90">{english ? "90 days" : "90 天"}</SelectItem>
-                    <SelectItem value="180">{english ? "180 days" : "180 天"}</SelectItem>
-                  </SelectContent>
-                </Select>
+                  } options={[{ value: "30", label: english ? "30 days" : "30 天" }, { value: "60", label: english ? "60 days" : "60 天" }, { value: "90", label: english ? "90 days" : "90 天" }, { value: "180", label: english ? "180 days" : "180 天" }]} />
               </div>
             </div>
 
@@ -134,7 +102,7 @@ export function PilotSettingsTab({
                   <Switch
                     disabled={!canManageOperationalControls || pending}
                     checked={pilotDraft.pilotMode}
-                    onCheckedChange={(checked) =>
+                    onChange={(checked) =>
                       setPilotDraft((current) => ({
                         ...current,
                         pilotMode: checked,
@@ -157,7 +125,7 @@ export function PilotSettingsTab({
                   <Switch
                     disabled={!canManageOperationalControls || pending}
                     checked={pilotDraft.captureConsentRequired}
-                    onCheckedChange={(checked) =>
+                    onChange={(checked) =>
                       setPilotDraft((current) => ({
                         ...current,
                         captureConsentRequired: checked,
@@ -168,8 +136,8 @@ export function PilotSettingsTab({
               </div>
             </div>
 
-            <div className="theme-surface-panel space-y-3 rounded-2xl px-4 py-4">
-              <p className="text-sm font-semibold text-[color:var(--foreground)]">{pilotMessages.flags}</p>
+            <Collapse size="small" items={[{ key: "details", label: <>{pilotMessages.flags}</>, children: <>
+
               <div className="grid gap-3 md:grid-cols-2">
                 {(Object.entries(pilotDraft.featureFlags) as Array<[keyof WorkspaceFeatureFlags, boolean]>).map(([key, value]) => (
                   <div key={key} className="theme-surface-panel-soft flex items-center justify-between rounded-2xl px-4 py-3">
@@ -190,7 +158,7 @@ export function PilotSettingsTab({
                     <Switch
                       disabled={!canManageOperationalControls || pending}
                       checked={value}
-                      onCheckedChange={(checked) =>
+                      onChange={(checked) =>
                         setPilotDraft((current) => ({
                           ...current,
                           featureFlags: {
@@ -203,7 +171,7 @@ export function PilotSettingsTab({
                   </div>
                 ))}
               </div>
-            </div>
+            </> }]} />
 
             <div className="workspace-panel-muted rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
               {pilotMessages.hint}
@@ -213,12 +181,12 @@ export function PilotSettingsTab({
               <Button onClick={saveOperationalControls} disabled={pending || !canManageOperationalControls}>
                 {pilotMessages.save}
               </Button>
-              <Button variant="secondary" asChild>
-                <Link href="/diagnostics">{pilotMessages.diagnostics}</Link>
-              </Button>
+              <Button variant="secondary" href="/diagnostics">{pilotMessages.diagnostics}</Button>
             </div>
-          </CardContent>
-        </Card>
+          </div>
+        </AntCard>
+
+        <Collapse size="small" items={[{ key: "details", label: <>{english ? "Current trial boundary" : "当前试点边界"}</>, children: <>
 
         <Card>
           <CardHeader>
@@ -246,7 +214,7 @@ export function PilotSettingsTab({
             />
           </CardContent>
         </Card>
-      </div>
-    </TabsContent>
+        </> }]} />
+    </div>
   );
 }

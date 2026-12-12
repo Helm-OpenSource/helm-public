@@ -1,7 +1,9 @@
 "use client";
 
+import { ArrowRightOutlined, DownOutlined, RightOutlined } from "@ant-design/icons";
+
 import Link from "next/link";
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import type {
   CustomEngagementStatus,
@@ -24,15 +26,10 @@ import {
 import { useWorkspaceUi } from "@/components/providers/workspace-ui-provider";
 import { CustomerAssetFocusStrip } from "@/components/shared/customer-asset-focus-strip";
 import { EmptyState } from "@/components/shared/empty-state";
-import {
-  SystemJudgementSummary,
-  systemJudgementDetailsClassName,
-} from "@/components/shared/system-judgement-summary";
 import { ObjectContextOperatingSummary } from "@/components/shared/object-context-operating-summary";
-import { PageHeader } from "@/components/shared/page-header";
 import { ActionModeBadge } from "@/components/shared/status-badges";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,
@@ -40,17 +37,14 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
+import { Input } from "antd";
+import { Select } from "antd";
+import { Switch } from "antd";
+import { Button as AntButton, Card as AntCard, Collapse, ConfigProvider, Dropdown, Modal, Tabs, theme as antTheme } from "antd";
+import { PasswordManagementPanel } from "@/features/auth/password-management-panel";
+import { SeatDevicesClient } from "@/features/seat-device/seat-devices-client";
+import { Input as TextInput } from "antd";
+const Textarea = TextInput.TextArea;
 import {
   actionModeLabels,
   actionTypeLabels,
@@ -66,7 +60,6 @@ import {
   getLocalizedRoleLabels,
 } from "@/lib/i18n/labels";
 import type { ParticipantPortalInviteIssuanceState } from "@/lib/auth/participant-portal-invite-state";
-import { getWorkspaceStory } from "@/lib/presentation/workspace-story";
 import { safeParseJson } from "@/lib/utils";
 import { formatSettingsDateLabel } from "@/features/settings/settings-date-labels";
 import {
@@ -380,7 +373,22 @@ export function SettingsClient({
   billingState,
   connectorConfig,
   llmConfig,
+  showSeatDevices = false,
+  showMailboxEntry = false,
+  showAiAccess = false,
+  passwordResetMemberIds = [],
+  activationMemberIds = [],
 }: SettingsClientProps) {
+  const [selfPasswordOpen, setSelfPasswordOpen] = useState(false);
+  const [darkMode, setDarkMode] = useState(false);
+  useEffect(() => {
+    const root = document.documentElement;
+    const syncTheme = () => setDarkMode(root.dataset.theme === "dark");
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(root, { attributeFilter: ["data-theme"] });
+    return () => observer.disconnect();
+  }, []);
   const data = normalizeSettingsClientData(rawData);
   const router = useRouter();
   const [pending, startTransition] = useTransition();
@@ -393,7 +401,6 @@ export function SettingsClient({
     captureConsentRequired,
     dataRetentionDays,
     featureFlags,
-    demoMode,
   } = useWorkspaceUi();
   const currentUserId = data.organizationSummary.currentUserId;
   const gmailConnector = pickConnectorForCurrentUser(data.connectors, {
@@ -568,9 +575,10 @@ export function SettingsClient({
   const policyRulesReadable =
     settingsAdminView || (data.organizationSummary.policyRulesReadable ?? false);
   const activeTab = resolveSettingsTabForView(
-    connectorState.tab,
+    connectorState.tab || "permissions",
     settingsAdminView,
     policyRulesReadable,
+    showSeatDevices,
   );
   const [pilotDraft, setPilotDraft] = useState({
     defaultLocale: locale,
@@ -596,13 +604,9 @@ export function SettingsClient({
       value,
       settingsAdminView,
       policyRulesReadable,
+      showSeatDevices,
     );
     if (tab === activeTab) {
-      return;
-    }
-
-    if (typeof window !== "undefined") {
-      window.location.assign(`/settings?tab=${tab}`);
       return;
     }
 
@@ -619,7 +623,6 @@ export function SettingsClient({
     defaultStrategies
       .map((strategy) => formatSettingsCommercialText(strategy, english))
       .join(" · ") || (english ? "Not set" : "未设置");
-  const pageStory = getWorkspaceStory("settings", locale, demoMode);
   const actionModeLabelsByLocale = getLocalizedActionModeLabels(locale);
   const actionTypeLabelsByLocale = getLocalizedActionTypeLabels(locale);
   const policyGuidesByLocale = getLocalizedPolicyGuides(locale);
@@ -2661,35 +2664,139 @@ export function SettingsClient({
     data.memberships.find((membership) => membership.user.id === currentUserId) ??
     null;
 
+  const settingsTheme = {
+    algorithm: darkMode ? antTheme.darkAlgorithm : antTheme.defaultAlgorithm,
+    token: { colorPrimary: "#2458d3", fontFamily: "inherit", borderRadius: 8 },
+    components: { Card: { headerHeightSM: 44, headerPaddingSM: 22, bodyPaddingSM: 20 } },
+  };
+  const collapseTokens = antTheme.getDesignToken(settingsTheme);
+  const hasConnectorErrors = data.integrationSummary.connectorErrorCount > 0;
+
   return (
-    <div className="workspace-surface-stack">
-      <PageHeader
-        eyebrow={pageStory.eyebrow}
-        title={messages.settings.title}
-        english={english}
-        actions={
-          canManagePolicies || canManageWorkspaceSetup ? (
-            <>
-              {canManagePolicies ? (
-                <Button
-                  variant="secondary"
-                  onClick={restoreDefaults}
-                  disabled={pending}
-                >
-                  {messages.settings.restoreDefaults}
-                </Button>
-              ) : null}
-              {canManageWorkspaceSetup ? (
-                <Button asChild variant="secondary">
-                  <Link href="/setup">{messages.settings.rerunSetup}</Link>
-                </Button>
-              ) : null}
-            </>
-          ) : null
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[25px] font-semibold leading-8">{english ? "Workspace settings" : "工作区设置"}</h1>
+        {(canManagePolicies || canManageWorkspaceSetup) && (
+          <Dropdown trigger={["click"]} menu={{ items: [
+            ...(canManagePolicies ? [{
+              key: "restore", label: messages.settings.restoreDefaults, disabled: pending, onClick: restoreDefaults,
+            }] : []),
+            ...(canManageWorkspaceSetup ? [{
+              key: "setup", label: <Link href="/setup">{messages.settings.rerunSetup}</Link>,
+            }] : []),
+          ] }}>
+            <AntButton icon={<DownOutlined aria-hidden />} iconPlacement="end" autoInsertSpace={false}>{english ? "More" : "更多"}</AntButton>
+          </Dropdown>
+        )}
+      </div>
+
+      <SettingsConnectorBanner
+        message={
+          connectorState.status
+            ? formatConnectorBannerMessage(connectorState, english)
+            : null
+        }
+        tone={
+          connectorState.status
+            ? connectorState.status === "connected"
+              ? "success"
+              : "warning"
+            : null
         }
       />
 
-      <SettingsOrganizationCard
+      <ConfigProvider button={{ classNames: { content: "text-inherit" } }}
+        theme={settingsTheme}>
+        <Tabs activeKey={activeTab} onChange={navigateSettingsTab} destroyOnHidden tabBarStyle={{ marginBottom: 18 }} items={[
+        { key: "permissions", label: english ? "Team management" : "团队管理", children: (
+          <div className="flex min-w-0 flex-col gap-4">
+            <TeamPermissionsCard
+              passwordResetMemberIds={passwordResetMemberIds}
+              activationMemberIds={activationMemberIds}
+              activeMembershipRole={data.organizationSummary.activeMembershipRole}
+              activeOwnerCount={activeOwnerCount}
+              addMember={addMember}
+              canManageConnectors={canManageConnectors}
+              canManageMembers={canManageMembers}
+              dingtalkDirectoryInviteDryRun={data.dingtalkDirectoryInviteDryRun}
+              currentUserId={currentUserId}
+              english={english}
+              inviteGuidance={inviteGuidance}
+              inviteSelectedDingTalkDirectoryUsers={
+                inviteSelectedDingTalkDirectoryUsers
+              }
+              dingtalkInvitePending={dingtalkInvitePending}
+              memberDraft={memberDraft}
+              memberships={data.memberships}
+              pending={pending}
+              roleLabelsByLocale={roleLabelsByLocale}
+              rolePresetOptions={rolePresetOptions}
+              setMemberDraft={setMemberDraft}
+              transferOwnership={transferOwnership}
+              updateMemberGoalProfile={updateMemberGoalProfile}
+              updateMemberGroupTag={updateMemberGroupTag}
+              updateMemberLifecycle={updateMemberLifecycle}
+              updateMemberRole={updateMemberRole}
+            />
+            {(() => {
+              const currentMembership =
+                data.memberships.find(
+                  (membership) => membership.user.id === currentUserId,
+                ) ?? null;
+
+              return currentMembership ? (
+                <Collapse size="small" items={[{ key: "details", label: <>{english ? "My role and work definition" : "我的角色预设与工作定义"}</>, children: <>
+
+                <MemberDefinitionCard
+                  locale={locale}
+                  workspace={{
+                    name:
+                      data.workspace?.name ??
+                      (english ? "Current workspace" : "当前工作区"),
+                    profileType: data.workspace?.profileType ?? null,
+                    focusAreas: data.workspace?.focusAreas ?? null,
+                    configuration: data.workspace?.configuration ?? null,
+                  }}
+                  currentMembership={currentMembership}
+                />
+                </> }]} />
+              ) : null;
+            })()}
+            {canReadOrganizationAudit && (
+              <Collapse size="small" items={[{ key: "details", label: <>{english ? "Organization audit" : "组织管理员审计"}</>, children: <>
+
+            <RecentOrgAdminAudit
+              canReadOrganizationAudit={canReadOrganizationAudit}
+              english={english}
+              organizationAudit={data.organizationAudit}
+            />
+              </> }]} />
+            )}
+            {canReadOrganizationAudit && (
+              <Collapse size="small" items={[{ key: "details", label: <>{english ? "Governance support pack and sessions" : "组织治理支持包与认证会话"}</>, children: <>
+
+            <OrgAdminGovernanceSupportPack
+              capabilities={orgAdminGovernanceCapabilities}
+              currentAuthSessionId={
+                data.organizationSummary.currentAuthSessionId
+              }
+              english={english}
+              organizationGovernance={data.organizationGovernance}
+              pending={pending}
+              revokeAuthSession={revokeAuthSession}
+              revokeAuthSessionsByScope={revokeAuthSessionsByScope}
+              rotateCurrentAuthSession={rotateCurrentAuthSession}
+            />
+              </> }]} />
+            )}
+          </div>
+        ) },
+        ...(showSeatDevices ? [{ key: "seat-devices", label: english ? "Seat devices" : "坐席客户端设备", children: (
+          <SeatDevicesClient embedded english={english} />
+        ) }] : []),
+        { key: "account", label: messages.settings.tabs.account, children: (
+          <div className="flex min-w-0 flex-col gap-4">
+            <SettingsOrganizationCard
         currentAccessStateLabel={currentAccessStateLabel}
         defaultStrategiesSummary={defaultStrategiesSummary}
         english={english}
@@ -2707,58 +2814,17 @@ export function SettingsClient({
         }
         workspace={data.workspace}
       />
-
-      <SettingsConnectorBanner
-        message={
-          connectorState.status
-            ? formatConnectorBannerMessage(connectorState, english)
-            : null
-        }
-        tone={
-          connectorState.status
-            ? connectorState.status === "connected"
-              ? "success"
-              : "warning"
-            : null
-        }
-      />
-
-      <Tabs defaultValue={activeTab} onValueChange={navigateSettingsTab}>
-        <TabsList className="relative z-20 pointer-events-auto">
-          <TabsTrigger value="account">
-            {messages.settings.tabs.account}
-          </TabsTrigger>
-          {settingsAdminView ? (
-            <>
-              <TabsTrigger value="billing">
-                {messages.settings.tabs.billing}
-              </TabsTrigger>
-              <TabsTrigger value="connectors">
-                {messages.settings.tabs.connectors}
-              </TabsTrigger>
-            </>
-          ) : null}
-          {policyRulesReadable ? (
-            <TabsTrigger value="policies">
-              {messages.settings.tabs.policies}
-            </TabsTrigger>
-          ) : null}
-          {settingsAdminView ? (
-            <TabsTrigger value="budgets">
-              {messages.settings.tabs.budgets}
-            </TabsTrigger>
-          ) : null}
-          <TabsTrigger value="permissions">
-            {messages.settings.tabs.permissions}
-          </TabsTrigger>
-          {settingsAdminView ? (
-            <TabsTrigger value="pilot">
-              {messages.settings.tabs.pilot}
-            </TabsTrigger>
-          ) : null}
-        </TabsList>
-
-        <AccountSettingsTab
+            <Modal title={english ? "Change password" : "修改密码"} open={selfPasswordOpen}
+              onCancel={() => setSelfPasswordOpen(false)} footer={null} destroyOnHidden>
+              <PasswordManagementPanel english={english} account={viewerMembership?.user.email ?? ""} />
+            </Modal>
+            {showAiAccess && !settingsAdminView && <Link className="inline-block underline" href="/settings/ai-access">{english ? "AI tool access" : "AI 工具接入（用 Codex / QwenWork / Claude Code / WorkBuddy 连接 CAIO）"}</Link>}
+            <AccountSettingsTab
+          securityControls={<section id="workspace-password" className="flex flex-wrap items-center justify-between gap-3 py-2">
+              <strong className="text-sm font-semibold">{english ? "Login password" : "登录密码"}</strong>
+              <AntButton onClick={() => setSelfPasswordOpen(true)}>{english ? "Change password" : "修改密码"}</AntButton>
+            </section>}
+          mailboxControls={showMailboxEntry && <Link className="inline-block underline" href="/settings/mailbox">{english ? "My mailbox" : "我的邮箱"}</Link>}
           createOrganization={createOrganization}
           crmSources={crmSources}
           data={data}
@@ -2775,9 +2841,13 @@ export function SettingsClient({
           setSelectedWorkspaceId={setSelectedWorkspaceId}
           switchOrganization={switchOrganization}
         />
-
-        <TabsContent value="billing">
-          <div className="space-y-6">
+            <SettingsCommonEntries diagnosticsEnabled={featureFlags.diagnosticsCenter} english={english}
+              navLabels={{ analytics: messages.shell.nav.analytics, diagnostics: messages.shell.nav.diagnostics,
+                imports: messages.shell.nav.imports, inbox: messages.shell.nav.inbox }} />
+          </div>
+        ) },
+        ...(settingsAdminView ? [{ key: "billing", label: messages.settings.tabs.billing, children: (
+          <div className="flex min-w-0 flex-col gap-4">
             <BillingOverviewPanels
               billingOperatingFoundationSummary={
                 billingOperatingFoundationSummary
@@ -2809,8 +2879,17 @@ export function SettingsClient({
               workerEntitlementNarrative={workerEntitlementNarrative}
             />
 
+            <BillingMetricsPanels
+              data={data}
+              english={english}
+              seatSummaryNarrative={seatSummaryNarrative}
+              usageSummaryNarrative={usageSummaryNarrative}
+            />
+
             {reservedCommercialReadable ? (
-              <>
+              <Collapse size="small" items={[{ key: "details", label: <>{english ? "Partner registry and settlement" : "伙伴登记、归因与结算"}</>, children: <>
+
+                <div className="mt-4 space-y-4">
                 <Card>
                   <CardHeader>
                     <CardTitle>
@@ -2975,28 +3054,16 @@ export function SettingsClient({
                             : "新增定制合作项目"}
                         </p>
                         <div className="mt-3 space-y-3">
-                          <Select
-                            value={customEngagementDraft.engagementType}
-                            onValueChange={(value) =>
+                          <Select virtual={false} value={customEngagementDraft.engagementType} onChange={(value) =>
                               setCustomEngagementDraft((current) => ({
                                 ...current,
                                 engagementType: value as CustomEngagementType,
                               }))
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {Object.entries(customEngagementTypeLabels).map(
+                            } options={[...((Object.entries(customEngagementTypeLabels).map(
                                 ([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label[english ? "en" : "zh"]}
-                                  </SelectItem>
+                                  ({ value: value, label: label[english ? "en" : "zh"] })
                                 ),
-                              )}
-                            </SelectContent>
-                          </Select>
+                              )) ?? [])]} />
                           <Input
                             value={customEngagementDraft.label}
                             onChange={(event) =>
@@ -3083,30 +3150,15 @@ export function SettingsClient({
                           <p className="text-sm font-semibold text-[color:var(--foreground)]">
                             {english ? "Worker publishers" : "能力发布方"}
                           </p>
-                          <Select
-                            value={publisherStatusFilter}
-                            onValueChange={(value) =>
+                          <Select virtual={false} value={publisherStatusFilter} onChange={(value) =>
                               setPublisherStatusFilter(
                                 value as PublisherProfileStatus | "ALL",
                               )
-                            }
-                          >
-                            <SelectTrigger className="w-[160px]">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="ALL">
-                                {english ? "All statuses" : "全部状态"}
-                              </SelectItem>
-                              {Object.entries(publisherProfileStatusLabels).map(
+                            } className="w-[160px]" options={[{ value: "ALL", label: english ? "All statuses" : "全部状态" }, ...((Object.entries(publisherProfileStatusLabels).map(
                                 ([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label[english ? "en" : "zh"]}
-                                  </SelectItem>
+                                  ({ value: value, label: label[english ? "en" : "zh"] })
                                 ),
-                              )}
-                            </SelectContent>
-                          </Select>
+                              )) ?? [])]} />
                         </div>
                         {visibleWorkerPublisherProfiles.length ? (
                           visibleWorkerPublisherProfiles.map((profile) => (
@@ -3166,31 +3218,18 @@ export function SettingsClient({
                                 </p>
                               ) : null}
                               <div className="mt-3">
-                                <Select
-                                  value={profile.status}
-                                  disabled={
+                                <Select virtual={false} value={profile.status} disabled={
                                     !canManageContributionRegistry || pending
-                                  }
-                                  onValueChange={(value) =>
+                                  } onChange={(value) =>
                                     updateWorkerPublisherProfileStatus(
                                       profile.id,
                                       value as PublisherProfileStatus,
                                     )
-                                  }
-                                >
-                                  <SelectTrigger className="w-[180px]">
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    {Object.entries(
+                                  } className="w-[180px]" options={[...((Object.entries(
                                       publisherProfileStatusLabels,
                                     ).map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label[english ? "en" : "zh"]}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
+                                      ({ value: value, label: label[english ? "en" : "zh"] })
+                                    ))) ?? [])]} />
                               </div>
                             </div>
                           ))
@@ -3215,30 +3254,15 @@ export function SettingsClient({
                           <p className="text-sm font-semibold text-[color:var(--foreground)]">
                             {english ? "Sales referrals" : "销售转介绍"}
                           </p>
-                          <Select
-                            value={salesReferralStatusFilter}
-                            onValueChange={(value) =>
+                          <Select virtual={false} value={salesReferralStatusFilter} onChange={(value) =>
                               setSalesReferralStatusFilter(
                                 value as SalesReferralStatus | "ALL",
                               )
-                            }
-                          >
-                            <SelectTrigger className="w-[160px]">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="ALL">
-                                {english ? "All statuses" : "全部状态"}
-                              </SelectItem>
-                              {Object.entries(salesReferralStatusLabels).map(
+                            } className="w-[160px]" options={[{ value: "ALL", label: english ? "All statuses" : "全部状态" }, ...((Object.entries(salesReferralStatusLabels).map(
                                 ([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label[english ? "en" : "zh"]}
-                                  </SelectItem>
+                                  ({ value: value, label: label[english ? "en" : "zh"] })
                                 ),
-                              )}
-                            </SelectContent>
-                          </Select>
+                              )) ?? [])]} />
                         </div>
                         {visibleSalesReferrals.length ? (
                           visibleSalesReferrals.map((referral) => (
@@ -3310,31 +3334,18 @@ export function SettingsClient({
                                 </p>
                               ) : null}
                               <div className="mt-3">
-                                <Select
-                                  value={referral.status}
-                                  disabled={
+                                <Select virtual={false} value={referral.status} disabled={
                                     !canManageContributionRegistry || pending
-                                  }
-                                  onValueChange={(value) =>
+                                  } onChange={(value) =>
                                     updateSalesReferralStatus(
                                       referral.id,
                                       value as SalesReferralStatus,
                                     )
-                                  }
-                                >
-                                  <SelectTrigger className="w-[180px]">
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    {Object.entries(
+                                  } className="w-[180px]" options={[...((Object.entries(
                                       salesReferralStatusLabels,
                                     ).map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label[english ? "en" : "zh"]}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
+                                      ({ value: value, label: label[english ? "en" : "zh"] })
+                                    ))) ?? [])]} />
                               </div>
                             </div>
                           ))
@@ -3360,54 +3371,24 @@ export function SettingsClient({
                             {english ? "Custom engagements" : "定制合作项目"}
                           </p>
                           <div className="flex gap-2">
-                            <Select
-                              value={customEngagementTypeFilter}
-                              onValueChange={(value) =>
+                            <Select virtual={false} value={customEngagementTypeFilter} onChange={(value) =>
                                 setCustomEngagementTypeFilter(
                                   value as CustomEngagementType | "ALL",
                                 )
-                              }
-                            >
-                              <SelectTrigger className="w-[140px]">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="ALL">
-                                  {english ? "All types" : "全部类型"}
-                                </SelectItem>
-                                {Object.entries(customEngagementTypeLabels).map(
+                              } className="w-[140px]" options={[{ value: "ALL", label: english ? "All types" : "全部类型" }, ...((Object.entries(customEngagementTypeLabels).map(
                                   ([value, label]) => (
-                                    <SelectItem key={value} value={value}>
-                                      {label[english ? "en" : "zh"]}
-                                    </SelectItem>
+                                    ({ value: value, label: label[english ? "en" : "zh"] })
                                   ),
-                                )}
-                              </SelectContent>
-                            </Select>
-                            <Select
-                              value={customEngagementStatusFilter}
-                              onValueChange={(value) =>
+                                )) ?? [])]} />
+                            <Select virtual={false} value={customEngagementStatusFilter} onChange={(value) =>
                                 setCustomEngagementStatusFilter(
                                   value as CustomEngagementStatus | "ALL",
                                 )
-                              }
-                            >
-                              <SelectTrigger className="w-[140px]">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="ALL">
-                                  {english ? "All statuses" : "全部状态"}
-                                </SelectItem>
-                                {Object.entries(
+                              } className="w-[140px]" options={[{ value: "ALL", label: english ? "All statuses" : "全部状态" }, ...((Object.entries(
                                   customEngagementStatusLabels,
                                 ).map(([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label[english ? "en" : "zh"]}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
+                                  ({ value: value, label: label[english ? "en" : "zh"] })
+                                ))) ?? [])]} />
                           </div>
                         </div>
                         {visibleCustomEngagements.length ? (
@@ -3490,31 +3471,18 @@ export function SettingsClient({
                                 </p>
                               ) : null}
                               <div className="mt-3">
-                                <Select
-                                  value={engagement.status}
-                                  disabled={
+                                <Select virtual={false} value={engagement.status} disabled={
                                     !canManageContributionRegistry || pending
-                                  }
-                                  onValueChange={(value) =>
+                                  } onChange={(value) =>
                                     updateCustomEngagementStatus(
                                       engagement.id,
                                       value as CustomEngagementStatus,
                                     )
-                                  }
-                                >
-                                  <SelectTrigger className="w-[180px]">
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    {Object.entries(
+                                  } className="w-[180px]" options={[...((Object.entries(
                                       customEngagementStatusLabels,
                                     ).map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label[english ? "en" : "zh"]}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
+                                      ({ value: value, label: label[english ? "en" : "zh"] })
+                                    ))) ?? [])]} />
                               </div>
                             </div>
                           ))
@@ -3562,47 +3530,21 @@ export function SettingsClient({
                           {english ? "Create payout profile" : "新增结算资料"}
                         </p>
                         <div className="mt-3 space-y-3">
-                          <Select
-                            value={payoutProfileDraft.beneficiaryType}
-                            onValueChange={(value) =>
+                          <Select virtual={false} value={payoutProfileDraft.beneficiaryType} onChange={(value) =>
                               setPayoutProfileDraft((current) => ({
                                 ...current,
                                 beneficiaryType:
                                   value as PayoutProfileBeneficiaryType,
                                 beneficiaryId: "",
                               }))
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="WORKER_PUBLISHER">
-                                {
-                                  revenueBeneficiaryLabels.WORKER_PUBLISHER[
+                            } options={[{ value: "WORKER_PUBLISHER", label: revenueBeneficiaryLabels.WORKER_PUBLISHER[
                                     english ? "en" : "zh"
-                                  ]
-                                }
-                              </SelectItem>
-                              <SelectItem value="SALES_REFERRAL">
-                                {
-                                  revenueBeneficiaryLabels.SALES_REFERRAL[
+                                  ] }, { value: "SALES_REFERRAL", label: revenueBeneficiaryLabels.SALES_REFERRAL[
                                     english ? "en" : "zh"
-                                  ]
-                                }
-                              </SelectItem>
-                              <SelectItem value="CUSTOM_SERVICES">
-                                {
-                                  revenueBeneficiaryLabels.CUSTOM_SERVICES[
+                                  ] }, { value: "CUSTOM_SERVICES", label: revenueBeneficiaryLabels.CUSTOM_SERVICES[
                                     english ? "en" : "zh"
-                                  ]
-                                }
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <Select
-                            value={payoutProfileDraft.beneficiaryId}
-                            onValueChange={(value) =>
+                                  ] }]} />
+                          <Select virtual={false} value={payoutProfileDraft.beneficiaryId} onChange={(value) =>
                               setPayoutProfileDraft((current) => ({
                                 ...current,
                                 beneficiaryId: value,
@@ -3613,23 +3555,11 @@ export function SettingsClient({
                                         (option) => option.id === value,
                                       )?.label ?? current.displayName),
                               }))
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue
-                                placeholder={
+                            } placeholder={
                                   english ? "Select beneficiary" : "选择受益方"
-                                }
-                              />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {payoutProfileOptions.map((option) => (
-                                <SelectItem key={option.id} value={option.id}>
-                                  {option.label}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
+                                } options={[...((payoutProfileOptions.map((option) => (
+                                ({ value: option.id, label: option.label })
+                              ))) ?? [])]} />
                           <Input
                             value={payoutProfileDraft.displayName}
                             onChange={(event) =>
@@ -3701,7 +3631,7 @@ export function SettingsClient({
                             </div>
                             <Switch
                               checked={payoutProfileDraft.invoiceRequired}
-                              onCheckedChange={(checked) =>
+                              onChange={(checked) =>
                                 setPayoutProfileDraft((current) => ({
                                   ...current,
                                   invoiceRequired: checked,
@@ -3849,31 +3779,18 @@ export function SettingsClient({
                                 </p>
                               ) : null}
                               <div className="mt-3">
-                                <Select
-                                  value={profile.status}
-                                  disabled={
+                                <Select virtual={false} value={profile.status} disabled={
                                     !canManageManualSettlement || pending
-                                  }
-                                  onValueChange={(value) =>
+                                  } onChange={(value) =>
                                     updateBeneficiaryPayoutProfileStatus(
                                       profile.id,
                                       value as PayoutProfileStatus,
                                     )
-                                  }
-                                >
-                                  <SelectTrigger className="w-[180px]">
-                                    <SelectValue />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    {Object.entries(
+                                  } className="w-[180px]" options={[...((Object.entries(
                                       payoutProfileStatusLabels,
                                     ).map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label[english ? "en" : "zh"]}
-                                      </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
+                                      ({ value: value, label: label[english ? "en" : "zh"] })
+                                    ))) ?? [])]} />
                               </div>
                             </div>
                           ))
@@ -3935,48 +3852,18 @@ export function SettingsClient({
                         </p>
                       </div>
                       <div className="flex gap-2">
-                        <Select
-                          value={programApplicationProgramFilter}
-                          onValueChange={setProgramApplicationProgramFilter}
-                        >
-                          <SelectTrigger className="w-[180px]">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="ALL">
-                              {english ? "All programs" : "全部合作项目"}
-                            </SelectItem>
-                            {data.partnerPrograms.map((program) => (
-                              <SelectItem key={program.id} value={program.id}>
-                                {program.title}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        <Select
-                          value={programApplicationStatusFilter}
-                          onValueChange={(value) =>
+                        <Select virtual={false} value={programApplicationProgramFilter} onChange={setProgramApplicationProgramFilter} className="w-[180px]" options={[{ value: "ALL", label: english ? "All programs" : "全部合作项目" }, ...((data.partnerPrograms.map((program) => (
+                              ({ value: program.id, label: program.title })
+                            ))) ?? [])]} />
+                        <Select virtual={false} value={programApplicationStatusFilter} onChange={(value) =>
                             setProgramApplicationStatusFilter(
                               value as ProgramApplicationStatus | "ALL",
                             )
-                          }
-                        >
-                          <SelectTrigger className="w-[160px]">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="ALL">
-                              {english ? "All statuses" : "全部状态"}
-                            </SelectItem>
-                            {Object.entries(programApplicationStatusLabels).map(
+                          } className="w-[160px]" options={[{ value: "ALL", label: english ? "All statuses" : "全部状态" }, ...((Object.entries(programApplicationStatusLabels).map(
                               ([value, label]) => (
-                                <SelectItem key={value} value={value}>
-                                  {label[english ? "en" : "zh"]}
-                                </SelectItem>
+                                ({ value: value, label: label[english ? "en" : "zh"] })
                               ),
-                            )}
-                          </SelectContent>
-                        </Select>
+                            )) ?? [])]} />
                       </div>
                     </div>
                     {!canManageProgramApplications ? (
@@ -4111,40 +3998,24 @@ export function SettingsClient({
                               </div>
                             ) : null}
                             <div className="mt-3 grid gap-3 md:grid-cols-[180px_220px_1fr_160px_180px]">
-                              <Select
-                                disabled={
+                              <Select virtual={false} disabled={
                                   !canManageProgramApplications || pending
-                                }
-                                value={reviewedStatus}
-                                onValueChange={(value) =>
+                                } value={reviewedStatus} onChange={(value) =>
                                   setProgramApplicationStatuses((current) => ({
                                     ...current,
                                     [application.id]:
                                       value as ProgramApplicationStatus,
                                   }))
-                                }
-                              >
-                                <SelectTrigger>
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {Object.entries(
+                                } options={[...((Object.entries(
                                     programApplicationStatusLabels,
                                   )
                                     .filter(([value]) => value !== "INVITED")
                                     .map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label[english ? "en" : "zh"]}
-                                      </SelectItem>
-                                    ))}
-                                </SelectContent>
-                              </Select>
-                              <Select
-                                disabled={
+                                      ({ value: value, label: label[english ? "en" : "zh"] })
+                                    ))) ?? [])]} />
+                              <Select virtual={false} disabled={
                                   !canManageProgramApplications || pending
-                                }
-                                value={recommendedBeneficiaryType}
-                                onValueChange={(value) =>
+                                } value={recommendedBeneficiaryType} onChange={(value) =>
                                   setProgramApplicationBeneficiaryTypes(
                                     (current) => ({
                                       ...current,
@@ -4153,40 +4024,15 @@ export function SettingsClient({
                                         | "NONE",
                                     }),
                                   )
-                                }
-                              >
-                                <SelectTrigger>
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  <SelectItem value="NONE">
-                                    {english
+                                } options={[{ value: "NONE", label: english
                                       ? "No recommendation"
-                                      : "暂无推荐收益线"}
-                                  </SelectItem>
-                                  <SelectItem value="WORKER_PUBLISHER">
-                                    {
-                                      revenueBeneficiaryLabels.WORKER_PUBLISHER[
+                                      : "暂无推荐收益线" }, { value: "WORKER_PUBLISHER", label: revenueBeneficiaryLabels.WORKER_PUBLISHER[
                                         english ? "en" : "zh"
-                                      ]
-                                    }
-                                  </SelectItem>
-                                  <SelectItem value="SALES_REFERRAL">
-                                    {
-                                      revenueBeneficiaryLabels.SALES_REFERRAL[
+                                      ] }, { value: "SALES_REFERRAL", label: revenueBeneficiaryLabels.SALES_REFERRAL[
                                         english ? "en" : "zh"
-                                      ]
-                                    }
-                                  </SelectItem>
-                                  <SelectItem value="CUSTOM_SERVICES">
-                                    {
-                                      revenueBeneficiaryLabels.CUSTOM_SERVICES[
+                                      ] }, { value: "CUSTOM_SERVICES", label: revenueBeneficiaryLabels.CUSTOM_SERVICES[
                                         english ? "en" : "zh"
-                                      ]
-                                    }
-                                  </SelectItem>
-                                </SelectContent>
-                              </Select>
+                                      ] }]} />
                               <Input
                                 disabled={
                                   !canManageProgramApplications || pending
@@ -4349,7 +4195,8 @@ export function SettingsClient({
                   payoutRailReadinessVariant={payoutRailReadinessVariant}
                   settlementOpsProofNarrative={settlementOpsProofNarrative}
                 />
-              </>
+                </div>
+              </> }]} />
             ) : reservedWorkspace ? (
               <Card className="workspace-panel-muted">
                 <CardHeader>
@@ -4372,24 +4219,1536 @@ export function SettingsClient({
               </Card>
             ) : null}
 
-            <BillingMetricsPanels
-              data={data}
-              english={english}
-              seatSummaryNarrative={seatSummaryNarrative}
-              usageSummaryNarrative={usageSummaryNarrative}
-            />
-          </div>
-        </TabsContent>
 
-        <TabsContent value="connectors">
-          <div className="space-y-6">
-            <QoderWorkConnectionCard
-              canManage={
-                data.organizationSummary.activeMembershipRole === "OWNER" ||
-                data.organizationSummary.activeMembershipRole === "ADMIN"
-              }
-              english={english}
-            />
+          </div>
+        ) }] : []),
+        ...(settingsAdminView ? [{ key: "connectors", label: messages.settings.tabs.connectors, children: (
+          <div className="flex min-w-0 flex-col gap-4">
+ <AntCard size="small" title={english ? "Connectors" : "连接器"}>
+   <div className="grid items-start gap-3 md:grid-cols-2 xl:grid-cols-3">
+    <div className="min-w-0 space-y-2 rounded-lg border border-[color:var(--border)] p-3"><div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium text-[color:var(--foreground)]">
+                            {english
+                              ? "DingTalk OAuth callback foundation"
+                              : "钉钉授权回调基础链路"}
+                          </p>
+                          {connectorConfig.dingtalkOauthReady ? (
+                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
+                              {english ? "OAuth ready" : "授权已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
+                              {english ? "OAuth pending" : "授权待配置"}
+                            </div>
+                          )}
+                          {connectorConfig.dingtalkDirectorySyncReady ? (
+                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
+                              {english
+                                ? "Directory-sync seam ready"
+                                : "目录同步接缝已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
+                              {english
+                                ? "Directory-sync seam pending"
+                                : "目录同步接缝待配置"}
+                            </div>
+                          )}
+                          {connectorConfig.dingtalkMcpReady ? (
+                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
+                              {english ? "MCP gateway ready" : "MCP 网关已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
+                              {english
+                                ? "MCP gateway pending env config"
+                                : "MCP 网关待环境变量配置"}
+                            </div>
+                          )}
+                        </div>
+<div className="mt-4 flex flex-wrap gap-3">
+                          {connectorConfig.dingtalkOauthReady &&
+                          canManageConnectors ? (
+                            <Button data-testid="dingtalk-connector-primary-action" href="/api/auth/dingtalk/start">
+                                {dingtalkConnector?.status === "CONNECTED"
+                                  ? english
+                                    ? "Reconnect DingTalk"
+                                    : "重新连接钉钉"
+                                  : dingtalkConnector?.status === "ERROR"
+                                    ? english
+                                      ? "Retry DingTalk callback"
+                                      : "重试钉钉回调"
+                                    : english
+                                      ? "Connect DingTalk"
+                                      : "连接钉钉"}
+                              </Button>
+                          ) : connectorConfig.dingtalkOauthReady ? (
+                            <Button
+                              data-testid="dingtalk-connector-primary-action"
+                              disabled
+                            >
+                              {english
+                                ? "Connector permission required"
+                                : "需要连接器操作权限"}
+                            </Button>
+                          ) : (
+                            <Button disabled variant="secondary">
+                              {english
+                                ? "DingTalk OAuth pending config"
+                                : "钉钉授权待配置"}
+                            </Button>
+                          )}
+                          {canManageConnectors &&
+                          connectorConfig.dingtalkMcpReady ? (
+                            <Button
+                              data-testid="dingtalk-connector-sync-action"
+                              disabled={pending}
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => syncDingTalkConnectorAction(),
+                                  english
+                                    ? "DingTalk MCP sync completed"
+                                    : "钉钉 MCP 同步已完成",
+                                )
+                              }
+                            >
+                              {english
+                                ? "Run MCP sync now"
+                                : "立即执行 MCP 同步"}
+                            </Button>
+                          ) : canManageConnectors ? (
+                            <Button
+                              data-testid="dingtalk-connector-sync-action"
+                              disabled
+                              variant="secondary"
+                            >
+                              {english
+                                ? "DingTalk MCP pending config"
+                                : "钉钉 MCP 待配置"}
+                            </Button>
+                          ) : (
+                            <Button
+                              data-testid="dingtalk-connector-sync-action"
+                              disabled
+                              variant="secondary"
+                            >
+                              {english
+                                ? "Connector permission required"
+                                : "需要连接器操作权限"}
+                            </Button>
+                          )}
+                          {canManageConnectors &&
+                          connectorConfig.dingtalkMcpReady ? (
+                            <>
+                              <Button
+                                data-testid="dingtalk-directory-invite-sync-dryrun-action"
+                                disabled={pending}
+                                variant="secondary"
+                                onClick={() =>
+                                  runDingTalkDirectoryInviteSync(true)
+                                }
+                              >
+                                {english
+                                  ? "Dry-run directory invite sync"
+                                  : "目录邀请同步（Dry-run）"}
+                              </Button>
+                              <Button
+                                data-testid="dingtalk-directory-invite-sync-review-action"
+                                disabled
+                                variant="secondary"
+                              >
+                                {english
+                                  ? "Live invite sync requires review"
+                                  : "正式同步邀请需要复核"}
+                              </Button>
+                              <p className="w-full text-xs text-[color:var(--muted-foreground)]">
+                                {english
+                                  ? "Settings exposes dry-run evidence only here; real DingTalk invite sending stays behind connector/security review."
+                                  : "这里仅提供 dry-run 依据；真正发送钉钉邀请仍需经过连接器/安全复核。"}
+                              </p>
+                            </>
+                          ) : null}
+                          {dingtalkDirectoryInviteSummary ? (
+                            <div className="workspace-panel-muted mt-3 w-full rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                              <div className="font-medium text-[color:var(--foreground)]">
+                                {english
+                                  ? `Directory invite ${dingtalkDirectoryInviteSummary.dryRun ? "dry-run" : "run"} summary`
+                                  : `目录邀请${dingtalkDirectoryInviteSummary.dryRun ? " dry-run" : ""}结果`}
+                              </div>
+                              <p className="mt-1">
+                                {english
+                                  ? `Processed ${dingtalkDirectoryInviteSummary.processed}, created ${dingtalkDirectoryInviteSummary.createdUsers}, reused ${dingtalkDirectoryInviteSummary.reusedUsers}, membership upserts ${dingtalkDirectoryInviteSummary.upsertedMemberships}, messages ${dingtalkDirectoryInviteSummary.sentMessages}, skipped ${dingtalkDirectoryInviteSummary.skipped} (no mobile ${dingtalkDirectoryInviteSummary.skippedNoMobile}), collisions ${dingtalkDirectoryInviteSummary.nameCollisionResolved}, errors ${dingtalkDirectoryInviteSummary.errors.length}.`
+                                  : `处理 ${dingtalkDirectoryInviteSummary.processed} 人，新增 ${dingtalkDirectoryInviteSummary.createdUsers}，复用 ${dingtalkDirectoryInviteSummary.reusedUsers}，成员写入 ${dingtalkDirectoryInviteSummary.upsertedMemberships}，消息 ${dingtalkDirectoryInviteSummary.sentMessages}，跳过 ${dingtalkDirectoryInviteSummary.skipped}（缺手机号 ${dingtalkDirectoryInviteSummary.skippedNoMobile}），同名冲突 ${dingtalkDirectoryInviteSummary.nameCollisionResolved}，错误 ${dingtalkDirectoryInviteSummary.errors.length}。`}
+                              </p>
+                              {dingtalkDirectoryInviteSummary.errors.length > 0 ? (
+                                <p className="mt-1 text-xs text-[color:var(--status-warning-text)]">
+                                  {(english
+                                    ? "Latest error"
+                                    : "最近错误") +
+                                    `: ${dingtalkDirectoryInviteSummary.errors[0]}`}
+                                </p>
+                              ) : null}
+                            </div>
+                          ) : null}
+                          {dingtalkConnector ? (
+                            <Button
+                              disabled={pending || !canManageConnectors}
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => disconnectConnectorAction("DINGTALK"),
+                                  english
+                                    ? "DingTalk disconnected"
+                                    : "钉钉已断开连接",
+                                )
+                              }
+                            >
+                              {english ? "Disconnect" : "断开连接"}
+                            </Button>
+                          ) : null}
+                        </div>
+{!canManageConnectors ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {english
+                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
+                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
+                          </div>
+                        ) : null}<Collapse size="small" items={[{ key: "configuration", label: english ? "Configuration and details" : "配置与详情", children: (<div className="mt-3 space-y-3"><div className="mt-3 grid gap-3 md:grid-cols-2">
+                          <Info
+                            label={
+                              english
+                                ? "Current connector state"
+                                : "当前连接状态"
+                            }
+                            value={
+                              dingtalkConnector?.status === "CONNECTED"
+                                ? english
+                                  ? "Callback connected"
+                                  : "回调已连接"
+                                : dingtalkConnector?.status === "ERROR"
+                                  ? english
+                                    ? "Callback failure"
+                                    : "回调异常"
+                                  : connectorConfig.dingtalkOauthReady
+                                    ? english
+                                      ? "Callback ready / waiting to connect"
+                                      : "回调已就绪 / 等待连接"
+                                    : english
+                                      ? "Callback config pending"
+                                      : "回调配置待完成"
+                            }
+                          />
+                          <Info
+                            label={
+                              english ? "Last callback status" : "最近回调状态"
+                            }
+                            value={formatDingTalkCallbackStatus(
+                              dingtalkConnector?.lastCallbackResult?.status,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={english ? "Failure posture" : "失败姿态"}
+                            value={formatDingTalkFailurePosture(
+                              dingtalkConnector?.lastCallbackResult
+                                ?.failurePosture,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Last callback at" : "最近回调时间"
+                            }
+                            value={formatSettingsDateLabel(
+                              dingtalkConnector?.lastCallbackResult?.recordedAt
+                                ? new Date(
+                                    dingtalkConnector.lastCallbackResult
+                                      .recordedAt,
+                                  )
+                                : null,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Resolved provider email"
+                                : "解析到的服务商邮箱"
+                            }
+                            value={
+                              dingtalkConnector?.lastCallbackResult
+                                ?.providerEmail ??
+                              (english ? "Not recorded" : "未记录")
+                            }
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Matched workspace user"
+                                : "绑定的工作区用户"
+                            }
+                            value={
+                              dingtalkConnector?.lastCallbackResult
+                                ?.matchedWorkspaceUserEmail ??
+                              (english ? "Not resolved" : "未解析")
+                            }
+                          />
+                          <Info
+                            label={english ? "Coverage target" : "目标覆盖"}
+                            value={
+                              english
+                                ? "Meetings, calendar, message notifications"
+                                : "会议、日程、消息通知"
+                            }
+                          />
+                          <Info
+                            label={
+                              english ? "Provisioning path" : "目录同步路径"
+                            }
+                            value={
+                              english
+                                ? "Helm directory-sync adapter seam"
+                                : "Helm 内部目录同步适配接缝"
+                            }
+                          />
+                          <Info
+                            label={
+                              english ? "Last ingest status" : "最近采集状态"
+                            }
+                            value={formatDingTalkIngestStatus(
+                              dingtalkConnector?.lastIngestResult?.status,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Ingest failure posture"
+                                : "采集失败姿态"
+                            }
+                            value={formatDingTalkFailurePosture(
+                              dingtalkConnector?.lastIngestResult
+                                ?.failurePosture,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={english ? "Last ingest at" : "最近采集时间"}
+                            value={formatSettingsDateLabel(
+                              dingtalkConnector?.lastIngestResult?.recordedAt
+                                ? new Date(
+                                    dingtalkConnector.lastIngestResult
+                                      .recordedAt,
+                                  )
+                                : null,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Persisted payloads" : "已保存采集资料"
+                            }
+                            value={String(
+                              dingtalkConnector?.lastIngestResult
+                                ?.persistedPayloadCount ?? 0,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Runtime-established scope"
+                                : "已成立的运行范围"
+                            }
+                            value={
+                              dingtalkConnector?.lastIngestResult?.scopeResults
+                                ?.filter((scope) => scope.status === "INGESTED")
+                                .map((scope) =>
+                                  formatDingTalkReadOnlyScope(
+                                    scope.scope,
+                                    english,
+                                  ),
+                                )
+                                .join(" · ") ||
+                              (english ? "Not recorded" : "未记录")
+                            }
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Pending runtime scope"
+                                : "待补的运行范围"
+                            }
+                            value={
+                              dingtalkConnector?.lastIngestResult?.scopeResults
+                                ?.filter((scope) => scope.status !== "INGESTED")
+                                .map((scope) =>
+                                  formatDingTalkReadOnlyScope(
+                                    scope.scope,
+                                    english,
+                                  ),
+                                )
+                                .join(" · ") ||
+                              (english ? "Not recorded" : "未记录")
+                            }
+                          />
+                        </div>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "This slice establishes a runnable DingTalk OAuth callback foundation: code -> token exchange, provider profile fetch, workspace-scoped identity binding, providerType session write, and tenant-scoped callback audit truth."
+                            : "这一层把钉钉推进到真实可运行的授权回调基础链路：完成授权码到令牌兑换、来源资料拉取、工作区范围身份绑定、来源类型会话写入和租户范围回调审计真值。"}
+                        </p>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "Current repo truth now establishes verified read-only runtime for both meetings and calendar. Message notifications still remain unresolved because a read-side provider contract is not verified."
+                            : "当前仓库真实状态已经把会议和日程两条只读运行链路都落成到经验证范围；消息通知仍因读取侧来源契约未证实而保持未决。"}
+                        </p>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "MCP credentials are currently read from system env variables (DINGTALK_*). There is no per-workspace MCP form yet, so new organizations reuse the same configured gateway by default."
+                            : "当前 MCP 凭据默认读取系统环境变量（DINGTALK_*）。页面暂未开放按组织单独填写 MCP 参数，所以新组织会默认复用同一套已配置网关。"}
+                        </p>
+{dingtalkConnector?.lastIngestResult?.scopeResults
+                          ?.length ? (
+                          <div className="mt-4 flex flex-wrap gap-2">
+                            {dingtalkConnector.lastIngestResult.scopeResults.map(
+                              (scope) => (
+                                <div
+                                  key={scope.scope}
+                                  className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]"
+                                >
+                                  {formatDingTalkReadOnlyScope(
+                                    scope.scope,
+                                    english,
+                                  )}{" "}
+                                  ·{" "}
+                                  {formatDingTalkIngestScopeStatus(
+                                    scope.status,
+                                    english,
+                                  )}
+                                </div>
+                              ),
+                            )}
+                          </div>
+                        ) : null}
+{dingtalkConnector?.lastIngestResult?.message ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {formatSettingsConnectorRuntimeText(
+                              dingtalkConnector.lastIngestResult.message,
+                              english,
+                            )}
+                          </div>
+                        ) : null}
+{dingtalkConnector?.lastSyncMessage ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {formatSettingsConnectorRuntimeText(
+                              dingtalkConnector.lastSyncMessage,
+                              english,
+                            )}
+                          </div>
+                        ) : null}</div>) }]} /></div>
+    <div className="min-w-0 space-y-2 rounded-lg border border-[color:var(--border)] p-3"><div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium text-[color:var(--foreground)]">
+                            {english
+                              ? "WeCom identity and read-only connector"
+                              : "企业微信身份接入与只读连接器"}
+                          </p>
+                          {connectorConfig.wecomOauthReady ? (
+                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
+                              {english ? "OAuth ready" : "授权已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
+                              {english ? "OAuth pending" : "授权待配置"}
+                            </div>
+                          )}
+                          {connectorConfig.wecomDirectorySyncReady ? (
+                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
+                              {english
+                                ? "Directory-sync seam ready"
+                                : "目录同步接缝已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
+                              {english
+                                ? "Directory-sync seam pending"
+                                : "目录同步接缝待配置"}
+                            </div>
+                          )}
+                        </div>
+<div className="mt-4 flex flex-wrap gap-3">
+                          {connectorConfig.wecomOauthReady ? (
+                            <Button
+                              data-testid="wecom-connector-primary-action"
+                              disabled={pending || !canManageConnectors}
+                              onClick={() =>
+                                window.location.assign("/api/auth/wecom/start")
+                              }
+                            >
+                              {wecomConnector?.status === "CONNECTED"
+                                ? english
+                                  ? "Reconnect WeCom"
+                                  : "重新连接企业微信"
+                                : wecomConnector?.status === "ERROR"
+                                  ? english
+                                    ? "Retry WeCom callback"
+                                    : "重试企业微信回调"
+                                  : english
+                                    ? "Connect WeCom"
+                                    : "连接企业微信"}
+                            </Button>
+                          ) : (
+                            <Button disabled variant="secondary">
+                              {english
+                                ? "WeCom OAuth pending config"
+                                : "企业微信授权待配置"}
+                            </Button>
+                          )}
+                          {wecomConnector ? (
+                            <Button
+                              disabled={
+                                pending ||
+                                !canManageConnectors ||
+                                wecomConnector.lastCallbackResult?.status !==
+                                  "SUCCESS"
+                              }
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => syncWeComConnectorAction(),
+                                  english
+                                    ? "WeCom read-only ingest completed"
+                                    : "企业微信只读采集已完成",
+                                )
+                              }
+                            >
+                              {english
+                                ? "Run read-only ingest"
+                                : "执行只读采集"}
+                            </Button>
+                          ) : null}
+                          {wecomConnector ? (
+                            <Button
+                              disabled={pending || !canManageConnectors}
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => disconnectConnectorAction("WECOM"),
+                                  english
+                                    ? "WeCom disconnected"
+                                    : "企业微信已断开连接",
+                                )
+                              }
+                            >
+                              {english ? "Disconnect" : "断开连接"}
+                            </Button>
+                          ) : null}
+                        </div>
+{!canManageConnectors ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {english
+                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
+                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
+                          </div>
+                        ) : null}<Collapse size="small" items={[{ key: "configuration", label: english ? "Configuration and details" : "配置与详情", children: (<div className="mt-3 space-y-3"><div className="mt-3 grid gap-3 md:grid-cols-2">
+                          <Info
+                            label={
+                              english
+                                ? "Calendar registry readiness"
+                                : "日历注册表就绪度"
+                            }
+                            value={formatWeComCalendarRegistryReadiness(
+                              wecomConnector,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Bound calendar count" : "已绑定日历数"
+                            }
+                            value={String(
+                              wecomConnector?.calendarRegistry?.boundCalendars
+                                .length ?? 0,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Last validation result"
+                                : "最近校验结果"
+                            }
+                            value={formatWeComCalendarRegistryStatus(
+                              wecomConnector?.calendarRegistry
+                                ?.lastValidationResult?.status,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Next required action" : "下一步动作"
+                            }
+                            value={getWeComCalendarRegistryNextAction(
+                              wecomConnector,
+                              connectorConfig.wecomOauthReady,
+                              english,
+                            )}
+                          />
+                        </div>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "This slice establishes a workspace-scoped WeCom calendar registry seam. The business-critical question on this surface is whether the workspace has validated calendar ids that later runtime can bind to."
+                            : "这一层建立的是工作区范围的企业微信日历注册表接缝。当前页面只优先回答一件经营相关的事：这个工作区是否已经校验出后续运行时可以绑定的日历 ID。"}
+                        </p>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "Current repo truth still does not claim native WeCom SCIM, send/write-back, broader connector platformization, or calendar runtime. Meetings runtime is established. Calendar remains runtime pending until this registry-backed ingest slice lands. Message notifications remain unresolved."
+                            : "当前仓库真实状态仍不宣称原生企业微信目录同步（SCIM）、发送 / 回写、更宽的连接器平台化或日历运行时已成立。会议运行时已成立；日历在注册表支撑的采集切片落地前继续保持运行待定；消息通知继续保持未决。"}
+                        </p>
+<div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-white/80 px-4 py-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-medium text-[color:var(--foreground)]">
+                                {english
+                                  ? "Workspace calendar registry"
+                                  : "工作区日历注册表"}
+                              </p>
+                              <p className="mt-1 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                                {english
+                                  ? "Enter one WeCom calendar ID per line. This only validates and stores the registry. It does not claim calendar runtime, write back to WeCom, or widen execution authority."
+                                  : "每行填写一个企业微信日历 ID。当前动作只做注册表校验与保存，不宣称日历运行时，不会向企业微信回写，也不会扩大执行权限。"}
+                              </p>
+                            </div>
+                            {wecomConnector?.calendarRegistry
+                              ?.lastValidationResult?.recordedAt ? (
+                              <p className="text-xs text-[color:var(--muted-foreground)]">
+                                {english ? "Last checked" : "最近校验"}：
+                                {formatSettingsDateLabel(
+                                  new Date(
+                                    wecomConnector.calendarRegistry
+                                      .lastValidationResult.recordedAt,
+                                  ),
+                                  english,
+                                )}
+                              </p>
+                            ) : null}
+                          </div>
+                          <div className="mt-4 space-y-3">
+                            <Textarea
+                              rows={6}
+                              value={wecomCalendarRegistryDraft}
+                              onChange={(event) =>
+                                setWecomCalendarRegistryDraft(
+                                  event.target.value,
+                                )
+                              }
+                              placeholder={
+                                english
+                                  ? "calendar-id-1\ncalendar-id-2\ncalendar-id-3"
+                                  : "每行一个日历 ID"
+                              }
+                              className="font-mono text-sm"
+                            />
+                            <div className="flex flex-wrap gap-3">
+                              <Button
+                                disabled={
+                                  pending ||
+                                  !canManageConnectors ||
+                                  !connectorConfig.wecomOauthReady ||
+                                  !wecomConnector ||
+                                  wecomConnector.lastCallbackResult?.status !==
+                                    "SUCCESS"
+                                }
+                                onClick={() =>
+                                  runConnectorAction(
+                                    () =>
+                                      validateWeComCalendarRegistryAction(
+                                        wecomCalendarRegistryDraft,
+                                      ),
+                                    english
+                                      ? "WeCom calendar registry validated"
+                                      : "企业微信日历注册表已校验",
+                                  )
+                                }
+                              >
+                                {english ? "Validate registry" : "校验注册表"}
+                              </Button>
+                              <Button
+                                disabled={pending}
+                                variant="secondary"
+                                onClick={() =>
+                                  setWecomCalendarRegistryDraft(
+                                    (
+                                      wecomConnector?.calendarRegistry
+                                        ?.boundCalendars ?? []
+                                    )
+                                      .map((calendar) => calendar.calendarId)
+                                      .join("\n"),
+                                  )
+                                }
+                              >
+                                {english
+                                  ? "Reset to saved registry"
+                                  : "重置为已保存注册表"}
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+{wecomConnector?.calendarRegistry?.boundCalendars
+                          .length ? (
+                          <div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
+                            <p className="font-medium text-[color:var(--foreground)]">
+                              {english ? "Bound calendars" : "已绑定日历"}
+                            </p>
+                            <div className="mt-3 space-y-2">
+                              {wecomConnector.calendarRegistry.boundCalendars.map(
+                                (calendar) => (
+                                  <div
+                                    key={calendar.calendarId}
+                                    className="flex flex-wrap items-start justify-between gap-2"
+                                  >
+                                    <div>
+                                      <p className="font-medium text-[color:var(--foreground)]">
+                                        {calendar.calendarName ??
+                                          calendar.calendarId}
+                                      </p>
+                                      <p className="mt-1 text-xs text-[color:var(--muted-foreground)]">
+                                        {calendar.calendarId}
+                                        {calendar.ownerUserId
+                                          ? ` · ${calendar.ownerUserId}`
+                                          : ""}
+                                      </p>
+                                    </div>
+                                    <p className="text-xs text-[color:var(--muted-foreground)]">
+                                      {formatSettingsDateLabel(
+                                        new Date(calendar.recordedAt),
+                                        english,
+                                      )}
+                                    </p>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                          </div>
+                        ) : null}
+<div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
+                          <p className="font-medium text-[color:var(--foreground)]">
+                            {english ? "Operator detail" : "操作面细节"}
+                          </p>
+                          <div className="mt-3 grid gap-3 md:grid-cols-2">
+                            <Info
+                              label={
+                                english
+                                  ? "Current connector state"
+                                  : "当前连接状态"
+                              }
+                              value={
+                                wecomConnector?.status === "CONNECTED"
+                                  ? english
+                                    ? "Callback connected"
+                                    : "回调已连接"
+                                  : wecomConnector?.status === "ERROR"
+                                    ? english
+                                      ? "Callback failure"
+                                      : "回调异常"
+                                    : connectorConfig.wecomOauthReady
+                                      ? english
+                                        ? "Callback ready / waiting to connect"
+                                        : "回调已就绪 / 等待连接"
+                                      : english
+                                        ? "Callback config pending"
+                                        : "回调配置待完成"
+                              }
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Last callback status"
+                                  : "最近回调状态"
+                              }
+                              value={formatDingTalkCallbackStatus(
+                                wecomConnector?.lastCallbackResult?.status,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={english ? "Failure posture" : "失败姿态"}
+                              value={formatDingTalkFailurePosture(
+                                wecomConnector?.lastCallbackResult
+                                  ?.failurePosture,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={
+                                english ? "Last callback at" : "最近回调时间"
+                              }
+                              value={formatSettingsDateLabel(
+                                wecomConnector?.lastCallbackResult?.recordedAt
+                                  ? new Date(
+                                      wecomConnector.lastCallbackResult
+                                        .recordedAt,
+                                    )
+                                  : null,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Resolved provider email"
+                                  : "解析到的服务商邮箱"
+                              }
+                              value={
+                                wecomConnector?.lastCallbackResult
+                                  ?.providerEmail ??
+                                (english ? "Not recorded" : "未记录")
+                              }
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Matched workspace user"
+                                  : "绑定的工作区用户"
+                              }
+                              value={
+                                wecomConnector?.lastCallbackResult
+                                  ?.matchedWorkspaceUserEmail ??
+                                (english ? "Not resolved" : "未解析")
+                              }
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Last read-only ingest status"
+                                  : "最近只读采集状态"
+                              }
+                              value={formatDingTalkIngestStatus(
+                                wecomConnector?.lastIngestResult?.status,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Read-only failure posture"
+                                  : "只读采集失败姿态"
+                              }
+                              value={formatDingTalkFailurePosture(
+                                wecomConnector?.lastIngestResult
+                                  ?.failurePosture,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Last read-only ingest at"
+                                  : "最近只读采集时间"
+                              }
+                              value={formatSettingsDateLabel(
+                                wecomConnector?.lastIngestResult?.recordedAt
+                                  ? new Date(
+                                      wecomConnector.lastIngestResult
+                                        .recordedAt,
+                                    )
+                                  : null,
+                                english,
+                              )}
+                            />
+                            <Info
+                              label={
+                                english
+                                  ? "Persisted payloads"
+                                  : "已保存采集资料"
+                              }
+                              value={String(
+                                wecomConnector?.lastIngestResult
+                                  ?.persistedPayloadCount ?? 0,
+                              )}
+                            />
+                            <Info
+                              label={english ? "Identity path" : "身份接入路径"}
+                              value={
+                                english
+                                  ? "OAuth callback + profile sync"
+                                  : "授权回调 + 用户资料同步"
+                              }
+                            />
+                            <Info
+                              label={
+                                english ? "Provisioning path" : "目录同步路径"
+                              }
+                              value={
+                                english
+                                  ? "Helm directory-sync adapter seam"
+                                  : "Helm 内部目录同步适配接缝"
+                              }
+                            />
+                          </div>
+                        </div>
+{wecomConnector?.lastIngestResult?.scopeResults
+                          ?.length ? (
+                          <div className="mt-4 space-y-2 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {wecomConnector.lastIngestResult.scopeResults.map(
+                              (scope) => (
+                                <div
+                                  key={scope.scope}
+                                  className="flex flex-wrap items-start justify-between gap-2"
+                                >
+                                  <div>
+                                    <p className="font-medium text-[color:var(--foreground)]">
+                                      {formatDingTalkReadOnlyScope(
+                                        scope.scope,
+                                        english,
+                                      )}{" "}
+                                      ·{" "}
+                                      {formatDingTalkIngestScopeStatus(
+                                        scope.status,
+                                        english,
+                                      )}
+                                    </p>
+                                    {scope.message ? (
+                                      <p className="mt-1 text-[color:var(--muted-foreground)]">
+                                        {formatSettingsConnectorRuntimeText(
+                                          scope.message,
+                                          english,
+                                        )}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                  {scope.docUrl ? (
+                                    <a
+                                      className="text-[color:var(--status-info-text)] underline underline-offset-2"
+                                      href={scope.docUrl}
+                                      rel="noreferrer"
+                                      target="_blank"
+                                    >
+                                      {english ? "Contract" : "合同"}
+                                    </a>
+                                  ) : null}
+                                </div>
+                              ),
+                            )}
+                          </div>
+                        ) : null}
+{wecomConnector?.lastIngestResult?.message ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {wecomConnector.lastIngestResult.message}
+                          </div>
+                        ) : null}
+{wecomConnector?.lastSyncMessage ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {wecomConnector.lastSyncMessage}
+                          </div>
+                        ) : null}</div>) }]} /></div>
+    <div className="min-w-0 space-y-2 rounded-lg border border-[color:var(--border)] p-3"><div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium text-[color:var(--foreground)]">
+                            {english
+                              ? "Feishu identity and Bitable read-only connector"
+                              : "飞书身份接入与多维表格只读连接器"}
+                          </p>
+                          {connectorConfig.feishuOauthReady ? (
+                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
+                              {english ? "OAuth ready" : "授权已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
+                              {english ? "OAuth pending" : "授权待配置"}
+                            </div>
+                          )}
+                          {connectorConfig.feishuDirectorySyncReady ? (
+                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
+                              {english
+                                ? "Directory-sync seam ready"
+                                : "目录同步接缝已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
+                              {english
+                                ? "Directory-sync seam pending"
+                                : "目录同步接缝待配置"}
+                            </div>
+                          )}
+                          {connectorConfig.feishuBitableReady ? (
+                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
+                              {english
+                                ? "Bitable binding ready"
+                                : "多维表格绑定已就绪"}
+                            </div>
+                          ) : (
+                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
+                              {english
+                                ? "Bitable binding pending"
+                                : "多维表格绑定待配置"}
+                            </div>
+                          )}
+                        </div>
+<div className="mt-4 flex flex-wrap gap-3">
+                          {connectorConfig.feishuOauthReady ? (
+                            <Button
+                              data-testid="feishu-connector-primary-action"
+                              disabled={pending || !canManageConnectors}
+                              onClick={() =>
+                                window.location.assign("/api/auth/feishu/start")
+                              }
+                            >
+                              {feishuConnector?.status === "CONNECTED"
+                                ? english
+                                  ? "Reconnect Feishu"
+                                  : "重新连接飞书"
+                                : feishuConnector?.status === "ERROR"
+                                  ? english
+                                    ? "Retry Feishu callback"
+                                    : "重试飞书回调"
+                                  : english
+                                    ? "Connect Feishu"
+                                    : "连接飞书"}
+                            </Button>
+                          ) : (
+                            <Button disabled variant="secondary">
+                              {english ? "Feishu OAuth pending config" : "飞书授权待配置"}
+                            </Button>
+                          )}
+                          {feishuConnector ? (
+                            <Button
+                              disabled={
+                                pending ||
+                                !canManageConnectors ||
+                                !connectorConfig.feishuBitableReady ||
+                                feishuConnector.lastCallbackResult?.status !== "SUCCESS"
+                              }
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => syncFeishuConnectorAction(),
+                                  english
+                                    ? "Feishu Bitable read-only ingest completed"
+                                    : "飞书多维表格只读采集已完成",
+                                )
+                              }
+                            >
+                              {english ? "Run read-only ingest" : "执行只读采集"}
+                            </Button>
+                          ) : null}
+                          {feishuConnector ? (
+                            <Button
+                              disabled={pending || !canManageConnectors}
+                              variant="secondary"
+                              onClick={() =>
+                                runConnectorAction(
+                                  () => disconnectConnectorAction("FEISHU"),
+                                  english ? "Feishu disconnected" : "飞书已断开连接",
+                                )
+                              }
+                            >
+                              {english ? "Disconnect" : "断开连接"}
+                            </Button>
+                          ) : null}
+                        </div>
+{!canManageConnectors ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {english
+                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
+                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
+                          </div>
+                        ) : null}<Collapse size="small" items={[{ key: "configuration", label: english ? "Configuration and details" : "配置与详情", children: (<div className="mt-3 space-y-3"><div className="mt-3 grid gap-3 md:grid-cols-2">
+                          <Info
+                            label={english ? "Current connector state" : "当前连接状态"}
+                            value={
+                              feishuConnector?.status === "CONNECTED"
+                                ? english
+                                  ? "Read-only connector connected"
+                                  : "只读连接器已连接"
+                                : feishuConnector?.status === "ERROR"
+                                  ? english
+                                    ? "Read-only connector needs review"
+                                    : "只读连接器待复核"
+                                  : connectorConfig.feishuOauthReady
+                                    ? english
+                                      ? "Callback ready / waiting to connect"
+                                      : "回调已就绪 / 等待连接"
+                                    : english
+                                      ? "Callback config pending"
+                                      : "回调配置待完成"
+                            }
+                          />
+                          <Info
+                            label={english ? "Last callback status" : "最近回调状态"}
+                            value={formatDingTalkCallbackStatus(
+                              feishuConnector?.lastCallbackResult?.status,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={english ? "Failure posture" : "失败姿态"}
+                            value={formatDingTalkFailurePosture(
+                              feishuConnector?.lastCallbackResult?.failurePosture,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={english ? "Last callback at" : "最近回调时间"}
+                            value={formatSettingsDateLabel(
+                              feishuConnector?.lastCallbackResult?.recordedAt
+                                ? new Date(feishuConnector.lastCallbackResult.recordedAt)
+                                : null,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Resolved provider email" : "解析到的服务商邮箱"
+                            }
+                            value={
+                              feishuConnector?.lastCallbackResult?.providerEmail ??
+                              (english ? "Not recorded" : "未记录")
+                            }
+                          />
+                          <Info
+                            label={
+                              english ? "Matched workspace user" : "绑定的工作区用户"
+                            }
+                            value={
+                              feishuConnector?.lastCallbackResult?.matchedWorkspaceUserEmail ??
+                              (english ? "Not resolved" : "未解析")
+                            }
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Last read-only ingest status"
+                                : "最近只读采集状态"
+                            }
+                            value={formatDingTalkIngestStatus(
+                              feishuConnector?.lastIngestResult?.status,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Read-only failure posture"
+                                : "只读采集失败姿态"
+                            }
+                            value={formatDingTalkFailurePosture(
+                              feishuConnector?.lastIngestResult?.failurePosture,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english
+                                ? "Last read-only ingest at"
+                                : "最近只读采集时间"
+                            }
+                            value={formatSettingsDateLabel(
+                              feishuConnector?.lastIngestResult?.recordedAt
+                                ? new Date(feishuConnector.lastIngestResult.recordedAt)
+                                : null,
+                              english,
+                            )}
+                          />
+                          <Info
+                            label={
+                              english ? "Persisted payloads" : "已保存采集资料"
+                            }
+                            value={String(
+                              feishuConnector?.lastIngestResult?.persistedPayloadCount ??
+                                0,
+                            )}
+                          />
+                          <Info
+                            label={english ? "Bitable binding" : "多维表格绑定"}
+                            value={
+                              english
+                                ? connectorConfig.feishuBitableReady
+                                  ? "Env-backed app_token/table_id binding ready"
+                                  : "Env-backed app_token/table_id binding pending"
+                                : connectorConfig.feishuBitableReady
+                                  ? "env-backed 的 app_token/table_id 绑定已就绪"
+                                  : "env-backed 的 app_token/table_id 绑定待配置"
+                            }
+                          />
+                          <Info
+                            label={english ? "Outbound path" : "外发路径"}
+                            value={
+                              english
+                                ? "Message draft(review-first) pending"
+                                : "消息草稿（先复核）待落地"
+                            }
+                          />
+                        </div>
+<p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                          {english
+                            ? "This slice lands workspace-scoped Feishu OAuth callback plus an env-backed Bitable read-only ingest seam. It still does not claim workspace-managed binding UI, message send, auto-send, directory platformization, or broader connector control-plane authority."
+                            : "这一层当前落地工作区范围的飞书 OAuth 回调，以及 env-backed 的多维表格只读采集接缝。它仍不宣称工作区内可管理绑定 UI、消息发送、自动外发、目录平台化或更宽的连接器控制面权限。"}
+                        </p>
+{feishuConnector?.lastIngestResult?.scopeResults?.length ? (
+                          <div className="mt-4 space-y-2 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {feishuConnector.lastIngestResult.scopeResults.map((scope) => (
+                              <div
+                                key={scope.scope}
+                                className="flex flex-wrap items-start justify-between gap-2"
+                              >
+                                <div>
+                                  <p className="font-medium text-[color:var(--foreground)]">
+                                    {formatDingTalkReadOnlyScope(scope.scope, english)} ·{" "}
+                                    {formatDingTalkIngestScopeStatus(
+                                      scope.status,
+                                      english,
+                                    )}
+                                  </p>
+                                  {scope.message ? (
+                                    <p className="mt-1 text-[color:var(--muted-foreground)]">
+                                      {formatSettingsConnectorRuntimeText(
+                                        scope.message,
+                                        english,
+                                      )}
+                                    </p>
+                                  ) : null}
+                                </div>
+                                {scope.docUrl ? (
+                                  <a
+                                    className="text-[color:var(--status-info-text)] underline underline-offset-2"
+                                    href={scope.docUrl}
+                                    rel="noreferrer"
+                                    target="_blank"
+                                  >
+                                    {english ? "Contract" : "合同"}
+                                  </a>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+{feishuConnector?.lastIngestResult?.message ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {feishuConnector.lastIngestResult.message}
+                          </div>
+                        ) : null}
+{feishuConnector?.lastSyncMessage ? (
+                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                            {feishuConnector.lastSyncMessage}
+                          </div>
+                        ) : null}</div>) }]} /></div>
+    <div className="min-w-0 space-y-2 rounded-lg border border-[color:var(--border)] p-3"><div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                      {english ? "Aliyun Mail connector" : "阿里邮箱连接器"}
+                    </p>
+                    <div
+                      className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ${gmailConnector?.status === "CONNECTED" ? "bg-[color:var(--status-success-bg)] text-[color:var(--status-success-text)] ring-[color:var(--status-success-border)]" : gmailConnector?.status === "ERROR" ? "bg-[color:var(--status-danger-bg)] text-[color:var(--status-danger-text)] ring-[color:var(--status-danger-border)]" : "theme-surface-chip text-[color:var(--foreground)] ring-[color:var(--border)]"}`}
+                    >
+                      {gmailConnector?.status === "CONNECTED"
+                        ? english
+                          ? "Connected"
+                          : "已连接"
+                        : gmailConnector?.status === "ERROR"
+                          ? english
+                            ? "Sync error"
+                            : "同步异常"
+                          : english
+                            ? "Not connected"
+                            : "未连接"}
+                    </div>
+                    {connectorConfig.gmailOauthReady ? (
+                      <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
+                        {english
+                          ? "IMAP/SMTP defaults ready"
+                          : "IMAP/SMTP 默认参数已就绪"}
+                      </div>
+                    ) : (
+                      <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
+                        {english ? "Config missing" : "连接参数缺失"}
+                      </div>
+                    )}
+                  </div>
+<div className="mt-4 grid gap-3 md:grid-cols-2">
+                    <Input
+                      placeholder={
+                        english ? "Aliyun mail account" : "阿里邮箱账号"
+                      }
+                      value={aliyunCredentialDraft.email}
+                      onChange={(event) =>
+                        setAliyunCredentialDraft((current) => ({
+                          ...current,
+                          email: event.target.value,
+                        }))
+                      }
+                    />
+                    <Input
+                      type="password"
+                      placeholder={
+                        english
+                          ? "Aliyun client password"
+                          : "阿里邮箱客户端专用密码"
+                      }
+                      value={aliyunCredentialDraft.password}
+                      onChange={(event) =>
+                        setAliyunCredentialDraft((current) => ({
+                          ...current,
+                          password: event.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+<div className="mt-3 flex items-center gap-2 text-sm text-[color:var(--muted)]">
+                    <Switch
+                      checked={aliyunCredentialDraft.manualSendEnabled}
+                      onChange={(checked) =>
+                        setAliyunCredentialDraft((current) => ({
+                          ...current,
+                          manualSendEnabled: checked,
+                        }))
+                      }
+                    />
+                    <span>
+                      {english
+                        ? "Allow explicit manual SMTP send"
+                        : "允许手动显式 SMTP 发送"}
+                    </span>
+                  </div>
+<div className="mt-4 flex flex-wrap gap-3">
+                    <Button
+                      data-testid="gmail-connector-primary-action"
+                      disabled={pending || !canManageConnectors}
+                      onClick={() =>
+                        runConnectorAction(
+                          () =>
+                            connectAliyunMailConnectorAction(
+                              aliyunCredentialDraft,
+                            ),
+                          english ? "Aliyun Mail connected" : "阿里邮箱已连接",
+                        )
+                      }
+                    >
+                      {english ? "Save account credentials" : "保存账号凭据"}
+                    </Button>
+                    <Button
+                      disabled={pending || !canManageConnectors}
+                      variant="secondary"
+                      onClick={() =>
+                        runConnectorAction(
+                          () => connectAliyunFounderDefaultAction({ locale }),
+                          english
+                            ? "Founder default account applied"
+                            : "已应用创始人默认账号",
+                        )
+                      }
+                    >
+                      {english ? "Use founder default" : "使用创始人默认账号"}
+                    </Button>
+                    <Button
+                      disabled={pending || !canManageConnectors}
+                      variant="secondary"
+                      onClick={() =>
+                        runConnectorAction(
+                          () => syncGmailConnectorAction(),
+                          english
+                            ? "Aliyun Mail sync completed"
+                            : "阿里邮箱已完成同步",
+                        )
+                      }
+                    >
+                      {english ? "Sync now" : "立即同步"}
+                    </Button>
+                    <Button
+                      disabled={pending || !canManageConnectors}
+                      variant="secondary"
+                      onClick={() =>
+                        runConnectorAction(
+                          () => connectMockGmailAction(),
+                          english
+                            ? "Local mock Aliyun data connected"
+                            : "已接入本地模拟阿里邮箱数据",
+                        )
+                      }
+                    >
+                      {english ? "Load local demo data" : "载入本地示例数据"}
+                    </Button>
+                    <Button
+                      disabled={pending || !canManageConnectors}
+                      variant="secondary"
+                      onClick={() =>
+                        runConnectorAction(
+                          () => disconnectConnectorAction("GMAIL"),
+                          english
+                            ? "Aliyun Mail disconnected"
+                            : "阿里邮箱已断开连接",
+                        )
+                      }
+                    >
+                      {english ? "Disconnect" : "断开连接"}
+                    </Button>
+                  </div>
+{!canManageConnectors ? (
+                    <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                      {english
+                        ? "Connector writes are narrowed to owner, admin, or operator. This surface stays readable, but connect, sync, and disconnect remain blocked for the current role."
+                        : "连接器写动作仅开放给负责人、管理员或运营。当前页面保持可读，但连接、同步和断开动作对当前角色保持拦截。"}
+                    </div>
+                  ) : null}<Collapse size="small" items={[{ key: "configuration", label: english ? "Configuration and details" : "配置与详情", children: (<div className="mt-3 space-y-3"><div className="mt-4 grid gap-3 md:grid-cols-2">
+                    <Info
+                      label={english ? "Connected account" : "连接账号"}
+                      value={
+                        gmailConnector?.externalAccountEmail ??
+                        (english ? "Not connected yet" : "尚未连接")
+                      }
+                    />
+                    <Info
+                      label={english ? "Last sync" : "最近同步"}
+                      value={formatSettingsDateLabel(gmailConnector?.lastSyncedAt, english)}
+                    />
+                    <Info
+                      label={english ? "Sync status" : "同步状态"}
+                      value={
+                        gmailConnector?.lastSyncStatus ??
+                        (english ? "Waiting to connect" : "等待连接")
+                      }
+                    />
+                    <Info
+                      label={english ? "Token storage" : "令牌存储"}
+                      value={
+                        connectorConfig.secureTokenStorage
+                          ? english
+                            ? "Secure storage enabled"
+                            : "已启用安全存储"
+                          : english
+                            ? "Local placeholder storage"
+                            : "当前为本地占位存储"
+                      }
+                    />
+                  </div>
+<p className="mt-4 text-sm leading-6 text-[color:var(--muted-foreground)]">
+                    {english
+                      ? "Current scope uses Aliyun IMAP for read sync and supports explicit manual SMTP send only. No automatic external send is allowed."
+                      : "当前使用阿里 IMAP 做读取同步，并支持手动显式 SMTP 发送；默认不允许自动对外发送。"}
+                  </p>
+{gmailConnector?.lastSyncMessage ? (
+                    <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
+                      {gmailConnector.lastSyncMessage}
+                    </div>
+                  ) : null}
+<div className="mt-5 grid gap-3 md:grid-cols-2">
+                    <Input
+                      placeholder={
+                        english ? "Manual send to" : "手动发送收件人"
+                      }
+                      value={aliyunManualSendDraft.to}
+                      onChange={(event) =>
+                        setAliyunManualSendDraft((current) => ({
+                          ...current,
+                          to: event.target.value,
+                        }))
+                      }
+                    />
+                    <Input
+                      placeholder={english ? "Subject" : "主题"}
+                      value={aliyunManualSendDraft.subject}
+                      onChange={(event) =>
+                        setAliyunManualSendDraft((current) => ({
+                          ...current,
+                          subject: event.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+<Textarea
+                    className="mt-3"
+                    rows={4}
+                    placeholder={english ? "Manual send body" : "手动发送正文"}
+                    value={aliyunManualSendDraft.body}
+                    onChange={(event) =>
+                      setAliyunManualSendDraft((current) => ({
+                        ...current,
+                        body: event.target.value,
+                      }))
+                    }
+                  />
+<div className="mt-3 flex flex-wrap gap-3">
+                    <Button
+                      disabled={pending || !canManageConnectors}
+                      onClick={() =>
+                        runConnectorAction(
+                          () =>
+                            sendAliyunMailManualAction({
+                              to: aliyunManualSendDraft.to,
+                              subject: aliyunManualSendDraft.subject,
+                              text: aliyunManualSendDraft.body,
+                            }),
+                          english ? "Manual send completed" : "手动发送完成",
+                        )
+                      }
+                    >
+                      {english ? "Send manual email" : "手动发送邮件"}
+                    </Button>
+                    <p className="text-xs leading-6 text-[color:var(--muted-foreground)]">
+                      {english
+                        ? "Boundary: this action sends only after explicit user click. No automatic send path is enabled."
+                        : "边界说明：此动作仅在用户显式点击后发送，不启用无人确认的发送路径。"}
+                    </p>
+                  </div></div>) }]} /></div>
+   </div>
+  </AntCard>
+
+<Collapse size="small" items={[{ key: "details", label: <>{english ? "More connectors" : "更多连接器"}</>, children: <><div className="flex min-w-0 flex-col gap-3"><CardHeader>
+                <CardTitle>
+                  {english ? "Read-only connectors" : "只读连接器"}
+                </CardTitle>
+                <CardDescription>
+                  {english
+                    ? "Connector actions below keep the current read-only / review-first boundary. Connecting or syncing does not authorize writeback, external send, approval execution, or customer deployment."
+                    : "下方连接器操作继续保持只读 / 先复核边界。连接或同步不授权写回、外发、审批执行或客户部署。"}
+                </CardDescription>
+              </CardHeader><p className="text-sm leading-6 text-[color:var(--muted-foreground)]">
+                    {english
+                      ? "The current China-connector priority is DingTalk runtime complete first, then WeCom runtime callback and read-only ingestion slices. Google Calendar stays reserved at the provider boundary for now."
+                      : "当前中国连接器优先级是：先把钉钉运行链路跑完整，再推进企业微信回调与只读采集切片。Google Calendar 目前仍停留在来源边界预留层。"}
+                  </p>
+<div className="workspace-panel rounded-2xl px-4 py-3 text-sm leading-6 text-[color:var(--muted)]">
+                    {english
+                      ? "The key thing to watch during pilot is not only whether a connector attached, but whether imported objects were bound correctly. If unbound threads or import failures keep rising, clean data quality first before widening the pilot."
+                      : "当前试点期最值得盯的不是“接没接上”，而是“接进来的对象有没有被绑定对”。如果待绑定线程或导入失败行持续升高，建议先清数据质量，再扩大试点范围。"}
+                  </div>
+{setupSourceSelections.length ? (
+                    setupSourceSelections.map((selection) => {
+                      const sourceIntakeSelection = isSourceIntakeOptionKey(
+                        selection.name,
+                      );
+                      return (
+                        <div
+                          key={selection.name}
+                          className="workspace-panel rounded-2xl px-4 py-3"
+                        >
+                          <p className="font-medium text-[color:var(--foreground)]">
+                            {formatSourceIntakeLabel(selection.name, locale)}
+                          </p>
+                          <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
+                            {sourceIntakeSelection ||
+                            selection.status === "diagnostic_selected"
+                              ? english
+                                ? "Source intake selection from setup wizard; not connector authorization."
+                                : "初始化向导中的数据来源诊断选择；不是连接器授权。"
+                              : english
+                                ? "Legacy setup note; not connector authorization."
+                                : "历史初始化说明；不是连接器授权。"}
+                          </p>
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <EmptyState
+                      title={
+                        english
+                          ? "No setup source-intake notes yet"
+                          : "还没有初始化数据来源诊断说明"
+                      }
+                      description={
+                        english
+                          ? "Source-intake defaults from setup appear here as guidance, not connector state."
+                          : "初始化向导里的数据来源默认项会作为引导显示在这里，不作为连接器状态。"
+                      }
+                    />
+                  )}
             <Card className="workspace-panel-muted" data-testid="resource-access-catalog">
               <CardHeader>
                 <CardTitle>
@@ -4577,6 +5936,15 @@ export function SettingsClient({
               </CardContent>
             </Card>
 
+</div></> }]} />
+            <Collapse size="small" items={[{ key: "details", label: <>{english ? "Resources and access" : "资源与接入"}</>, children: <><div className="flex min-w-0 flex-col gap-3">{showAiAccess && <Link className="inline-block underline" href="/settings/ai-access">{english ? "AI tool access" : "AI 工具接入（用 Codex / QwenWork / Claude Code / WorkBuddy 连接 CAIO）"}</Link>}
+            <QoderWorkConnectionCard
+              canManage={
+                data.organizationSummary.activeMembershipRole === "OWNER" ||
+                data.organizationSummary.activeMembershipRole === "ADMIN"
+              }
+              english={english}
+            /></div></> }]} />
             <TenantResourceReadinessPanel
               canManageProof={data.organizationSummary.canManageGovernedActions}
               canManageResources={canManageConnectors || canManageImports}
@@ -4595,1563 +5963,10 @@ export function SettingsClient({
               summaries={CONNECTOR_PERMISSION_SUMMARIES}
             />
 
-            <Card>
-              <CardHeader>
-                <CardTitle>
-                  {english ? "Read-only connectors" : "只读连接器"}
-                </CardTitle>
-                <CardDescription>
-                  {english
-                    ? "Connector actions below keep the current read-only / review-first boundary. Connecting or syncing does not authorize writeback, external send, approval execution, or customer deployment."
-                    : "下方连接器操作继续保持只读 / 先复核边界。连接或同步不授权写回、外发、审批执行或客户部署。"}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-                <div className="theme-surface-panel rounded-2xl px-4 py-4">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                      {english ? "Aliyun Mail connector" : "阿里邮箱连接器"}
-                    </p>
-                    <div
-                      className={`rounded-full px-3 py-1 text-xs font-medium ring-1 ${gmailConnector?.status === "CONNECTED" ? "bg-[color:var(--status-success-bg)] text-[color:var(--status-success-text)] ring-[color:var(--status-success-border)]" : gmailConnector?.status === "ERROR" ? "bg-[color:var(--status-danger-bg)] text-[color:var(--status-danger-text)] ring-[color:var(--status-danger-border)]" : "theme-surface-chip text-[color:var(--foreground)] ring-[color:var(--border)]"}`}
-                    >
-                      {gmailConnector?.status === "CONNECTED"
-                        ? english
-                          ? "Connected"
-                          : "已连接"
-                        : gmailConnector?.status === "ERROR"
-                          ? english
-                            ? "Sync error"
-                            : "同步异常"
-                          : english
-                            ? "Not connected"
-                            : "未连接"}
-                    </div>
-                    {connectorConfig.gmailOauthReady ? (
-                      <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
-                        {english
-                          ? "IMAP/SMTP defaults ready"
-                          : "IMAP/SMTP 默认参数已就绪"}
-                      </div>
-                    ) : (
-                      <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
-                        {english ? "Config missing" : "连接参数缺失"}
-                      </div>
-                    )}
-                  </div>
-                  <div className="mt-4 grid gap-3 md:grid-cols-2">
-                    <Info
-                      label={english ? "Connected account" : "连接账号"}
-                      value={
-                        gmailConnector?.externalAccountEmail ??
-                        (english ? "Not connected yet" : "尚未连接")
-                      }
-                    />
-                    <Info
-                      label={english ? "Last sync" : "最近同步"}
-                      value={formatSettingsDateLabel(gmailConnector?.lastSyncedAt, english)}
-                    />
-                    <Info
-                      label={english ? "Sync status" : "同步状态"}
-                      value={
-                        gmailConnector?.lastSyncStatus ??
-                        (english ? "Waiting to connect" : "等待连接")
-                      }
-                    />
-                    <Info
-                      label={english ? "Token storage" : "令牌存储"}
-                      value={
-                        connectorConfig.secureTokenStorage
-                          ? english
-                            ? "Secure storage enabled"
-                            : "已启用安全存储"
-                          : english
-                            ? "Local placeholder storage"
-                            : "当前为本地占位存储"
-                      }
-                    />
-                  </div>
-                  <p className="mt-4 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                    {english
-                      ? "Current scope uses Aliyun IMAP for read sync and supports explicit manual SMTP send only. No automatic external send is allowed."
-                      : "当前使用阿里 IMAP 做读取同步，并支持手动显式 SMTP 发送；默认不允许自动对外发送。"}
-                  </p>
-                  <div className="mt-4 grid gap-3 md:grid-cols-2">
-                    <Input
-                      placeholder={
-                        english ? "Aliyun mail account" : "阿里邮箱账号"
-                      }
-                      value={aliyunCredentialDraft.email}
-                      onChange={(event) =>
-                        setAliyunCredentialDraft((current) => ({
-                          ...current,
-                          email: event.target.value,
-                        }))
-                      }
-                    />
-                    <Input
-                      type="password"
-                      placeholder={
-                        english
-                          ? "Aliyun client password"
-                          : "阿里邮箱客户端专用密码"
-                      }
-                      value={aliyunCredentialDraft.password}
-                      onChange={(event) =>
-                        setAliyunCredentialDraft((current) => ({
-                          ...current,
-                          password: event.target.value,
-                        }))
-                      }
-                    />
-                  </div>
-                  <div className="mt-3 flex items-center gap-2 text-sm text-[color:var(--muted)]">
-                    <Switch
-                      checked={aliyunCredentialDraft.manualSendEnabled}
-                      onCheckedChange={(checked) =>
-                        setAliyunCredentialDraft((current) => ({
-                          ...current,
-                          manualSendEnabled: checked,
-                        }))
-                      }
-                    />
-                    <span>
-                      {english
-                        ? "Allow explicit manual SMTP send"
-                        : "允许手动显式 SMTP 发送"}
-                    </span>
-                  </div>
-                  {gmailConnector?.lastSyncMessage ? (
-                    <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                      {gmailConnector.lastSyncMessage}
-                    </div>
-                  ) : null}
-                  {!canManageConnectors ? (
-                    <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                      {english
-                        ? "Connector writes are narrowed to owner, admin, or operator. This surface stays readable, but connect, sync, and disconnect remain blocked for the current role."
-                        : "连接器写动作仅开放给负责人、管理员或运营。当前页面保持可读，但连接、同步和断开动作对当前角色保持拦截。"}
-                    </div>
-                  ) : null}
-                  <div className="mt-4 flex flex-wrap gap-3">
-                    <Button
-                      data-testid="gmail-connector-primary-action"
-                      disabled={pending || !canManageConnectors}
-                      onClick={() =>
-                        runConnectorAction(
-                          () =>
-                            connectAliyunMailConnectorAction(
-                              aliyunCredentialDraft,
-                            ),
-                          english ? "Aliyun Mail connected" : "阿里邮箱已连接",
-                        )
-                      }
-                    >
-                      {english ? "Save account credentials" : "保存账号凭据"}
-                    </Button>
-                    <Button
-                      disabled={pending || !canManageConnectors}
-                      variant="secondary"
-                      onClick={() =>
-                        runConnectorAction(
-                          () => connectAliyunFounderDefaultAction({ locale }),
-                          english
-                            ? "Founder default account applied"
-                            : "已应用创始人默认账号",
-                        )
-                      }
-                    >
-                      {english ? "Use founder default" : "使用创始人默认账号"}
-                    </Button>
-                    <Button
-                      disabled={pending || !canManageConnectors}
-                      variant="secondary"
-                      onClick={() =>
-                        runConnectorAction(
-                          () => syncGmailConnectorAction(),
-                          english
-                            ? "Aliyun Mail sync completed"
-                            : "阿里邮箱已完成同步",
-                        )
-                      }
-                    >
-                      {english ? "Sync now" : "立即同步"}
-                    </Button>
-                    <Button
-                      disabled={pending || !canManageConnectors}
-                      variant="secondary"
-                      onClick={() =>
-                        runConnectorAction(
-                          () => connectMockGmailAction(),
-                          english
-                            ? "Local mock Aliyun data connected"
-                            : "已接入本地模拟阿里邮箱数据",
-                        )
-                      }
-                    >
-                      {english ? "Load local demo data" : "载入本地示例数据"}
-                    </Button>
-                    <Button
-                      disabled={pending || !canManageConnectors}
-                      variant="secondary"
-                      onClick={() =>
-                        runConnectorAction(
-                          () => disconnectConnectorAction("GMAIL"),
-                          english
-                            ? "Aliyun Mail disconnected"
-                            : "阿里邮箱已断开连接",
-                        )
-                      }
-                    >
-                      {english ? "Disconnect" : "断开连接"}
-                    </Button>
-                  </div>
-                  <div className="mt-5 grid gap-3 md:grid-cols-2">
-                    <Input
-                      placeholder={
-                        english ? "Manual send to" : "手动发送收件人"
-                      }
-                      value={aliyunManualSendDraft.to}
-                      onChange={(event) =>
-                        setAliyunManualSendDraft((current) => ({
-                          ...current,
-                          to: event.target.value,
-                        }))
-                      }
-                    />
-                    <Input
-                      placeholder={english ? "Subject" : "主题"}
-                      value={aliyunManualSendDraft.subject}
-                      onChange={(event) =>
-                        setAliyunManualSendDraft((current) => ({
-                          ...current,
-                          subject: event.target.value,
-                        }))
-                      }
-                    />
-                  </div>
-                  <Textarea
-                    className="mt-3"
-                    rows={4}
-                    placeholder={english ? "Manual send body" : "手动发送正文"}
-                    value={aliyunManualSendDraft.body}
-                    onChange={(event) =>
-                      setAliyunManualSendDraft((current) => ({
-                        ...current,
-                        body: event.target.value,
-                      }))
-                    }
-                  />
-                  <div className="mt-3 flex flex-wrap gap-3">
-                    <Button
-                      disabled={pending || !canManageConnectors}
-                      onClick={() =>
-                        runConnectorAction(
-                          () =>
-                            sendAliyunMailManualAction({
-                              to: aliyunManualSendDraft.to,
-                              subject: aliyunManualSendDraft.subject,
-                              text: aliyunManualSendDraft.body,
-                            }),
-                          english ? "Manual send completed" : "手动发送完成",
-                        )
-                      }
-                    >
-                      {english ? "Send manual email" : "手动发送邮件"}
-                    </Button>
-                    <p className="text-xs leading-6 text-[color:var(--muted-foreground)]">
-                      {english
-                        ? "Boundary: this action sends only after explicit user click. No automatic send path is enabled."
-                        : "边界说明：此动作仅在用户显式点击后发送，不启用无人确认的发送路径。"}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="workspace-panel-muted space-y-3 rounded-2xl px-4 py-4">
-                  <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                    {english ? "China ecosystem connectors" : "中国生态连接器"}
-                  </p>
-                  <div className="workspace-panel rounded-2xl px-4 py-3">
-                    <div className="space-y-4">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="font-medium text-[color:var(--foreground)]">
-                            {english
-                              ? "DingTalk OAuth callback foundation"
-                              : "钉钉授权回调基础链路"}
-                          </p>
-                          {connectorConfig.dingtalkOauthReady ? (
-                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
-                              {english ? "OAuth ready" : "授权已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
-                              {english ? "OAuth pending" : "授权待配置"}
-                            </div>
-                          )}
-                          {connectorConfig.dingtalkDirectorySyncReady ? (
-                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
-                              {english
-                                ? "Directory-sync seam ready"
-                                : "目录同步接缝已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-                              {english
-                                ? "Directory-sync seam pending"
-                                : "目录同步接缝待配置"}
-                            </div>
-                          )}
-                          {connectorConfig.dingtalkMcpReady ? (
-                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
-                              {english ? "MCP gateway ready" : "MCP 网关已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
-                              {english
-                                ? "MCP gateway pending env config"
-                                : "MCP 网关待环境变量配置"}
-                            </div>
-                          )}
-                        </div>
-                        <div className="mt-3 grid gap-3 md:grid-cols-2">
-                          <Info
-                            label={
-                              english
-                                ? "Current connector state"
-                                : "当前连接状态"
-                            }
-                            value={
-                              dingtalkConnector?.status === "CONNECTED"
-                                ? english
-                                  ? "Callback connected"
-                                  : "回调已连接"
-                                : dingtalkConnector?.status === "ERROR"
-                                  ? english
-                                    ? "Callback failure"
-                                    : "回调异常"
-                                  : connectorConfig.dingtalkOauthReady
-                                    ? english
-                                      ? "Callback ready / waiting to connect"
-                                      : "回调已就绪 / 等待连接"
-                                    : english
-                                      ? "Callback config pending"
-                                      : "回调配置待完成"
-                            }
-                          />
-                          <Info
-                            label={
-                              english ? "Last callback status" : "最近回调状态"
-                            }
-                            value={formatDingTalkCallbackStatus(
-                              dingtalkConnector?.lastCallbackResult?.status,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={english ? "Failure posture" : "失败姿态"}
-                            value={formatDingTalkFailurePosture(
-                              dingtalkConnector?.lastCallbackResult
-                                ?.failurePosture,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Last callback at" : "最近回调时间"
-                            }
-                            value={formatSettingsDateLabel(
-                              dingtalkConnector?.lastCallbackResult?.recordedAt
-                                ? new Date(
-                                    dingtalkConnector.lastCallbackResult
-                                      .recordedAt,
-                                  )
-                                : null,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Resolved provider email"
-                                : "解析到的服务商邮箱"
-                            }
-                            value={
-                              dingtalkConnector?.lastCallbackResult
-                                ?.providerEmail ??
-                              (english ? "Not recorded" : "未记录")
-                            }
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Matched workspace user"
-                                : "绑定的工作区用户"
-                            }
-                            value={
-                              dingtalkConnector?.lastCallbackResult
-                                ?.matchedWorkspaceUserEmail ??
-                              (english ? "Not resolved" : "未解析")
-                            }
-                          />
-                          <Info
-                            label={english ? "Coverage target" : "目标覆盖"}
-                            value={
-                              english
-                                ? "Meetings, calendar, message notifications"
-                                : "会议、日程、消息通知"
-                            }
-                          />
-                          <Info
-                            label={
-                              english ? "Provisioning path" : "目录同步路径"
-                            }
-                            value={
-                              english
-                                ? "Helm directory-sync adapter seam"
-                                : "Helm 内部目录同步适配接缝"
-                            }
-                          />
-                          <Info
-                            label={
-                              english ? "Last ingest status" : "最近采集状态"
-                            }
-                            value={formatDingTalkIngestStatus(
-                              dingtalkConnector?.lastIngestResult?.status,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Ingest failure posture"
-                                : "采集失败姿态"
-                            }
-                            value={formatDingTalkFailurePosture(
-                              dingtalkConnector?.lastIngestResult
-                                ?.failurePosture,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={english ? "Last ingest at" : "最近采集时间"}
-                            value={formatSettingsDateLabel(
-                              dingtalkConnector?.lastIngestResult?.recordedAt
-                                ? new Date(
-                                    dingtalkConnector.lastIngestResult
-                                      .recordedAt,
-                                  )
-                                : null,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Persisted payloads" : "已保存采集资料"
-                            }
-                            value={String(
-                              dingtalkConnector?.lastIngestResult
-                                ?.persistedPayloadCount ?? 0,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Runtime-established scope"
-                                : "已成立的运行范围"
-                            }
-                            value={
-                              dingtalkConnector?.lastIngestResult?.scopeResults
-                                ?.filter((scope) => scope.status === "INGESTED")
-                                .map((scope) =>
-                                  formatDingTalkReadOnlyScope(
-                                    scope.scope,
-                                    english,
-                                  ),
-                                )
-                                .join(" · ") ||
-                              (english ? "Not recorded" : "未记录")
-                            }
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Pending runtime scope"
-                                : "待补的运行范围"
-                            }
-                            value={
-                              dingtalkConnector?.lastIngestResult?.scopeResults
-                                ?.filter((scope) => scope.status !== "INGESTED")
-                                .map((scope) =>
-                                  formatDingTalkReadOnlyScope(
-                                    scope.scope,
-                                    english,
-                                  ),
-                                )
-                                .join(" · ") ||
-                              (english ? "Not recorded" : "未记录")
-                            }
-                          />
-                        </div>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "This slice establishes a runnable DingTalk OAuth callback foundation: code -> token exchange, provider profile fetch, workspace-scoped identity binding, providerType session write, and tenant-scoped callback audit truth."
-                            : "这一层把钉钉推进到真实可运行的授权回调基础链路：完成授权码到令牌兑换、来源资料拉取、工作区范围身份绑定、来源类型会话写入和租户范围回调审计真值。"}
-                        </p>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "Current repo truth now establishes verified read-only runtime for both meetings and calendar. Message notifications still remain unresolved because a read-side provider contract is not verified."
-                            : "当前仓库真实状态已经把会议和日程两条只读运行链路都落成到经验证范围；消息通知仍因读取侧来源契约未证实而保持未决。"}
-                        </p>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "MCP credentials are currently read from system env variables (DINGTALK_*). There is no per-workspace MCP form yet, so new organizations reuse the same configured gateway by default."
-                            : "当前 MCP 凭据默认读取系统环境变量（DINGTALK_*）。页面暂未开放按组织单独填写 MCP 参数，所以新组织会默认复用同一套已配置网关。"}
-                        </p>
-                        {dingtalkConnector?.lastIngestResult?.scopeResults
-                          ?.length ? (
-                          <div className="mt-4 flex flex-wrap gap-2">
-                            {dingtalkConnector.lastIngestResult.scopeResults.map(
-                              (scope) => (
-                                <div
-                                  key={scope.scope}
-                                  className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]"
-                                >
-                                  {formatDingTalkReadOnlyScope(
-                                    scope.scope,
-                                    english,
-                                  )}{" "}
-                                  ·{" "}
-                                  {formatDingTalkIngestScopeStatus(
-                                    scope.status,
-                                    english,
-                                  )}
-                                </div>
-                              ),
-                            )}
-                          </div>
-                        ) : null}
-                        {dingtalkConnector?.lastIngestResult?.message ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {formatSettingsConnectorRuntimeText(
-                              dingtalkConnector.lastIngestResult.message,
-                              english,
-                            )}
-                          </div>
-                        ) : null}
-                        {dingtalkConnector?.lastSyncMessage ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {formatSettingsConnectorRuntimeText(
-                              dingtalkConnector.lastSyncMessage,
-                              english,
-                            )}
-                          </div>
-                        ) : null}
-                        {!canManageConnectors ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {english
-                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
-                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
-                          </div>
-                        ) : null}
-                        <div className="mt-4 flex flex-wrap gap-3">
-                          {connectorConfig.dingtalkOauthReady &&
-                          canManageConnectors ? (
-                            <Button
-                              data-testid="dingtalk-connector-primary-action"
-                              asChild
-                            >
-                              <a href="/api/auth/dingtalk/start">
-                                {dingtalkConnector?.status === "CONNECTED"
-                                  ? english
-                                    ? "Reconnect DingTalk"
-                                    : "重新连接钉钉"
-                                  : dingtalkConnector?.status === "ERROR"
-                                    ? english
-                                      ? "Retry DingTalk callback"
-                                      : "重试钉钉回调"
-                                    : english
-                                      ? "Connect DingTalk"
-                                      : "连接钉钉"}
-                              </a>
-                            </Button>
-                          ) : connectorConfig.dingtalkOauthReady ? (
-                            <Button
-                              data-testid="dingtalk-connector-primary-action"
-                              disabled
-                            >
-                              {english
-                                ? "Connector permission required"
-                                : "需要连接器操作权限"}
-                            </Button>
-                          ) : (
-                            <Button disabled variant="secondary">
-                              {english
-                                ? "DingTalk OAuth pending config"
-                                : "钉钉授权待配置"}
-                            </Button>
-                          )}
-                          {canManageConnectors &&
-                          connectorConfig.dingtalkMcpReady ? (
-                            <Button
-                              data-testid="dingtalk-connector-sync-action"
-                              disabled={pending}
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => syncDingTalkConnectorAction(),
-                                  english
-                                    ? "DingTalk MCP sync completed"
-                                    : "钉钉 MCP 同步已完成",
-                                )
-                              }
-                            >
-                              {english
-                                ? "Run MCP sync now"
-                                : "立即执行 MCP 同步"}
-                            </Button>
-                          ) : canManageConnectors ? (
-                            <Button
-                              data-testid="dingtalk-connector-sync-action"
-                              disabled
-                              variant="secondary"
-                            >
-                              {english
-                                ? "DingTalk MCP pending config"
-                                : "钉钉 MCP 待配置"}
-                            </Button>
-                          ) : (
-                            <Button
-                              data-testid="dingtalk-connector-sync-action"
-                              disabled
-                              variant="secondary"
-                            >
-                              {english
-                                ? "Connector permission required"
-                                : "需要连接器操作权限"}
-                            </Button>
-                          )}
-                          {canManageConnectors &&
-                          connectorConfig.dingtalkMcpReady ? (
-                            <>
-                              <Button
-                                data-testid="dingtalk-directory-invite-sync-dryrun-action"
-                                disabled={pending}
-                                variant="secondary"
-                                onClick={() =>
-                                  runDingTalkDirectoryInviteSync(true)
-                                }
-                              >
-                                {english
-                                  ? "Dry-run directory invite sync"
-                                  : "目录邀请同步（Dry-run）"}
-                              </Button>
-                              <Button
-                                data-testid="dingtalk-directory-invite-sync-review-action"
-                                disabled
-                                variant="secondary"
-                              >
-                                {english
-                                  ? "Live invite sync requires review"
-                                  : "正式同步邀请需要复核"}
-                              </Button>
-                              <p className="w-full text-xs text-[color:var(--muted-foreground)]">
-                                {english
-                                  ? "Settings exposes dry-run evidence only here; real DingTalk invite sending stays behind connector/security review."
-                                  : "这里仅提供 dry-run 依据；真正发送钉钉邀请仍需经过连接器/安全复核。"}
-                              </p>
-                            </>
-                          ) : null}
-                          {dingtalkDirectoryInviteSummary ? (
-                            <div className="workspace-panel-muted mt-3 w-full rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                              <div className="font-medium text-[color:var(--foreground)]">
-                                {english
-                                  ? `Directory invite ${dingtalkDirectoryInviteSummary.dryRun ? "dry-run" : "run"} summary`
-                                  : `目录邀请${dingtalkDirectoryInviteSummary.dryRun ? " dry-run" : ""}结果`}
-                              </div>
-                              <p className="mt-1">
-                                {english
-                                  ? `Processed ${dingtalkDirectoryInviteSummary.processed}, created ${dingtalkDirectoryInviteSummary.createdUsers}, reused ${dingtalkDirectoryInviteSummary.reusedUsers}, membership upserts ${dingtalkDirectoryInviteSummary.upsertedMemberships}, messages ${dingtalkDirectoryInviteSummary.sentMessages}, skipped ${dingtalkDirectoryInviteSummary.skipped} (no mobile ${dingtalkDirectoryInviteSummary.skippedNoMobile}), collisions ${dingtalkDirectoryInviteSummary.nameCollisionResolved}, errors ${dingtalkDirectoryInviteSummary.errors.length}.`
-                                  : `处理 ${dingtalkDirectoryInviteSummary.processed} 人，新增 ${dingtalkDirectoryInviteSummary.createdUsers}，复用 ${dingtalkDirectoryInviteSummary.reusedUsers}，成员写入 ${dingtalkDirectoryInviteSummary.upsertedMemberships}，消息 ${dingtalkDirectoryInviteSummary.sentMessages}，跳过 ${dingtalkDirectoryInviteSummary.skipped}（缺手机号 ${dingtalkDirectoryInviteSummary.skippedNoMobile}），同名冲突 ${dingtalkDirectoryInviteSummary.nameCollisionResolved}，错误 ${dingtalkDirectoryInviteSummary.errors.length}。`}
-                              </p>
-                              {dingtalkDirectoryInviteSummary.errors.length > 0 ? (
-                                <p className="mt-1 text-xs text-[color:var(--status-warning-text)]">
-                                  {(english
-                                    ? "Latest error"
-                                    : "最近错误") +
-                                    `: ${dingtalkDirectoryInviteSummary.errors[0]}`}
-                                </p>
-                              ) : null}
-                            </div>
-                          ) : null}
-                          {dingtalkConnector ? (
-                            <Button
-                              disabled={pending || !canManageConnectors}
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => disconnectConnectorAction("DINGTALK"),
-                                  english
-                                    ? "DingTalk disconnected"
-                                    : "钉钉已断开连接",
-                                )
-                              }
-                            >
-                              {english ? "Disconnect" : "断开连接"}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="border-t border-[color:var(--border)]/70 pt-4">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="font-medium text-[color:var(--foreground)]">
-                            {english
-                              ? "Feishu identity and Bitable read-only connector"
-                              : "飞书身份接入与多维表格只读连接器"}
-                          </p>
-                          {connectorConfig.feishuOauthReady ? (
-                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
-                              {english ? "OAuth ready" : "授权已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
-                              {english ? "OAuth pending" : "授权待配置"}
-                            </div>
-                          )}
-                          {connectorConfig.feishuDirectorySyncReady ? (
-                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
-                              {english
-                                ? "Directory-sync seam ready"
-                                : "目录同步接缝已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-                              {english
-                                ? "Directory-sync seam pending"
-                                : "目录同步接缝待配置"}
-                            </div>
-                          )}
-                          {connectorConfig.feishuBitableReady ? (
-                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
-                              {english
-                                ? "Bitable binding ready"
-                                : "多维表格绑定已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-                              {english
-                                ? "Bitable binding pending"
-                                : "多维表格绑定待配置"}
-                            </div>
-                          )}
-                        </div>
-                        <div className="mt-3 grid gap-3 md:grid-cols-2">
-                          <Info
-                            label={english ? "Current connector state" : "当前连接状态"}
-                            value={
-                              feishuConnector?.status === "CONNECTED"
-                                ? english
-                                  ? "Read-only connector connected"
-                                  : "只读连接器已连接"
-                                : feishuConnector?.status === "ERROR"
-                                  ? english
-                                    ? "Read-only connector needs review"
-                                    : "只读连接器待复核"
-                                  : connectorConfig.feishuOauthReady
-                                    ? english
-                                      ? "Callback ready / waiting to connect"
-                                      : "回调已就绪 / 等待连接"
-                                    : english
-                                      ? "Callback config pending"
-                                      : "回调配置待完成"
-                            }
-                          />
-                          <Info
-                            label={english ? "Last callback status" : "最近回调状态"}
-                            value={formatDingTalkCallbackStatus(
-                              feishuConnector?.lastCallbackResult?.status,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={english ? "Failure posture" : "失败姿态"}
-                            value={formatDingTalkFailurePosture(
-                              feishuConnector?.lastCallbackResult?.failurePosture,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={english ? "Last callback at" : "最近回调时间"}
-                            value={formatSettingsDateLabel(
-                              feishuConnector?.lastCallbackResult?.recordedAt
-                                ? new Date(feishuConnector.lastCallbackResult.recordedAt)
-                                : null,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Resolved provider email" : "解析到的服务商邮箱"
-                            }
-                            value={
-                              feishuConnector?.lastCallbackResult?.providerEmail ??
-                              (english ? "Not recorded" : "未记录")
-                            }
-                          />
-                          <Info
-                            label={
-                              english ? "Matched workspace user" : "绑定的工作区用户"
-                            }
-                            value={
-                              feishuConnector?.lastCallbackResult?.matchedWorkspaceUserEmail ??
-                              (english ? "Not resolved" : "未解析")
-                            }
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Last read-only ingest status"
-                                : "最近只读采集状态"
-                            }
-                            value={formatDingTalkIngestStatus(
-                              feishuConnector?.lastIngestResult?.status,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Read-only failure posture"
-                                : "只读采集失败姿态"
-                            }
-                            value={formatDingTalkFailurePosture(
-                              feishuConnector?.lastIngestResult?.failurePosture,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Last read-only ingest at"
-                                : "最近只读采集时间"
-                            }
-                            value={formatSettingsDateLabel(
-                              feishuConnector?.lastIngestResult?.recordedAt
-                                ? new Date(feishuConnector.lastIngestResult.recordedAt)
-                                : null,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Persisted payloads" : "已保存采集资料"
-                            }
-                            value={String(
-                              feishuConnector?.lastIngestResult?.persistedPayloadCount ??
-                                0,
-                            )}
-                          />
-                          <Info
-                            label={english ? "Bitable binding" : "多维表格绑定"}
-                            value={
-                              english
-                                ? connectorConfig.feishuBitableReady
-                                  ? "Env-backed app_token/table_id binding ready"
-                                  : "Env-backed app_token/table_id binding pending"
-                                : connectorConfig.feishuBitableReady
-                                  ? "env-backed 的 app_token/table_id 绑定已就绪"
-                                  : "env-backed 的 app_token/table_id 绑定待配置"
-                            }
-                          />
-                          <Info
-                            label={english ? "Outbound path" : "外发路径"}
-                            value={
-                              english
-                                ? "Message draft(review-first) pending"
-                                : "消息草稿（先复核）待落地"
-                            }
-                          />
-                        </div>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "This slice lands workspace-scoped Feishu OAuth callback plus an env-backed Bitable read-only ingest seam. It still does not claim workspace-managed binding UI, message send, auto-send, directory platformization, or broader connector control-plane authority."
-                            : "这一层当前落地工作区范围的飞书 OAuth 回调，以及 env-backed 的多维表格只读采集接缝。它仍不宣称工作区内可管理绑定 UI、消息发送、自动外发、目录平台化或更宽的连接器控制面权限。"}
-                        </p>
-                        {feishuConnector?.lastIngestResult?.scopeResults?.length ? (
-                          <div className="mt-4 space-y-2 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {feishuConnector.lastIngestResult.scopeResults.map((scope) => (
-                              <div
-                                key={scope.scope}
-                                className="flex flex-wrap items-start justify-between gap-2"
-                              >
-                                <div>
-                                  <p className="font-medium text-[color:var(--foreground)]">
-                                    {formatDingTalkReadOnlyScope(scope.scope, english)} ·{" "}
-                                    {formatDingTalkIngestScopeStatus(
-                                      scope.status,
-                                      english,
-                                    )}
-                                  </p>
-                                  {scope.message ? (
-                                    <p className="mt-1 text-[color:var(--muted-foreground)]">
-                                      {formatSettingsConnectorRuntimeText(
-                                        scope.message,
-                                        english,
-                                      )}
-                                    </p>
-                                  ) : null}
-                                </div>
-                                {scope.docUrl ? (
-                                  <a
-                                    className="text-[color:var(--status-info-text)] underline underline-offset-2"
-                                    href={scope.docUrl}
-                                    rel="noreferrer"
-                                    target="_blank"
-                                  >
-                                    {english ? "Contract" : "合同"}
-                                  </a>
-                                ) : null}
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                        {feishuConnector?.lastIngestResult?.message ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {feishuConnector.lastIngestResult.message}
-                          </div>
-                        ) : null}
-                        {feishuConnector?.lastSyncMessage ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {feishuConnector.lastSyncMessage}
-                          </div>
-                        ) : null}
-                        {!canManageConnectors ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {english
-                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
-                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
-                          </div>
-                        ) : null}
-                        <div className="mt-4 flex flex-wrap gap-3">
-                          {connectorConfig.feishuOauthReady ? (
-                            <Button
-                              data-testid="feishu-connector-primary-action"
-                              disabled={pending || !canManageConnectors}
-                              onClick={() =>
-                                window.location.assign("/api/auth/feishu/start")
-                              }
-                            >
-                              {feishuConnector?.status === "CONNECTED"
-                                ? english
-                                  ? "Reconnect Feishu"
-                                  : "重新连接飞书"
-                                : feishuConnector?.status === "ERROR"
-                                  ? english
-                                    ? "Retry Feishu callback"
-                                    : "重试飞书回调"
-                                  : english
-                                    ? "Connect Feishu"
-                                    : "连接飞书"}
-                            </Button>
-                          ) : (
-                            <Button disabled variant="secondary">
-                              {english ? "Feishu OAuth pending config" : "飞书授权待配置"}
-                            </Button>
-                          )}
-                          {feishuConnector ? (
-                            <Button
-                              disabled={
-                                pending ||
-                                !canManageConnectors ||
-                                !connectorConfig.feishuBitableReady ||
-                                feishuConnector.lastCallbackResult?.status !== "SUCCESS"
-                              }
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => syncFeishuConnectorAction(),
-                                  english
-                                    ? "Feishu Bitable read-only ingest completed"
-                                    : "飞书多维表格只读采集已完成",
-                                )
-                              }
-                            >
-                              {english ? "Run read-only ingest" : "执行只读采集"}
-                            </Button>
-                          ) : null}
-                          {feishuConnector ? (
-                            <Button
-                              disabled={pending || !canManageConnectors}
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => disconnectConnectorAction("FEISHU"),
-                                  english ? "Feishu disconnected" : "飞书已断开连接",
-                                )
-                              }
-                            >
-                              {english ? "Disconnect" : "断开连接"}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="border-t border-[color:var(--border)]/70 pt-4">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="font-medium text-[color:var(--foreground)]">
-                            {english
-                              ? "WeCom identity and read-only connector"
-                              : "企业微信身份接入与只读连接器"}
-                          </p>
-                          {connectorConfig.wecomOauthReady ? (
-                            <div className="rounded-full bg-[color:var(--status-info-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-info-text)] ring-1 ring-[color:var(--status-info-border)]">
-                              {english ? "OAuth ready" : "授权已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--status-warning-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-warning-text)] ring-1 ring-[color:var(--status-warning-border)]">
-                              {english ? "OAuth pending" : "授权待配置"}
-                            </div>
-                          )}
-                          {connectorConfig.wecomDirectorySyncReady ? (
-                            <div className="rounded-full bg-[color:var(--status-success-bg)] px-3 py-1 text-xs font-medium text-[color:var(--status-success-text)] ring-1 ring-[color:var(--status-success-border)]">
-                              {english
-                                ? "Directory-sync seam ready"
-                                : "目录同步接缝已就绪"}
-                            </div>
-                          ) : (
-                            <div className="rounded-full bg-[color:var(--surface-subtle)] px-3 py-1 text-xs font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-                              {english
-                                ? "Directory-sync seam pending"
-                                : "目录同步接缝待配置"}
-                            </div>
-                          )}
-                        </div>
-                        <div className="mt-3 grid gap-3 md:grid-cols-2">
-                          <Info
-                            label={
-                              english
-                                ? "Calendar registry readiness"
-                                : "日历注册表就绪度"
-                            }
-                            value={formatWeComCalendarRegistryReadiness(
-                              wecomConnector,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Bound calendar count" : "已绑定日历数"
-                            }
-                            value={String(
-                              wecomConnector?.calendarRegistry?.boundCalendars
-                                .length ?? 0,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english
-                                ? "Last validation result"
-                                : "最近校验结果"
-                            }
-                            value={formatWeComCalendarRegistryStatus(
-                              wecomConnector?.calendarRegistry
-                                ?.lastValidationResult?.status,
-                              english,
-                            )}
-                          />
-                          <Info
-                            label={
-                              english ? "Next required action" : "下一步动作"
-                            }
-                            value={getWeComCalendarRegistryNextAction(
-                              wecomConnector,
-                              connectorConfig.wecomOauthReady,
-                              english,
-                            )}
-                          />
-                        </div>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "This slice establishes a workspace-scoped WeCom calendar registry seam. The business-critical question on this surface is whether the workspace has validated calendar ids that later runtime can bind to."
-                            : "这一层建立的是工作区范围的企业微信日历注册表接缝。当前页面只优先回答一件经营相关的事：这个工作区是否已经校验出后续运行时可以绑定的日历 ID。"}
-                        </p>
-                        <p className="mt-3 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                          {english
-                            ? "Current repo truth still does not claim native WeCom SCIM, send/write-back, broader connector platformization, or calendar runtime. Meetings runtime is established. Calendar remains runtime pending until this registry-backed ingest slice lands. Message notifications remain unresolved."
-                            : "当前仓库真实状态仍不宣称原生企业微信目录同步（SCIM）、发送 / 回写、更宽的连接器平台化或日历运行时已成立。会议运行时已成立；日历在注册表支撑的采集切片落地前继续保持运行待定；消息通知继续保持未决。"}
-                        </p>
-                        <div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-white/80 px-4 py-4">
-                          <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div>
-                              <p className="text-sm font-medium text-[color:var(--foreground)]">
-                                {english
-                                  ? "Workspace calendar registry"
-                                  : "工作区日历注册表"}
-                              </p>
-                              <p className="mt-1 text-sm leading-6 text-[color:var(--muted-foreground)]">
-                                {english
-                                  ? "Enter one WeCom calendar ID per line. This only validates and stores the registry. It does not claim calendar runtime, write back to WeCom, or widen execution authority."
-                                  : "每行填写一个企业微信日历 ID。当前动作只做注册表校验与保存，不宣称日历运行时，不会向企业微信回写，也不会扩大执行权限。"}
-                              </p>
-                            </div>
-                            {wecomConnector?.calendarRegistry
-                              ?.lastValidationResult?.recordedAt ? (
-                              <p className="text-xs text-[color:var(--muted-foreground)]">
-                                {english ? "Last checked" : "最近校验"}：
-                                {formatSettingsDateLabel(
-                                  new Date(
-                                    wecomConnector.calendarRegistry
-                                      .lastValidationResult.recordedAt,
-                                  ),
-                                  english,
-                                )}
-                              </p>
-                            ) : null}
-                          </div>
-                          <div className="mt-4 space-y-3">
-                            <Textarea
-                              rows={6}
-                              value={wecomCalendarRegistryDraft}
-                              onChange={(event) =>
-                                setWecomCalendarRegistryDraft(
-                                  event.target.value,
-                                )
-                              }
-                              placeholder={
-                                english
-                                  ? "calendar-id-1\ncalendar-id-2\ncalendar-id-3"
-                                  : "每行一个日历 ID"
-                              }
-                              className="font-mono text-sm"
-                            />
-                            <div className="flex flex-wrap gap-3">
-                              <Button
-                                disabled={
-                                  pending ||
-                                  !canManageConnectors ||
-                                  !connectorConfig.wecomOauthReady ||
-                                  !wecomConnector ||
-                                  wecomConnector.lastCallbackResult?.status !==
-                                    "SUCCESS"
-                                }
-                                onClick={() =>
-                                  runConnectorAction(
-                                    () =>
-                                      validateWeComCalendarRegistryAction(
-                                        wecomCalendarRegistryDraft,
-                                      ),
-                                    english
-                                      ? "WeCom calendar registry validated"
-                                      : "企业微信日历注册表已校验",
-                                  )
-                                }
-                              >
-                                {english ? "Validate registry" : "校验注册表"}
-                              </Button>
-                              <Button
-                                disabled={pending}
-                                variant="secondary"
-                                onClick={() =>
-                                  setWecomCalendarRegistryDraft(
-                                    (
-                                      wecomConnector?.calendarRegistry
-                                        ?.boundCalendars ?? []
-                                    )
-                                      .map((calendar) => calendar.calendarId)
-                                      .join("\n"),
-                                  )
-                                }
-                              >
-                                {english
-                                  ? "Reset to saved registry"
-                                  : "重置为已保存注册表"}
-                              </Button>
-                            </div>
-                          </div>
-                        </div>
-                        {wecomConnector?.calendarRegistry?.boundCalendars
-                          .length ? (
-                          <div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
-                            <p className="font-medium text-[color:var(--foreground)]">
-                              {english ? "Bound calendars" : "已绑定日历"}
-                            </p>
-                            <div className="mt-3 space-y-2">
-                              {wecomConnector.calendarRegistry.boundCalendars.map(
-                                (calendar) => (
-                                  <div
-                                    key={calendar.calendarId}
-                                    className="flex flex-wrap items-start justify-between gap-2"
-                                  >
-                                    <div>
-                                      <p className="font-medium text-[color:var(--foreground)]">
-                                        {calendar.calendarName ??
-                                          calendar.calendarId}
-                                      </p>
-                                      <p className="mt-1 text-xs text-[color:var(--muted-foreground)]">
-                                        {calendar.calendarId}
-                                        {calendar.ownerUserId
-                                          ? ` · ${calendar.ownerUserId}`
-                                          : ""}
-                                      </p>
-                                    </div>
-                                    <p className="text-xs text-[color:var(--muted-foreground)]">
-                                      {formatSettingsDateLabel(
-                                        new Date(calendar.recordedAt),
-                                        english,
-                                      )}
-                                    </p>
-                                  </div>
-                                ),
-                              )}
-                            </div>
-                          </div>
-                        ) : null}
-                        <div className="mt-4 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
-                          <p className="font-medium text-[color:var(--foreground)]">
-                            {english ? "Operator detail" : "操作面细节"}
-                          </p>
-                          <div className="mt-3 grid gap-3 md:grid-cols-2">
-                            <Info
-                              label={
-                                english
-                                  ? "Current connector state"
-                                  : "当前连接状态"
-                              }
-                              value={
-                                wecomConnector?.status === "CONNECTED"
-                                  ? english
-                                    ? "Callback connected"
-                                    : "回调已连接"
-                                  : wecomConnector?.status === "ERROR"
-                                    ? english
-                                      ? "Callback failure"
-                                      : "回调异常"
-                                    : connectorConfig.wecomOauthReady
-                                      ? english
-                                        ? "Callback ready / waiting to connect"
-                                        : "回调已就绪 / 等待连接"
-                                      : english
-                                        ? "Callback config pending"
-                                        : "回调配置待完成"
-                              }
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Last callback status"
-                                  : "最近回调状态"
-                              }
-                              value={formatDingTalkCallbackStatus(
-                                wecomConnector?.lastCallbackResult?.status,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={english ? "Failure posture" : "失败姿态"}
-                              value={formatDingTalkFailurePosture(
-                                wecomConnector?.lastCallbackResult
-                                  ?.failurePosture,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={
-                                english ? "Last callback at" : "最近回调时间"
-                              }
-                              value={formatSettingsDateLabel(
-                                wecomConnector?.lastCallbackResult?.recordedAt
-                                  ? new Date(
-                                      wecomConnector.lastCallbackResult
-                                        .recordedAt,
-                                    )
-                                  : null,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Resolved provider email"
-                                  : "解析到的服务商邮箱"
-                              }
-                              value={
-                                wecomConnector?.lastCallbackResult
-                                  ?.providerEmail ??
-                                (english ? "Not recorded" : "未记录")
-                              }
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Matched workspace user"
-                                  : "绑定的工作区用户"
-                              }
-                              value={
-                                wecomConnector?.lastCallbackResult
-                                  ?.matchedWorkspaceUserEmail ??
-                                (english ? "Not resolved" : "未解析")
-                              }
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Last read-only ingest status"
-                                  : "最近只读采集状态"
-                              }
-                              value={formatDingTalkIngestStatus(
-                                wecomConnector?.lastIngestResult?.status,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Read-only failure posture"
-                                  : "只读采集失败姿态"
-                              }
-                              value={formatDingTalkFailurePosture(
-                                wecomConnector?.lastIngestResult
-                                  ?.failurePosture,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Last read-only ingest at"
-                                  : "最近只读采集时间"
-                              }
-                              value={formatSettingsDateLabel(
-                                wecomConnector?.lastIngestResult?.recordedAt
-                                  ? new Date(
-                                      wecomConnector.lastIngestResult
-                                        .recordedAt,
-                                    )
-                                  : null,
-                                english,
-                              )}
-                            />
-                            <Info
-                              label={
-                                english
-                                  ? "Persisted payloads"
-                                  : "已保存采集资料"
-                              }
-                              value={String(
-                                wecomConnector?.lastIngestResult
-                                  ?.persistedPayloadCount ?? 0,
-                              )}
-                            />
-                            <Info
-                              label={english ? "Identity path" : "身份接入路径"}
-                              value={
-                                english
-                                  ? "OAuth callback + profile sync"
-                                  : "授权回调 + 用户资料同步"
-                              }
-                            />
-                            <Info
-                              label={
-                                english ? "Provisioning path" : "目录同步路径"
-                              }
-                              value={
-                                english
-                                  ? "Helm directory-sync adapter seam"
-                                  : "Helm 内部目录同步适配接缝"
-                              }
-                            />
-                          </div>
-                        </div>
-                        {wecomConnector?.lastIngestResult?.scopeResults
-                          ?.length ? (
-                          <div className="mt-4 space-y-2 rounded-2xl border border-[color:var(--border)]/70 bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {wecomConnector.lastIngestResult.scopeResults.map(
-                              (scope) => (
-                                <div
-                                  key={scope.scope}
-                                  className="flex flex-wrap items-start justify-between gap-2"
-                                >
-                                  <div>
-                                    <p className="font-medium text-[color:var(--foreground)]">
-                                      {formatDingTalkReadOnlyScope(
-                                        scope.scope,
-                                        english,
-                                      )}{" "}
-                                      ·{" "}
-                                      {formatDingTalkIngestScopeStatus(
-                                        scope.status,
-                                        english,
-                                      )}
-                                    </p>
-                                    {scope.message ? (
-                                      <p className="mt-1 text-[color:var(--muted-foreground)]">
-                                        {formatSettingsConnectorRuntimeText(
-                                          scope.message,
-                                          english,
-                                        )}
-                                      </p>
-                                    ) : null}
-                                  </div>
-                                  {scope.docUrl ? (
-                                    <a
-                                      className="text-[color:var(--status-info-text)] underline underline-offset-2"
-                                      href={scope.docUrl}
-                                      rel="noreferrer"
-                                      target="_blank"
-                                    >
-                                      {english ? "Contract" : "合同"}
-                                    </a>
-                                  ) : null}
-                                </div>
-                              ),
-                            )}
-                          </div>
-                        ) : null}
-                        {wecomConnector?.lastIngestResult?.message ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {wecomConnector.lastIngestResult.message}
-                          </div>
-                        ) : null}
-                        {wecomConnector?.lastSyncMessage ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {wecomConnector.lastSyncMessage}
-                          </div>
-                        ) : null}
-                        {!canManageConnectors ? (
-                          <div className="workspace-panel-muted mt-4 rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
-                            {english
-                              ? "Connector writes remain narrowed to owner, admin, or operator. This surface stays readable, but connect and disconnect remain blocked for the current role."
-                              : "连接器写动作仍只开放给负责人、管理员或运营。当前页面保持可读，但连接和断开动作对当前角色继续拦截。"}
-                          </div>
-                        ) : null}
-                        <div className="mt-4 flex flex-wrap gap-3">
-                          {connectorConfig.wecomOauthReady ? (
-                            <Button
-                              data-testid="wecom-connector-primary-action"
-                              disabled={pending || !canManageConnectors}
-                              onClick={() =>
-                                window.location.assign("/api/auth/wecom/start")
-                              }
-                            >
-                              {wecomConnector?.status === "CONNECTED"
-                                ? english
-                                  ? "Reconnect WeCom"
-                                  : "重新连接企业微信"
-                                : wecomConnector?.status === "ERROR"
-                                  ? english
-                                    ? "Retry WeCom callback"
-                                    : "重试企业微信回调"
-                                  : english
-                                    ? "Connect WeCom"
-                                    : "连接企业微信"}
-                            </Button>
-                          ) : (
-                            <Button disabled variant="secondary">
-                              {english
-                                ? "WeCom OAuth pending config"
-                                : "企业微信授权待配置"}
-                            </Button>
-                          )}
-                          {wecomConnector ? (
-                            <Button
-                              disabled={
-                                pending ||
-                                !canManageConnectors ||
-                                wecomConnector.lastCallbackResult?.status !==
-                                  "SUCCESS"
-                              }
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => syncWeComConnectorAction(),
-                                  english
-                                    ? "WeCom read-only ingest completed"
-                                    : "企业微信只读采集已完成",
-                                )
-                              }
-                            >
-                              {english
-                                ? "Run read-only ingest"
-                                : "执行只读采集"}
-                            </Button>
-                          ) : null}
-                          {wecomConnector ? (
-                            <Button
-                              disabled={pending || !canManageConnectors}
-                              variant="secondary"
-                              onClick={() =>
-                                runConnectorAction(
-                                  () => disconnectConnectorAction("WECOM"),
-                                  english
-                                    ? "WeCom disconnected"
-                                    : "企业微信已断开连接",
-                                )
-                              }
-                            >
-                              {english ? "Disconnect" : "断开连接"}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <p className="text-sm leading-6 text-[color:var(--muted-foreground)]">
-                    {english
-                      ? "The current China-connector priority is DingTalk runtime complete first, then WeCom runtime callback and read-only ingestion slices. Google Calendar stays reserved at the provider boundary for now."
-                      : "当前中国连接器优先级是：先把钉钉运行链路跑完整，再推进企业微信回调与只读采集切片。Google Calendar 目前仍停留在来源边界预留层。"}
-                  </p>
-                  <div className="workspace-panel rounded-2xl px-4 py-3 text-sm leading-6 text-[color:var(--muted)]">
-                    {english
-                      ? "The key thing to watch during pilot is not only whether a connector attached, but whether imported objects were bound correctly. If unbound threads or import failures keep rising, clean data quality first before widening the pilot."
-                      : "当前试点期最值得盯的不是“接没接上”，而是“接进来的对象有没有被绑定对”。如果待绑定线程或导入失败行持续升高，建议先清数据质量，再扩大试点范围。"}
-                  </div>
-                  {setupSourceSelections.length ? (
-                    setupSourceSelections.map((selection) => {
-                      const sourceIntakeSelection = isSourceIntakeOptionKey(
-                        selection.name,
-                      );
-                      return (
-                        <div
-                          key={selection.name}
-                          className="workspace-panel rounded-2xl px-4 py-3"
-                        >
-                          <p className="font-medium text-[color:var(--foreground)]">
-                            {formatSourceIntakeLabel(selection.name, locale)}
-                          </p>
-                          <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
-                            {sourceIntakeSelection ||
-                            selection.status === "diagnostic_selected"
-                              ? english
-                                ? "Source intake selection from setup wizard; not connector authorization."
-                                : "初始化向导中的数据来源诊断选择；不是连接器授权。"
-                              : english
-                                ? "Legacy setup note; not connector authorization."
-                                : "历史初始化说明；不是连接器授权。"}
-                          </p>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <EmptyState
-                      title={
-                        english
-                          ? "No setup source-intake notes yet"
-                          : "还没有初始化数据来源诊断说明"
-                      }
-                      description={
-                        english
-                          ? "Source-intake defaults from setup appear here as guidance, not connector state."
-                          : "初始化向导里的数据来源默认项会作为引导显示在这里，不作为连接器状态。"
-                      }
-                    />
-                  )}
-                </div>
-              </CardContent>
-            </Card>
           </div>
-        </TabsContent>
-
-        <TabsContent value="policies">
-          <div className="space-y-4">
+        ) }] : []),
+        ...(policyRulesReadable ? [{ key: "policies", label: messages.settings.tabs.policies, children: (
+          <div className="flex min-w-0 flex-col gap-4">
             {!canManagePolicies ? (
               <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
                 {english
@@ -6161,8 +5976,171 @@ export function SettingsClient({
             ) : null}
             {/* Reviewers read the rules only; suggestions, adoptions and formal
                 review stay with the admin view (their data is not loaded). */}
+            <AntCard size="small" title={english ? "Rules" : "规则"}>
+              {data.policies.length === 0 && <p className="text-[color:var(--muted-foreground)]">{english ? "No policy rules yet." : "暂无策略规则"}</p>}
+              <div className="space-y-3">
+            {data.policies.map((policy) => {
+              const guide = policyGuidesByLocale[policy.actionType];
+              const defaults = policyDefaults[policy.actionType];
+              const policyName = formatSettingsCommercialText(
+                policy.name,
+                english,
+              );
+              return (
+                <Card key={policy.id}>
+                  <CardContent className="space-y-4 py-5">
+                    <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                      <div className="space-y-2">
+                        <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                          {policyName}
+                        </p>
+                        <p className="text-sm text-[color:var(--muted-foreground)]">
+                          {guide.summary}
+                        </p>
+                      </div>
+                      <ActionModeBadge mode={policy.mode} />
+                    </div>
+
+                    {settingsAdminView ? (
+                      <div className="grid gap-4 lg:grid-cols-[1fr_220px_220px_120px]">
+                        <div className="theme-surface-panel rounded-2xl px-4 py-3">
+                          <p className="text-xs font-medium text-[color:var(--muted-foreground)]">
+                            {english ? "Action type" : "动作类型"}
+                          </p>
+                          <p className="mt-2 text-sm font-medium text-[color:var(--foreground)]">
+                            {actionTypeLabels[policy.actionType]}
+                          </p>
+                          <p className="mt-2 text-xs leading-6 text-[color:var(--muted-foreground)]">
+                            {guide.example}
+                          </p>
+                        </div>
+                        <div className="space-y-2">
+                          <label className="text-sm font-medium text-[color:var(--foreground)]">
+                            {english ? "Default mode" : "默认行为"}
+                          </label>
+                          <Select virtual={false} disabled={!canManagePolicies || pending} defaultValue={policy.mode} onChange={(value) =>
+                              savePolicy(
+                                policy.id,
+                                {
+                                  mode: value as typeof policy.mode,
+                                  riskThreshold: policy.riskThreshold,
+                                  enabled: policy.enabled,
+                                },
+                                policy.actionType,
+                              )
+                            } options={[...((Object.entries(actionModeLabelsByLocale).map(
+                                ([value, label]) => (
+                                  ({ value: value, label: label })
+                                ),
+                              )) ?? [])]} />
+                          <p className="text-xs text-[color:var(--muted-foreground)]">
+                            {english ? "Recommended" : "推荐"}：
+                            {actionModeLabelsByLocale[defaults.mode]}
+                          </p>
+                        </div>
+                        <div className="space-y-2">
+                          <label className="text-sm font-medium text-[color:var(--foreground)]">
+                            {english
+                              ? "Auto-execution threshold"
+                              : "自动执行阈值"}
+                          </label>
+                          <Select virtual={false} disabled={!canManagePolicies || pending} defaultValue={policy.riskThreshold} onChange={(value) =>
+                              savePolicy(
+                                policy.id,
+                                {
+                                  mode: policy.mode,
+                                  riskThreshold:
+                                    value as typeof policy.riskThreshold,
+                                  enabled: policy.enabled,
+                                },
+                                policy.actionType,
+                              )
+                            } options={[...((Object.entries(riskLabelsByLocale).map(
+                                ([value, label]) => (
+                                  ({ value: value, label: label })
+                                ),
+                              )) ?? [])]} />
+                          <p className="text-xs text-[color:var(--muted-foreground)]">
+                            {english ? "Recommended" : "推荐"}：
+                            {riskLabelsByLocale[defaults.riskThreshold]}
+                          </p>
+                        </div>
+                        <div className="space-y-2">
+                          <label className="text-sm font-medium text-[color:var(--foreground)]">
+                            {english ? "Enabled" : "启用"}
+                          </label>
+                          <div className="theme-surface-panel flex h-11 items-center rounded-2xl px-4">
+                            <Switch
+                              disabled={!canManagePolicies || pending}
+                              checked={policy.enabled}
+                              onChange={(checked) =>
+                                savePolicy(
+                                  policy.id,
+                                  {
+                                    mode: policy.mode,
+                                    riskThreshold: policy.riskThreshold,
+                                    enabled: checked,
+                                  },
+                                  policy.actionType,
+                                )
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className="grid gap-4 md:grid-cols-2 lg:grid-cols-4"
+                        data-settings-policy-readonly="true"
+                      >
+                        <Info
+                          label={english ? "Action type" : "动作类型"}
+                          value={actionTypeLabelsByLocale[policy.actionType]}
+                        />
+                        <Info
+                          label={english ? "Default mode" : "默认行为"}
+                          value={actionModeLabelsByLocale[policy.mode]}
+                        />
+                        <Info
+                          label={english ? "Auto-execution threshold" : "自动执行阈值"}
+                          value={riskLabelsByLocale[policy.riskThreshold]}
+                        />
+                        <Info
+                          label={english ? "Enabled" : "启用"}
+                          value={
+                            policy.enabled
+                              ? english
+                                ? "On"
+                                : "已启用"
+                              : english
+                                ? "Off"
+                                : "已关闭"
+                          }
+                        />
+                      </div>
+                    )}
+
+                    <div className="workspace-panel-muted rounded-2xl px-4 py-3 text-sm text-[color:var(--foreground)]">
+                      <p className="font-medium text-[color:var(--foreground)]">
+                        {guide.recommended}
+                      </p>
+                      <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">
+                        {english
+                          ? `Example after taking effect: newly generated ${actionTypeLabelsByLocale[policy.actionType]} actions will follow the current policy to decide whether they need approval, while high-risk actions are still force-blocked.`
+                          : `生效示例：后续新生成的 ${actionTypeLabelsByLocale[policy.actionType]} 动作会按照当前策略判断是否需要审批；高风险动作仍会被系统强制拦截。`}
+                      </p>
+                    </div>
+                  </CardContent>
+                </Card>
+              );
+            })}
+              </div>
+            </AntCard>
             {settingsAdminView ? (
               <>
+                <Collapse size="small" items={[{ key: "details", label: <>{english ? "More rules" : "更多规则"}</>, children: <>
+
+                  <div className="flex min-w-0 flex-col gap-3">
                 <Card className="workspace-panel-muted">
                   <CardHeader>
                     <CardTitle>
@@ -6504,6 +6482,192 @@ export function SettingsClient({
                   </CardContent>
                 </Card>
 
+
+                <Card className="workspace-panel-muted">
+                  <CardHeader>
+                    <CardTitle>
+                      {english
+                        ? "System-suggested policy changes"
+                        : "系统最近建议调整的策略"}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {data.strategySuggestions.length ? (
+                      data.strategySuggestions.map((suggestion) => (
+                        <div
+                          key={suggestion.id}
+                          className="workspace-panel rounded-2xl px-4 py-4"
+                        >
+                          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                                  {formatSettingsSkillSuggestionText(
+                                    suggestion.title,
+                                    english,
+                                  )}
+                                </p>
+                                {suggestion.suggestedValue &&
+                                suggestion.suggestedValue in actionModeLabels ? (
+                                  <ActionModeBadge
+                                    mode={
+                                      suggestion.suggestedValue as keyof typeof actionModeLabels
+                                    }
+                                  />
+                                ) : null}
+                              </div>
+                              <p className="text-sm leading-6 text-[color:var(--muted)]">
+                                {formatSettingsSkillSuggestionText(
+                                  suggestion.reason,
+                                  english,
+                                )}
+                              </p>
+                              <div className="flex flex-wrap gap-3 text-xs text-[color:var(--muted-foreground)]">
+                                <span>
+                                  {english ? "Current value" : "当前值"}：
+                                  {formatSettingsSkillSuggestionText(
+                                    suggestion.currentValue ??
+                                      (english ? "Not set" : "未设置"),
+                                    english,
+                                  )}
+                                </span>
+                                <span>
+                                  {english ? "Suggested value" : "建议值"}：
+                                  {formatSettingsSkillSuggestionText(
+                                    suggestion.suggestedValue ??
+                                      (english ? "Not set" : "未设置"),
+                                    english,
+                                  )}
+                                </span>
+                                <span>
+                                  {english ? "Confidence" : "置信度"}：
+                                  {suggestion.confidence}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                size="sm"
+                                disabled={pending || !canManagePolicies}
+                                onClick={() =>
+                                  runSuggestionAction(
+                                    () =>
+                                      acceptStrategySuggestionAction({
+                                        id: suggestion.id,
+                                      }),
+                                    english
+                                      ? "Strategy suggestion accepted"
+                                      : "已采纳策略建议",
+                                  )
+                                }
+                              >
+                                {english ? "Accept" : "采纳建议"}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                disabled={pending || !canManagePolicies}
+                                onClick={() =>
+                                  runSuggestionAction(
+                                    () =>
+                                      dismissStrategySuggestionAction({
+                                        id: suggestion.id,
+                                      }),
+                                    english
+                                      ? "Strategy suggestion dismissed"
+                                      : "已忽略策略建议",
+                                  )
+                                }
+                              >
+                                {english ? "Dismiss for now" : "先忽略"}
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <EmptyState
+                        title={
+                          english
+                            ? "No new policy suggestion recently"
+                            : "系统最近没有新的策略建议"
+                        }
+                        description={
+                          english
+                            ? "When the system observes stable approval preferences, budget blockers or follow-up timing patterns, it will suggest whether to adjust policy here."
+                            : "当系统观察到稳定审批偏好、预算阻塞或会后跟进规律时，会在这里提示你是否调整策略。"
+                        }
+                      />
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader>
+                    <CardTitle>
+                      {english
+                        ? "Recently adopted system-rule suggestions"
+                        : "最近已收敛到系统规则的建议"}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {data.recentStrategyAdoptions.length ? (
+                      data.recentStrategyAdoptions.map((suggestion) => (
+                        <div
+                          key={suggestion.id}
+                          className="theme-surface-panel rounded-2xl px-4 py-4"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                              {formatSettingsSkillSuggestionText(
+                                suggestion.title,
+                                english,
+                              )}
+                            </p>
+                            <Badge variant="approval">
+                              {english ? "Adopted" : "已收敛"}
+                            </Badge>
+                          </div>
+                          <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">
+                            {formatSettingsSkillSuggestionText(
+                              suggestion.appliedEffectSummary ??
+                                (english
+                                  ? "It has been adopted and is now affecting later actions of the same kind."
+                                  : "已被采纳并开始影响后续同类动作。"),
+                              english,
+                            )}
+                          </p>
+                          <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
+                            {english ? "Effective at" : "生效时间"}：
+                            {formatSettingsDateLabel(
+                              suggestion.appliedAt ?? suggestion.confirmedAt,
+                              english,
+                            )}
+                          </p>
+                        </div>
+                      ))
+                    ) : (
+                      <EmptyState
+                        title={
+                          english
+                            ? "No adopted strategy suggestion yet"
+                            : "还没有收敛完成的策略建议"
+                        }
+                        description={
+                          english
+                            ? "Once you accept system suggestions, this section will show which boundaries have turned into real rules."
+                            : "当你采纳系统建议后，这里会显示哪些边界已经真正变成了规则。"
+                        }
+                      />
+                    )}
+                  </CardContent>
+                </Card>
+
+                  </div>
+                </> }]} />
+                <Collapse size="small" items={[{ key: "details", label: <>{english ? "Approval" : "审批"}</>, children: <>
+
+                  <div className="flex min-w-0 flex-col gap-3">
                 {reservedFormalSkillGovernanceReadable ? (
                   <>
                     <Card className="workspace-panel-muted">
@@ -6644,7 +6808,7 @@ export function SettingsClient({
                                             ]
                                           }
                                           disabled={pending || !canManagePolicies}
-                                          onCheckedChange={(checked) =>
+                                          onChange={(checked) =>
                                             setFormalReviewChecklists(
                                               (current) => ({
                                                 ...current,
@@ -6949,374 +7113,15 @@ export function SettingsClient({
                   </div>
                 )}
 
-                <Card className="workspace-panel-muted">
-                  <CardHeader>
-                    <CardTitle>
-                      {english
-                        ? "System-suggested policy changes"
-                        : "系统最近建议调整的策略"}
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {data.strategySuggestions.length ? (
-                      data.strategySuggestions.map((suggestion) => (
-                        <div
-                          key={suggestion.id}
-                          className="workspace-panel rounded-2xl px-4 py-4"
-                        >
-                          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-                            <div className="space-y-2">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                                  {formatSettingsSkillSuggestionText(
-                                    suggestion.title,
-                                    english,
-                                  )}
-                                </p>
-                                {suggestion.suggestedValue &&
-                                suggestion.suggestedValue in actionModeLabels ? (
-                                  <ActionModeBadge
-                                    mode={
-                                      suggestion.suggestedValue as keyof typeof actionModeLabels
-                                    }
-                                  />
-                                ) : null}
-                              </div>
-                              <p className="text-sm leading-6 text-[color:var(--muted)]">
-                                {formatSettingsSkillSuggestionText(
-                                  suggestion.reason,
-                                  english,
-                                )}
-                              </p>
-                              <div className="flex flex-wrap gap-3 text-xs text-[color:var(--muted-foreground)]">
-                                <span>
-                                  {english ? "Current value" : "当前值"}：
-                                  {formatSettingsSkillSuggestionText(
-                                    suggestion.currentValue ??
-                                      (english ? "Not set" : "未设置"),
-                                    english,
-                                  )}
-                                </span>
-                                <span>
-                                  {english ? "Suggested value" : "建议值"}：
-                                  {formatSettingsSkillSuggestionText(
-                                    suggestion.suggestedValue ??
-                                      (english ? "Not set" : "未设置"),
-                                    english,
-                                  )}
-                                </span>
-                                <span>
-                                  {english ? "Confidence" : "置信度"}：
-                                  {suggestion.confidence}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap gap-2">
-                              <Button
-                                size="sm"
-                                disabled={pending || !canManagePolicies}
-                                onClick={() =>
-                                  runSuggestionAction(
-                                    () =>
-                                      acceptStrategySuggestionAction({
-                                        id: suggestion.id,
-                                      }),
-                                    english
-                                      ? "Strategy suggestion accepted"
-                                      : "已采纳策略建议",
-                                  )
-                                }
-                              >
-                                {english ? "Accept" : "采纳建议"}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                disabled={pending || !canManagePolicies}
-                                onClick={() =>
-                                  runSuggestionAction(
-                                    () =>
-                                      dismissStrategySuggestionAction({
-                                        id: suggestion.id,
-                                      }),
-                                    english
-                                      ? "Strategy suggestion dismissed"
-                                      : "已忽略策略建议",
-                                  )
-                                }
-                              >
-                                {english ? "Dismiss for now" : "先忽略"}
-                              </Button>
-                            </div>
-                          </div>
-                        </div>
-                      ))
-                    ) : (
-                      <EmptyState
-                        title={
-                          english
-                            ? "No new policy suggestion recently"
-                            : "系统最近没有新的策略建议"
-                        }
-                        description={
-                          english
-                            ? "When the system observes stable approval preferences, budget blockers or follow-up timing patterns, it will suggest whether to adjust policy here."
-                            : "当系统观察到稳定审批偏好、预算阻塞或会后跟进规律时，会在这里提示你是否调整策略。"
-                        }
-                      />
-                    )}
-                  </CardContent>
-                </Card>
 
-                <Card>
-                  <CardHeader>
-                    <CardTitle>
-                      {english
-                        ? "Recently adopted system-rule suggestions"
-                        : "最近已收敛到系统规则的建议"}
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-3">
-                    {data.recentStrategyAdoptions.length ? (
-                      data.recentStrategyAdoptions.map((suggestion) => (
-                        <div
-                          key={suggestion.id}
-                          className="theme-surface-panel rounded-2xl px-4 py-4"
-                        >
-                          <div className="flex flex-wrap items-center gap-2">
-                            <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                              {formatSettingsSkillSuggestionText(
-                                suggestion.title,
-                                english,
-                              )}
-                            </p>
-                            <Badge variant="approval">
-                              {english ? "Adopted" : "已收敛"}
-                            </Badge>
-                          </div>
-                          <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">
-                            {formatSettingsSkillSuggestionText(
-                              suggestion.appliedEffectSummary ??
-                                (english
-                                  ? "It has been adopted and is now affecting later actions of the same kind."
-                                  : "已被采纳并开始影响后续同类动作。"),
-                              english,
-                            )}
-                          </p>
-                          <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
-                            {english ? "Effective at" : "生效时间"}：
-                            {formatSettingsDateLabel(
-                              suggestion.appliedAt ?? suggestion.confirmedAt,
-                              english,
-                            )}
-                          </p>
-                        </div>
-                      ))
-                    ) : (
-                      <EmptyState
-                        title={
-                          english
-                            ? "No adopted strategy suggestion yet"
-                            : "还没有收敛完成的策略建议"
-                        }
-                        description={
-                          english
-                            ? "Once you accept system suggestions, this section will show which boundaries have turned into real rules."
-                            : "当你采纳系统建议后，这里会显示哪些边界已经真正变成了规则。"
-                        }
-                      />
-                    )}
-                  </CardContent>
-                </Card>
+                  </div>
+                </> }]} />
               </>
             ) : null}
-
-            {data.policies.map((policy) => {
-              const guide = policyGuidesByLocale[policy.actionType];
-              const defaults = policyDefaults[policy.actionType];
-              const policyName = formatSettingsCommercialText(
-                policy.name,
-                english,
-              );
-              return (
-                <Card key={policy.id}>
-                  <CardContent className="space-y-4 py-5">
-                    <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-                      <div className="space-y-2">
-                        <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                          {policyName}
-                        </p>
-                        <p className="text-sm text-[color:var(--muted-foreground)]">
-                          {guide.summary}
-                        </p>
-                      </div>
-                      <ActionModeBadge mode={policy.mode} />
-                    </div>
-
-                    {settingsAdminView ? (
-                      <div className="grid gap-4 lg:grid-cols-[1fr_220px_220px_120px]">
-                        <div className="theme-surface-panel rounded-2xl px-4 py-3">
-                          <p className="text-xs font-medium text-[color:var(--muted-foreground)]">
-                            {english ? "Action type" : "动作类型"}
-                          </p>
-                          <p className="mt-2 text-sm font-medium text-[color:var(--foreground)]">
-                            {actionTypeLabels[policy.actionType]}
-                          </p>
-                          <p className="mt-2 text-xs leading-6 text-[color:var(--muted-foreground)]">
-                            {guide.example}
-                          </p>
-                        </div>
-                        <div className="space-y-2">
-                          <label className="text-sm font-medium text-[color:var(--foreground)]">
-                            {english ? "Default mode" : "默认行为"}
-                          </label>
-                          <Select
-                            disabled={!canManagePolicies || pending}
-                            defaultValue={policy.mode}
-                            onValueChange={(value) =>
-                              savePolicy(
-                                policy.id,
-                                {
-                                  mode: value as typeof policy.mode,
-                                  riskThreshold: policy.riskThreshold,
-                                  enabled: policy.enabled,
-                                },
-                                policy.actionType,
-                              )
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {Object.entries(actionModeLabelsByLocale).map(
-                                ([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label}
-                                  </SelectItem>
-                                ),
-                              )}
-                            </SelectContent>
-                          </Select>
-                          <p className="text-xs text-[color:var(--muted-foreground)]">
-                            {english ? "Recommended" : "推荐"}：
-                            {actionModeLabelsByLocale[defaults.mode]}
-                          </p>
-                        </div>
-                        <div className="space-y-2">
-                          <label className="text-sm font-medium text-[color:var(--foreground)]">
-                            {english
-                              ? "Auto-execution threshold"
-                              : "自动执行阈值"}
-                          </label>
-                          <Select
-                            disabled={!canManagePolicies || pending}
-                            defaultValue={policy.riskThreshold}
-                            onValueChange={(value) =>
-                              savePolicy(
-                                policy.id,
-                                {
-                                  mode: policy.mode,
-                                  riskThreshold:
-                                    value as typeof policy.riskThreshold,
-                                  enabled: policy.enabled,
-                                },
-                                policy.actionType,
-                              )
-                            }
-                          >
-                            <SelectTrigger>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {Object.entries(riskLabelsByLocale).map(
-                                ([value, label]) => (
-                                  <SelectItem key={value} value={value}>
-                                    {label}
-                                  </SelectItem>
-                                ),
-                              )}
-                            </SelectContent>
-                          </Select>
-                          <p className="text-xs text-[color:var(--muted-foreground)]">
-                            {english ? "Recommended" : "推荐"}：
-                            {riskLabelsByLocale[defaults.riskThreshold]}
-                          </p>
-                        </div>
-                        <div className="space-y-2">
-                          <label className="text-sm font-medium text-[color:var(--foreground)]">
-                            {english ? "Enabled" : "启用"}
-                          </label>
-                          <div className="theme-surface-panel flex h-11 items-center rounded-2xl px-4">
-                            <Switch
-                              disabled={!canManagePolicies || pending}
-                              checked={policy.enabled}
-                              onCheckedChange={(checked) =>
-                                savePolicy(
-                                  policy.id,
-                                  {
-                                    mode: policy.mode,
-                                    riskThreshold: policy.riskThreshold,
-                                    enabled: checked,
-                                  },
-                                  policy.actionType,
-                                )
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div
-                        className="grid gap-4 md:grid-cols-2 lg:grid-cols-4"
-                        data-settings-policy-readonly="true"
-                      >
-                        <Info
-                          label={english ? "Action type" : "动作类型"}
-                          value={actionTypeLabelsByLocale[policy.actionType]}
-                        />
-                        <Info
-                          label={english ? "Default mode" : "默认行为"}
-                          value={actionModeLabelsByLocale[policy.mode]}
-                        />
-                        <Info
-                          label={english ? "Auto-execution threshold" : "自动执行阈值"}
-                          value={riskLabelsByLocale[policy.riskThreshold]}
-                        />
-                        <Info
-                          label={english ? "Enabled" : "启用"}
-                          value={
-                            policy.enabled
-                              ? english
-                                ? "On"
-                                : "已启用"
-                              : english
-                                ? "Off"
-                                : "已关闭"
-                          }
-                        />
-                      </div>
-                    )}
-
-                    <div className="workspace-panel-muted rounded-2xl px-4 py-3 text-sm text-[color:var(--foreground)]">
-                      <p className="font-medium text-[color:var(--foreground)]">
-                        {guide.recommended}
-                      </p>
-                      <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">
-                        {english
-                          ? `Example after taking effect: newly generated ${actionTypeLabelsByLocale[policy.actionType]} actions will follow the current policy to decide whether they need approval, while high-risk actions are still force-blocked.`
-                          : `生效示例：后续新生成的 ${actionTypeLabelsByLocale[policy.actionType]} 动作会按照当前策略判断是否需要审批；高风险动作仍会被系统强制拦截。`}
-                      </p>
-                    </div>
-                  </CardContent>
-                </Card>
-              );
-            })}
           </div>
-        </TabsContent>
-
-        <TabsContent value="budgets">
-          <div className="grid gap-4 md:grid-cols-2">
+        ) }] : []),
+        ...(settingsAdminView ? [{ key: "budgets", label: messages.settings.tabs.budgets, children: (
+          <AntCard size="small" title={english ? "Budgets and usage" : "预算与用量"}><div className="grid gap-4 md:grid-cols-2">
             {data.budgets.length ? (
               data.budgets.map((budget) => {
                 const usage = Math.round(
@@ -7365,88 +7170,12 @@ export function SettingsClient({
                 );
               })
             ) : (
-              <EmptyState
-                title={english ? "No budget policy yet" : "还没有预算策略"}
-                description={
-                  english
-                    ? "Later you can extend budget and usage control by action type, team or connector."
-                    : "后续可以按动作类型、团队或连接器维度扩展预算与用量控制。"
-                }
-              />
+              <p className="text-[color:var(--muted-foreground)]">{english ? "No budget policy yet" : "还没有预算策略"}</p>
             )}
-          </div>
-        </TabsContent>
-
-        <TabsContent value="permissions">
-          <div className="space-y-4">
-            <TeamPermissionsCard
-              activeMembershipRole={data.organizationSummary.activeMembershipRole}
-              activeOwnerCount={activeOwnerCount}
-              addMember={addMember}
-              canManageConnectors={canManageConnectors}
-              canManageMembers={canManageMembers}
-              dingtalkDirectoryInviteDryRun={data.dingtalkDirectoryInviteDryRun}
-              currentUserId={currentUserId}
-              english={english}
-              inviteGuidance={inviteGuidance}
-              inviteSelectedDingTalkDirectoryUsers={
-                inviteSelectedDingTalkDirectoryUsers
-              }
-              dingtalkInvitePending={dingtalkInvitePending}
-              memberDraft={memberDraft}
-              memberships={data.memberships}
-              pending={pending}
-              roleLabelsByLocale={roleLabelsByLocale}
-              rolePresetOptions={rolePresetOptions}
-              setMemberDraft={setMemberDraft}
-              transferOwnership={transferOwnership}
-              updateMemberGoalProfile={updateMemberGoalProfile}
-              updateMemberGroupTag={updateMemberGroupTag}
-              updateMemberLifecycle={updateMemberLifecycle}
-              updateMemberRole={updateMemberRole}
-            />
-            {(() => {
-              const currentMembership =
-                data.memberships.find(
-                  (membership) => membership.user.id === currentUserId,
-                ) ?? null;
-
-              return currentMembership ? (
-                <MemberDefinitionCard
-                  locale={locale}
-                  workspace={{
-                    name:
-                      data.workspace?.name ??
-                      (english ? "Current workspace" : "当前工作区"),
-                    profileType: data.workspace?.profileType ?? null,
-                    focusAreas: data.workspace?.focusAreas ?? null,
-                    configuration: data.workspace?.configuration ?? null,
-                  }}
-                  currentMembership={currentMembership}
-                />
-              ) : null;
-            })()}
-            <RecentOrgAdminAudit
-              canReadOrganizationAudit={canReadOrganizationAudit}
-              english={english}
-              organizationAudit={data.organizationAudit}
-            />
-            <OrgAdminGovernanceSupportPack
-              capabilities={orgAdminGovernanceCapabilities}
-              currentAuthSessionId={
-                data.organizationSummary.currentAuthSessionId
-              }
-              english={english}
-              organizationGovernance={data.organizationGovernance}
-              pending={pending}
-              revokeAuthSession={revokeAuthSession}
-              revokeAuthSessionsByScope={revokeAuthSessionsByScope}
-              rotateCurrentAuthSession={rotateCurrentAuthSession}
-            />
-          </div>
-        </TabsContent>
-
-        <PilotSettingsTab
+          </div></AntCard>
+        ) }] : []),
+        ...(settingsAdminView ? [{ key: "pilot", label: messages.settings.tabs.pilot, children: (
+          <PilotSettingsTab
           canManageOperationalControls={canManageOperationalControls}
           english={english}
           pending={pending}
@@ -7455,23 +7184,37 @@ export function SettingsClient({
           saveOperationalControls={saveOperationalControls}
           setPilotDraft={setPilotDraft}
         />
-      </Tabs>
+        ) }] : []),
+        ]} />
 
-      <SettingsCommonEntries
-        diagnosticsEnabled={featureFlags.diagnosticsCenter}
-        english={english}
-        navLabels={{
-          analytics: messages.shell.nav.analytics,
-          diagnostics: messages.shell.nav.diagnostics,
-          imports: messages.shell.nav.imports,
-          inbox: messages.shell.nav.inbox,
-        }}
-      />
-
-      {settingsAdminView ? (
-        <details className={systemJudgementDetailsClassName} data-system-judgement>
-          <SystemJudgementSummary english={english} />
-          <div className="workspace-surface-stack px-4 pb-5">
+      {settingsAdminView && activeTab === "account" ? (
+        <details
+          className="group overflow-hidden"
+          data-system-judgement
+          style={{
+            background: collapseTokens.colorFillAlter,
+            border: `${collapseTokens.lineWidth}px solid ${collapseTokens.colorBorder}`,
+            borderRadius: collapseTokens.borderRadiusLG,
+          }}
+        >
+          <summary
+            className="flex cursor-pointer list-none items-center focus-visible:outline focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden"
+            style={{
+              color: collapseTokens.colorTextHeading,
+              fontSize: collapseTokens.fontSize,
+              lineHeight: collapseTokens.lineHeight,
+              gap: collapseTokens.marginSM,
+              padding: `${collapseTokens.paddingXS}px ${collapseTokens.paddingSM}px`,
+            }}
+          >
+            <RightOutlined aria-hidden className="transition-transform group-open:rotate-90 motion-reduce:transition-none" style={{ fontSize: collapseTokens.fontSizeIcon }} />
+            {english ? "System judgement" : "系统判断"}
+          </summary>
+          <div className="workspace-surface-stack" style={{
+            background: collapseTokens.colorBgContainer,
+            borderTop: `${collapseTokens.lineWidth}px solid ${collapseTokens.colorBorder}`,
+            padding: collapseTokens.paddingSM,
+          }}>
             <CustomerAssetFocusStrip
               eyebrow={english ? "Operating controls" : "经营控制"}
               title={
@@ -7485,24 +7228,20 @@ export function SettingsClient({
                   : "设置页先告诉你入口是否正常、负责人是否有权限、哪些复核待处理，以及下一步该改哪条控制。"
               }
               items={[...settingsAssetFocusItems]}
-              primaryAction={{
-                label:
-                  data.integrationSummary.connectorErrorCount > 0
-                    ? english
-                      ? "Fix sources"
-                      : "修入口"
-                    : english
-                      ? "Review controls"
-                      : "检查控制",
-                href:
-                  data.integrationSummary.connectorErrorCount > 0
-                    ? "/settings?tab=connectors"
-                    : "/settings?tab=policies",
-              }}
-              secondaryAction={{
-                label: english ? "Open diagnostics" : "打开就绪度",
-                href: "/diagnostics",
-              }}
+              actions={
+                <>
+                  <AntButton type="primary" icon={<ArrowRightOutlined aria-hidden />} iconPlacement="end"
+                    autoInsertSpace={false}
+                    onClick={() => navigateSettingsTab(hasConnectorErrors ? "connectors" : "policies")}>
+                    {hasConnectorErrors
+                      ? english ? "Fix sources" : "修入口"
+                      : english ? "Review controls" : "检查控制"}
+                  </AntButton>
+                  <AntButton href="/diagnostics" icon={<ArrowRightOutlined aria-hidden />} iconPlacement="end" autoInsertSpace={false}>
+                    {english ? "Open diagnostics" : "打开就绪度"}
+                  </AntButton>
+                </>
+              }
             />
 
             <ObjectContextOperatingSummary
@@ -7543,6 +7282,7 @@ export function SettingsClient({
           </div>
         </details>
       ) : null}
+      </ConfigProvider>
     </div>
   );
 }

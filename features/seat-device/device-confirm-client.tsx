@@ -1,7 +1,7 @@
 "use client";
 import { useState, useTransition } from "react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/antd-action-button";
+import { Input, Radio } from "antd";
 
 export type SeatDeviceLookupView = {
   requestId: string;
@@ -85,8 +85,7 @@ export function SeatDeviceDecisionPanel(props: {
           <legend>选择这台设备的授权对象</legend>
           {options.map((option) => (
             <label key={option.value} className="flex items-center gap-2">
-              <input
-                type="radio"
+              <Radio
                 name="seat-device-audience"
                 value={option.value}
                 checked={audience === option.value}
@@ -125,7 +124,7 @@ export function SeatDeviceDecisionPanel(props: {
   );
 }
 
-export function DeviceConfirmClient() {
+export function DeviceConfirmClient({ onAuthorized, embedded = false }: { onAuthorized?: () => void; embedded?: boolean }) {
   const [code, setCode] = useState("");
   const [lookup, setLookup] = useState<SeatDeviceLookupView | null>(null);
   const [message, setMessage] = useState("");
@@ -161,13 +160,14 @@ export function DeviceConfirmClient() {
       }
       setLookup(null);
       setCode("");
+      if (action === "approve") onAuthorized?.();
       return action === "approve" ? "已授权。回到坐席客户端即可继续；如需撤销，请到设备列表。" : "已拒绝，这个配对码已作废。";
     });
   }
 
   return (
     <div className="space-y-4">
-      <h1 className="text-xl font-semibold">授权坐席客户端登录</h1>
+      {!embedded && <h1 className="text-xl font-semibold">授权坐席客户端登录</h1>}
       <p role="alert" className="rounded-xl border border-[color:var(--accent-danger)] p-3 font-semibold">{SEAT_DEVICE_PHISHING_WARNING}</p>
       {lookup ? (
         <SeatDeviceDecisionPanel lookup={lookup} pending={pending} onReject={() => decide("reject")} onApprove={(password, audience) => decide("approve", password, audience)} />

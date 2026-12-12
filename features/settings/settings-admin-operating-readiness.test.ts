@@ -20,10 +20,12 @@ describe("settings admin operating readiness contract", () => {
     expect(settingsClientSource.indexOf("<ObjectContextOperatingSummary")).toBeGreaterThan(
       judgementStart,
     );
-    expect(settingsClientSource.indexOf("</Tabs>")).toBeLessThan(judgementStart);
+    expect(settingsClientSource.lastIndexOf("]} />", judgementStart)).toBeGreaterThan(
+      settingsClientSource.indexOf("<Tabs activeKey="),
+    );
     // Only viewers who administer settings load the counts behind these panels.
     expect(settingsClientSource).toMatch(
-      /\{settingsAdminView \? \(\s*<details className=\{systemJudgementDetailsClassName\} data-system-judgement>/,
+      /\{settingsAdminView && activeTab === "account" \? \(\s*<details\b[^>]*\bdata-system-judgement\b/,
     );
   });
 

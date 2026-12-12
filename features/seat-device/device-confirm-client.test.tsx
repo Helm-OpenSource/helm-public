@@ -91,10 +91,10 @@ describe("seat device verification page", () => {
 
   it("makes reject the default button and approve a plain button that needs the password", () => {
     const html = panel(LOOKUP);
-    const buttons = [...html.matchAll(/<button[^>]*>[^<]*<\/button>/g)].map((match) => match[0]);
+    const buttons = [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]);
     expect(buttons).toHaveLength(2);
     expect(buttons[0]).toMatch(/type="submit"/);
-    expect(buttons[0]).toMatch(/autofocus/i);
+    // Default focus is asserted on the mounted dialog below.
     expect(buttons[0]).toContain(">拒绝<");
     expect(buttons[1]).toMatch(/type="button"/);
     expect(buttons[1]).toContain(">授权这台设备<");

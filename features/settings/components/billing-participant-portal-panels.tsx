@@ -5,7 +5,7 @@ import type { Dispatch, SetStateAction } from "react";
 import type { ParticipantPortalAccessStatus } from "@prisma/client";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,
@@ -13,14 +13,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Input } from "antd";
+import { Select } from "antd";
 import {
   participantPortalStatusLabels,
   revenueBeneficiaryLabels,
@@ -107,47 +101,21 @@ export function BillingParticipantPortalPanels({
                 : "发放贡献方门户访问"}
             </p>
             <div className="mt-3 space-y-3">
-              <Select
-                value={participantPortalDraft.beneficiaryType}
-                onValueChange={(value) =>
+              <Select virtual={false} value={participantPortalDraft.beneficiaryType} onChange={(value) =>
                   setParticipantPortalDraft((current) => ({
                     ...current,
                     beneficiaryType: value as PortalInviteBeneficiaryType,
                     beneficiaryId: "",
                     displayName: "",
                   }))
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="WORKER_PUBLISHER">
-                    {
-                      revenueBeneficiaryLabels.WORKER_PUBLISHER[
+                } options={[{ value: "WORKER_PUBLISHER", label: revenueBeneficiaryLabels.WORKER_PUBLISHER[
                         english ? "en" : "zh"
-                      ]
-                    }
-                  </SelectItem>
-                  <SelectItem value="SALES_REFERRAL">
-                    {
-                      revenueBeneficiaryLabels.SALES_REFERRAL[
+                      ] }, { value: "SALES_REFERRAL", label: revenueBeneficiaryLabels.SALES_REFERRAL[
                         english ? "en" : "zh"
-                      ]
-                    }
-                  </SelectItem>
-                  <SelectItem value="CUSTOM_SERVICES">
-                    {
-                      revenueBeneficiaryLabels.CUSTOM_SERVICES[
+                      ] }, { value: "CUSTOM_SERVICES", label: revenueBeneficiaryLabels.CUSTOM_SERVICES[
                         english ? "en" : "zh"
-                      ]
-                    }
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-              <Select
-                value={participantPortalDraft.beneficiaryId}
-                onValueChange={(value) =>
+                      ] }]} />
+              <Select virtual={false} value={participantPortalDraft.beneficiaryId} onChange={(value) =>
                   setParticipantPortalDraft((current) => ({
                     ...current,
                     beneficiaryId: value,
@@ -158,21 +126,9 @@ export function BillingParticipantPortalPanels({
                             (option) => option.id === value,
                           )?.label ?? current.displayName),
                   }))
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue
-                    placeholder={english ? "Select beneficiary" : "选择受益方"}
-                  />
-                </SelectTrigger>
-                <SelectContent>
-                  {participantPortalOptions.map((option) => (
-                    <SelectItem key={option.id} value={option.id}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                } placeholder={english ? "Select beneficiary" : "选择受益方"} options={[...((participantPortalOptions.map((option) => (
+                    ({ value: option.id, label: option.label })
+                  ))) ?? [])]} />
               <Input
                 value={participantPortalDraft.inviteEmail}
                 onChange={(event) =>
@@ -328,29 +284,16 @@ export function BillingParticipantPortalPanels({
                     </p>
                   ) : null}
                   <div className="mt-3">
-                    <Select
-                      value={access.status}
-                      disabled={!canManageParticipantPortal || pending}
-                      onValueChange={(value) =>
+                    <Select virtual={false} value={access.status} disabled={!canManageParticipantPortal || pending} onChange={(value) =>
                         updateParticipantPortalAccessStatus(
                           access.id,
                           value as ParticipantPortalAccessStatus,
                         )
-                      }
-                    >
-                      <SelectTrigger className="w-[180px]">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {Object.entries(participantPortalStatusLabels).map(
+                      } className="w-[180px]" options={[...((Object.entries(participantPortalStatusLabels).map(
                           ([value, label]) => (
-                            <SelectItem key={value} value={value}>
-                              {label[english ? "en" : "zh"]}
-                            </SelectItem>
+                            ({ value: value, label: label[english ? "en" : "zh"] })
                           ),
-                        )}
-                      </SelectContent>
-                    </Select>
+                        )) ?? [])]} />
                   </div>
                 </div>
               ))

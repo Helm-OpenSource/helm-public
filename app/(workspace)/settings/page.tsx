@@ -5,6 +5,8 @@ import { getSettingsData } from "@/features/settings/queries";
 import { SettingsClient } from "@/features/settings/settings-client";
 import { isDingTalkDirectorySyncConfigured, isDingTalkMcpConfigured, isDingTalkOauthConfigured } from "@/lib/connectors/dingtalk";
 import { isAliyunMailConfigured } from "@/lib/connectors/google";
+import { canResetMember } from "@/lib/auth/password-management";
+import { isSeatDeviceAuthDeploymentEnabled } from "@/lib/seat-device/contract";
 import { db } from "@/lib/db";
 import { hasMailboxSettingsEntry } from "@/lib/mail/connect";
 import { isSecureConnectorTokenStorageEnabled } from "@/lib/connectors/token-store";
@@ -55,13 +57,34 @@ export default async function SettingsPage({
     session.membership.status === "ACTIVE" &&
     (await hasMailboxSettingsEntry(db, { workspaceId: session.workspace.id, userId: session.user.id }));
 
-  return <>
-    {process.env.HELM_AUTH_MEMBER_ACTIVATION_ENABLED === "true" && session.membership.status === "ACTIVE" && ["OWNER", "ADMIN"].includes(session.membership.role) ? <a className="block px-6 pt-4 underline" href="/settings/member-activation">成员首次激活</a> : null}
-    {process.env.HELM_SEAT_DEVICE_AUTH_ENABLED === "true" && session.membership.status === "ACTIVE" ? <a className="block px-6 pt-4 underline" href="/settings/seat-devices">坐席客户端设备（授权与撤销）</a> : null}
-    {process.env.HELM_MEMBER_MCP_ENABLED === "true" && session.membership.status === "ACTIVE" ? <a className="block px-6 pt-4 underline" href="/settings/ai-access">AI 工具接入（用 Codex / QwenWork / Claude Code / WorkBuddy 连接 CAIO）</a> : null}
-    {showMailboxEntry ? <a className="block px-6 pt-4 underline" href="/settings/mailbox">{session.workspace.defaultLocale === "en-US" ? "My mailbox" : "我的邮箱"}</a> : null}
-    <SettingsClient {...props} />
-  </>;
+  const active = session.membership.status === "ACTIVE";
+  const administrative = active && ["OWNER", "ADMIN"].includes(session.membership.role);
+  const activationEnabled = process.env.HELM_AUTH_MEMBER_ACTIVATION_ENABLED === "true";
+  const showSeatDevices = active && isSeatDeviceAuthDeploymentEnabled();
+  const teamTab = !props.connectorState.tab || props.connectorState.tab === "permissions";
+  const candidates = administrative && teamTab ? await db.membership.findMany({
+    where: {
+      workspaceId: session.workspace.id,
+      id: { in: props.data.memberships.map(member => member.id) },
+      OR: [
+        { status: "ACTIVE", accessScope: null, userId: { not: session.user.id }, user: { passwordHash: { not: null } } },
+        ...(activationEnabled ? [{ status: "INVITED" as const, user: { passwordHash: null } }] : []),
+      ],
+      user: { memberships: { none: { workspaceId: { not: session.workspace.id }, status: { not: "INACTIVE" } } } },
+    },
+    select: { id: true, status: true, role: true },
+  }) : [];
+  return <SettingsClient
+    {...props}
+    showSeatDevices={showSeatDevices}
+    showMailboxEntry={showMailboxEntry}
+    showAiAccess={active && process.env.HELM_MEMBER_MCP_ENABLED === "true"}
+    passwordResetMemberIds={candidates.filter(member =>
+      member.status === "ACTIVE" && canResetMember(session.membership.role, member.role),
+    ).map(member => member.id)}
+    activationMemberIds={candidates.filter(member => member.status === "INVITED").map(member => member.id)}
+  />;
+
 }
 
 // Members and reviewers do not see the judgement-service section, so the live
