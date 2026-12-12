@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 describe("business action route entry: configuration", () => {
-  it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
+  it("admits the reviewed routes in code, each calling the entry with its own key, and lists none by default", () => {
     expect(BUSINESS_ACTION_ROUTES).toEqual({
       "evolution/insights:GET": "platform.evolution-insights.list",
       "evolution/patterns:GET": "platform.evolution-patterns.list",
@@ -76,6 +76,8 @@ describe("business action route entry: configuration", () => {
       "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
       "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
       "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+      "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+      "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
@@ -89,11 +91,11 @@ describe("business action route entry: configuration", () => {
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
       expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
-      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+      expect(source, key).toMatch(`resolveBusinessActionCaller(request, "${key}"`);
     }
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
-      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"[,)]/g)].map((match) => match[1]));
     expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
