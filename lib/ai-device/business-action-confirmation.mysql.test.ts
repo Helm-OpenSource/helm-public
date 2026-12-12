@@ -38,7 +38,7 @@ mysql("business action confirmations against MySQL", () => {
   let website: { authSessionId: string; userId: string; workspaceId: string };
   let otherWebsite: typeof website, wrongWorkspace: typeof website, wrongProvider: typeof website;
   let passwordSetAt: Date;
-  let membershipId: string;
+  let membershipId: string, alternateWorkspaceId: string;
 
   beforeAll(async () => {
     if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
@@ -46,7 +46,7 @@ mysql("business action confirmations against MySQL", () => {
     const now = await databaseNow();
     const suffix = randomUUID();
     const workspaceId = await createBusinessWorkspace(`confirmation-${suffix}`, [capability]);
-    const alternateWorkspace = await createBusinessWorkspace(`confirmation-other-${suffix}`, [capability]);
+    alternateWorkspaceId = await createBusinessWorkspace(`confirmation-other-${suffix}`, [capability]);
     const operator = await addBusinessMember(workspaceId, `operator-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
     const admin = await addBusinessMember(workspaceId, `admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
     const peer = await addBusinessMember(workspaceId, `peer-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
@@ -71,7 +71,7 @@ mysql("business action confirmations against MySQL", () => {
     }
     website = await session(actor.userId, workspaceId, AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
     otherWebsite = await session(otherActor.userId, workspaceId, AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
-    wrongWorkspace = await session(actor.userId, alternateWorkspace, AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
+    wrongWorkspace = await session(actor.userId, alternateWorkspaceId, AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
     wrongProvider = await session(actor.userId, workspaceId, AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY);
   });
   afterAll(async () => {
@@ -160,6 +160,18 @@ mysql("business action confirmations against MySQL", () => {
     await confirm(ref);
     await expect(consume(ref, own)).rejects.toMatchObject({ code: "self_approval" });
     expect(await consume(ref, intent)).toMatchObject({ confirmationRef: ref, method: "website" });
+  });
+
+  it("requires a canonical applicant ID for dual approval", async () => {
+    const intent: ConfirmationIntent = { ...operation(), approval: { kind: "dual_approval", requesterUserId: otherActor.userId } };
+    const { confirmationRef: ref } = await prepare(intent);
+    await confirm(ref);
+    for (const requesterUserId of ["", " ", ` ${actor.userId}`]) {
+      const missing = { ...intent, approval: { kind: "dual_approval" as const, requesterUserId } };
+      await expect(prepare({ ...missing, operationKey: randomUUID() })).rejects.toMatchObject({ code: "approval_requester_required" });
+      await expect(consume(ref, missing)).rejects.toMatchObject({ code: "approval_requester_required" });
+    }
+    await consume(ref, intent);
   });
 
   it("binds one consumption to the business write and keeps confirmed state on rollback", async () => {
@@ -269,6 +281,34 @@ mysql("business action confirmations against MySQL", () => {
       await expect(consume(ref, intent)).rejects.toMatchObject({ code: "reauthentication_required" });
     } finally {
       await db.user.update({ where: { id: actor.userId }, data: { passwordSetAt } });
+    }
+    await consume(ref, intent);
+  });
+
+  it("requires the original step-up session to remain live in its workspace until execution", async () => {
+    const intent = { ...operation(), reauth: true };
+    const { confirmationRef: ref } = await prepare(intent);
+    await confirm(ref, password);
+    const where = { id: website.authSessionId };
+    const { expiresAt, activeWorkspaceId } = await db.authSession.findUniqueOrThrow({ where });
+    const original = { revokedAt: null, expiresAt, activeWorkspaceId };
+    const workspace = await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } });
+    for (const invalid of [
+      { revokedAt: await databaseNow() },
+      { expiresAt: await databaseNow() },
+      { activeWorkspaceId: alternateWorkspaceId },
+    ]) {
+      await db.authSession.update({ where, data: invalid });
+      try {
+        await expect(run(async tx => {
+          await consumeBusinessActionConfirmation(tx, actor, ref, intent);
+          await tx.workspace.update({ where: { id: actor.workspaceId }, data: { name: "Unconfirmed synthetic effect" } });
+        })).rejects.toMatchObject({ code: "reauthentication_required" });
+        expect(await readBusinessActionConfirmation(actor, ref)).toMatchObject({ state: "confirmed" });
+        expect((await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } })).name).toBe(workspace.name);
+      } finally {
+        await db.authSession.update({ where, data: original });
+      }
     }
     await consume(ref, intent);
   });

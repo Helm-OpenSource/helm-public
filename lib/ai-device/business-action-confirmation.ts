@@ -34,7 +34,7 @@ export type ConfirmationIntent = {
 };
 type State = "pending" | "confirmed" | "consumed" | "rejected" | "cancelled" | "expired";
 type Code = `confirmation_${State}` | "not_found" | "self_approval" | "reauthentication_required" | "password_invalid"
-  | "rate_limited" | "idempotency_conflict" | "binding_mismatch" | "pending_limit" | "state_conflict";
+  | "rate_limited" | "idempotency_conflict" | "binding_mismatch" | "pending_limit" | "state_conflict" | "approval_requester_required";
 
 export class BusinessActionConfirmationError extends Error {
   constructor(readonly code: Code, readonly retryAfter?: number) {
@@ -66,8 +66,12 @@ function receipt(row: BusinessActionConfirmation, now: Date) {
 }
 
 function bindIntent(actor: ConfirmationActor, intent: ConfirmationIntent) {
-  if (intent.approval.kind === "dual_approval" && intent.approval.requesterUserId === actor.userId) {
-    throw new BusinessActionConfirmationError("self_approval");
+  if (intent.approval.kind === "dual_approval") {
+    const { requesterUserId } = intent.approval;
+    if (typeof requesterUserId !== "string" || !requesterUserId || requesterUserId !== requesterUserId.trim()) {
+      throw new BusinessActionConfirmationError("approval_requester_required");
+    }
+    if (requesterUserId === actor.userId) throw new BusinessActionConfirmationError("self_approval");
   }
   const { confirmationRef: _envelopeField, ...body } = intent.body;
   return digestAiDeviceSecret(canonicalJson({ operationKey: intent.operationKey, body, approval: intent.approval, reauth: intent.reauth }));
@@ -251,7 +255,9 @@ export async function consumeBusinessActionConfirmation(
     (row.reauth && (!row.passwordVerifiedAt || row.passwordSetAt?.getTime() !== passwordSetAt?.getTime()))) {
     throw new BusinessActionConfirmationError("reauthentication_required");
   }
+  const session = row.reauth ? await loadWebsiteSession(tx, { ...actor, authSessionId: row.confirmedSessionId }, now) : null;
+  const sessionDeadline = session ? Prisma.sql`AND ${session.expiresAt} > UTC_TIMESTAMP(3)` : Prisma.empty;
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
-    WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3)`);
+    WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) ${sessionDeadline}`);
   return { confirmationRef: row.id, confirmedAt: row.confirmedAt.toISOString(), method: row.method };
 }
