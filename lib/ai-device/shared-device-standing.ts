@@ -14,11 +14,12 @@ export const sharedDeviceStandingSelect = {
 
 type StandingConnection = Prisma.MemberAgentConnectionGetPayload<{ select: typeof sharedDeviceStandingSelect }>;
 
-// The member side of every device credential: a live deployment workspace, the
-// same active internal membership, and the password and membership generations
-// a grant must still match. Uses only the caller's client.
+// Every device grant requires live workspace and membership standing. Only
+// business actions can supply an approval bound to an external member scope.
+// The shared-read family uses the default internal-only check.
 export async function readDeviceMemberStanding(
   tx: Prisma.TransactionClient, row: Pick<StandingConnection, "workspaceId" | "membershipId" | "userId">,
+  approvedExternalScope: string | null = null,
 ) {
   const [workspace, membership, user] = await Promise.all([
     tx.workspace.findUnique({ where: { id: row.workspaceId }, select: { status: true, slug: true, systemKey: true, featureFlagsJson: true } }),
@@ -28,10 +29,12 @@ export async function readDeviceMemberStanding(
     }),
     tx.user.findUnique({ where: { id: row.userId }, select: { passwordSetAt: true } }),
   ]);
+  const externalScope = externalScopeOf(membership);
   if (!user || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace) || membership?.status !== MembershipStatus.ACTIVE
-    || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScopeOf(membership) !== null) return null;
+    || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScope === "unknown" || externalScope !== approvedExternalScope) return null;
   return {
     featureFlagsJson: workspace.featureFlagsJson,
+    externalScope,
     generations: { passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
   };
 }
