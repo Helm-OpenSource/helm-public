@@ -46,7 +46,7 @@ import type { MeetingRuntimeSummary } from "@/lib/helm-v2/meeting-action-pack-ru
 import { buildCloseSettlementHandoffReadout } from "@/lib/helm-v2/close-settlement-handoff-readout";
 import { buildPersistedLifecycleTraceReadout } from "@/lib/helm-v2/persisted-lifecycle-trace-readout";
 import { buildTakeoverRemediationHandoffReadout } from "@/lib/helm-v2/takeover-remediation-handoff-readout";
-import { problemSpaceBriefPath } from "@/lib/helm-v2/runtime-upgrade-problem-space";
+import { ProblemSpaceReadCard } from "@/features/meetings/problem-space-read-card";
 import { formatMeetingDisplayText } from "@/features/meetings/display-copy";
 import { formatMeetingRuntimeDateLabel } from "@/features/meetings/meeting-v2-runtime-date-labels";
 
@@ -1869,25 +1869,9 @@ export function MeetingV2RuntimeCard({
                       <p className="text-sm font-semibold text-[color:var(--foreground)]">{english ? "Problem spaces and edge briefs" : "问题空间与边缘简报"}</p>
                       <div className="mt-3 space-y-3">
                         {runtime.v21.problemSpaces.map((item) => (
-                          <div key={item.id} className="rounded-2xl border border-[color:var(--border)] px-3 py-3">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-sm font-medium text-[color:var(--foreground)]">{item.title}</p>
-                              <Badge variant={renderStatusVariant(item.status)}>{item.status}</Badge>
-                              <a
-                                href={problemSpaceBriefPath(item.id)}
-                                className="text-xs font-medium text-[color:var(--foreground)] underline underline-offset-2"
-                              >
-                                {english ? "View brief" : "查看简报"}
-                              </a>
-                            </div>
-                            <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">{item.summary}</p>
-                            <p className="mt-2 text-xs leading-5 text-[color:var(--muted-foreground)]">
-                              {english ? "Next step" : "下一步"}: {item.nextStep}
-                            </p>
-                            <p className="mt-1 text-xs leading-5 text-[color:var(--muted-foreground)]">{item.groundingSummary}</p>
-                            {item.driSummary ? <p className="mt-1 text-xs leading-5 text-[color:var(--muted-foreground)]">{item.driSummary}</p> : null}
-                            {item.conflictSummary ? <p className="mt-1 text-xs leading-5 text-[color:var(--status-warning-text)]">{item.conflictSummary}</p> : null}
-                          </div>
+                          <ProblemSpaceReadCard
+                            key={item.id} problem={item} english={english} badgeVariant={renderStatusVariant(item.status)}
+                          />
                         ))}
                         {!runtime.v21.problemSpaces.length ? (
                           <p className="text-sm text-[color:var(--muted-foreground)]">{english ? "No problem space yet." : "当前还没有问题空间。"}</p>
