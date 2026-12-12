@@ -1,0 +1,24 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261212180000_business_action_confirmation",
+  "summary": {
+    "zh": "新增操作终端确认单表，保存业务输入摘要、脱敏摘要行和确认凭据时间。迁移不回填，也不启用任何路由或能力。",
+    "en": "Adds operator terminal confirmation records with input digests, redacted summaries, and confirmation timestamps. The migration performs no backfill and enables no routes or capabilities."
+  },
+  "ddl": [{ "table": "BusinessActionConfirmation", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先关闭依赖确认单的入口，再回退代码并保留记录和幂等键。恢复入口之前用原操作号核对业务回执。",
+      "en": "Disable dependent entries before rolling back the application; retain records and operation keys. Check business receipts by the original operation reference before restoring those entries."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "使用空测试库重放迁移，确认操作键唯一索引以及连接、状态、过期组合索引。分权运行时先登记确认单以及认证、审计依赖的权限，再启用后续入口。",
+      "en": "Replay migrations on an empty test database and verify the unique operation-key and connection/status/expiry indexes. Register the confirmation, authentication and audit privileges for each restricted runtime identity before enabling any dependent entry."
+    }
+  ]
+}

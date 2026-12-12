@@ -1,0 +1,257 @@
+import "server-only";
+
+import { Prisma, type BusinessActionConfirmation } from "@prisma/client";
+import { writeAuditLog } from "@/lib/audit";
+import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
+import { db } from "@/lib/db";
+import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { canonicalJson } from "@/lib/expert-capability/hashing";
+import {
+  SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
+} from "@/lib/seat-device/store-authorize";
+import { readBusinessActionConfig } from "./business-action-contract";
+import { readBusinessActionStanding } from "./business-action-device";
+import { aiDeviceNow } from "./device-clock";
+import { digestAiDeviceSecret } from "./device-contract";
+import { sameGenerations } from "./grants";
+
+const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
+const PENDING_MS = 10 * 60_000;
+const PENDING_LIMIT = 5;
+
+// An actor from the terminal route's in-transaction authentication, combined
+// with the route's registered capability. The website uses its own session.
+export type ConfirmationActor = {
+  userId: string; workspaceId: string; connectionId: string; capability: string; route: string;
+};
+type WebsiteSession = { authSessionId: string; userId: string; workspaceId: string };
+
+export type ConfirmationIntent = {
+  operationKey: string;
+  body: Prisma.JsonObject;
+  approval: { kind: "presence" } | { kind: "dual_approval"; requesterUserId: string };
+  reauth: boolean;
+};
+type State = "pending" | "confirmed" | "consumed" | "rejected" | "cancelled" | "expired";
+type Code = `confirmation_${State}` | "not_found" | "self_approval" | "reauthentication_required" | "password_invalid"
+  | "rate_limited" | "idempotency_conflict" | "binding_mismatch" | "pending_limit" | "state_conflict";
+
+export class BusinessActionConfirmationError extends Error {
+  constructor(readonly code: Code, readonly retryAfter?: number) {
+    super(code);
+  }
+}
+
+function stateOf(row: BusinessActionConfirmation, now: Date): State {
+  switch (row.status) {
+    case "pending":
+    case "confirmed":
+      return row.expiresAt <= now ? "expired" : row.status;
+    case "consumed":
+    case "rejected":
+    case "cancelled":
+      return row.status;
+    default:
+      throw new BusinessActionConfirmationError("state_conflict");
+  }
+}
+
+function requireState(row: BusinessActionConfirmation, expected: State, now: Date) {
+  const state = stateOf(row, now);
+  if (state !== expected) throw new BusinessActionConfirmationError(`confirmation_${state}`);
+}
+
+function receipt(row: BusinessActionConfirmation, now: Date) {
+  return { confirmationRef: row.id, state: stateOf(row, now), expiresAt: row.expiresAt.toISOString() };
+}
+
+function bindIntent(actor: ConfirmationActor, intent: ConfirmationIntent) {
+  if (intent.approval.kind === "dual_approval" && intent.approval.requesterUserId === actor.userId) {
+    throw new BusinessActionConfirmationError("self_approval");
+  }
+  const { confirmationRef: _envelopeField, ...body } = intent.body;
+  return digestAiDeviceSecret(canonicalJson({ operationKey: intent.operationKey, body, approval: intent.approval, reauth: intent.reauth }));
+}
+
+async function connectionStanding(tx: Prisma.TransactionClient, actor: Omit<ConfirmationActor, "route">, now: Date, grantId?: string) {
+  const config = readBusinessActionConfig();
+  if (!config) throw new BusinessActionConfirmationError("not_found");
+  const connection = await tx.memberAgentConnection.findFirst({
+    where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
+  });
+  const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now);
+  const grant = standing && await tx.aiDeviceGrant.findUnique({ where: { connectionId: actor.connectionId } });
+  if (!connection || !standing?.identity.scopes.includes(actor.capability) || !grant || (grantId && grant.id !== grantId)
+    || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  if (!sameGenerations(grant, standing.generations)) throw new BusinessActionConfirmationError("reauthentication_required");
+  return { grantId: grant.id, deviceLabel: connection.deviceLabel, passwordSetAt: standing.generations.passwordSetAt };
+}
+
+async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmation, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
+  await writeAuditLog({
+    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
+    actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
+    targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
+    payload: {
+      capability: row.capability, connectionId: row.connectionId,
+      ...(action === "PREPARED" ? { inputDigest: row.inputDigest } : {}),
+    },
+  }, { client: tx });
+}
+
+/** Call inside the retried Serializable business transaction, after role, scope, object and version checks. */
+export async function prepareBusinessActionConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string,
+) {
+  const inputDigest = bindIntent(actor, intent);
+  const operationKeyDigest = digestAiDeviceSecret(intent.operationKey);
+  // Serialize preparation across this subject's connections before reading
+  // either the operation key or the number of live pending tickets.
+  await tx.$queryRaw`SELECT id FROM Membership WHERE workspaceId = ${actor.workspaceId} AND userId = ${actor.userId} FOR UPDATE`;
+  const now = await aiDeviceNow(tx);
+  const { grantId } = await connectionStanding(tx, actor, now);
+  const existing = await tx.businessActionConfirmation.findUnique({
+    where: { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } },
+  });
+  if (existing) {
+    if (existing.connectionId !== actor.connectionId || existing.grantId !== grantId) throw new BusinessActionConfirmationError("not_found");
+    if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
+      throw new BusinessActionConfirmationError("idempotency_conflict");
+    }
+    return receipt(existing, now);
+  }
+  const pending = await tx.businessActionConfirmation.count({
+    where: { connectionId: actor.connectionId, status: "pending", expiresAt: { gt: now } },
+  });
+  if (pending >= PENDING_LIMIT) throw new BusinessActionConfirmationError("pending_limit");
+  const row = await tx.businessActionConfirmation.create({ data: {
+    userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
+    capability: actor.capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
+    reauth: intent.reauth, status: "pending",
+    createdAt: now, expiresAt: new Date(now.getTime() + PENDING_MS),
+  } });
+  await audit(tx, row, "PREPARED");
+  return receipt(row, now);
+}
+
+async function findTicket(
+  tx: Prisma.TransactionClient, subject: Pick<ConfirmationActor, "userId" | "workspaceId"> & { connectionId?: string },
+  ref: string, lock: boolean,
+) {
+  const { userId, workspaceId, connectionId } = subject;
+  if (lock) {
+    // Take the row lock before sampling the clock for a decision. A SQL UPDATE
+    // that waits for a lock otherwise keeps its pre-wait UTC_TIMESTAMP().
+    const connection = connectionId === undefined ? Prisma.empty : Prisma.sql`AND connectionId = ${connectionId}`;
+    await tx.$queryRaw`SELECT id FROM BusinessActionConfirmation
+      WHERE id = ${ref} AND userId = ${userId} AND workspaceId = ${workspaceId} ${connection} FOR UPDATE`;
+  }
+  const row = await tx.businessActionConfirmation.findFirst({ where: { id: ref, userId, workspaceId, connectionId } });
+  if (!row) throw new BusinessActionConfirmationError("not_found");
+  return row;
+}
+
+export async function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string) {
+  const row = await findTicket(db, actor, ref, false);
+  const now = await aiDeviceNow(db);
+  await connectionStanding(db, row, now, row.grantId);
+  return receipt(row, now);
+}
+
+async function loadWebsiteSession(tx: Prisma.TransactionClient, website: WebsiteSession, now: Date) {
+  const session = await tx.authSession.findFirst({ where: {
+    id: website.authSessionId, userId: website.userId, activeWorkspaceId: website.workspaceId,
+    revokedAt: null, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD, expiresAt: { gt: now },
+  }, select: { expiresAt: true } });
+  if (!session) throw new BusinessActionConfirmationError("reauthentication_required");
+  return session;
+}
+
+export async function readBusinessActionConfirmationForWebsite(website: WebsiteSession, ref: string) {
+  const row = await findTicket(db, website, ref, false);
+  const now = await aiDeviceNow(db);
+  await loadWebsiteSession(db, website, now);
+  const { deviceLabel } = await connectionStanding(db, row, now, row.grantId);
+  return { ...receipt(row, now), capability: row.capability, summary: row.summary, reauth: row.reauth, deviceLabel, createdAt: row.createdAt.toISOString() };
+}
+
+function requireOne(count: number) {
+  if (count !== 1) throw new BusinessActionConfirmationError("confirmation_expired");
+}
+
+type Decision = { kind: "confirm"; password?: string } | { kind: "reject" };
+
+/** The session identifiers must come from the website's authenticated session, never the posted form. */
+export async function decideBusinessActionConfirmation(website: WebsiteSession, ref: string, decision: Decision) {
+  const preview = await readBusinessActionConfirmationForWebsite(website, ref);
+  if (preview.state !== "pending") throw new BusinessActionConfirmationError(`confirmation_${preview.state}`);
+  const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
+  const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
+  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    const row = await findTicket(tx, website, ref, true);
+    const now = await aiDeviceNow(tx);
+    const session = await loadWebsiteSession(tx, website, now);
+    const { passwordSetAt } = await connectionStanding(tx, row, now, row.grantId);
+    requireState(row, "pending", now);
+    if (decision.kind === "confirm" && row.reauth && !devicePasswordProofMatches(proof, website.userId, passwordSetAt, now)) {
+      throw new BusinessActionConfirmationError("reauthentication_required");
+    }
+    const count = decision.kind === "confirm"
+      ? await tx.$executeRaw`UPDATE BusinessActionConfirmation
+          SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE),
+              confirmedSessionId = ${website.authSessionId}, method = 'website',
+              passwordVerifiedAt = ${verifiedAt}, passwordSetAt = ${row.reauth ? passwordSetAt : null}
+          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${session.expiresAt} > UTC_TIMESTAMP(3)`
+      : await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'rejected'
+          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${session.expiresAt} > UTC_TIMESTAMP(3)`;
+    requireOne(count);
+    await audit(tx, row, decision.kind === "confirm" ? "CONFIRMED" : "REJECTED");
+    return receipt(await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } }), now);
+  }, TX));
+}
+
+async function verifyWebsitePassword(userId: string, decision: Decision, now: Date) {
+  if (decision.kind !== "confirm" || !decision.password) throw new BusinessActionConfirmationError("reauthentication_required");
+  try {
+    return await verifyDeviceConfirmationPassword({ userId, password: decision.password, now });
+  } catch (error) {
+    if (error instanceof SeatDeviceAuthError
+      && (error.code === "password_invalid" || error.code === "rate_limited" || error.code === "reauthentication_required")) {
+      throw new BusinessActionConfirmationError(error.code, error.retryAfterSeconds ?? undefined);
+    }
+    throw error;
+  }
+}
+
+export async function cancelBusinessActionConfirmation(tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string) {
+  const row = await findTicket(tx, actor, ref, true);
+  const now = await aiDeviceNow(tx);
+  await connectionStanding(tx, row, now, row.grantId);
+  requireState(row, "pending", now);
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'cancelled'
+    WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3)`);
+  return { ...receipt(row, now), state: "cancelled" as const };
+}
+
+/** Execute only after business replay and fresh authorization checks, in the SAME transaction as the business write. */
+export async function consumeBusinessActionConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent,
+) {
+  const row = await findTicket(tx, actor, ref, true);
+  const inputDigest = bindIntent(actor, intent);
+  if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
+    throw new BusinessActionConfirmationError("binding_mismatch");
+  }
+  const now = await aiDeviceNow(tx);
+  const { passwordSetAt } = await connectionStanding(tx, row, now, row.grantId);
+  requireState(row, "confirmed", now);
+  if (row.method !== "website" || !row.confirmedAt || !row.confirmedSessionId ||
+    (row.reauth && (!row.passwordVerifiedAt || row.passwordSetAt?.getTime() !== passwordSetAt?.getTime()))) {
+    throw new BusinessActionConfirmationError("reauthentication_required");
+  }
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
+    WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3)`);
+  return { confirmationRef: row.id, confirmedAt: row.confirmedAt.toISOString(), method: row.method };
+}

@@ -1397,6 +1397,32 @@ model AiDevicePairing {
   @@index([sourceDigest, expiresAt])
 }
 
+/// One operation awaiting the terminal operator's website confirmation.
+model BusinessActionConfirmation {
+  id                  String    @id @default(cuid())
+  userId              String
+  workspaceId         String
+  connectionId        String
+  grantId             String
+  capability          String    @db.VarChar(191)
+  route               String    @db.VarChar(191)
+  operationKeyDigest  String    @db.Char(64)
+  inputDigest         String    @db.Char(64)
+  summary             String    @db.VarChar(300)
+  reauth              Boolean
+  status              String    @db.VarChar(16)
+  createdAt           DateTime
+  expiresAt           DateTime
+  confirmedAt         DateTime?
+  confirmedSessionId  String?
+  method              String?   @db.VarChar(16)
+  passwordVerifiedAt  DateTime?
+  passwordSetAt       DateTime?
+
+  @@unique([workspaceId, userId, operationKeyDigest], map: "BusinessActionConfirmation_operation_key")
+  @@index([connectionId, status, expiresAt], map: "BusinessActionConfirmation_pending_idx")
+}
+
 /// One grant per approved shared AI connection, separate from seat and member credentials.
 model AiDeviceGrant {
   id                String    @id @default(cuid())
