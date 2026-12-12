@@ -1,8 +1,11 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import { ActorType, ImportJobStatus, ImportMatchStatus, ImportSourceType, Prisma, UsageType } from "@prisma/client";
-import { businessActionNotFound, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import {
+  businessActionNotFound, CONTACT_CSV_CAPABILITIES, type BusinessActionRouteCaller,
+} from "@/lib/ai-device/business-action-caller";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
 import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
@@ -13,7 +16,16 @@ import { db } from "@/lib/db";
 import { isWriteConflictError, runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { readBoundedRequestBytes } from "@/lib/http/bounded-request-bytes";
 import { buildSuggestedMapping, createCsvCompany, getImportConfig, mapRows, parseCsv } from "@/lib/imports";
-import { CONTACT_CSV_CAPABILITIES, CONTACT_CSV_LIMIT_BYTES, CONTACT_CSV_ROUTES, contactCsvApplyInput, contactCsvInput, contactCsvOperationKey } from "./contact-csv-contract";
+const CONTACT_CSV_LIMIT_BYTES = 128 * 1024;
+const contactCsvOperationKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+const contactCsvInput = z.object({
+  csvText: z.string().min(1).max(CONTACT_CSV_LIMIT_BYTES),
+  mapping: z.record(z.string(), z.string()).optional(),
+}).strict();
+const contactCsvApplyInput = contactCsvInput.extend({
+  operationKey: contactCsvOperationKey,
+  expectedHash: z.string().regex(/^[0-9a-f]{64}$/),
+});
 
 const CONTACT_CSV_LIMIT_ROWS = 100;
 const entityType = "contact";
@@ -59,14 +71,15 @@ function prepare(input: Csv) {
   catch { throw new ContactCsvError("invalid_csv"); }
   const { headers, rows } = parsed;
   const chosen = input.mapping ?? buildSuggestedMapping("contacts", headers);
-  if (!rows.length || rows.length > CONTACT_CSV_LIMIT_ROWS || new Set(headers.map(header => header.toLowerCase())).size !== headers.length
+  if (!rows.length || rows.length > CONTACT_CSV_LIMIT_ROWS || headers.some(header => !header || header === "__ignore__")
+      || new Set(headers.map(header => header.toLowerCase())).size !== headers.length
       || rows.some(row => row.length > headers.length)
       || Object.entries(chosen).some(([field, column]) => !fields.includes(field) ||
         (column !== "__ignore__" && !headers.includes(column)))) {
     throw new ContactCsvError("invalid_csv");
   }
   const mapping = Object.fromEntries(fields.map(field => [field, chosen[field] ?? "__ignore__"]));
-  return { contentHash: hash([input.csvText, mapping]), rows: mapRows(headers, rows, mapping) };
+  return { contentHash: hash([input.csvText, mapping]), headers, mapping, rows: mapRows(headers, rows, mapping) };
 }
 
 function validateRow(mapped: CsvRow["mapped"]): RowError | null {
@@ -107,6 +120,33 @@ export async function previewContactCsv(actor: Actor, input: Csv) {
   const { contentHash, rows } = prepare(input);
   return { contentHash, totalRows: rows.length,
     rows: rows.map(({ rowNumber, mapped }) => ({ rowNumber, issue: validateRow(mapped) })) };
+}
+
+export async function contactCsvBrowserBinding(sessionId: string | null) {
+  if (!sessionId) throw new ContactCsvError("forbidden");
+  const session = await db.authSession.findUnique({
+    where: { id: sessionId }, select: { activeWorkspaceId: true, userId: true },
+  });
+  if (!session?.activeWorkspaceId) throw new ContactCsvError("forbidden");
+  const actor = { channel: "browser", workspaceId: session.activeWorkspaceId, userId: session.userId, sessionId } as const;
+  await authorize(db, actor, "preview");
+  return { actor, scope: hash(["browser-contact-csv", actor.workspaceId, actor.userId]) };
+}
+
+export async function previewContactCsvForBrowser(sessionId: string | null, input: Csv, english: boolean) {
+  const { scope } = await contactCsvBrowserBinding(sessionId);
+  const { contentHash, headers, mapping, rows } = prepare(input);
+  const validation = rows.flatMap(({ rowNumber, mapped }) => {
+    const issue = validateRow(mapped);
+    if (!issue) return [];
+    if (issue === "missing_name") return [english ? `Row ${rowNumber} needs a contact name` : `第 ${rowNumber} 行缺少联系人姓名`];
+    return [english ? `A contact field on row ${rowNumber} is too long` : `第 ${rowNumber} 行联系人字段过长`];
+  });
+  const insights = rows.some(({ mapped }) => mapped.companyName) ? [
+    english ? "Company names are matched to companies in this workspace, or create a company if no match exists."
+      : "公司名会关联本工作区的已有公司，无匹配时新建。",
+  ] : [];
+  return { headers, mapping, sampleRows: rows.slice(0, 5), totalRows: rows.length, validation, insights, contentHash, recoveryScope: scope };
 }
 
 const workspaceOwner = (actor: Actor, operationKey: string) => ({
@@ -279,14 +319,14 @@ async function finish(actor: Actor, operationKey: string) {
       });
       await writeAuditLog({
         workspaceId: actor.workspaceId, userId: actor.userId, actor: actorName, actorType: ActorType.USER,
-        actionType: "CSV_IMPORT_COMPLETED", targetType: "ImportJob", targetId: job.id,
-        summary: "Contact CSV import processed", payload: counters,
+        actionType: "CSV_IMPORT_COMPLETED", targetType: "ContactCsvImportJob", targetId: job.id,
+        summary: "Contact CSV import processed", payload: { importType: "contacts" },
       }, { client: tx });
       await tx.eventLog.create({
         data: {
           workspaceId: actor.workspaceId, userId: actor.userId, eventName: "csv_import_completed", eventCategory: "import",
-          targetType: "ImportJob", targetId: job.id, sourcePage: "/imports",
-          metadata: JSON.stringify({ type: "contacts", importedCount: counters.successRecords, failedCount: counters.failedRecords }),
+          targetType: "ContactCsvImportJob", targetId: job.id, sourcePage: "/imports",
+          metadata: JSON.stringify({ type: "contacts" }),
         },
       });
     }
@@ -356,36 +396,33 @@ async function readBody(request: Request): Promise<unknown> {
   try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body.bytes)); } catch { return null; }
 }
 
-export function contactCsvTerminal(operation: keyof typeof CONTACT_CSV_ROUTES) {
-  return async (request: Request) => {
-    const caller = await resolveBusinessActionCaller(request, CONTACT_CSV_ROUTES[operation]);
-    if (caller.kind === "refused") return caller.response;
-    if (caller.kind === "browser") return businessActionNotFound();
-    const credential = /^Bearer (hba_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
-    if (!credential) return businessActionNotFound();
-    const actor = { channel: "cli", workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId, credential } as const;
-    try {
-      if (operation === "result") {
-        const query = new URL(request.url).searchParams;
-        const key = contactCsvOperationKey.safeParse(query.get("operationKey"));
-        if (query.size !== 1 || !key.success) return fail("invalid_operation", 400);
-        return Response.json(await readContactCsvResult(actor, key.data), { headers });
-      }
-      const body = await readBody(request);
-      if (operation === "preview") {
-        const input = contactCsvInput.safeParse(body);
-        if (!input.success) return fail("invalid_csv", 400);
-        return Response.json(await previewContactCsv(actor, input.data), { headers });
-      }
-      const input = contactCsvApplyInput.safeParse(body);
-      if (!input.success) return fail("invalid_csv", 400);
-      return Response.json(await importContactCsv(actor, input.data), { headers });
-    } catch (error) {
-      if (error instanceof ContactCsvError) {
-        if (error.code === "not_found") return businessActionNotFound();
-        return fail(error.code, errors[error.code]);
-      }
-      return fail("temporarily_unavailable", 503);
+export async function contactCsvTerminal(request: Request, operation: Operation, caller: BusinessActionRouteCaller) {
+  if (caller.kind === "refused") return caller.response;
+  if (caller.kind === "browser") return businessActionNotFound();
+  const credential = /^Bearer (hba_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
+  if (!credential) return businessActionNotFound();
+  const actor = { channel: "cli", workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId, credential } as const;
+  try {
+    if (operation === "result") {
+      const query = new URL(request.url).searchParams;
+      const key = contactCsvOperationKey.safeParse(query.get("operationKey"));
+      if (query.size !== 1 || !key.success) return fail("invalid_operation", 400);
+      return Response.json(await readContactCsvResult(actor, key.data), { headers });
     }
-  };
+    const body = await readBody(request);
+    if (operation === "preview") {
+      const input = contactCsvInput.safeParse(body);
+      if (!input.success) return fail("invalid_csv", 400);
+      return Response.json(await previewContactCsv(actor, input.data), { headers });
+    }
+    const input = contactCsvApplyInput.safeParse(body);
+    if (!input.success) return fail("invalid_csv", 400);
+    return Response.json(await importContactCsv(actor, input.data), { headers });
+  } catch (error) {
+    if (error instanceof ContactCsvError) {
+      if (error.code === "not_found") return businessActionNotFound();
+      return fail(error.code, errors[error.code]);
+    }
+    return fail("temporarily_unavailable", 503);
+  }
 }

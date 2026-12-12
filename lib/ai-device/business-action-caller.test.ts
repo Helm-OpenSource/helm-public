@@ -64,8 +64,11 @@ afterEach(() => {
 });
 
 describe("business action route entry: configuration", () => {
-  it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
+  it("admits the reviewed routes in code, each calling the entry with its own key, and lists none by default", () => {
     expect(BUSINESS_ACTION_ROUTES).toEqual({
+      "imports/csv/contacts/preview:POST": "platform.contact-csv.preview",
+      "imports/csv/contacts:GET": "platform.contact-csv.result",
+      "imports/csv/contacts:POST": "platform.contact-csv.run",
       "evolution/insights:GET": "platform.evolution-insights.list",
       "evolution/patterns:GET": "platform.evolution-patterns.list",
       "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",

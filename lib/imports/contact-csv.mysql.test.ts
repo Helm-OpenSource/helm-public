@@ -1,24 +1,45 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { GET as resultRoute, POST as importRoute } from "@/app/api/imports/csv/contacts/route";
 import { POST as previewRoute } from "@/app/api/imports/csv/contacts/preview/route";
-import { runCsvImportAction } from "@/features/imports/actions";
+import { contactCsvBrowserStateAction, previewCsvImportAction, runCsvImportAction } from "@/features/imports/actions";
 import { getCrmImportData, getImportJobDetail } from "@/features/imports/queries";
-import { getCurrentWorkspaceSession } from "@/lib/auth/session";
+import { getSettingsData } from "@/features/settings/queries";
+import { getCurrentWorkspaceSession, getSessionId } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { addBusinessMember, claimBusinessAccessToken, createBusinessWorkspace, databaseNow, enableBusinessActionChannel,
   type FixtureMember } from "@/lib/ai-device/business-action.mysql-test-fixtures";
 import { rerunImportWarmup } from "@/lib/imports/crm-entry.service";
-import { CONTACT_CSV_CAPABILITIES, CONTACT_CSV_ROUTES } from "./contact-csv-contract";
+import { CONTACT_CSV_CAPABILITIES, CONTACT_CSV_ROUTES } from "@/lib/ai-device/business-action-caller";
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("@/lib/auth/session", async importOriginal => {
   const sessionModule = await importOriginal<typeof import("@/lib/auth/session")>();
-  return { ...sessionModule, getCurrentWorkspaceSession: vi.fn(sessionModule.getCurrentWorkspaceSession) };
+  return {
+    ...sessionModule, getCurrentWorkspaceSession: vi.fn(sessionModule.getCurrentWorkspaceSession),
+    getSessionId: vi.fn(sessionModule.getSessionId),
+  };
 });
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
+if (process.env.CONTACT_CSV_MYSQL_REQUIRED === "1" && (!databaseUrl || databaseUrl !== process.env.DATABASE_URL)) {
+  throw new Error("The contact CSV suite requires its migrated MySQL database.");
+}
+
+it("runs the contact CSV suite against the migrated MySQL database on labeled pull requests", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const job = workflow.match(/^  caio-access-gateway-mysql:[\s\S]+?(?=^  [\w-]+:)/m)?.[0] ?? "";
+  expect(job).toContain("contains(github.event.pull_request.labels.*.name, 'ci:required-checks')");
+  expect(job).not.toContain("head_ref");
+  const migration = job.indexOf("prisma/setup-db.ts prepare");
+  const suite = job.indexOf("lib/imports/contact-csv.mysql.test.ts");
+  expect(migration).toBeGreaterThan(0);
+  expect(suite).toBeGreaterThan(migration);
+  expect(job).toContain("CONTACT_CSV_MYSQL_REQUIRED: '1'");
+  expect(job).toContain('export MEMBER_MCP_DATABASE_URL="${DATABASE_URL:?}"');
+});
 const capabilities = Object.values(CONTACT_CSV_CAPABILITIES);
 const routes = Object.values(CONTACT_CSV_ROUTES);
 const url = "https://site.example.test/api/imports/csv/contacts";
@@ -48,6 +69,7 @@ const read = (credential: string, operationKey: string) =>
   beforeAll(async () => {
     if (databaseUrl !== process.env.DATABASE_URL) throw new Error("Use the isolated fixture database.");
     enableBusinessActionChannel(routes);
+    vi.mocked(getSessionId).mockResolvedValue(null);
     workspaceId = await createBusinessWorkspace(`contact-csv-${suffix}`, capabilities);
     anotherWorkspace = await createBusinessWorkspace(`contact-csv-other-${suffix}`, capabilities);
     const now = await databaseNow();
@@ -122,6 +144,8 @@ const read = (credential: string, operationKey: string) =>
         rows: [{ rowNumber: 2, status: "created", company: "created" }, { rowNumber: 3, status: "failed", error: "row_failed" }],
       });
       expect(await (await read(credential, operationKey)).json()).toEqual(partial);
+      const settings = await getSettingsData(workspaceId, admin.actor.userId);
+      expect(settings.integrationSummary.recentImportFailures).toBe(1);
       expect(await db.company.count({ where: { workspaceId, name: "Rolled back company" } })).toBe(0);
       expect(await db.contact.count({ where: { workspaceId, name: `Break fixture ${suffix}` } })).toBe(0);
       expect(await db.memoryEntry.count({ where: { workspaceId } })).toBe(1);
@@ -136,6 +160,8 @@ const read = (credential: string, operationKey: string) =>
     expect(outcomes[0]).toEqual(outcomes[1]);
     expect(outcomes[0]).toMatchObject({ state: "complete", failed: 0, created: 2 });
     expect(await (await read(credential, operationKey)).json()).toEqual(outcomes[0]);
+    const settings = await getSettingsData(workspaceId, admin.actor.userId);
+    expect(settings.integrationSummary.recentImportFailures).toBe(0);
     expect((await read(credential, operationKey.toUpperCase())).status).toBe(404);
     expect((await read(secondary, operationKey)).status).toBe(404);
     expect((await read(otherWorkspace, operationKey)).status).toBe(404);
@@ -145,7 +171,9 @@ const read = (credential: string, operationKey: string) =>
     expect(await db.memoryEntry.count({ where: { workspaceId } })).toBe(2);
     expect(await db.usageLedger.count({ where: { workspaceId, usageType: "CRM_IMPORT", operationKey: { not: null } } })).toBe(1);
     expect(await db.auditLog.count({ where: { workspaceId, actionType: "CSV_IMPORT_COMPLETED" } })).toBe(1);
-    expect(await db.eventLog.count({ where: { workspaceId, eventName: "csv_import_completed" } })).toBe(1);
+    const events = await db.eventLog.findMany({ where: { workspaceId, eventName: "csv_import_completed" } });
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(events[0].metadata ?? "{}")).toEqual({ type: "contacts" });
     const existingJob = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey } });
     const connectorData = await getCrmImportData(workspaceId);
     expect(connectorData.jobs.some(job => job.id === existingJob.id)).toBe(false);
@@ -185,20 +213,48 @@ const read = (credential: string, operationKey: string) =>
       ]);
       const context = { authSessionId: session.id, user, membership, workspace };
       vi.mocked(getCurrentWorkspaceSession).mockResolvedValue(context as Awaited<ReturnType<typeof getCurrentWorkspaceSession>>);
+      vi.mocked(getSessionId).mockResolvedValue(session.id);
       return session.id;
     };
-    const input = { type: "contacts", csvText: "name\nBrowser synthetic", mapping: { name: "name" }, operationKey: randomUUID() } as const;
+    const input = { type: "contacts", csvText: "name\nBrowser synthetic", mapping: { name: "name" } } as const;
     await asWebsite(member);
+    expect(await previewCsvImportAction(input)).toMatchObject({ ok: false });
+    expect(await contactCsvBrowserStateAction()).toMatchObject({ ok: false });
     expect(await runCsvImportAction(input)).toMatchObject({ ok: false });
     expect(await operations(member.actor.userId)).toBe(0);
     const sessionId = await asWebsite(operator);
-    expect(await runCsvImportAction(input)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0 } });
-    expect(await runCsvImportAction(input)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0 } });
+    const beforePreview = await tallies();
+    for (const csvText of ['name\n"Unclosed', "name,NAME\nfirst,second", "name,\nfirst,second", "name\nfirst,extra",
+      "name\n" + Array(101).fill("First").join("\n")]) {
+      expect(await previewCsvImportAction({ ...input, csvText })).toMatchObject({ ok: false });
+    }
+    const approved = await previewCsvImportAction(input);
+    expect(approved).toMatchObject({ ok: true, preview: { totalRows: 1, mapping: { name: "name" } } });
+    if (!approved.preview || !("contentHash" in approved.preview)) throw new Error("Expected protected preview.");
+    expect(await tallies()).toEqual(beforePreview);
+    const { contentHash, recoveryScope } = approved.preview;
+    const operationKey = `contact-csv:${contentHash}`;
+    const command = { ...input, operationKey, expectedHash: contentHash, expectedScope: recoveryScope };
+    expect(await runCsvImportAction(command)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0 } });
+    expect(await contactCsvBrowserStateAction(operationKey)).toMatchObject({
+      ok: true, state: "complete", scope: recoveryScope, result: { importedCount: 1, failedCount: 0 },
+    });
+    expect(await runCsvImportAction(command)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0 } });
     await db.authSession.update({ where: { id: sessionId }, data: { revokedAt: new Date() } });
-    expect(await runCsvImportAction(input)).toMatchObject({ ok: false });
+    expect(await previewCsvImportAction(input)).toMatchObject({ ok: false });
+    expect(await runCsvImportAction(command)).toMatchObject({ ok: false });
+    expect(await contactCsvBrowserStateAction(operationKey)).toMatchObject({ ok: false });
+    await asWebsite(admin);
+    const isolated = await contactCsvBrowserStateAction(operationKey);
+    expect(isolated).toMatchObject({ ok: true, enabled: true, result: null });
+    expect(isolated).not.toMatchObject({ scope: recoveryScope });
+    expect(await runCsvImportAction(command)).toMatchObject({ ok: false });
     expect(await operations(operator.actor.userId)).toBe(1);
     expect(await db.contact.count({ where: { workspaceId, name: "Browser synthetic" } })).toBe(1);
     vi.mocked(getCurrentWorkspaceSession).mockReset();
+    vi.mocked(getSessionId).mockReset();
     vi.stubEnv("HELM_CONTACT_CSV_WEB_IMPORT", "");
+    expect(await contactCsvBrowserStateAction(operationKey)).toEqual({ ok: true, enabled: false });
+    expect(await previewCsvImportAction({ type: "opportunities", csvText: "name\nLegacy preview" })).toMatchObject({ ok: true });
   });
 });
