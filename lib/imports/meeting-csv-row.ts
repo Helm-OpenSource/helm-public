@@ -2,8 +2,10 @@ import "server-only";
 
 import { addHours } from "date-fns";
 import { ImportMatchStatus, type Prisma } from "@prisma/client";
-import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { createCsvCompany, generateMeetingActionTexts } from "@/lib/imports";
+import {
+  canRetainMeetingCsvOwner, meetingCsvCommitmentKey, meetingCsvFollowupPlaceholder, type MeetingCsvCommitmentReceipt,
+} from "@/lib/imports/meeting-csv-commitments";
 import { readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
 
 export const meetingCsvErrors = [
@@ -36,6 +38,7 @@ export function readMeetingCsvRow(mapped: Record<string, string>, startsAt: Date
 
 export async function createMeetingCsvRow(
   tx: Prisma.TransactionClient, workspaceId: string, mapped: Record<string, string>, startsAt: Date | null,
+  importRow: { jobId: string; rowNumber: number },
 ) {
   const row = readMeetingCsvRow(mapped, startsAt);
   const opportunities = row.opportunityTitle ? await tx.opportunity.findMany({
@@ -46,13 +49,7 @@ export async function createMeetingCsvRow(
   const opportunity = opportunities[0];
 
   const ownerId = opportunity?.ownerId ?? null;
-  if (ownerId) {
-    const owner = await tx.membership.findUnique({
-      where: { workspaceId_userId: { workspaceId, userId: ownerId } },
-      select: { status: true, accessScope: true },
-    });
-    if (owner?.status !== "ACTIVE" || externalScopeOf(owner) !== null) throw new InvalidMeetingCsvRow("owner_unavailable");
-  }
+  if (!await canRetainMeetingCsvOwner(tx, workspaceId, ownerId)) throw new InvalidMeetingCsvRow("owner_unavailable");
 
   const contacts = row.emails.length ? await tx.contact.findMany({
     where: { workspaceId, email: { in: row.emails } },
@@ -90,7 +87,7 @@ export async function createMeetingCsvRow(
   await tx.meetingNote.create({
     data: {
       workspaceId, meetingId: meeting.id, noteKind: "SUMMARY", summary: row.notes, liveTranscript: row.notes,
-      confirmations: row.actionItems || "导入后请在会议页确认会后动作。",
+      confirmations: row.actionItems || meetingCsvFollowupPlaceholder,
       keyDecisions: row.notes.split(/[。！？]/).map(value => value.trim()).filter(Boolean).slice(0, 3).join("\n"),
     },
   });
@@ -113,6 +110,13 @@ export async function createMeetingCsvRow(
   });
   const factSource = await readMeetingCsvFactSource(tx, workspaceId, meeting.id);
   if (!factSource) throw new InvalidMeetingCsvRow("row_failed");
+  const ownership: MeetingCsvCommitmentReceipt = { ownerId, confirmationsAuthored: Boolean(row.actionItems), phase: { stage: "pending" } };
+  await tx.importItem.create({
+    data: {
+      ...meetingCsvCommitmentKey(importRow.jobId, importRow.rowNumber), workspaceId,
+      matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(ownership),
+    },
+  });
   return {
     mappedObjectType: "meeting", mappedObjectId: meeting.id, matchStatus: ImportMatchStatus.CREATED,
     normalizedPayload: JSON.stringify({ memoryStage: "pending", sourceRevision: factSource.revision }), errorMessage: null,

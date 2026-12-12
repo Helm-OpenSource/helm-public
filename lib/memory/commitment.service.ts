@@ -1,4 +1,4 @@
-import { ActorType, CommitmentStatus, ObjectType, SourceType } from "@prisma/client";
+import { ActorType, CommitmentStatus, ObjectType, SourceType, type Prisma } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
   assertWorkspaceCommitmentOwnership,
@@ -31,6 +31,28 @@ export type CreateCommitmentInput = MemoryActorContext & {
   confidence?: number;
   statusNote?: string | null;
 };
+
+export function commitmentData(input: CreateCommitmentInput, referenceTime?: number): Prisma.CommitmentUncheckedCreateInput {
+  const status = deriveCommitmentStatus({ dueDate: input.dueDate, status: input.status }, referenceTime);
+  return {
+    workspaceId: input.workspaceId,
+    title: input.title,
+    commitmentText: input.commitmentText,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    relatedContactId: input.relatedContactId ?? undefined,
+    relatedCompanyId: input.relatedCompanyId ?? undefined,
+    relatedOpportunityId: input.relatedOpportunityId ?? undefined,
+    relatedMeetingId: input.relatedMeetingId ?? undefined,
+    ownerUserId: input.ownerUserId ?? undefined,
+    dueDate: input.dueDate ?? undefined,
+    status,
+    priority: input.priority ?? 60,
+    overdueFlag: status === CommitmentStatus.OVERDUE,
+    confidence: input.confidence ?? 72,
+    statusNote: input.statusNote ?? undefined,
+  };
+}
 
 export async function getCommitments(input: {
   workspaceId: string;
@@ -89,31 +111,7 @@ export async function createCommitment(input: CreateCommitmentInput) {
     meetingId: input.relatedMeetingId,
   });
 
-  const nextStatus = deriveCommitmentStatus({
-    dueDate: input.dueDate,
-    status: input.status,
-  });
-
-  const created = await db.commitment.create({
-    data: {
-      workspaceId: input.workspaceId,
-      title: input.title,
-      commitmentText: input.commitmentText,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      relatedContactId: input.relatedContactId ?? undefined,
-      relatedCompanyId: input.relatedCompanyId ?? undefined,
-      relatedOpportunityId: input.relatedOpportunityId ?? undefined,
-      relatedMeetingId: input.relatedMeetingId ?? undefined,
-      ownerUserId: input.ownerUserId ?? undefined,
-      dueDate: input.dueDate ?? undefined,
-      status: nextStatus,
-      priority: input.priority ?? 60,
-      overdueFlag: deriveOverdueFlag({ dueDate: input.dueDate, status: nextStatus }),
-      confidence: input.confidence ?? 72,
-      statusNote: input.statusNote ?? undefined,
-    },
-  });
+  const created = await db.commitment.create({ data: commitmentData(input) });
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,

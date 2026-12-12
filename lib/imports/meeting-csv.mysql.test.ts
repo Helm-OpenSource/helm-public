@@ -7,11 +7,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
 import { db } from "@/lib/db";
 import { createBlocker } from "@/lib/memory/blocker.service";
+import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
-  runMeetingCsvBlockerStage, runMeetingCsvFactStage, type WorkspaceCsvActor,
+  runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvFactStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -31,7 +32,7 @@ it("runs the meeting suite after migration and does not register a public meetin
 });
 
 async function inTimezone<T>(
-  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers",
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers" | "commitments",
   actor: WorkspaceCsvActor, input: object, referenceTime?: string,
 ) {
   const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
@@ -42,7 +43,8 @@ async function inTimezone<T>(
     import { text } from "node:stream/consumers";
     const service = await import(${JSON.stringify(service)});
     const database = await import(${JSON.stringify(dbPath)});
-    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage, runMeetingCsvBlockerStage } = service.default ?? service;
+    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage, runMeetingCsvBlockerStage,
+      runMeetingCsvCommitmentStage } = service.default ?? service;
     const { db } = database.default ?? database;
     try {
       const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
@@ -58,6 +60,8 @@ async function inTimezone<T>(
         result = await runMeetingCsvFactStage(actor, input.operationKey);
       } else if (operation === "blockers") {
         result = await runMeetingCsvBlockerStage(actor, input.operationKey);
+      } else if (operation === "commitments") {
+        result = await runMeetingCsvCommitmentStage(actor, input.operationKey);
       } else {
         result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
       }
@@ -199,7 +203,9 @@ async function inTimezone<T>(
     });
     expect(await counts()).toEqual(before.map((value, index) => value + [2, 2, 3, 2, 1, 1, 0, 0, 0][index]));
     expect(await db.meeting.count({ where: { workspaceId, title: "Shared review", startsAt: new Date(date) } })).toBe(2);
-    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey }, include: { items: true } });
+    const job = await db.importJob.findFirstOrThrow({
+      where: { workspaceId, operationKey: input.operationKey }, include: { items: { where: { externalType: "meeting" } } },
+    });
     expect(job.status).toBe("RUNNING");
     expect(job.finishedAt).toBeNull();
     expect(job.items).toHaveLength(2);
@@ -586,4 +592,199 @@ async function inTimezone<T>(
     expect(await runMeetingCsvBlockerStage(resumedActor, input.operationKey)).toEqual(resumed);
     expect(await blockers()).toEqual(finalBlockers);
   }, 60_000);
+
+  it("retains the imported absolute commitment deadline, author and original owner through failed writes and recovery", async () => {
+    const [handoffOpportunity, inactiveOpportunity] = await Promise.all([
+      db.opportunity.create({ data: { workspaceId, title: "Commitment handoff fixture", type: "CLIENT", stage: "NEW", ownerId: viewer.userId } }),
+      db.opportunity.create({ data: { workspaceId, title: "Inactive owner fixture", type: "CLIENT", stage: "NEW", ownerId: operator.userId } }),
+    ]);
+    const date = "2026-01-08 06:00";
+    const duplicate = "同步附件";
+    const action = `今天内确认${"一".repeat(12)}📆方案`;
+    const title = `今天内确认${"一".repeat(12)}📆...`;
+    const placeholder = "导入后请在会议页确认会后动作";
+    const input = await command(meet(
+      `Commitment accepted,${date},今天内确认方案。${duplicate}。,,,${handoffOpportunity.title}`,
+      `Commitment rolled back,${date},${action}。,,,${handoffOpportunity.title}`,
+      `Meeting owner changed,${date},确认新计划。,,,${handoffOpportunity.title}`,
+      `Original owner inactive,${date},确认后续。,,,${inactiveOpportunity.title}`,
+      `Commitment source edited,${date},确认交付。,,,${handoffOpportunity.title}`,
+      `System placeholder,${date},Meeting recorded.`,
+      `Authored identical text,${date},Meeting recorded.,,,,${placeholder}。`,
+    ));
+    const imported = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>("UTC", "import", admin, input);
+    expect(imported).toMatchObject({ created: 7, failed: 0 });
+    const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    const [first, second, reassigned, disabled, edited, synthetic, authored] = refs;
+    const commitments = () => db.commitment.findMany({
+      where: { workspaceId, sourceType: "MEETING_NOTE", sourceId: { in: refs } }, orderBy: { id: "asc" },
+      select: { id: true, sourceId: true, ownerUserId: true, title: true, commitmentText: true, dueDate: true, status: true, overdueFlag: true },
+    });
+    expect(await commitments()).toEqual([]);
+    expect((await db.meeting.findUniqueOrThrow({ where: { id: first } })).startsAt.toISOString()).toBe("2026-01-08T06:00:00.000Z");
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    // The legacy commitment extractor trusts the persisted meeting owner, not a later opportunity reassignment.
+    await db.opportunity.update({ where: { id: handoffOpportunity.id }, data: { ownerId: other.userId } });
+    await db.meeting.update({ where: { id: reassigned }, data: { ownerId: other.userId } });
+    await db.meetingNote.update({ where: { meetingId: edited }, data: { summary: "Replaced after the original import" } });
+    const seeded = await createCommitment({
+      workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic actor", suppressEvolutionRefresh: true,
+      title: duplicate, commitmentText: duplicate, sourceType: "MEETING_NOTE", sourceId: first,
+      relatedMeetingId: first, ownerUserId: viewer.userId,
+    });
+    await expect(runMeetingCsvCommitmentStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvCommitmentStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(runMeetingCsvCommitmentStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    expect(await commitments()).toHaveLength(1);
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_COMMITMENTS_STAGED" };
+    const eventWhere = { workspaceId, eventName: "meeting_csv_commitments_staged" };
+    const deltasWhere = { workspaceId, objectType: "Commitment" };
+    const deltas = () => db.deltaEvent.findMany({ where: deltasWhere, orderBy: { id: "asc" } });
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const baseRows = () => db.importItem.findMany({
+      where: { importJobId: job.id, workspaceId, externalType: "meeting" }, orderBy: { externalId: "asc" },
+    });
+    const original = await baseRows();
+    const disabledMember = { workspaceId_userId: { workspaceId, userId: operator.userId } };
+    await db.$executeRawUnsafe(`ALTER TABLE \`ImportItem\` ADD CONSTRAINT \`csv_meeting_commitment_receipt_test\`
+      CHECK (externalType <> 'meeting_commitments' OR externalId <> '3' OR normalizedPayload NOT LIKE '%"ready"%')`);
+    let prior: Awaited<ReturnType<typeof commitments>>, priorDeltas: Awaited<ReturnType<typeof deltas>>;
+    try {
+      await db.membership.update({ where: disabledMember, data: { status: "INACTIVE" } });
+      const partial = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvCommitmentStage>>>(
+        "Asia/Shanghai", "commitments", admin, input, "2026-01-08T17:00:00Z",
+      );
+      expect(partial.rows).toMatchObject([
+        { commitments: { stage: "ready", created: 1, duplicates: 1 } },
+        { commitments: { stage: "failed" } },
+        { commitments: { stage: "owner_changed", nextAction: "review_meeting_owner" } },
+        { commitments: { stage: "owner_changed", nextAction: "review_meeting_owner" } },
+        { commitments: { stage: "source_changed" } },
+        { commitments: { stage: "ready", created: 0, duplicates: 0 } },
+        { commitments: { stage: "ready", created: 1, duplicates: 0 } },
+      ]);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(JSON.stringify(partial)).not.toContain(action);
+      expect(JSON.stringify(partial)).not.toContain(viewer.userId);
+      prior = await commitments();
+      priorDeltas = await deltas();
+      expect(prior).toHaveLength(3);
+      expect(prior).toContainEqual(expect.objectContaining({ id: seeded.id, ownerUserId: viewer.userId }));
+      expect(prior).toContainEqual(expect.objectContaining({ sourceId: authored, commitmentText: placeholder, ownerUserId: null, dueDate: null }));
+      expect(prior).toContainEqual(expect.objectContaining({
+        sourceId: first, commitmentText: "今天内确认方案", ownerUserId: viewer.userId,
+        dueDate: new Date("2026-01-08T23:59:59.999Z"), status: "OPEN", overdueFlag: false,
+      }));
+      expect(priorDeltas).toHaveLength(3);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(3);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(3);
+    } finally {
+      await db.membership.update({ where: disabledMember, data: { status: "ACTIVE" } });
+      await db.$executeRawUnsafe("ALTER TABLE `ImportItem` DROP CHECK `csv_meeting_commitment_receipt_test`");
+    }
+
+    if (admin.channel !== "browser") throw new Error("Expected a browser session");
+    await db.authSession.update({ where: { id: admin.sessionId }, data: { revokedAt: new Date() } });
+    try {
+      await expect(runMeetingCsvCommitmentStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await commitments()).toEqual(prior);
+      expect(await deltas()).toEqual(priorDeltas);
+    } finally {
+      await db.authSession.update({ where: { id: admin.sessionId }, data: { revokedAt: null } });
+    }
+    const [resumed, concurrent] = await Promise.all([
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvCommitmentStage>>>("UTC", "commitments", admin, input, "2026-01-10T09:00:00Z"),
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvCommitmentStage>>>("America/New_York", "commitments", admin, input, "2026-01-10T09:00:00Z"),
+    ]);
+    expect(concurrent).toEqual(resumed);
+    expect(resumed.rows[1]).toMatchObject({ meetingRef: second, commitments: { stage: "ready", created: 1, duplicates: 0 } });
+    const final = await commitments();
+    expect(final).toHaveLength(4);
+    expect(final).toEqual(expect.arrayContaining(prior));
+    expect(final.find(row => row.sourceId === second)).toMatchObject({
+      title, commitmentText: action, ownerUserId: viewer.userId,
+      dueDate: new Date("2026-01-08T23:59:59.999Z"), status: "OPEN", overdueFlag: false,
+    });
+    expect(final.some(row => [reassigned, disabled, edited, synthetic].includes(row.sourceId))).toBe(false);
+    expect(await deltas()).toEqual(expect.arrayContaining(priorDeltas));
+    expect(await deltas()).toHaveLength(4);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(4);
+    expect(await db.eventLog.count({ where: eventWhere })).toBe(4);
+    expect(await baseRows()).toEqual(original);
+    expect(await runMeetingCsvCommitmentStage(admin, input.operationKey)).toEqual(resumed);
+    expect(await commitments()).toEqual(final);
+  }, 60_000);
+
+  it("returns closed review actions when legacy rows lack owner, date or confirmation evidence", async () => {
+    const opportunity = await db.opportunity.create({ data: {
+      workspaceId, title: "Unproven historical owner fixture", type: "CLIENT", stage: "NEW", ownerId: viewer.userId,
+    } });
+    const input = await command(meet(
+      `Old linked,${date},资料纪要。,,,${opportunity.title},同步方案。`,
+      `Old deadline,${date},资料纪要。,,,,今天内确认方案。`,
+      `Old unassigned,${date},资料纪要。,,,,同步方案。`,
+      `Old confirmation,${date},资料纪要。`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(4);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    // The preceding revision had no ownership, calendar or authored-confirmation records.
+    const cleared = await db.importItem.deleteMany({ where: { importJobId: job.id, externalType: "meeting_commitments" } });
+    expect(cleared.count).toBe(5);
+    const result = await runMeetingCsvCommitmentStage(admin, input.operationKey);
+    expect(result.rows).toMatchObject([
+      { commitments: { stage: "owner_unproven", nextAction: "review_meeting_owner" } },
+      { commitments: { stage: "calendar_unproven", nextAction: "review_meeting_deadlines" } },
+      { commitments: { stage: "ready", created: 1, duplicates: 0 } },
+      { commitments: { stage: "confirmation_source_unproven", nextAction: "review_meeting_confirmations" } },
+    ]);
+    const created = await db.commitment.findMany({
+      where: { workspaceId, sourceType: "MEETING_NOTE", sourceId: { in: refs } },
+      select: { sourceId: true, ownerUserId: true, dueDate: true, commitmentText: true },
+    });
+    expect(created).toEqual([{ sourceId: refs[2], ownerUserId: null, dueDate: null, commitmentText: "同步方案" }]);
+    expect(await runMeetingCsvCommitmentStage(admin, input.operationKey)).toEqual(result);
+  }, 30_000);
+
+  it("keeps the original DST calendar even for a base row first written during recovery", async () => {
+    const localDate = "2026-03-08 01:30";
+    const reminder = "两天内确认方案";
+    const delayed = `${reminder}。延迟的基础行。`;
+    const input = await command(meet(`Local calendar,${localDate},${reminder}。`, `Delayed calendar,${localDate},${delayed}`));
+    await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_commitment_calendar_test\`
+      CHECK (content <> '${delayed}')`);
+    let first: string;
+    try {
+      const partial = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>("America/New_York", "import", admin, input);
+      expect(partial).toMatchObject({ created: 1, failed: 1 });
+      const row = partial.rows[0];
+      if (row.status !== "created") throw new Error("Expected the first fixture meeting to commit");
+      first = row.meetingRef;
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_commitment_calendar_test`");
+    }
+    await inTimezone("UTC", "import", admin, input);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const result = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvCommitmentStage>>>(
+      "UTC", "commitments", admin, input, "2026-03-11T00:30:00Z",
+    );
+    expect(result.rows).toMatchObject([
+      { meetingRef: first, commitments: { stage: "ready", created: 1 } },
+      { commitments: { stage: "ready", created: 1 } },
+    ]);
+    const refs = result.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    const commitments = await db.commitment.findMany({
+      where: { workspaceId, sourceType: "MEETING_NOTE", sourceId: { in: refs } },
+      select: { commitmentText: true, dueDate: true, status: true, relatedMeeting: { select: { startsAt: true } } },
+    });
+    expect(commitments).toHaveLength(2);
+    for (const commitment of commitments) {
+      expect(commitment).toEqual({
+        commitmentText: reminder, dueDate: new Date("2026-03-11T03:59:59.999Z"), status: "OPEN",
+        relatedMeeting: { startsAt: new Date("2026-03-08T06:30:00.000Z") },
+      });
+    }
+  }, 45_000);
 });

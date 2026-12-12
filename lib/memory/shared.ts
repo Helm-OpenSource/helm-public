@@ -162,7 +162,11 @@ export function matchDueDateHint(text: string) {
 
 export function parseDueDateHint(baseDate: Date, text: string) {
   const hint = matchDueDateHint(text);
-  return hint ? dueDateHints[hint].date(baseDate) : null;
+  return hint ? dueDateForHint(baseDate, hint) : null;
+}
+
+export function dueDateForHint(baseDate: Date, hint: DueDateHint) {
+  return dueDateHints[hint].date(baseDate);
 }
 
 export function overdueHintKindsAt(baseDate: Date, referenceTime: number) {
@@ -239,12 +243,12 @@ export function deserializeIds(value?: string | null) {
   return safeParseJson<string[]>(value, []);
 }
 
-export function deriveCommitmentStatus(input: { dueDate?: Date | null; status?: CommitmentStatus }) {
+export function deriveCommitmentStatus(input: { dueDate?: Date | null; status?: CommitmentStatus }, referenceTime?: number) {
   if (input.status === CommitmentStatus.FULFILLED || input.status === CommitmentStatus.CANCELED) {
     return input.status;
   }
 
-  if (input.dueDate && input.dueDate.getTime() < Date.now()) {
+  if (input.dueDate && input.dueDate.getTime() < (referenceTime ?? Date.now())) {
     return CommitmentStatus.OVERDUE;
   }
 

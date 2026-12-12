@@ -139,7 +139,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
   previousStatus?: string | null;
   nextStatus: string;
   title: string;
-}) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -157,7 +157,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
       nextStatus: input.nextStatus,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, client);
 }
 
 export async function recordBlockerDelta(input: DeltaActorContext & {
