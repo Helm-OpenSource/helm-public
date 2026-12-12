@@ -6,7 +6,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { recordCommitmentDelta } from "@/lib/evolution/delta-event.service";
 import { type readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
-import { extractMeetingCommitmentDrafts, meetingCommitmentsNeedCalendar } from "@/lib/memory/commitment-extraction.service";
+import { meetingCommitmentCandidates } from "@/lib/memory/commitment-extraction.service";
 import { commitmentData } from "@/lib/memory/commitment.service";
 import { dueDateForHint, dueDateHintKinds } from "@/lib/memory/shared";
 
@@ -79,24 +79,37 @@ export async function stageMeetingCsvCommitments(
   source: NonNullable<Awaited<ReturnType<typeof readMeetingCsvFactSource>>>,
   actor: { workspaceId: string; userId: string; name: string },
   importItemId: string,
-  confirmationsAuthored: boolean,
-  deadlines: MeetingCsvCommitmentCalendar["deadlines"][number],
-  referenceTime: number,
+  context: {
+    originalOwnerId?: string | null;
+    confirmationsAuthored: boolean;
+    deadlines: MeetingCsvCommitmentCalendar["deadlines"][number];
+    referenceTime: number;
+  },
 ) {
   const { workspaceId, userId, name } = actor;
   const attribution = { workspaceId, actorUserId: userId, actorName: name, actorType: ActorType.USER, sourcePage: "/imports" };
   const { note } = source.meeting;
-  const authoredNote = { ...note, confirmations: confirmationsAuthored ? note.confirmations : null };
-  if (!deadlines && meetingCommitmentsNeedCalendar(authoredNote)) return { stage: "calendar_unproven" } as const;
-  const drafts = extractMeetingCommitmentDrafts({ ...attribution, meeting: { ...source.meeting, note: authoredNote } }, deadlines ?? undefined);
-  const existing = await tx.commitment.findMany({
+  const authoredNote = { ...note, confirmations: context.confirmationsAuthored ? note.confirmations : null };
+  const drafts = meetingCommitmentCandidates({ ...attribution, meeting: { ...source.meeting, note: authoredNote } });
+  const existing = drafts.length ? await tx.commitment.findMany({
     where: { workspaceId, sourceType: SourceType.MEETING_NOTE, sourceId: source.meeting.id },
     select: { commitmentText: true },
-  });
+  }) : [];
   const previous = new Set(existing.map(row => row.commitmentText));
   const missing = drafts.filter(draft => !previous.has(draft.commitmentText));
-  for (const draft of missing) {
-    const commitment = await tx.commitment.create({ data: commitmentData(draft, referenceTime) });
+  const { originalOwnerId, deadlines, referenceTime } = context;
+  if (missing.length) {
+    // A legacy linked row cannot prove the owner it inherited. An unlinked import has no inherited owner.
+    if (originalOwnerId === undefined && source.meeting.opportunityId) return { stage: "owner_unproven" } as const;
+    const ownerId = originalOwnerId ?? null;
+    if (source.meeting.ownerId !== ownerId || !await canRetainMeetingCsvOwner(tx, workspaceId, ownerId)) {
+      return { stage: "owner_changed" } as const;
+    }
+    if (!deadlines && missing.some(draft => draft.dueHint)) return { stage: "calendar_unproven" } as const;
+  }
+  for (const { dueHint, ...draft } of missing) {
+    const dueDate = dueHint && deadlines ? new Date(deadlines[dueHint]) : null;
+    const commitment = await tx.commitment.create({ data: commitmentData({ ...draft, dueDate }, referenceTime) });
     await recordCommitmentDelta({
       workspaceId, actorId: userId, actorType: ActorType.USER, commitmentId: commitment.id,
       relatedOpportunityId: commitment.relatedOpportunityId, title: "Imported meeting commitment", nextStatus: commitment.status,

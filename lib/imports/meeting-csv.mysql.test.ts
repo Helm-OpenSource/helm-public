@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
 import { db } from "@/lib/db";
 import { createBlocker } from "@/lib/memory/blocker.service";
+import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
@@ -721,6 +722,8 @@ async function inTimezone<T>(
     } });
     const input = await command(meet(
       `Old linked,${date},资料纪要。,,,${opportunity.title},同步方案。`,
+      `Old linked with no commitment,${date},市场情况。,,,${opportunity.title},会议结束。`,
+      `Old linked with only a previous commitment,${date},市场情况。,,,${opportunity.title},同步方案。`,
       `Old deadline,${date},资料纪要。,,,,今天内确认方案。`,
       `Old unassigned,${date},资料纪要。,,,,同步方案。`,
       `Old confirmation,${date},资料纪要。`,
@@ -728,24 +731,45 @@ async function inTimezone<T>(
     const imported = await importMeetingCsvRows(admin, input);
     await runMeetingCsvFactStage(admin, input.operationKey);
     const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
-    expect(refs).toHaveLength(4);
+    expect(refs).toHaveLength(6);
+    const distinct = await Promise.all(refs.slice(0, 3).map(id => db.meeting.findUniqueOrThrow({
+      where: { id }, include: { contacts: true, note: true },
+    })));
+    expect(distinct.map(meeting => extractMeetingCommitmentDrafts({ workspaceId, actorName: "Synthetic actor", meeting }).length))
+      .toEqual([1, 0, 1]);
+    const existing = await createCommitment({
+      workspaceId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic actor", suppressEvolutionRefresh: true,
+      title: "同步方案", commitmentText: "同步方案", sourceType: "MEETING_NOTE", sourceId: refs[2],
+      relatedMeetingId: refs[2], ownerUserId: viewer.userId,
+    });
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_COMMITMENTS_STAGED" };
+    const auditsBefore = await db.auditLog.count({ where: auditWhere });
     const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
     // The preceding revision had no ownership, calendar or authored-confirmation records.
     const cleared = await db.importItem.deleteMany({ where: { importJobId: job.id, externalType: "meeting_commitments" } });
-    expect(cleared.count).toBe(5);
+    expect(cleared.count).toBe(7);
+    await expect(runMeetingCsvCommitmentStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
     const result = await runMeetingCsvCommitmentStage(admin, input.operationKey);
     expect(result.rows).toMatchObject([
       { commitments: { stage: "owner_unproven", nextAction: "review_meeting_owner" } },
+      { commitments: { stage: "ready", created: 0, duplicates: 0 } },
+      { commitments: { stage: "ready", created: 0, duplicates: 1 } },
       { commitments: { stage: "calendar_unproven", nextAction: "review_meeting_deadlines" } },
       { commitments: { stage: "ready", created: 1, duplicates: 0 } },
       { commitments: { stage: "confirmation_source_unproven", nextAction: "review_meeting_confirmations" } },
     ]);
     const created = await db.commitment.findMany({
       where: { workspaceId, sourceType: "MEETING_NOTE", sourceId: { in: refs } },
-      select: { sourceId: true, ownerUserId: true, dueDate: true, commitmentText: true },
+      select: { id: true, sourceId: true, ownerUserId: true, dueDate: true, commitmentText: true },
     });
-    expect(created).toEqual([{ sourceId: refs[2], ownerUserId: null, dueDate: null, commitmentText: "同步方案" }]);
+    expect(created).toHaveLength(2);
+    expect(created).toEqual(expect.arrayContaining([
+      { id: existing.id, sourceId: refs[2], ownerUserId: viewer.userId, dueDate: null, commitmentText: "同步方案" },
+      { id: expect.any(String), sourceId: refs[4], ownerUserId: null, dueDate: null, commitmentText: "同步方案" },
+    ]));
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(auditsBefore + 3);
     expect(await runMeetingCsvCommitmentStage(admin, input.operationKey)).toEqual(result);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(auditsBefore + 3);
   }, 30_000);
 
   it("keeps the original DST calendar even for a base row first written during recovery", async () => {

@@ -21,7 +21,7 @@ import {
   meetingCsvBlockerItemType, readMeetingCsvBlockerPhase, stageMeetingCsvBlockers, type MeetingCsvBlockerPhase,
 } from "@/lib/imports/meeting-csv-blockers";
 import {
-  canRetainMeetingCsvOwner, meetingCsvCommitmentCalendar, meetingCsvCommitmentItemType, meetingCsvCommitmentKey, meetingCsvFollowupPlaceholder,
+  meetingCsvCommitmentCalendar, meetingCsvCommitmentItemType, meetingCsvCommitmentKey, meetingCsvFollowupPlaceholder,
   readMeetingCsvCommitmentCalendar, readMeetingCsvCommitmentReceipt, serializeMeetingCsvCommitmentCalendar, stageMeetingCsvCommitments,
   type MeetingCsvCommitmentReceipt,
 } from "@/lib/imports/meeting-csv-commitments";
@@ -813,23 +813,14 @@ export async function runMeetingCsvCommitmentStage(actor: Actor, operationKey: s
           await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, { stage: "source_changed" });
           return;
         }
-        if (row.originalOwnerId === undefined && source.meeting.opportunityId) {
-          // A legacy linked CSV row has no durable proof of the owner it inherited at import.
-          await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, { stage: "owner_unproven" });
-          return;
-        }
-        const originalOwnerId = row.originalOwnerId ?? null;
-        if (source.meeting.ownerId !== originalOwnerId || !await canRetainMeetingCsvOwner(tx, actor.workspaceId, originalOwnerId)) {
-          await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, { stage: "owner_changed" });
-          return;
-        }
         if (row.confirmationsAuthored === undefined && source.meeting.note.confirmations === meetingCsvFollowupPlaceholder) {
           await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, { stage: "confirmation_source_unproven" });
           return;
         }
         const phase = await stageMeetingCsvCommitments(
           tx, source, { workspaceId: actor.workspaceId, userId: actor.userId, name: row.actorName }, row.item.id,
-          row.confirmationsAuthored ?? true, deadlines[rowNumber - 2], referenceTime,
+          { originalOwnerId: row.originalOwnerId, confirmationsAuthored: row.confirmationsAuthored ?? true,
+            deadlines: deadlines[rowNumber - 2], referenceTime },
         );
         await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, phase);
       });
