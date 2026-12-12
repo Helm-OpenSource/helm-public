@@ -358,8 +358,10 @@ async function inTimezone<T>(
     expect(await db.eventLog.count({ where: { workspaceId, eventName: "csv_import_completed" } })).toBe(0);
   }, 45_000);
 
-  it("retains first-run fact scoring when an unfinished row resumes on another host and day", async () => {
-    const sentence = "今天内确认方案";
+  it("preserves fact text, Unicode titles and first-run scoring across recovery on another host and day", async () => {
+    const sentence = `今天内确认${"一".repeat(12)}📆方案`;
+    const title = `今天内确认${"一".repeat(12)}📆...`;
+    const originalFact = { id: expect.any(String), title, content: sentence, freshnessScore: 70 };
     const marker = `${sentence}。延期的基础行。`;
     const start = "2026-01-08T06:00:00Z";
     const input = await command(meet(
@@ -371,7 +373,7 @@ async function inTimezone<T>(
     const before = await db.auditLog.count({ where: auditWhere });
     const facts = (sourceId: string) => db.memoryFact.findMany({
       where: { workspaceId, sourceId, content: sentence },
-      select: { id: true, freshnessScore: true },
+      select: { id: true, title: true, content: true, freshnessScore: true },
     });
 
     await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_scoring_base_test\`
@@ -393,7 +395,7 @@ async function inTimezone<T>(
         );
         expect(partial.rows).toMatchObject([{ memoryStage: "facts_ready" }, { memoryStage: "facts_failed" }, { status: "failed" }]);
         committed = await facts(first);
-        expect(committed).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
+        expect(committed).toEqual([originalFact]);
         expect(await facts(second)).toEqual([]);
         expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 1);
       } finally {
@@ -413,8 +415,8 @@ async function inTimezone<T>(
     const third = restored.rows[2];
     if (third.status !== "created") throw new Error("Expected the delayed base row to commit");
     expect(await facts(first)).toEqual(committed);
-    expect(await facts(second)).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
-    expect(await facts(third.meetingRef)).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
+    expect(await facts(second)).toEqual([originalFact]);
+    expect(await facts(third.meetingRef)).toEqual([originalFact]);
     expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 3);
     const legacyInput = { meetingRef: first, sentence };
     expect(await inTimezone("Asia/Shanghai", "ordinary-facts", admin, legacyInput, "2026-01-08T20:00:00Z")).toBe(85);
