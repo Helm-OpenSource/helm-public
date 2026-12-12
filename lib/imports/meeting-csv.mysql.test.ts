@@ -14,6 +14,7 @@ import { createBlocker } from "@/lib/memory/blocker.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
 import { correctMemoryFact, deleteMemoryFact, invalidateMemoryFact } from "@/lib/memory/correction.service";
+import { reviewMemoryDistillationCandidate } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/memory/meeting-fact-links";
 import { processMeetingMemory } from "@/lib/memory/meeting-memory-pipeline.service";
@@ -24,6 +25,7 @@ import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-l
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
   runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
+  runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
@@ -1721,5 +1723,126 @@ async function inTimezone<T>(
       expect(await db.auditLog.count({ where: { workspaceId, targetId: meeting.id, actionType: "MEETING_MEMORY_PROCESSED" } })).toBe(1);
       expect(await db.eventLog.count({ where: { workspaceId, targetId: meeting.id, eventName: "meeting_memory_processed" } })).toBe(1);
     }
+  }, 60_000);
+
+  it("resumes only the failed distillation object, retaining human decisions and the original object scope", async () => {
+    const company = await db.company.create({ data: { workspaceId, name: "Review candidate company" } });
+    const otherCompany = await db.company.create({ data: { workspaceId, name: "Unrelated initialized company" } });
+    const scope = { workspaceId, objectType: "COMPANY", objectId: company.id } as const;
+    const note = "公司内部资源安排已经确认。";
+    const loadFacts = async (title: string) => {
+      const input = await command(meet(`${title},${date},${note},,${company.name}`));
+      const imported = await importMeetingCsvRows(admin, input);
+      const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+      await runMeetingCsvFactStage(admin, input.operationKey);
+      return { operationKey: input.operationKey, meetingId };
+    };
+    const first = await loadFacts("First original candidate source");
+    const second = await loadFacts("Second original candidate source");
+    const selected = await db.importItem.findFirstOrThrow({
+      where: { workspaceId, externalType: "meeting", mappedObjectId: second.meetingId },
+    });
+    expect(await db.memoryFact.count({ where: { ...scope, sourceId: { in: [first.meetingId, second.meetingId] } } })).toBe(2);
+    await db.memoryFact.create({ data: {
+      workspaceId, objectType: "COMPANY", objectId: otherCompany.id, factType: "SUMMARY", sourceType: "MEETING_NOTE",
+      sourceId: second.meetingId, title: "Later unrelated fixture fact", content: "Later unrelated fixture fact",
+    } });
+    const audit = { workspaceId, actionType: "MEETING_CSV_DISTILLATION_STAGED", targetId: selected.id };
+    const event = { workspaceId, eventName: "meeting_csv_distillation_staged", targetId: selected.id };
+    await expect(runMeetingCsvDistillationStage(other, second.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvDistillationStage(external, second.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvDistillationStage(viewer, second.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_distill_event_test\`
+      CHECK (eventName <> 'meeting_csv_distillation_staged' OR targetId <> '${selected.id}' OR metadata NOT LIKE '%"COMPANY"%')`);
+    try {
+      const partial = await runMeetingCsvDistillationStage(admin, second.operationKey);
+      expect(partial.rows).toMatchObject([{ distillation: {
+        stage: "failed", objects: 2, processed: 1, failed: 1, candidates: 0, created: 0,
+      } }]);
+      expect(await readMeetingCsvProgress(admin, second.operationKey)).toEqual(partial);
+      expect(await db.memoryDistillationCandidate.count({ where: scope })).toBe(0);
+      expect(await db.auditLog.count({ where: audit })).toBe(1);
+      expect(await db.eventLog.count({ where: event })).toBe(1);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_distill_event_test`");
+    }
+
+    const memberWhere = { workspaceId_userId: { workspaceId, userId: admin.userId } };
+    await db.membership.update({ where: memberWhere, data: { role: "MEMBER" } });
+    try {
+      await expect(runMeetingCsvDistillationStage(admin, second.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await db.memoryDistillationCandidate.count({ where: scope })).toBe(0);
+    } finally {
+      await db.membership.update({ where: memberWhere, data: { role: "ADMIN" } });
+    }
+    const [resumed, otherWorker] = await Promise.all(Array.from({ length: 2 }, () => runMeetingCsvDistillationStage(admin, second.operationKey)));
+    expect(otherWorker).toEqual(resumed);
+    expect(resumed.rows).toMatchObject([{ distillation: {
+      stage: "ready", objects: 2, processed: 2, failed: 0, candidates: 1, created: 1, updated: 0, omitted: 0, reviewed: 0,
+    } }]);
+    expect(await db.auditLog.count({ where: audit })).toBe(2);
+    expect(await db.eventLog.count({ where: event })).toBe(2);
+    const candidate = await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope });
+    expect(candidate).toMatchObject({ status: "PENDING_REVIEW", repeatCount: 2 });
+    expect(JSON.parse(candidate.sourceRefs)).toEqual([`MEETING_NOTE:${first.meetingId}`, `MEETING_NOTE:${second.meetingId}`].sort());
+    expect(await runMeetingCsvDistillationStage(admin, second.operationKey)).toEqual(resumed);
+    expect(await db.memoryDistillationCandidate.findMany({ where: scope })).toEqual([candidate]);
+
+    const third = await loadFacts("Another authorized source");
+    const refreshed = await runMeetingCsvDistillationStage(admin, first.operationKey);
+    expect(refreshed.rows).toMatchObject([{ distillation: { stage: "ready", updated: 1, created: 0 } }]);
+    expect(await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope })).toMatchObject({
+      id: candidate.id, status: "PENDING_REVIEW", repeatCount: 3,
+    });
+    const reason = "Synthetic reviewer judgment";
+    await Promise.all([
+      reviewMemoryDistillationCandidate({
+        workspaceId, candidateId: candidate.id, actorUserId: other.userId, actorType: "USER",
+        actorName: "Synthetic authorized reviewer", sourcePage: "/memory", decision: "reject", reason,
+      }),
+      runMeetingCsvDistillationStage(admin, third.operationKey),
+    ]);
+    const reviewed = await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope });
+    expect(reviewed).toMatchObject({ id: candidate.id, status: "REJECTED", decisionReason: reason, decidedByUserId: other.userId });
+    expect(JSON.parse(reviewed.auditPayload ?? "")).toMatchObject({ decision: "reject", reason });
+    const fourth = await loadFacts("An authorized follow-up");
+    const factCount = await db.memoryFact.count({ where: scope });
+    const subsequent = await runMeetingCsvDistillationStage(admin, fourth.operationKey);
+    expect(subsequent.rows).toMatchObject([{ distillation: { stage: "ready", created: 0, updated: 0, omitted: 1, reviewed: 1 } }]);
+    expect(await db.memoryFact.count({ where: scope })).toBe(factCount);
+    expect(await db.memoryDistillationCandidate.findMany({ where: scope })).toEqual([reviewed]);
+    expect(JSON.stringify({ resumed, subsequent })).not.toContain(candidate.id);
+    expect(JSON.stringify({ resumed, subsequent })).not.toContain(note);
+  }, 60_000);
+
+  it("recovers a provable legacy distillation selection and closes changed or unproven sources", async () => {
+    const input = await command(meet(
+      `Proven old meeting,${date},市场情况`,
+      `Unproven old meeting,${date},市场情况`,
+      `Source changed afterward,${date},市场情况`,
+      `Legacy source reached the proof limit,${date},已经确认第一项备案。已经确认第二项说明。已经确认第三项资料。已经确认第四项检查。已经确认第五项范围。已经确认第六项交付。已经确认第七项安排。`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(imported);
+    const [, , changed] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const phaseRows = { workspaceId, importJobId: job.id };
+    const boundedProof = await db.importItem.findFirstOrThrow({ where: { ...phaseRows, externalType: "meeting_fact_links", externalId: "5" } });
+    expect(readMeetingCsvFactLinksReceipt(boundedProof.normalizedPayload)?.sourceFacts).toHaveLength(6);
+    expect(await db.importItem.deleteMany({ where: { ...phaseRows, externalType: "meeting_distillation", externalId: { in: ["2", "3", "5"] } } }))
+      .toMatchObject({ count: 3 });
+    expect(await db.importItem.deleteMany({ where: { ...phaseRows, externalType: "meeting_fact_links", externalId: "3" } }))
+      .toMatchObject({ count: 1 });
+    await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "An edited meeting note." } });
+    const result = await runMeetingCsvDistillationStage(admin, input.operationKey);
+    expect(result.rows).toMatchObject([
+      { distillation: { stage: "ready", processed: 1, candidates: 0 } },
+      { distillation: { stage: "scope_unproven", nextAction: "review_meeting_distillation_scope", processed: 0, candidates: 0 } },
+      { distillation: { stage: "source_changed", processed: 0, candidates: 0 } },
+      { distillation: { stage: "scope_unproven", nextAction: "review_meeting_distillation_scope", processed: 0, candidates: 0 } },
+    ]);
+    expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(result);
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(result);
   }, 60_000);
 });

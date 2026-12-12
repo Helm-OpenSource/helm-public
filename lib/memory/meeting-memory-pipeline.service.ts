@@ -14,6 +14,7 @@ import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extracti
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
+import { selectMeetingDistillationSubjects } from "@/lib/memory/meeting-distillation-subjects";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
 import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
@@ -21,7 +22,6 @@ import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeti
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 
-const DISTILLATION_SYNC_OBJECT_LIMIT = 8;
 const DISTILLATION_SYNC_BOUNDARY_NOTE =
   "Memory distillation candidate sync only writes review-required candidate records; " +
   "it does not write canonical facts, does not auto-promote memory, and does not change recommendation ranking.";
@@ -47,27 +47,11 @@ type MeetingMemoryDistillationCandidateSyncSummary = {
   boundaryNote: string;
 };
 
-function uniqueFactObjectRefs(facts: MemoryFactObjectRef[]) {
-  const seen = new Set<string>();
-  const refs: Array<{ objectType: ObjectType; objectId: string }> = [];
-
-  for (const fact of facts) {
-    if (!fact.objectId) continue;
-    const key = `${fact.objectType}:${fact.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    refs.push({ objectType: fact.objectType, objectId: fact.objectId });
-    if (refs.length >= DISTILLATION_SYNC_OBJECT_LIMIT) break;
-  }
-
-  return refs;
-}
-
 async function syncDistillationCandidatesForMeetingFacts(
   input: MemoryActorContext,
   facts: MemoryFactObjectRef[],
 ): Promise<MeetingMemoryDistillationCandidateSyncSummary> {
-  const objectRefs = uniqueFactObjectRefs(facts);
+  const objectRefs = selectMeetingDistillationSubjects(facts);
   const summary: MeetingMemoryDistillationCandidateSyncSummary = {
     objectCount: objectRefs.length,
     candidateCount: 0,
