@@ -1,21 +1,34 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { type WorkspaceRole } from "@prisma/client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { generateMeetingActionItemsAction } from "@/features/meetings/actions";
 import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
+import { generatePostMeetingActionSuggestions } from "@/lib/ai";
+import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
 import { createBlocker } from "@/lib/memory/blocker.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
+import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
-  runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvFactStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
+  runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
+  runMeetingCsvFactStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
+
+// The web action uses a real MySQL session, membership and policy. Only the Next.js request context is supplied here.
+const web = vi.hoisted(() => ({ sessionKey: "" }));
+vi.mock("next/headers", () => ({
+  cookies: async () => ({ get: (name: string) => name === SESSION_ID_COOKIE ? { value: web.sessionKey } : undefined }),
+  headers: async () => new Headers(),
+}));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 if (process.env.CONTACT_CSV_MYSQL_REQUIRED === "1" && (!databaseUrl || databaseUrl !== process.env.DATABASE_URL)) {
@@ -118,6 +131,12 @@ async function inTimezone<T>(
   async function command(csvText: string) {
     const { contentHash: expectedHash } = await previewMeetingCsvRows(admin, { csvText });
     return { csvText, expectedHash, operationKey: randomUUID() };
+  }
+
+  async function prepareSuggestionStage(operationKey: string) {
+    await runMeetingCsvFactStage(admin, operationKey);
+    await runMeetingCsvCommitmentStage(admin, operationKey);
+    await runMeetingCsvBlockerStage(admin, operationKey);
   }
 
   beforeAll(async () => {
@@ -954,5 +973,185 @@ async function inTimezone<T>(
     expect(await untouched()).toEqual(priorObjects);
     expect(await runMeetingCsvTimelineStage(admin, input.operationKey)).toEqual(resumed);
     expect(await timeline()).toEqual(final);
+  }, 60_000);
+
+  it("registers only deterministic suggestions and recovers a rolled-back row under the original operation", async () => {
+    const opportunity = await db.opportunity.create({ data: {
+      workspaceId, title: "Suggestion fixture", ownerId: other.userId, type: "CLIENT", stage: "NEW", riskLevel: "HIGH",
+    } });
+    const changedOpportunity = await db.opportunity.create({ data: {
+      workspaceId, title: "Suggestion context change", ownerId: other.userId, type: "CLIENT", stage: "NEW",
+    } });
+    const authored = `方案${"一".repeat(24)}📆进度`;
+    const input = await command(meet(
+      `Edited and withdrawn action,${date},市场情况,,,,${authored}`,
+      `Retryable action registration,${date},市场情况,,,${opportunity.title}`,
+      `Current context changed,${date},市场情况,,,${changedOpportunity.title}`,
+      `Deleted source action,${date},市场情况,,,,同步方案`,
+      `Earlier import with action,${date},市场情况,,,,确认状态`,
+      `Earlier import with unproven provenance,${date},市场情况`,
+      `Source revision changed,${date},市场情况`,
+      `Historical unproven opportunity context,${date},市场情况,,,${opportunity.title}`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(8);
+    const [edited, failed, changed, deleted, oldWithAction, unproven, revised, legacyContext] = refs;
+    const where = { workspaceId, meetingId: { in: refs } };
+    const actions = () => db.actionItem.findMany({
+      where, orderBy: { id: "asc" }, include: { approvalTask: true, executionReceipt: true },
+    });
+    expect(await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)).toEqual(imported);
+    await prepareSuggestionStage(input.operationKey);
+
+    await db.actionItem.updateMany({ where: { workspaceId, meetingId: edited }, data: {
+      title: "Human correction 📆", description: "Review cancelled this suggestion", status: "WITHDRAWN", executionStatus: "withdrawn",
+    } });
+    await db.actionItem.updateMany({ where: { workspaceId, meetingId: oldWithAction }, data: {
+      title: "Previously archived summary", actionType: "SEND_MEETING_SUMMARY", sourceType: "USER_EDIT",
+      status: "EXECUTED", executionStatus: "executed",
+    } });
+    await db.actionItem.deleteMany({ where: { workspaceId, meetingId: deleted } });
+    await db.opportunity.update({ where: { id: changedOpportunity.id }, data: { type: "PARTNERSHIP" } });
+    await db.meetingNote.update({ where: { meetingId: revised }, data: { summary: "Edited after fact staging" } });
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    await db.importItem.deleteMany({
+      where: { importJobId: job.id, externalId: { in: ["6", "7", "9"] }, externalType: "meeting_suggestions" },
+    });
+    await db.importItem.deleteMany({
+      where: { importJobId: job.id, externalId: "7", externalType: "meeting_commitments" },
+    });
+    await runMeetingCsvCommitmentStage(admin, input.operationKey);
+
+    await expect(runMeetingCsvDeterministicSuggestionStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvDeterministicSuggestionStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(runMeetingCsvDeterministicSuggestionStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    const original = await actions();
+    const otherWrites = () => Promise.all([
+      db.notification.count({ where: { workspaceId } }), db.approvalTask.count({ where: { workspaceId } }),
+      db.executionReceipt.count({ where: { workspaceId } }), db.memoryEntry.count({ where }),
+    ]);
+    const priorOtherWrites = await otherWrites();
+    const eventWhere = { workspaceId, eventName: "meeting_csv_suggestions_registered" };
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_SUGGESTIONS_REGISTERED" };
+    const item = await db.importItem.findFirstOrThrow({ where: { workspaceId, mappedObjectId: failed, externalType: "meeting" } });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_suggestion_event_test\`
+      CHECK (eventName <> 'meeting_csv_suggestions_registered' OR targetId <> '${item.id}')`);
+    try {
+      const partial = await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey);
+      expect(partial.rows).toMatchObject([
+        { suggestions: { stage: "ready", mode: "deterministic", created: 0, preservedExisting: true } },
+        { suggestions: { stage: "failed" } },
+        { suggestions: { stage: "context_changed", nextAction: "review_meeting_suggestions" } },
+        { suggestions: { stage: "original_actions_missing", nextAction: "review_meeting_suggestions" } },
+        { suggestions: { stage: "ready", mode: "deterministic", created: 0, preservedExisting: true } },
+        { commitments: { stage: "confirmation_source_unproven", nextAction: "review_meeting_confirmations" } },
+        { suggestions: { stage: "source_changed" } },
+        { suggestions: { stage: "context_unproven", nextAction: "review_meeting_suggestions" } },
+      ]);
+      expect(partial.rows[5]).not.toHaveProperty("suggestions");
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(await actions()).toEqual(original);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_suggestion_event_test`");
+    }
+
+    const session = { id: admin.sessionId };
+    await db.authSession.update({ where: session, data: { revokedAt: new Date() } });
+    try {
+      await expect(runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await actions()).toEqual(original);
+    } finally {
+      await db.authSession.update({ where: session, data: { revokedAt: null } });
+    }
+
+    const [recovered, concurrent] = await Promise.all(Array.from({ length: 2 }, () =>
+      runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)));
+    expect(concurrent).toEqual(recovered);
+    expect(recovered.rows[1]).toMatchObject({ suggestions: { stage: "ready", mode: "deterministic", created: 3, preservedExisting: false } });
+    const final = await actions();
+    expect(final).toEqual(expect.arrayContaining(original));
+    expect(final.filter(action => action.meetingId === edited)).toEqual(original.filter(action => action.meetingId === edited));
+    expect(final.filter(action => action.meetingId === oldWithAction)).toEqual(original.filter(action => action.meetingId === oldWithAction));
+    expect(final.some(action => [changed, deleted, unproven, revised, legacyContext].includes(action.meetingId ?? ""))).toBe(false);
+    const newActions = final.filter(action => action.meetingId === failed);
+    expect(newActions).toHaveLength(3);
+    for (const item of newActions) {
+      expect(item).toMatchObject({ ownerId: other.userId, createdByUserId: admin.userId, contentAuthorship: "AI",
+        actionType: "CREATE_TASK", executionMode: "SUGGEST_ONLY", status: "SUGGESTED", executionStatus: "suggested",
+        sourceType: "SYSTEM_INFERENCE", sourceId: failed, riskLevel: "HIGH", requiresApproval: false, approvalTask: null, executionReceipt: null });
+    }
+    const audits = await db.auditLog.findMany({ where: auditWhere });
+    const events = await db.eventLog.findMany({ where: eventWhere });
+    expect(audits).toHaveLength(3);
+    expect(events).toHaveLength(3);
+    const safe = JSON.stringify({ audits, events, recovered });
+    expect(safe).not.toContain(authored);
+    expect(safe).not.toContain("Human correction");
+    for (const action of newActions) expect(safe).not.toContain(action.description);
+    expect(await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)).toEqual(recovered);
+    expect(await actions()).toEqual(final);
+    expect(await otherWrites()).toEqual(priorOtherWrites);
+  }, 60_000);
+
+  it("coordinates the existing automatic and manual writers while keeping manual review policy", async () => {
+    web.sessionKey = randomUUID();
+    await db.authSession.update({ where: { id: other.sessionId }, data: {
+      sessionKeyHash: createHash("sha256").update(web.sessionKey).digest("hex"),
+    } });
+    await db.policyRule.create({ data: { workspaceId, name: "Manual meeting task review",
+      actionType: "CREATE_TASK", mode: "REQUIRES_APPROVAL" } });
+    const input = await command(meet(
+      `Automatic meeting race,${date},市场情况`,
+      `Manual meeting race,${date},市场情况`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [automatic, manual] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await prepareSuggestionStage(input.operationKey);
+    const note = await db.meetingNote.findUniqueOrThrow({ where: { meetingId: automatic } });
+    const confirmation = note.confirmations;
+    expect(confirmation).toBeTruthy();
+    const suggestions = generatePostMeetingActionSuggestions({ note });
+    const actions = (meetingId: string) => db.actionItem.findMany({
+      where: { workspaceId, meetingId }, include: { approvalTask: true, executionReceipt: true },
+    });
+    const [result, ordinary, manualResult] = await Promise.all([
+      runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey),
+      registerAutomaticMeetingSuggestions({ workspaceId, meetingId: automatic, ownerId: other.userId }, suggestions),
+      generateMeetingActionItemsAction(manual),
+    ]);
+    const [automaticAction] = await actions(automatic), [manualAction] = await actions(manual);
+    expect(await actions(automatic)).toHaveLength(1);
+    expect(automaticAction).toMatchObject({ title: confirmation, status: "SUGGESTED", approvalTask: null, executionReceipt: null });
+    expect(result.rows[0]).toMatchObject({ suggestions: {
+      stage: "ready", created: ordinary.length ? 0 : 1, preservedExisting: ordinary.length > 0,
+    } });
+    expect(await actions(manual)).toHaveLength(1);
+    expect(manualAction).toMatchObject({ title: confirmation, executionReceipt: null });
+    expect(manualResult).toMatchObject({ ok: true, createdCount: manualAction.approvalTask ? 1 : 0 });
+    expect(await generateMeetingActionItemsAction(manual)).toMatchObject({ ok: true, createdCount: 0 });
+
+    const manualOnly = await db.meeting.create({ data: {
+      workspaceId, title: "Manual existing review flow", startsAt: new Date(date), endsAt: new Date("2026-12-01T10:00:00Z"),
+      ownerId: other.userId,
+    } });
+    await db.meetingNote.create({ data: {
+      workspaceId, meetingId: manualOnly.id, summary: "Review the hand-authored proposal", confirmations: `${"一".repeat(25)}📆方案`,
+    } });
+    const [left, right] = await Promise.all([
+      generateMeetingActionItemsAction(manualOnly.id), generateMeetingActionItemsAction(manualOnly.id),
+    ]);
+    expect([left, right]).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ok: true, createdCount: 1 }), expect.objectContaining({ ok: true, createdCount: 0 }),
+    ]));
+    expect(await actions(manualOnly.id)).toMatchObject([{
+      title: `${"一".repeat(25)}...`, description: `${"一".repeat(25)}📆方案`, createdByUserId: other.userId,
+      status: "PENDING_APPROVAL", approvalTask: { status: "PENDING", reviewedAt: null }, executionReceipt: null,
+    }]);
+    expect(await runMeetingCsvDeterministicSuggestionStage(admin, input.operationKey)).toEqual(result);
+    await expect(registerAutomaticMeetingSuggestions({ workspaceId, meetingId: manual, ownerId: other.userId }, suggestions)).resolves.toEqual([]);
+    expect(await actions(manual)).toEqual([manualAction]);
   }, 60_000);
 });

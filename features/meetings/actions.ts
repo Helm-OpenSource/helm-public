@@ -10,6 +10,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { ensureWorkspaceProcessingAllowed, recordUsageLedgerEntry } from "@/lib/billing/foundation";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
+import { meetingSuggestionTitle, MeetingSuggestionAlreadyRegisteredError } from "@/lib/memory/meeting-suggestions";
 import { reviewDraftCommsRuntime, runDraftCommsHandoffRuntime } from "@/lib/helm-v2/draft-comms-handoff-runtime";
 import {
   acknowledgeHumanActionExecution,
@@ -237,31 +238,35 @@ export async function generateMeetingActionItemsAction(meetingId: string) {
   const createdResults = [];
 
   for (const suggestion of suggestions.slice(0, 3)) {
-    const title = suggestion.length > 26 ? `${suggestion.slice(0, 26)}...` : suggestion;
+    const title = meetingSuggestionTitle(suggestion);
     if (existingTitles.has(title)) continue;
 
-    const result = await createGovernedAction({
-      workspaceId: workspace.id,
-      actorName: user.name,
-      actorUserId: user.id,
-      actorType: ActorType.USER,
-      english,
-      actionType: ActionType.CREATE_TASK,
-      title,
-      description: suggestion,
-      aiReason: english ? "Post-meeting actions split automatically from the notes and surrounding context." : "基于会议纪要和上下文自动拆分出的后续动作。",
-      riskLevel: meeting.opportunity?.riskLevel ?? "MEDIUM",
-      meetingId: meeting.id,
-      opportunityId: meeting.opportunityId ?? undefined,
-      contactId: meeting.contacts[0]?.id,
-      ownerId: meeting.ownerId ?? user.id,
-      metadata: {
-        generatedFrom: "meeting_post_actions",
-      },
-      resultPreview: english ? "The current policy will decide whether this action stays as a suggestion, enters approvals or auto-executes." : "动作会按当前策略决定是仅建议、进入审批还是自动执行。",
-    });
-
-    createdResults.push(result);
+    try {
+      const result = await createGovernedAction({
+        workspaceId: workspace.id,
+        actorName: user.name,
+        actorUserId: user.id,
+        actorType: ActorType.USER,
+        english,
+        actionType: ActionType.CREATE_TASK,
+        title,
+        description: suggestion,
+        aiReason: english ? "Post-meeting actions split automatically from the notes and surrounding context." : "基于会议纪要和上下文自动拆分出的后续动作。",
+        riskLevel: meeting.opportunity?.riskLevel ?? "MEDIUM",
+        meetingId: meeting.id,
+        opportunityId: meeting.opportunityId ?? undefined,
+        contactId: meeting.contacts[0]?.id,
+        ownerId: meeting.ownerId ?? user.id,
+        metadata: {
+          generatedFrom: "meeting_post_actions",
+        },
+        resultPreview: english ? "The current policy will decide whether this action stays as a suggestion, enters approvals or auto-executes." : "动作会按当前策略决定是仅建议、进入审批还是自动执行。",
+      }, { skipExistingMeetingSuggestion: true });
+      createdResults.push(result);
+    } catch (error) {
+      if (!(error instanceof MeetingSuggestionAlreadyRegisteredError)) throw error;
+    }
+    existingTitles.add(title);
   }
 
   await logEvent({

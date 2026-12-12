@@ -34,7 +34,8 @@ export async function readMeetingCsvFactSource(tx: Prisma.TransactionClient, wor
     where: { id: meetingId, workspaceId },
     select: {
       id: true, title: true, startsAt: true, companyId: true, opportunityId: true, ownerId: true,
-      company: { select: { workspaceId: true, name: true } }, opportunity: { select: { workspaceId: true, title: true } },
+      company: { select: { workspaceId: true, name: true } },
+      opportunity: { select: { workspaceId: true, title: true, type: true, stage: true, riskLevel: true, nextAction: true } },
       contacts: { orderBy: { id: "asc" }, select: { id: true, name: true, workspaceId: true, archivedAt: true, mergedIntoId: true } },
       note: {
         select: {
