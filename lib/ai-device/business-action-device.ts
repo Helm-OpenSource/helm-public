@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { decideDevicePairing, lookupDevicePairing, type PairingFamily } from "./binding";
 import {
@@ -17,7 +18,7 @@ import {
   mintBusinessActionSecret,
   readBusinessActionConfig,
   readBusinessActionPolicy,
-  readStoredBusinessActionScopes,
+  readStoredBusinessActionApproval,
 } from "./business-action-contract";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
@@ -40,8 +41,8 @@ export type BusinessActionIdentity = {
 };
 
 // What a business-action credential needs from its connection at this moment:
-// an approval still in force, the same active internal membership, and the
-// capabilities both approved and still offered by the workspace. Pairing does
+// an approval still in force, the same active membership and approved member
+// scope, and the live intersection of the granted capabilities. Pairing does
 // not consume an approval, so one decided before the member's current joining
 // (they left and were re-activated since) no longer counts, even where the
 // departure did not revoke it. Bind, claim, refresh and classification all
@@ -49,16 +50,24 @@ export type BusinessActionIdentity = {
 export async function readBusinessActionStanding(tx: Prisma.TransactionClient, row: ConnectionRow, audience: string, now: Date) {
   if (row.resourceType !== BUSINESS_ACTION_RESOURCE || row.clientType !== OPERATOR_CLI_CLIENT_TYPE
     || row.status !== ACTION_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
-  const member = await readDeviceMemberStanding(tx, row);
+  const approval = readStoredBusinessActionApproval(row.scopesJson);
+  if (!approval) return null;
+  const member = await readDeviceMemberStanding(tx, row, approval.externalScope);
   if (!member || !row.decidedAt || row.decidedAt < member.generations.membershipJoinedAt) return null;
   const policy = readBusinessActionPolicy(member.featureFlagsJson);
-  const scopes = policy ? grantedBusinessCapabilities(readStoredBusinessActionScopes(row.scopesJson), policy) : [];
+  if (!policy) return null;
+  let scopes = grantedBusinessCapabilities(approval.capabilities, policy);
+  if (member.externalScope !== null) {
+    const offered = getRegisteredExternalMemberSurface(member.externalScope)?.businessActionCapabilities;
+    if (!offered) return null;
+    scopes = scopes.filter((id) => offered.includes(id));
+  }
   if (scopes.length === 0) return null;
   const identity: BusinessActionIdentity = {
     subjectId: row.userId, membershipId: row.membershipId, workspaceId: row.workspaceId,
     connectionId: row.id, audience, scopes,
   };
-  return { identity, notAfter: row.claimDeadlineAt.getTime(), generations: member.generations };
+  return { identity, externalScope: member.externalScope, notAfter: row.claimDeadlineAt.getTime(), generations: member.generations };
 }
 
 export async function requestBusinessActionPairing(input: { deviceLabel: string; source: string | null; now?: Date }) {
@@ -264,6 +273,8 @@ export type BusinessActionCaller = {
   connectionId: string;
   grantId: string;
   accessDigest: string;
+  // A caller must explicitly authorize this registered surface before use.
+  externalScope: string | null;
   // Capabilities approved for this connection and still offered, read now.
   scopes: readonly string[];
   expiresAt: Date;
@@ -300,7 +311,8 @@ export async function classifyBusinessActionAccessToken(
   const { identity } = standing;
   return {
     ok: true, userId: identity.subjectId, membershipId: identity.membershipId, workspaceId: identity.workspaceId,
-    connectionId: identity.connectionId, grantId: grant.id, accessDigest, scopes: identity.scopes,
+    connectionId: identity.connectionId, grantId: grant.id, accessDigest,
+    externalScope: standing.externalScope, scopes: identity.scopes,
     expiresAt: new Date(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter)),
   };
 }

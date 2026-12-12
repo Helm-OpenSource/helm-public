@@ -845,6 +845,12 @@ jobs:
           HELM_CONFIRMATION_MYSQL_TEST: '1'
         run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts lib/ai-device/business-action-confirmation-website.mysql.test.ts --config vitest.public.config.ts
 
+      - name: Verify external member business action standing against MySQL
+        env:
+          MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
+          HELM_EXTERNAL_STANDING_MYSQL_TEST: '1'
+        run: npx vitest run lib/ai-device/business-action-external-standing.mysql.test.ts --config vitest.public.config.ts
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL

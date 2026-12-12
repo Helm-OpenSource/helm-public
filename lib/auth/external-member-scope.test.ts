@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { __isReservedSurfaceSegmentForTest, __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
+import { __isReservedSurfaceSegmentForTest, __resetPackRegistryForTest, getRegisteredExternalMemberSurface, registerPackContributions } from "@/lib/extensions/registry-contract";
 import {
   EXTERNAL_MEMBER_FALLBACK_PATH,
   externalLandingPath,
@@ -85,6 +85,28 @@ describe("external member scope", () => {
     }
     expect(externalLandingPath("partner-portal")).toBe("/ext-demo/one");
     expect(isPathInExternalScope("partner-portal", "/ext-demo/two")).toBe(false);
+  });
+
+  it("validates and copies a closed business-action list independently of the website surface", () => {
+    const source = ["fixture.record.read"];
+    registerPackContributions("fixture-operator", { externalMemberSurfaces: [{
+      scope: "operator-fixture", landingPath: "/ext-demo/operator", pathPrefixes: ["/ext-demo/operator"],
+      businessActionCapabilities: source,
+    }] });
+    source.push("fixture.record.update");
+    const enabled = getRegisteredExternalMemberSurface("operator-fixture");
+    expect(enabled?.businessActionCapabilities).toEqual(["fixture.record.read"]);
+    expect(Object.isFrozen(enabled?.businessActionCapabilities)).toBe(true);
+
+    const denied = [[], ["fixture.*"], ["fixture.record.read", "fixture.record.read"], ["fixture.all"]];
+    denied.forEach((list, i) => {
+      const scope = `disabled-fixture-${i}`;
+      registerPackContributions(scope, { externalMemberSurfaces: [{
+        scope, landingPath: "/ext-demo/disabled", pathPrefixes: ["/ext-demo/disabled"], businessActionCapabilities: list,
+      }] });
+      expect(externalScopeOf({ accessScope: scope })).toBe(scope);
+      expect(getRegisteredExternalMemberSurface(scope)).not.toHaveProperty("businessActionCapabilities");
+    });
   });
 
   it("refuses a surface that would claim Core's own pages or a whole API namespace", () => {
