@@ -6,12 +6,19 @@ import Page from "@/app/operator-device/confirmations/[confirmationRef]/page";
 import { POST } from "@/app/api/settings/operator-device/confirmations/[confirmationRef]/route";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
+import { getCurrentBusinessActionConfirmationSessionOrNull } from "@/lib/auth/session";
 import { ACTIVE_WORKSPACE_COOKIE, SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
 import { __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
 import { UI_LOCALE_COOKIE } from "@/lib/i18n/config";
-import { endBusinessActionSession, type MemberMcpActor } from "@/lib/member-mcp/connection-service";
-import { prepareBusinessActionConfirmation } from "./business-action-confirmation";
+import {
+  decideMemberAgentConnection, endBusinessActionSession, requestMemberAgentConnection, type MemberMcpActor,
+} from "@/lib/member-mcp/connection-service";
+import {
+  cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
+  readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
+} from "./business-action-confirmation";
+import { handleBusinessActionConfirmationWebsiteRequest } from "./website-routes";
 import { businessActionConfirmationApiPath } from "./business-action-confirmation-paths";
 import { BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA } from "./business-action-contract";
 import {
@@ -264,4 +271,104 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await db.memberAgentConnection.update({ where, data: { scopesJson: original.scopesJson, version: { increment: 1 } } });
     }
   });
+  it("uses only the named surface, paired grant and website session throughout an external confirmation", async () => {
+    const first = { externalMemberSurface: "fixture-review-one" };
+    const second = { externalMemberSurface: "fixture-review-two" };
+    const now = await databaseNow();
+    const { email } = await db.user.findUniqueOrThrow({ where: { id: userId }, select: { email: true } });
+    const register = (surface: typeof first, capabilities: readonly string[] = [capability]) => {
+      const { externalMemberSurface: scope } = surface;
+      registerPackContributions(scope, { externalMemberSurfaces: [{
+        scope, landingPath: `/fixture/${scope}`, pathPrefixes: [`/fixture/${scope}`], businessActionCapabilities: capabilities,
+      }] });
+    };
+    const open = async (surface: typeof first, source: string) => {
+      register(surface);
+      const workspaceId = await createBusinessWorkspace(randomUUID(), [capability]);
+      const member = await addBusinessMember(workspaceId, email, WorkspaceRole.OPERATOR, now);
+      const admin = await addBusinessMember(workspaceId, `approver-${randomUUID()}@example.test`, WorkspaceRole.ADMIN, now);
+      await db.membership.update({ where: { id: member.membershipId }, data: { accessScope: surface.externalMemberSurface } });
+      const key = randomUUID();
+      const website = { ...await db.authSession.create({ data: {
+        userId, activeWorkspaceId: workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        sessionKeyHash: createHash("sha256").update(key).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000),
+      } }), workspaceId };
+      const { id: connectionId } = await requestMemberAgentConnection({
+        ...surface, workspaceId, membershipId: member.membershipId, actor: member.actor, clientType: "operator_cli",
+        deviceLabel: "Fixture terminal", resourceType: "business_action", scopeIds: [capability], now,
+      });
+      await decideMemberAgentConnection({ workspaceId, connectionId, actor: admin.actor, decision: "approve", now });
+      const pair = await requestBusinessActionPairing({ deviceLabel: "Fixture terminal", source });
+      const binding = { authSessionId: website.id, userId, workspaceId, connectionId, userCode: pair.userCode, source };
+      const { pairingId } = await lookupBusinessActionPairing(binding);
+      await bindBusinessActionPairing({ ...binding, pairingId, password });
+      const grant = await claimBusinessActionDevice(pair.pollSecret);
+      if (grant.status !== "claimed") throw new Error("Expected a paired confirmation fixture.");
+      const actor = await classifyBusinessActionAccessToken(grant.accessToken, { externalScope: surface.externalMemberSurface });
+      if (!actor.ok || !actor.scopes.includes(capability)) throw new Error("Expected a classified confirmation fixture.");
+      return { key, sessionId: website.id, actor: { ...actor, route, capability } };
+    };
+    const transact = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const intent = (reauth = true) => ({
+      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" as const }, reauth,
+    });
+    const post = (surface: typeof first, ref: string, body: object, headers: Record<string, string> = {}, path?: string) =>
+      handleBusinessActionConfirmationWebsiteRequest(new Request(issuer + (path ?? `/fixture/${surface.externalMemberSurface}/confirm`), {
+        method: "POST",
+        headers: { origin: issuer, "sec-fetch-site": "same-origin", "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      }), ref, getCurrentBusinessActionConfirmationSessionOrNull, surface);
+    const notFound = { code: "not_found" };
+    try {
+      const a = await open(first, "192.0.2.11"), b = await open(second, "198.51.100.11");
+      const action = intent();
+      const prepared = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, action, summary, first));
+      const ref = prepared.confirmationRef;
+      expect(prepared.state).toBe("pending");
+      expect(await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, action, summary, first))).toEqual(prepared);
+      await expect(transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary))).rejects.toMatchObject(notFound);
+      await expect(transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary, second))).rejects.toMatchObject(notFound);
+      await expect(transact(tx => prepareBusinessActionConfirmation(tx, a.actor, {
+        ...intent(), approval: { kind: "dual_approval", requesterUserId: userId },
+      }, summary, first))).rejects.toMatchObject({ code: "self_approval" });
+      await expect(readBusinessActionConfirmation(b.actor, ref, second)).rejects.toMatchObject(notFound);
+      await expect(readBusinessActionConfirmation({ ...a.actor, accessDigest: "noncurrent" }, ref, first)).rejects.toMatchObject(notFound);
+      await expect(transact(tx => cancelBusinessActionConfirmation(tx, b.actor, ref, second))).rejects.toMatchObject(notFound);
+      await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).rejects.toMatchObject({ code: "confirmation_pending" });
+      cookie.sessionKey = b.key;
+      expect((await post(second, ref, { kind: "confirm", password })).status).toBe(404);
+      expect((await post(first, ref, { kind: "confirm", password })).status).toBe(404);
+      cookie.sessionKey = a.key;
+      expect((await post(first, ref, { kind: "confirm", password }, {}, "/fixture/other/confirm")).status).toBe(404);
+      expect((await post(first, ref, { kind: "confirm", password }, { authorization: "Bearer synthetic" })).status).toBe(403);
+      expect((await post(first, ref, { kind: "confirm", password, ...first })).status).toBe(400);
+      expect((await decide(ref, { kind: "confirm", password })).status).toBe(404);
+      const website = await getCurrentBusinessActionConfirmationSessionOrNull();
+      if (!website) throw new Error("Expected the fixture website session.");
+      expect(await readBusinessActionConfirmationForWebsite(website, ref, first)).toMatchObject({ state: "pending", capability, summary });
+      __resetPackRegistryForTest();
+      expect((await post(first, ref, { kind: "confirm", password })).status).toBe(404);
+      await expect(readBusinessActionConfirmation(a.actor, ref, first)).rejects.toMatchObject(notFound);
+      register(first, ["fixture.record.other"]);
+      await expect(readBusinessActionConfirmationForWebsite(website, ref, first)).rejects.toMatchObject(notFound);
+      __resetPackRegistryForTest();
+      register(first);
+      expect(await (await post(first, ref, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
+      expect((await post(first, ref, { kind: "confirm", password })).status).toBe(409);
+      expect(await transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).toMatchObject({ confirmationRef: ref, method: "website" });
+      await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).rejects.toMatchObject({ code: "confirmation_consumed" });
+      const pending = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary, first));
+      expect(await transact(tx => cancelBusinessActionConfirmation(tx, a.actor, pending.confirmationRef, first))).toMatchObject({ state: "cancelled" });
+      const noPassword = intent(false);
+      const signed = await transact(tx => prepareBusinessActionConfirmation(tx, a.actor, noPassword, summary, first));
+      expect((await post(first, signed.confirmationRef, { kind: "confirm" })).status).toBe(200);
+      await db.authSession.update({ where: { id: a.sessionId }, data: { revokedAt: await databaseNow() } });
+      await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, signed.confirmationRef, noPassword, first))).rejects.toMatchObject({ code: "reauthentication_required" });
+      expect((await stored(signed.confirmationRef)).status).toBe("confirmed");
+    } finally {
+      __resetPackRegistryForTest();
+    }
+  });
+
 });
