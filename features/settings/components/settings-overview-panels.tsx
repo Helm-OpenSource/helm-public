@@ -1,11 +1,9 @@
 "use client";
 
-import Link from "next/link";
-import { useState } from "react";
-import { LazyDisclosure } from "@/components/shared/lazy-disclosure";
+import { Button as AntButton, Collapse } from "antd";
 import { WorkspaceGuidancePanel } from "@/components/shared/workspace-guidance-panel";
 import { WorkspaceSurfacePreferences } from "@/components/shared/workspace-surface-preferences";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Info } from "./settings-display";
 
@@ -128,7 +126,7 @@ export function SettingsOverviewPanels({
   return (
     <>
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_360px]">
-        <LazyDisclosure title={english ? "Reference: setting suggestions" : "引用：设置建议"}>
+        <div>
           <WorkspaceGuidancePanel
             eyebrow={english ? "Operating settings" : "经营设置"}
             title={
@@ -152,7 +150,7 @@ export function SettingsOverviewPanels({
                 : "设置变更会立刻影响操作姿态，但对外动作仍按复核规则走。"
             }
           />
-        </LazyDisclosure>
+        </div>
         <div className="workspace-surface-stack">
           <Card className="workspace-form-assist workspace-panel-muted">
             <CardContent className="space-y-3 py-4">
@@ -167,16 +165,16 @@ export function SettingsOverviewPanels({
                       : "套用安全的经营姿态。"}
                   </p>
                 </div>
-                <details className="rounded-full border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-1 text-xs text-[color:var(--muted)]">
-                  <summary className="cursor-pointer list-none marker:content-none [&::-webkit-details-marker]:hidden">
+                <div className="rounded-lg border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-1 text-xs text-[color:var(--muted)]">
+                  <p className="font-medium">
                     {english ? "Notes" : "附注"}
-                  </summary>
+                  </p>
                   <p className="mt-2 max-w-64 leading-5">
                     {english
                       ? "Aligns locale, diagnostics, retention, and capture consent."
                       : "用于对齐语言、就绪度、保留期和现场采集授权。"}
                   </p>
-                </details>
+                </div>
               </div>
               <div className="flex flex-wrap gap-3">
                 <Button
@@ -212,14 +210,14 @@ export function SettingsOverviewPanels({
             <p className="text-base font-semibold tracking-tight text-[color:var(--foreground)]">
               {english ? "Current workspace rules" : "当前工作区规则"}
             </p>
-            <details className="text-xs leading-6 text-[color:var(--muted)]">
-              <summary className="cursor-pointer list-none marker:content-none [&::-webkit-details-marker]:hidden">
+            <div className="text-xs leading-6 text-[color:var(--muted)]">
+              <p className="font-medium">
                 {english ? "What changes affect" : "影响范围"}
-              </summary>
+              </p>
               {english
                 ? "New actions follow the latest approval and execution path."
                 : "新生成动作会按最新审批和执行路径处理。"}
-            </details>
+            </div>
           </div>
           <Info
             label={english ? "Review rules" : "复核规则"}
@@ -252,14 +250,14 @@ export function SettingsOverviewPanels({
                   : "今天的事，在当前控制下能不能推进？"}
               </p>
             </div>
-            <details className="rounded-lg border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-2 text-xs leading-6 text-[color:var(--muted)]">
-              <summary className="cursor-pointer list-none font-semibold marker:content-none [&::-webkit-details-marker]:hidden">
+            <div className="rounded-lg border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-2 text-xs leading-6 text-[color:var(--muted)]">
+              <p className="font-medium">
                 {english ? "Guardrail" : "保护线"}
-              </summary>
+              </p>
               {english
                 ? "This view routes administrators to controls. It does not change rules, submit approvals, or send messages by itself."
                 : "这里只把管理员带到正确控制面，不自动改规则、不自动提交审批、不自动发送消息。"}
-            </details>
+            </div>
           </div>
 
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
@@ -279,9 +277,7 @@ export function SettingsOverviewPanels({
                     {card.body}
                   </p>
                 </div>
-                <Button asChild variant="secondary" className="mt-4 w-full">
-                  <Link href={card.href}>{card.action}</Link>
-                </Button>
+                <Button variant="secondary" className="mt-4 w-full" href={card.href}>{card.action}</Button>
               </div>
             ))}
           </div>
@@ -304,51 +300,21 @@ export function SettingsCommonEntries({
   english,
   navLabels,
 }: SettingsCommonEntriesProps) {
-  const [preferencesOpen, setPreferencesOpen] = useState(false);
 
   return (
-    <div className="workspace-surface-stack">
-      <Card>
-        <CardContent className="flex flex-col gap-4 py-5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="space-y-2">
-            <p className="text-sm font-semibold text-[color:var(--foreground)]">
-              {english ? "Common entries" : "常用入口"}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button asChild variant="secondary">
-              <Link href="/imports">{navLabels.imports}</Link>
-            </Button>
-            <Button asChild variant="secondary">
-              <Link href="/inbox">{navLabels.inbox}</Link>
-            </Button>
-            <Button asChild variant="secondary">
-              <Link href="/analytics">{navLabels.analytics}</Link>
-            </Button>
-            {diagnosticsEnabled ? (
-              <Button asChild variant="secondary">
-                <Link href="/diagnostics">{navLabels.diagnostics}</Link>
-              </Button>
-            ) : null}
-          </div>
-        </CardContent>
-      </Card>
-
-      <details
-        className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface)] p-3 text-sm text-[color:var(--muted)]"
-        onToggle={(event) =>
-          setPreferencesOpen((event.currentTarget as HTMLDetailsElement).open)
-        }
-      >
-        <summary className="cursor-pointer list-none font-medium text-[color:var(--foreground)] marker:content-none [&::-webkit-details-marker]:hidden">
-          {english ? "Display options" : "显示选项"}
-        </summary>
-        {preferencesOpen ? (
-          <div className="mt-3">
-            <WorkspaceSurfacePreferences />
-          </div>
-        ) : null}
-      </details>
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <strong className="mr-2 text-sm">{english ? "Common entries" : "常用入口"}</strong>
+        <AntButton href="/imports">{navLabels.imports}</AntButton>
+        <AntButton href="/inbox">{navLabels.inbox}</AntButton>
+        <AntButton href="/analytics">{navLabels.analytics}</AntButton>
+        {diagnosticsEnabled && <AntButton href="/diagnostics">{navLabels.diagnostics}</AntButton>}
+      </div>
+      <Collapse size="small" items={[{
+        key: "display",
+        label: english ? "Display options" : "显示选项",
+        children: <WorkspaceSurfacePreferences inline />,
+      }]} />
     </div>
   );
 }

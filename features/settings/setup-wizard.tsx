@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useId, useState, useTransition } from "react";
+import { Button as AntButton, Collapse, Input as AntInput, Select } from "antd";
 import { useRouter } from "next/navigation";
 import type { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { CheckCircle2, Link2, UsersRound } from "lucide-react";
@@ -9,16 +10,8 @@ import { WorkspaceFormAssistPanel } from "@/components/shared/workspace-form-ass
 import { WorkspaceGuidancePanel } from "@/components/shared/workspace-guidance-panel";
 import { WorkspaceSurfacePreferences } from "@/components/shared/workspace-surface-preferences";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   addOrganizationMemberAction,
@@ -119,6 +112,7 @@ function SetupWizardSurface({
   const [pilotMode, setPilotMode] = useState(true);
   const [captureConsentRequired, setCaptureConsentRequired] = useState(true);
   const [teamMembers, setTeamMembers] = useState(initialTeamMembers);
+  const rolePresetTipId = useId();
   const [memberDraft, setMemberDraft] = useState({
     email: "",
     name: "",
@@ -450,8 +444,13 @@ function SetupWizardSurface({
             boundaryLabel={english ? "Boundary" : "边界"}
           />
           <div className="workspace-surface-stack">
-            <WorkspaceSurfacePreferences />
+            <Collapse size="small" items={[{
+              key: "display",
+              label: english ? "Display options" : "显示选项",
+              children: <WorkspaceSurfacePreferences inline />,
+            }]} />
             <WorkspaceFormAssistPanel
+              antDesignActions
               eyebrow={english ? "Setup assist" : "初始化辅助"}
               title={
                 english
@@ -559,17 +558,18 @@ function SetupWizardSurface({
 
                 <div className="grid gap-4 md:grid-cols-2">
                   {sourceIntakeOptions.map((source) => (
-                    <button
+                    <AntButton
                       key={source.key}
-                      type="button"
+                      htmlType="button"
                       onClick={() =>
                         toggle(source.key, sourceSelections, setSourceSelections)
                       }
-                      className={`rounded-2xl border px-4 py-4 text-left transition ${
-                        sourceSelections.includes(source.key)
-                          ? "workspace-panel-muted border-[color:var(--border-strong)]"
-                          : "workspace-panel hover:border-[color:var(--border-strong)]"
-                      }`}
+                      autoInsertSpace={false}
+                      variant="outlined"
+                      color={sourceSelections.includes(source.key) ? "primary" : "default"}
+                      aria-pressed={sourceSelections.includes(source.key)}
+                      style={{ height: "auto", whiteSpace: "normal", textAlign: "start", paddingBlock: 12 }}
+                      classNames={{ content: "w-full" }}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div>
@@ -604,7 +604,7 @@ function SetupWizardSurface({
                               : "可选"}
                         </div>
                       </div>
-                    </button>
+                    </AntButton>
                   ))}
                 </div>
 
@@ -713,8 +713,8 @@ function SetupWizardSurface({
                   />
                 </div>
 
-                <div className="grid gap-3 md:grid-cols-2">
-                  <Input
+                <div className="grid items-start gap-x-3 gap-y-2 md:grid-cols-2">
+                  <AntInput
                     value={memberDraft.email}
                     onChange={(event) =>
                       setMemberDraft((current) => ({
@@ -727,7 +727,7 @@ function SetupWizardSurface({
                     }
                     data-testid="setup-invite-email"
                   />
-                  <Input
+                  <AntInput
                     value={memberDraft.name}
                     onChange={(event) =>
                       setMemberDraft((current) => ({
@@ -739,27 +739,11 @@ function SetupWizardSurface({
                   />
                   <Select
                     value={memberDraft.role}
-                    onValueChange={(value) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        role: value as WorkspaceRole,
-                      }))
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {Object.entries(roleLabelsByLocale).map(
-                        ([value, label]) => (
-                          <SelectItem key={value} value={value}>
-                            {label}
-                          </SelectItem>
-                        ),
-                      )}
-                    </SelectContent>
-                  </Select>
-                  <Input
+                    onChange={(role) => setMemberDraft((current) => ({ ...current, role }))}
+                    aria-label={english ? "Role" : "角色"}
+                    options={Object.entries(roleLabelsByLocale).map(([value, label]) => ({ value, label }))}
+                  />
+                  <AntInput
                     value={memberDraft.title}
                     onChange={(event) =>
                       setMemberDraft((current) => ({
@@ -771,32 +755,19 @@ function SetupWizardSurface({
                   />
                   <Select
                     value={memberDraft.rolePresetKey}
-                    onValueChange={(value) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        rolePresetKey: value as typeof current.rolePresetKey,
-                      }))
-                    }
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {rolePresetOptions.map((option) => (
-                        <SelectItem key={option.key} value={option.key}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <div className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm leading-6 text-[color:var(--muted)]">
+                    onChange={(rolePresetKey) => setMemberDraft((current) => ({ ...current, rolePresetKey }))}
+                    aria-label={english ? "Role preset" : "角色预设"}
+                    aria-describedby={rolePresetTipId}
+                    options={rolePresetOptions.map(({ key, label }) => ({ value: key, label }))}
+                  />
+                  <p id={rolePresetTipId} className="text-xs leading-5 text-[color:var(--muted-foreground)] md:col-span-2">
                     {rolePresetOptions.find(
                       (option) => option.key === memberDraft.rolePresetKey,
                     )?.summary ??
                       (english
                         ? "Pick a role preset to prefill a member definition draft."
                         : "选择角色预设后，会预填一版成员定义草稿。")}
-                  </div>
+                  </p>
                 </div>
 
                 <Button
@@ -888,14 +859,15 @@ function SetupWizardSurface({
                     {english ? "Default interface language" : "默认界面语言"}
                   </p>
                   <div className="grid gap-3 md:grid-cols-2">
-                    <button
-                      type="button"
+                    <AntButton
+                      htmlType="button"
                       onClick={() => setDefaultLocale("zh-CN")}
-                      className={`rounded-2xl border px-4 py-4 text-left transition ${
-                        defaultLocale === "zh-CN"
-                          ? "workspace-panel-muted border-[color:var(--border-strong)]"
-                          : "workspace-panel hover:border-[color:var(--border-strong)]"
-                      }`}
+                      autoInsertSpace={false}
+                      variant="outlined"
+                      color={defaultLocale === "zh-CN" ? "primary" : "default"}
+                      aria-pressed={defaultLocale === "zh-CN"}
+                      style={{ height: "auto", whiteSpace: "normal", textAlign: "start", paddingBlock: 12 }}
+                      classNames={{ content: "w-full" }}
                     >
                       <p className="font-medium text-[color:var(--foreground)]">中文</p>
                       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
@@ -903,15 +875,16 @@ function SetupWizardSurface({
                           ? "Best when the team will demo and operate mainly in Chinese."
                           : "适合面向中文客户演示和日常操作。"}
                       </p>
-                    </button>
-                    <button
-                      type="button"
+                    </AntButton>
+                    <AntButton
+                      htmlType="button"
                       onClick={() => setDefaultLocale("en-US")}
-                      className={`rounded-2xl border px-4 py-4 text-left transition ${
-                        defaultLocale === "en-US"
-                          ? "workspace-panel-muted border-[color:var(--border-strong)]"
-                          : "workspace-panel hover:border-[color:var(--border-strong)]"
-                      }`}
+                      autoInsertSpace={false}
+                      variant="outlined"
+                      color={defaultLocale === "en-US" ? "primary" : "default"}
+                      aria-pressed={defaultLocale === "en-US"}
+                      style={{ height: "auto", whiteSpace: "normal", textAlign: "start", paddingBlock: 12 }}
+                      classNames={{ content: "w-full" }}
                     >
                       <p className="font-medium text-[color:var(--foreground)]">English</p>
                       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
@@ -919,7 +892,7 @@ function SetupWizardSurface({
                           ? "Best for HubSpot / Salesforce stakeholders or mixed-language trial teams."
                           : "适合 HubSpot / Salesforce 客户或中英混合试点团队。"}
                       </p>
-                    </button>
+                    </AntButton>
                   </div>
                 </div>
 
@@ -1106,15 +1079,16 @@ function OptionGrid({
           ? selected === value
           : Array.isArray(selected) && selected.includes(value);
         return (
-          <button
+          <AntButton
             key={value}
-            type="button"
+            htmlType="button"
             onClick={() => onToggle(value)}
-            className={`rounded-2xl border px-4 py-4 text-left transition ${
-              active
-                ? "workspace-panel-muted border-[color:var(--border-strong)]"
-                : "workspace-panel hover:border-[color:var(--border-strong)]"
-            }`}
+            autoInsertSpace={false}
+            variant="outlined"
+            color={active ? "primary" : "default"}
+            aria-pressed={active}
+            style={{ height: "auto", whiteSpace: "normal", textAlign: "start", paddingBlock: 12 }}
+            classNames={{ content: "w-full" }}
           >
             <div className="flex items-center justify-between gap-3">
               <p className="font-medium text-[color:var(--foreground)]">{value}</p>
@@ -1126,7 +1100,7 @@ function OptionGrid({
                 }`}
               />
             </div>
-          </button>
+          </AntButton>
         );
       })}
     </div>

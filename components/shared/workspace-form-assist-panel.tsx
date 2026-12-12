@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "antd";
 import { useId } from "react";
 import { cn } from "@/lib/utils";
 
@@ -14,6 +15,7 @@ type WorkspaceFormAssistPanelProps = {
   title: string;
   summary: string;
   actions?: WorkspaceFormAssistAction[];
+  antDesignActions?: boolean;
   bullets?: string[];
   boundary?: string;
   className?: string;
@@ -24,6 +26,7 @@ export function WorkspaceFormAssistPanel({
   title,
   summary,
   actions = [],
+  antDesignActions = false,
   bullets = [],
   boundary,
   className,
@@ -65,7 +68,11 @@ export function WorkspaceFormAssistPanel({
 
       {actions.length ? (
         <div className="workspace-form-assist-actions">
-          {actions.map((action) => (
+          {actions.map((action) => antDesignActions ? (
+            <Button key={action.label} onClick={action.onClick} disabled={action.disabled} autoInsertSpace={false}>
+              {action.label}
+            </Button>
+          ) : (
             <button
               key={action.label}
               type="button"

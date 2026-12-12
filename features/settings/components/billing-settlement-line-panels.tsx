@@ -3,8 +3,8 @@
 import type { Dispatch, SetStateAction } from "react";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/antd-action-button";
+import { Input } from "antd";
 import { canMarkSettlementLinePaid, canReverseSettlementLine } from "@/lib/billing/settlement-posture";
 import {
   revenueBeneficiaryLabels,

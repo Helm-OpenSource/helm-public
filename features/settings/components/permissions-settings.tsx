@@ -1,32 +1,38 @@
 "use client";
 
+import { Collapse } from "antd";
+import { DownOutlined } from "@ant-design/icons";
+import { Checkbox } from "antd";
+import {
+  Avatar, Badge as AntBadge, Button as AntButton, ConfigProvider, Dropdown,
+  Input as AntInput, Modal, Select as AntSelect, Table, Tabs, Tag,
+  type TableColumnsType,
+} from "antd";
+import { PasswordManagementPanel } from "@/features/auth/password-management-panel";
+import { MemberActivationAdmin } from "@/features/auth/member-activation-admin";
+
 import {
   Fragment,
   useEffect,
+  useId,
   useMemo,
   useState,
-  type ReactNode,
+  useSyncExternalStore,
+  type ComponentPropsWithoutRef,
   type Dispatch,
   type SetStateAction,
 } from "react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { Textarea } from "@/components/ui/textarea";
+import { Input } from "antd";
+import { Select } from "antd";
+import { Input as TextInput } from "antd";
+const Textarea = TextInput.TextArea;
 import type { SettingsClientProps } from "@/features/settings/types/settings-client-props";
 import { formatPermissionDateLabel } from "./permissions-date-labels";
 import { RoleGuide } from "./settings-display";
@@ -87,6 +93,8 @@ type PermissionsRoleGuideCardProps = {
 };
 
 type TeamPermissionsCardProps = {
+  passwordResetMemberIds?: string[];
+  activationMemberIds?: string[];
   activeMembershipRole: SettingsActiveMembershipRole;
   activeOwnerCount: number;
   addMember: (onAdded: () => void) => void;
@@ -127,23 +135,6 @@ type TeamPermissionsCardProps = {
     nextRole: TeamPermissionsRole,
   ) => void;
 };
-
-function MemberDialogContent({ title, english, children }: {
-  title: string;
-  english: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <SheetContent
-      aria-describedby={undefined}
-      closeLabel={english ? "Close" : "关闭"}
-      className="inset-y-auto right-auto left-1/2 top-1/2 max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl -translate-x-1/2 -translate-y-1/2 rounded-2xl border"
-    >
-      <SheetHeader className="pr-14"><SheetTitle>{title}</SheetTitle></SheetHeader>
-      <div className="space-y-4 p-5">{children}</div>
-    </SheetContent>
-  );
-}
 
 function MemberGroupTagEditor({
   english,
@@ -269,19 +260,12 @@ function MemberGoalProfileEditor({
       <p className="text-sm font-semibold text-[color:var(--foreground)]">
         {english ? "Goal and responsibilities" : "目标与职责"}
       </p>
-      <div className="grid gap-3 md:grid-cols-2">
-        <Input
-          value={goalTitle}
-          onChange={(event) => setGoalTitle(event.target.value)}
-          placeholder={english ? "Goal" : "目标"}
-          disabled={pending}
-        />
-        <div className="rounded-2xl border border-dashed border-[color:var(--border)] px-3 py-2 text-xs leading-6 text-[color:var(--muted-foreground)]">
-          {english
-            ? "Goal items support up to 10 entries and each entry keeps within 200 characters."
-            : "具体目标内容最多 10 条，每条不超过 200 字。"}
-        </div>
-      </div>
+      <Input
+        value={goalTitle}
+        onChange={(event) => setGoalTitle(event.target.value)}
+        placeholder={english ? "Goal" : "目标"}
+        disabled={pending}
+      />
       <Textarea
         value={goalDescription}
         onChange={(event) => setGoalDescription(event.target.value)}
@@ -292,6 +276,11 @@ function MemberGoalProfileEditor({
       <div className="space-y-2">
         <p className="text-xs font-medium text-[color:var(--muted-foreground)]">
           {english ? "Specific goal items" : "具体目标内容"}
+        </p>
+        <p className="text-xs leading-5 text-[color:var(--muted-foreground)]">
+          {english
+            ? "Goal items support up to 10 entries and each entry keeps within 200 characters."
+            : "具体目标内容最多 10 条，每条不超过 200 字。"}
         </p>
         {goalItems.length ? (
           goalItems.map((item, index) => (
@@ -431,7 +420,11 @@ export function PermissionsRoleGuideCard({
   );
 }
 
+const subscribeToHydration = () => () => {};
+
 export function TeamPermissionsCard({
+  passwordResetMemberIds = [],
+  activationMemberIds = [],
   activeMembershipRole,
   activeOwnerCount,
   addMember,
@@ -455,7 +448,26 @@ export function TeamPermissionsCard({
   updateMemberLifecycle,
   updateMemberRole,
 }: TeamPermissionsCardProps) {
+  // The modal actions cannot handle clicks until the member table hydrates.
+  const credentialActionsReady = useSyncExternalStore(subscribeToHydration, () => true, () => false);
+  const [credentialAction, setCredentialAction] = useState<{
+    kind: "reset" | "activate";
+    member: SettingsMembership;
+  } | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const editingMember = memberships.find(member => member.id === editingId);
+  const [memberSearch, setMemberSearch] = useState("");
+  const [memberRole, setMemberRole] = useState<SettingsMembership["role"]>();
+  const [memberStatus, setMemberStatus] = useState<SettingsMembership["status"]>();
+  const search = memberSearch.trim().toLocaleLowerCase();
+  const displayedMembers = memberships.filter(member =>
+    (!memberRole || member.role === memberRole) &&
+    (!memberStatus || member.status === memberStatus) &&
+    (!search || [member.user.name, member.user.email, member.groupTag, member.title]
+      .some(value => value?.toLocaleLowerCase().includes(search))),
+  );
   const [addOpen, setAddOpen] = useState(false);
+  const rolePresetTipId = useId();
   const [initialDraft, setInitialDraft] = useState(memberDraft);
   const membersTitle = english ? "Members" : "成员列表";
   const addLabel = english ? "Add member" : "添加成员";
@@ -780,319 +792,345 @@ export function TeamPermissionsCard({
     }
   };
 
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{english ? "Team permissions" : "团队权限"}</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <h3 className="font-semibold">{membersTitle}</h3>
-          {canManageMembers && (
-            <Sheet open={addOpen} onOpenChange={(open) => {
-              if (pending) return;
-              if (open) setInitialDraft(memberDraft);
-              else setMemberDraft(initialDraft);
-              setAddOpen(open);
-            }}>
-              <SheetTrigger asChild><Button>{addLabel}</Button></SheetTrigger>
-              <MemberDialogContent title={addLabel} english={english}>
-                <div className="grid gap-3 md:grid-cols-2">
-                  <Input
-                    value={memberDraft.email}
-                    onChange={(event) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        email: event.target.value,
-                      }))
-                    }
-                    placeholder={english ? "Member email or phone" : "成员邮箱或手机号"}
-                  />
-                  <Input
-                    value={memberDraft.name}
-                    onChange={(event) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        name: event.target.value,
-                      }))
-                    }
-                    placeholder={english ? "Name (optional)" : "姓名（可选）"}
-                  />
-                  <Select
-                    value={memberDraft.role}
-                    onValueChange={(value) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        role: value as TeamPermissionsRole,
-                      }))
-                    }
-                  >
-                    <SelectTrigger aria-label={english ? "Role" : "角色"}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {Object.entries(roleLabelsByLocale).map(([value, label]) => (
-                        <SelectItem key={value} value={value}>
-                          {label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <Input
-                    value={memberDraft.title}
-                    onChange={(event) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        title: event.target.value,
-                      }))
-                    }
-                    placeholder={english ? "Title (optional)" : "职位（可选）"}
-                  />
-                  <Select
-                    value={memberDraft.rolePresetKey}
-                    onValueChange={(value) =>
-                      setMemberDraft((current) => ({
-                        ...current,
-                        rolePresetKey: value,
-                      }))
-                    }
-                  >
-                    <SelectTrigger aria-label={english ? "Role preset" : "角色预设"}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {rolePresetOptions.map((option) => (
-                        <SelectItem key={option.key} value={option.key}>
-                          {option.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <div className="rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface-subtle)]/80 px-4 py-3 text-sm leading-6 text-[color:var(--muted)]">
-                    {rolePresetOptions.find(
-                      (option) => option.key === memberDraft.rolePresetKey,
-                    )?.summary ??
-                      (english
-                        ? "Pick a role preset to prefill a member definition draft."
-                        : "选择角色预设后，会预填一版成员定义草稿。")}
-                  </div>
-                </div>
-                <Button
-                  onClick={() => addMember(() => setAddOpen(false))}
-                  disabled={pending || !memberDraft.email.trim()}
-                >
-                  {english ? "Add team member" : "添加团队成员"}
-                </Button>
-              </MemberDialogContent>
-            </Sheet>
-          )}
-        </div>
-        <div className="min-w-0 max-w-full overflow-x-auto rounded-xl border border-[color:var(--border)]">
-          <table aria-label={membersTitle} className="w-full text-left text-sm [&_td]:px-4 [&_td]:py-3 [&_th]:px-4 [&_th]:py-2">
-            <thead className="bg-[color:var(--surface-subtle)] text-[color:var(--muted-foreground)]">
-              <tr>
-                <th scope="col">{english ? "Member" : "成员"}</th>
-                <th scope="col">{english ? "Title" : "职位"}</th>
-                <th scope="col">{english ? "Role" : "角色"}</th>
-                <th scope="col">{english ? "Status" : "状态"}</th>
-                {canManageMembers && <th scope="col">{english ? "Group" : "分组"}</th>}
-                {canManageMembers && <th scope="col">{english ? "Actions" : "操作"}</th>}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[color:var(--border)]">
-              {memberships.map((membership) => {
-                const isCurrentUser = membership.user.id === currentUserId;
-                const lastOwnerGuard =
-                  membership.role === "OWNER" &&
-                  membership.status !== "INACTIVE" &&
-                  activeOwnerCount <= 1;
-                const canTransferOwnership =
-                  canManageMembers &&
-                  activeMembershipRole === "OWNER" &&
-                  !isCurrentUser &&
-                  membership.status === "ACTIVE" &&
-                  membership.role !== "OWNER";
+  const rolePresetLabel = (member: SettingsMembership) => member.rolePresetKey
+    ? rolePresetOptions.find(option => option.key === member.rolePresetKey)?.label ?? member.rolePresetKey
+    : null;
+  const memberStatusLabels = {
+    ACTIVE: english ? "Active" : "活跃",
+    INVITED: english ? "Invited" : "待接受邀请",
+    INACTIVE: english ? "Inactive" : "已停用",
+  };
+  const memberTableComponents = useMemo(() => ({
+    table: (props: ComponentPropsWithoutRef<"table">) => <table {...props} aria-label={membersTitle} />,
+  }), [membersTitle]);
 
-                return (
-                  <tr key={membership.id}>
-                    <td>
-                      <div className="font-medium">{membership.user.name}</div>
-                      <div className="text-xs text-[color:var(--muted-foreground)]">{membership.user.email}</div>
-                    </td>
-                    <td>{membership.title || "—"}</td>
-                    <td>
-                      {roleLabelsByLocale[membership.role]}
-                      {membership.rolePresetKey && (
-                        <div className="text-xs text-[color:var(--muted-foreground)]">
-                          {rolePresetOptions.find(option => option.key === membership.rolePresetKey)?.label ?? membership.rolePresetKey}
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      <Badge
-                        variant={
-                          membership.status === "ACTIVE"
-                            ? "success"
-                            : membership.status === "INVITED"
-                              ? "warning"
-                              : "neutral"
-                        }
-                      >
-                        {membership.status === "ACTIVE"
-                          ? english
-                            ? "Active seat"
-                            : "活跃席位"
-                          : membership.status === "INVITED"
-                            ? english
-                              ? "Invited"
-                              : "已邀请"
-                            : english
-                              ? "Inactive"
-                              : "非活跃"}
-                      </Badge>
-                      {membership.status === "ACTIVE" && (
-                        <div className="mt-1 whitespace-nowrap text-xs text-[color:var(--muted-foreground)]">
-                          {english ? "Joined" : "加入于"} {formatPermissionDateLabel(membership.joinedAt, english)}
-                        </div>
-                      )}
-                    </td>
-                    {canManageMembers && <td>{membership.groupTag || "—"}</td>}
-                    {canManageMembers && (
-                      <td>
-                        <Sheet>
-                          <SheetTrigger asChild><Button size="sm" variant="outline">{english ? "Edit" : "编辑"}</Button></SheetTrigger>
-                          <MemberDialogContent english={english} title={english ? `Edit member · ${membership.user.name}` : `编辑成员 · ${membership.user.name}`}>
-                            {lastOwnerGuard ? (
-                              <p className="mt-2 text-xs font-medium text-[color:var(--status-warning-text)]">
-                                {english
-                                  ? "Transfer ownership before moving the last active owner out of active posture."
-                                  : "在移出最后一个活跃负责人前，请先完成负责人转移。"}
-                              </p>
-                            ) : null}
-                            {membership.role !== "OWNER" ? (
-                              <Select
-                                value={membership.role}
-                                disabled={pending}
-                                onValueChange={(value) =>
-                                  updateMemberRole(
-                                    membership.id,
-                                    membership.role,
-                                    value as TeamPermissionsRole,
-                                  )
-                                }
-                              >
-                                <SelectTrigger
-                                  aria-label={english ? "Role" : "角色"}
-                                  data-testid={`membership-role-select-${membership.id}`}
-                                  className="w-[180px]"
-                                >
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {Object.entries(roleLabelsByLocale)
-                                    .filter(([value]) => value !== "OWNER")
-                                    .map(([value, label]) => (
-                                      <SelectItem key={value} value={value}>
-                                        {label}
-                                      </SelectItem>
-                                    ))}
-                                </SelectContent>
-                              </Select>
-                            ) : (
-                              <div className="theme-surface-chip rounded-full px-3 py-2 text-sm font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-                                {roleLabelsByLocale[membership.role]}
-                              </div>
-                            )}
-                            <MemberGoalProfileEditor
-                              key={[
-                                membership.id,
-                                membership.goalTitle ?? "",
-                                membership.goalDescription ?? "",
-                                membership.goalItemsJson ?? "",
-                                membership.jobResponsibilities ?? "",
-                              ].join(":")}
-                              english={english}
-                              membership={membership}
-                              pending={pending}
-                              updateMemberGoalProfile={updateMemberGoalProfile}
-                            />
-                            <MemberGroupTagEditor
-                              key={`${membership.id}:${membership.groupTag ?? ""}`}
-                              english={english}
-                              membership={membership}
-                              pending={pending}
-                              updateMemberGroupTag={updateMemberGroupTag}
-                            />
-                            <div className="flex flex-wrap justify-end gap-2">
-                              {membership.status === "ACTIVE" ? (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={pending || lastOwnerGuard}
-                                  onClick={() =>
-                                    updateMemberLifecycle(membership.id, "INACTIVE")
-                                  }
-                                >
-                                  {english ? "Set inactive" : "设为非活跃"}
-                                </Button>
-                              ) : (
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={pending}
-                                  onClick={() =>
-                                    updateMemberLifecycle(membership.id, "ACTIVE")
-                                  }
-                                >
-                                  {english ? "Restore active" : "恢复活跃"}
-                                </Button>
-                              )}
-                              {membership.status === "INVITED" ? (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={pending}
-                                  onClick={() =>
-                                    updateMemberLifecycle(membership.id, "INACTIVE")
-                                  }
-                                >
-                                  {english ? "Cancel invite" : "取消邀请"}
-                                </Button>
-                              ) : null}
-                              {membership.status === "INACTIVE" &&
-                              membership.role !== "OWNER" ? (
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={pending}
-                                  onClick={() =>
-                                    updateMemberLifecycle(membership.id, "INVITED")
-                                  }
-                                >
-                                  {english ? "Restore invite" : "恢复邀请"}
-                                </Button>
-                              ) : null}
-                              {canTransferOwnership ? (
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  disabled={pending}
-                                  onClick={() => transferOwnership(membership.id)}
-                                >
-                                  {english ? "Transfer owner" : "转移负责人"}
-                                </Button>
-                              ) : null}
-                            </div>
-                          </MemberDialogContent>
-                        </Sheet>
-                      </td>
-                    )}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+  function renderMemberEditor(membership: SettingsMembership) {
+    const lastOwnerGuard = membership.role === "OWNER" && membership.status !== "INACTIVE" && activeOwnerCount <= 1;
+    const canTransferOwnership = activeMembershipRole === "OWNER" && membership.user.id !== currentUserId &&
+      membership.status === "ACTIVE" && membership.role !== "OWNER";
+    return (
+      <div className="space-y-4">
+        {lastOwnerGuard ? (
+          <p className="mt-2 text-xs font-medium text-[color:var(--status-warning-text)]">
+            {english
+              ? "Transfer ownership before moving the last active owner out of active posture."
+              : "在移出最后一个活跃负责人前，请先完成负责人转移。"}
+          </p>
+        ) : null}
+        {membership.role !== "OWNER" ? (
+          <Select virtual={false} value={membership.role} disabled={pending} onChange={(value) =>
+              updateMemberRole(
+                membership.id,
+                membership.role,
+                value as TeamPermissionsRole,
+              )
+            } aria-label={english ? "Role" : "角色"} data-testid={`membership-role-select-${membership.id}`} className="w-[180px]" options={[...((Object.entries(roleLabelsByLocale)
+                .filter(([value]) => value !== "OWNER")
+                .map(([value, label]) => (
+                  ({ value: value, label: label })
+                ))) ?? [])]} />
+        ) : (
+          <div className="theme-surface-chip rounded-full px-3 py-2 text-sm font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
+            {roleLabelsByLocale[membership.role]}
+          </div>
+        )}
+        <MemberGoalProfileEditor
+          key={[
+            membership.id,
+            membership.goalTitle ?? "",
+            membership.goalDescription ?? "",
+            membership.goalItemsJson ?? "",
+            membership.jobResponsibilities ?? "",
+          ].join(":")}
+          english={english}
+          membership={membership}
+          pending={pending}
+          updateMemberGoalProfile={updateMemberGoalProfile}
+        />
+        <MemberGroupTagEditor
+          key={`${membership.id}:${membership.groupTag ?? ""}`}
+          english={english}
+          membership={membership}
+          pending={pending}
+          updateMemberGroupTag={updateMemberGroupTag}
+        />
+        <div className="flex flex-wrap justify-end gap-2">
+          {membership.status === "ACTIVE" ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending || lastOwnerGuard}
+              onClick={() =>
+                updateMemberLifecycle(membership.id, "INACTIVE")
+              }
+            >
+              {english ? "Set inactive" : "设为非活跃"}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending}
+              onClick={() =>
+                updateMemberLifecycle(membership.id, "ACTIVE")
+              }
+            >
+              {english ? "Restore active" : "恢复活跃"}
+            </Button>
+          )}
+          {membership.status === "INVITED" ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pending}
+              onClick={() =>
+                updateMemberLifecycle(membership.id, "INACTIVE")
+              }
+            >
+              {english ? "Cancel invite" : "取消邀请"}
+            </Button>
+          ) : null}
+          {membership.status === "INACTIVE" &&
+          membership.role !== "OWNER" ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pending}
+              onClick={() =>
+                updateMemberLifecycle(membership.id, "INVITED")
+              }
+            >
+              {english ? "Restore invite" : "恢复邀请"}
+            </Button>
+          ) : null}
+          {canTransferOwnership ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={pending}
+              onClick={() => transferOwnership(membership.id)}
+            >
+              {english ? "Transfer owner" : "转移负责人"}
+            </Button>
+          ) : null}
         </div>
+      </div>
+    );
+  }
+
+  const memberColumns: TableColumnsType<SettingsMembership> = [
+    {
+      key: "member", title: english ? "Member" : "成员", width: "28%",
+      render: (_, member) => (
+        <div className="flex min-w-0 items-center gap-3">
+          <Avatar className="shrink-0" aria-hidden
+            style={{ background: ["#e3eaff", "#e6f4ee", "#faeedf", "#eee8fa"][(member.user.name.codePointAt(0) ?? 0) % 4], color: "#344673" }}>
+            {Array.from(member.user.name.trim() || member.user.email)[0]}
+          </Avatar>
+          <div className="min-w-0">
+            <strong className="font-semibold text-[color:var(--foreground)]">{member.user.name}</strong>
+            {member.user.id === currentUserId && <span className="ml-2 text-xs text-[color:var(--muted-foreground)]">{english ? "You" : "本人"}</span>}
+            <div title={member.user.email} className="truncate text-xs text-[color:var(--muted-foreground)]">{member.user.email}</div>
+          </div>
+        </div>
+      ),
+    },
+    { key: "title", title: english ? "Title" : "职位", render: (_, member) => member.title || "—" },
+    {
+      key: "role", title: english ? "Role" : "角色",
+      render: (_, member) => (
+        <Tag color={member.role === "OWNER" ? "purple" : member.role === "ADMIN" ? "geekblue" : undefined}>
+          {roleLabelsByLocale[member.role] ?? member.role}
+        </Tag>
+      ),
+    },
+    ...(canManageMembers ? [{
+      key: "group", title: english ? "Group" : "分组",
+      render: (_: unknown, member: SettingsMembership) => member.groupTag || "—",
+    }] : []),
+    {
+      key: "status", title: english ? "Status" : "状态",
+      render: (_, member) => <AntBadge status={member.status === "ACTIVE" ? "success" : member.status === "INVITED" ? "warning" : "default"} text={memberStatusLabels[member.status]} />,
+    },
+    ...(canManageMembers ? [{
+      key: "actions", title: english ? "Actions" : "操作", align: "right" as const, width: english ? 230 : 200,
+      render: (_: unknown, member: SettingsMembership) => (
+        <div className="flex items-center justify-end gap-2 whitespace-nowrap">
+          {passwordResetMemberIds.includes(member.id) && (
+            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "reset", member })}>
+              {english ? "Reset password" : "重置密码"}
+            </AntButton>
+          )}
+          {activationMemberIds.includes(member.id) && (
+            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "activate", member })}>
+              {english ? "First activation" : "首次激活"}
+            </AntButton>
+          )}
+          <Dropdown trigger={["click"]} menu={{ items: [{
+            key: "edit", label: english ? "Edit member" : "编辑成员", onClick: () => setEditingId(member.id),
+          }] }}>
+            <AntButton
+              aria-label={english ? "More actions" : "更多操作"}
+              icon={<DownOutlined aria-hidden />}
+              iconPlacement="end"
+              style={{ width: 80, flexShrink: 0 }}
+            >
+              {english ? "More" : "更多"}
+            </AntButton>
+          </Dropdown>
+        </div>
+      ),
+    }] : []),
+  ];
+
+  return (
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="min-w-0 rounded-lg border border-[color:var(--border)] bg-[color:var(--background-elevated)]">
+        <Tabs activeKey="members" tabBarStyle={{ marginBottom: 0, paddingInline: 22 }}
+          tabBarExtraContent={canManageMembers && (
+            <AntButton type="primary" classNames={{ content: "text-white" }} onClick={() => { setInitialDraft(memberDraft); setAddOpen(true); }}>{addLabel}</AntButton>
+          )}
+          items={[{ key: "members", label: english ? "Members" : "成员", children: (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <AntInput allowClear aria-label={english ? "Search members" : "搜索成员"}
+                    style={{ width: 228 }} value={memberSearch} onChange={event => setMemberSearch(event.target.value)}
+                    placeholder={english ? "Name, email or group" : "搜索姓名、邮箱或分组"} />
+                  <AntSelect allowClear aria-label={english ? "Filter by role" : "按角色筛选"}
+                    style={{ width: 118 }} placeholder={english ? "All roles" : "全部角色"} value={memberRole} onChange={setMemberRole}
+                    options={[...new Set(memberships.map(member => member.role))].map(value => ({
+                      value, label: roleLabelsByLocale[value] ?? value,
+                    }))} />
+                  <AntSelect allowClear aria-label={english ? "Filter by status" : "按状态筛选"}
+                    style={{ width: 128 }} placeholder={english ? "All statuses" : "全部状态"} value={memberStatus} onChange={setMemberStatus}
+                    options={Object.entries(memberStatusLabels).map(([value, label]) => ({ value, label }))} />
+                </div>
+                <span className="text-sm text-[color:var(--muted-foreground)]">
+                  {english ? `${displayedMembers.length} members` : `${displayedMembers.length} 位成员`}
+                </span>
+              </div>
+              <ConfigProvider theme={{ components: { Table: {
+                headerBg: "var(--surface-subtle)", borderColor: "var(--border)", cellPaddingBlock: 13,
+              } } }}>
+                <Table<SettingsMembership>
+                  rowKey="id" components={memberTableComponents} columns={memberColumns} dataSource={displayedMembers}
+                  pagination={false} scroll={{ x: 820 }}
+                  locale={{ emptyText: english ? "No matching members." : "没有符合条件的成员。" }}
+                  expandable={{ expandedRowRender: member => (
+                    <dl className="grid gap-x-5 gap-y-2 py-1 sm:grid-cols-2">
+                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Email" : "邮箱"}</dt><dd className="break-all">{member.user.email}</dd></div>
+                      {(member.status === "ACTIVE" || rolePresetLabel(member)) && (
+                        <div className="space-y-1">
+                          {member.status === "ACTIVE" && (
+                            <div><dt className="inline text-[color:var(--muted-foreground)]">{english ? "Joined" : "加入时间"}</dt><dd className="ml-2 inline">{formatPermissionDateLabel(member.joinedAt, english)}</dd></div>
+                          )}
+                          {rolePresetLabel(member) && (
+                            <div><dt className="inline text-[color:var(--muted-foreground)]">{english ? "Role preset" : "角色预设"}</dt><dd className="ml-2 inline">{rolePresetLabel(member)}</dd></div>
+                          )}
+                        </div>
+                      )}
+                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Responsibilities" : "岗位职责"}</dt><dd className="whitespace-pre-wrap">{member.jobResponsibilities || "—"}</dd></div>
+                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Member goal" : "成员目标"}</dt><dd className="whitespace-pre-wrap">{[member.goalTitle, member.goalDescription].filter(Boolean).join("\n") || "—"}</dd></div>
+                    </dl>
+                  ) }}
+                />
+              </ConfigProvider>
+            </>
+          ) }]}
+        />
+      </div>
+      {canManageMembers && (
+        <Modal title={addLabel} open={addOpen} footer={null} destroyOnHidden
+          onCancel={() => { if (!pending) { setMemberDraft(initialDraft); setAddOpen(false); } }}>
+          <div className="space-y-4">
+          <div className="grid items-start gap-x-3 gap-y-2 md:grid-cols-2">
+            <Input
+              value={memberDraft.email}
+              onChange={(event) =>
+                setMemberDraft((current) => ({
+                  ...current,
+                  email: event.target.value,
+                }))
+              }
+              placeholder={english ? "Member email or phone" : "成员邮箱或手机号"}
+            />
+            <Input
+              value={memberDraft.name}
+              onChange={(event) =>
+                setMemberDraft((current) => ({
+                  ...current,
+                  name: event.target.value,
+                }))
+              }
+              placeholder={english ? "Name (optional)" : "姓名（可选）"}
+            />
+            <Select virtual={false} value={memberDraft.role} onChange={(value) =>
+                setMemberDraft((current) => ({
+                  ...current,
+                  role: value as TeamPermissionsRole,
+                }))
+              } aria-label={english ? "Role" : "角色"} options={[...((Object.entries(roleLabelsByLocale).map(([value, label]) => (
+                  ({ value: value, label: label })
+                ))) ?? [])]} />
+            <Input
+              value={memberDraft.title}
+              onChange={(event) =>
+                setMemberDraft((current) => ({
+                  ...current,
+                  title: event.target.value,
+                }))
+              }
+              placeholder={english ? "Title (optional)" : "职位（可选）"}
+            />
+            <Select
+              virtual={false}
+              value={memberDraft.rolePresetKey}
+              onChange={(value) =>
+                setMemberDraft((current) => ({ ...current, rolePresetKey: value }))
+              }
+              aria-label={english ? "Role preset" : "角色预设"}
+              aria-describedby={rolePresetTipId}
+              options={rolePresetOptions.map(({ key, label }) => ({ value: key, label }))}
+            />
+            <p id={rolePresetTipId} className="text-xs leading-5 text-[color:var(--muted-foreground)] md:col-span-2">
+              {rolePresetOptions.find(
+                (option) => option.key === memberDraft.rolePresetKey,
+              )?.summary ??
+                (english
+                  ? "Pick a role preset to prefill a member definition draft."
+                  : "选择角色预设后，会预填一版成员定义草稿。")}
+            </p>
+          </div>
+          <Button
+            onClick={() => addMember(() => setAddOpen(false))}
+            disabled={pending || !memberDraft.email.trim()}
+          >
+            {english ? "Add team member" : "添加团队成员"}
+          </Button>
+          </div>
+        </Modal>
+      )}
+      <Modal title={editingMember && (english ? `Edit member · ${editingMember.user.name}` : `编辑成员 · ${editingMember.user.name}`)}
+        open={canManageMembers && !!editingMember} footer={null} destroyOnHidden onCancel={() => setEditingId(null)}>
+        {editingMember && renderMemberEditor(editingMember)}
+      </Modal>
+      <Modal open={credentialAction !== null} destroyOnHidden footer={null}
+        onCancel={() => setCredentialAction(null)}
+        title={credentialAction?.kind === "activate"
+          ? (english ? "First activation" : "成员首次激活")
+          : (english ? "Reset member password" : "重置成员密码")}>
+        {credentialAction?.kind === "reset" && (
+          <PasswordManagementPanel english={english}
+            account={credentialAction.member.user.email} membershipId={credentialAction.member.id} />
+        )}
+        {credentialAction?.kind === "activate" && (
+          <MemberActivationAdmin fixedMember members={[{ id: credentialAction.member.id, email: credentialAction.member.user.email }]} />
+        )}
+      </Modal>
+      <Collapse size="small" items={[{ key: "details", label: <>{english ? "Invitation and seat bindings" : "成员邀请与坐席绑定"}</>, children: <>
+
+        <div className="flex min-w-0 flex-col gap-3">
         <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
           {english
             ? "Invited members stay visible in the organization but do not count as active seats until they enter the organization. Inactive members keep history and operational context, but they no longer count as active seats or default workspace participants."
@@ -1288,8 +1326,7 @@ export function TeamPermissionsCard({
                                   </Button>
                                 ) : (
                                   <>
-                                    <input
-                                      type="checkbox"
+                                    <Checkbox
                                       checked={selectedInviteUserIdSet.has(
                                         item.dingtalkUserId,
                                       )}
@@ -1358,33 +1395,15 @@ export function TeamPermissionsCard({
                               <td className="px-3 py-3" colSpan={7}>
                                 <div className="space-y-3">
                                   <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_auto]">
-                                    <Select
-                                      value={aliyunSeatBindingDraft.skillGroupRef}
-                                      onValueChange={(skillGroupRef) =>
+                                    <Select virtual={false} value={aliyunSeatBindingDraft.skillGroupRef} onChange={(skillGroupRef) =>
                                         setAliyunSeatBindingDraft((current) =>
                                           current
                                             ? { ...current, skillGroupRef, error: null }
                                             : current,
                                         )
-                                      }
-                                      disabled={seatPending || aliyunSeatSkillGroups.length === 0}
-                                    >
-                                      <SelectTrigger aria-label={english ? "Skill group" : "技能组"}>
-                                        <SelectValue
-                                          placeholder={english ? "Select skill group" : "选择技能组"}
-                                        />
-                                      </SelectTrigger>
-                                      <SelectContent>
-                                        {aliyunSeatSkillGroups.map((skillGroup) => (
-                                          <SelectItem
-                                            key={skillGroup.skillGroupId}
-                                            value={skillGroup.skillGroupId}
-                                          >
-                                            {skillGroup.displayName}
-                                          </SelectItem>
-                                        ))}
-                                      </SelectContent>
-                                    </Select>
+                                      } disabled={seatPending || aliyunSeatSkillGroups.length === 0} aria-label={english ? "Skill group" : "技能组"} placeholder={english ? "Select skill group" : "选择技能组"} options={[...((aliyunSeatSkillGroups.map((skillGroup) => (
+                                          ({ value: skillGroup.skillGroupId, label: skillGroup.displayName })
+                                        ))) ?? [])]} />
                                     <Button
                                       size="sm"
                                       type="button"
@@ -1491,7 +1510,8 @@ export function TeamPermissionsCard({
             </div>
           </div>
         ) : null}
-      </CardContent>
-    </Card>
+        </div>
+      </> }]} />
+    </div>
   );
 }

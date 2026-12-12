@@ -2,7 +2,7 @@ import "server-only";
 
 import { Check, Link2, Lock } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,

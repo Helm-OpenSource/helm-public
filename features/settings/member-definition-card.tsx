@@ -4,11 +4,12 @@ import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
+import { Input } from "antd";
+import { Select } from "antd";
+import { Input as TextInput } from "antd";
+const Textarea = TextInput.TextArea;
 import {
   acceptCurrentMemberDefinitionAction,
   generateCurrentMemberDefinitionDraftAction,
@@ -448,26 +449,12 @@ function MemberDefinitionCardBody({
         <div className="grid gap-3 md:grid-cols-2">
           <div className="space-y-2">
             <p className="text-sm font-medium text-[color:var(--foreground)]">{english ? "Role preset" : "角色预设"}</p>
-            <Select
-              value={rolePresetKey}
-              onValueChange={(value) => {
+            <Select virtual={false} value={rolePresetKey} onChange={(value) => {
                 setRolePresetKey(value);
                 setHasUnsavedChanges(true);
-              }}
-            >
-              <SelectTrigger
-                aria-label={english ? "Role preset" : "角色预设"}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {rolePresetOptions.map((option) => (
-                  <SelectItem key={option.key} value={option.key}>
-                    {option.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+              }} aria-label={english ? "Role preset" : "角色预设"} options={[...((rolePresetOptions.map((option) => (
+                  ({ value: option.key, label: option.label })
+                ))) ?? [])]} />
             <p className="text-sm leading-6 text-[color:var(--muted-foreground)]">{localizedPreset.summary}</p>
           </div>
           <div className="space-y-2">

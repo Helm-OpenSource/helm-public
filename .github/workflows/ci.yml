@@ -1942,4 +1942,6 @@ jobs:
       - name: Password management browser regression
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
+          HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
         run: npx playwright test tests/e2e/password-management.spec.ts

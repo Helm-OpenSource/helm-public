@@ -91,10 +91,10 @@ describe("seat device verification page", () => {
 
   it("makes reject the default button and approve a plain button that needs the password", () => {
     const html = panel(LOOKUP);
-    const buttons = [...html.matchAll(/<button[^>]*>[^<]*<\/button>/g)].map((match) => match[0]);
+    const buttons = [...html.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]);
     expect(buttons).toHaveLength(2);
     expect(buttons[0]).toMatch(/type="submit"/);
-    expect(buttons[0]).toMatch(/autofocus/i);
+    // Default focus is asserted on the mounted dialog below.
     expect(buttons[0]).toContain(">拒绝<");
     expect(buttons[1]).toMatch(/type="button"/);
     expect(buttons[1]).toContain(">授权这台设备<");
@@ -118,7 +118,7 @@ describe("seat device verification page", () => {
     expect(onApprove).toHaveBeenCalledWith("typed password");
   });
 
-  it.each(["/device", "/settings/seat-devices"])("refuses framing of %s", async (source) => {
+  it.each(["/device", "/settings/seat-devices", "/settings"])("refuses framing of %s", async (source) => {
     const rules = (await nextConfig.headers?.()) ?? [];
     const page = rules.find((rule) => rule.source === source);
     expect(page?.headers).toEqual(
@@ -126,6 +126,7 @@ describe("seat device verification page", () => {
         { key: "X-Frame-Options", value: "DENY" },
         { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
         { key: "Cache-Control", value: "no-store, private" },
+        { key: "Referrer-Policy", value: "no-referrer" },
       ]),
     );
   });
@@ -157,6 +158,7 @@ describe("seat device verification page", () => {
     const html = panel(WITH_OPTIONS);
     expect(html).toContain("选择这台设备的授权对象");
     expect(html.match(/type="radio"/g)).toHaveLength(2);
+    expect(html.match(/<label\b/g)).toHaveLength(3);
     expect(html).toContain("&lt;b&gt;对象乙&lt;/b&gt;");
     expect(html).not.toContain("<b>对象乙</b>");
     // Nothing preselected.
