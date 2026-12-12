@@ -40,7 +40,6 @@ type ImportField = {
   label: string;
   description: string;
   required?: boolean;
-  aliases?: readonly string[];
 };
 
 type ImportMapping = Record<string, string>;
@@ -130,7 +129,6 @@ const importFields: Record<ImportType, ImportField[]> = {
     {
       key: "actionItems",
       label: "action items",
-      aliases: ["行动项"],
       description: "可选，支持分号或换行分隔",
     },
   ],
@@ -248,8 +246,8 @@ function buildSuggestedMapping(type: ImportType, headers: string[]) {
       field.label.toLowerCase(),
       field.key.toLowerCase(),
       field.label.replace(/\s+/g, "").toLowerCase(),
-      ...(field.aliases ?? []).map((alias) => alias.toLowerCase()),
     ];
+    if (type === "meetings" && field.key === "actionItems") matches.push("行动项");
     const matchedHeader = matches.find((item) => lookup[item]);
     acc[field.key] = matchedHeader ? lookup[matchedHeader] : "__ignore__";
     return acc;
