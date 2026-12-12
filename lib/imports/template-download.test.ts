@@ -29,9 +29,16 @@ describe("import template download", () => {
     const preview = previewCsvImport({ type, csvText: cliBytes.toString("utf8") });
     expect(preview.totalRows).toBe(2);
     expect(preview.validation).toEqual([]);
-    for (const field of config.fields.filter(({ required }) => required)) {
-      expect(preview.mapping[field.key]).toBe(field.label);
+    for (const field of config.fields) {
+      expect(preview.mapping[field.key]).toBe(field.key === "actionItems" ? "行动项" : field.label);
     }
+  });
+
+  it("continues to read the existing English meeting action column", () => {
+    const csvText = "会议标题,日期,纪要正文,action items\nSample,2026-03-18,Summary,Next action";
+    const preview = previewCsvImport({ type: "meetings", csvText });
+    expect(preview.mapping.actionItems).toBe("action items");
+    expect(preview.validation).toEqual([]);
   });
 
   it.each(["companies", "Contacts", "__proto__"])("rejects %s without a CSV attachment", async (type) => {
