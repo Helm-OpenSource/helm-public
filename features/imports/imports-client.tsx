@@ -676,13 +676,15 @@ export function ImportsClient({
       </LazyDisclosure>
 
       <Tabs value={activeType} onValueChange={(value) => {
+        // Preview and import responses belong to the current file and import type.
+        if (pending) return;
         setActiveType(value as ImportType);
         resetCurrent();
       }}>
         <TabsList>
-          <TabsTrigger value="contacts">{english ? "Contacts" : "联系人"}</TabsTrigger>
-          <TabsTrigger value="opportunities">{english ? "Opportunities" : "机会"}</TabsTrigger>
-          <TabsTrigger value="meetings">{english ? "Meeting notes" : "会议纪要"}</TabsTrigger>
+          <TabsTrigger value="contacts" disabled={pending}>{english ? "Contacts" : "联系人"}</TabsTrigger>
+          <TabsTrigger value="opportunities" disabled={pending}>{english ? "Opportunities" : "机会"}</TabsTrigger>
+          <TabsTrigger value="meetings" disabled={pending}>{english ? "Meeting notes" : "会议纪要"}</TabsTrigger>
         </TabsList>
 
         {(["contacts", "opportunities", "meetings"] as ImportType[]).map((type) => (
@@ -709,6 +711,7 @@ export function ImportsClient({
                         className="hidden"
                         type="file"
                         accept=".csv,text/csv"
+                        disabled={pending}
                         onChange={(event) => handleFileChange(event.target.files?.[0])}
                       />
                     ) : null}
@@ -777,7 +780,7 @@ export function ImportsClient({
                             : current,
                         )
                       }
-                      disabled={!preview}
+                      disabled={!preview || pending}
                     >
                       <SelectTrigger
                         aria-label={
