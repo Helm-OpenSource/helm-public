@@ -3255,7 +3255,7 @@ export async function runMeetingOfficialWriteIntentRuntimeAction(meetingId: stri
           ? error.message
           : english
             ? "Failed to build guarded official write intents"
-            : "生成 guarded 正式write intents 失败",
+            : "生成受控正式写入意图失败",
     };
   }
 }
@@ -3353,7 +3353,7 @@ export async function runMeetingOfficialFollowThroughRuntimeAction(meetingId: st
           ? error.message
           : english
             ? "Failed to refresh official follow-through runtime"
-            : "刷新 正式follow-through 运行时失败",
+            : "刷新正式执行的跟进状态失败",
     };
   }
 }
@@ -3424,7 +3424,7 @@ export async function reviewMeetingOfficialWriteIntentAction(input: {
           ? error.message
           : english
             ? "Official write intent review failed"
-            : "正式write 意图复核失败",
+            : "复核正式写入意图失败",
     };
   }
 }
@@ -3487,7 +3487,7 @@ export async function attemptMeetingOfficialWriteIntentAction(input: {
           ? error.message
           : english
             ? "Guarded official write attempt failed"
-            : "guarded 正式write attempt 失败",
+            : "尝试受控正式写入失败",
     };
   }
 }
@@ -3732,7 +3732,7 @@ export async function updateMeetingOfficialFollowThroughAction(input: {
           ? error.message
           : english
             ? "Official follow-through update failed"
-            : "正式follow-through 更新失败",
+            : "更新正式执行的跟进状态失败",
     };
   }
 }
