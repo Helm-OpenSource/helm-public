@@ -28,19 +28,35 @@ it("runs the meeting suite after migration and does not register a public meetin
   expect(Object.keys(BUSINESS_ACTION_ROUTES).some(route => route.startsWith("imports/csv/meetings"))).toBe(false);
 });
 
-async function inTimezone<T>(zone: string, operation: "preview" | "import", actor: WorkspaceCsvActor, input: object) {
+async function inTimezone<T>(
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts",
+  actor: WorkspaceCsvActor, input: object, referenceTime?: string,
+) {
   const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
   const dbPath = new URL("../db.ts", import.meta.url).href;
+  const extractionPath = new URL("../memory/fact-extraction.service.ts", import.meta.url).href;
   const script = `
     import { writeFileSync } from "node:fs";
     import { text } from "node:stream/consumers";
     const service = await import(${JSON.stringify(service)});
     const database = await import(${JSON.stringify(dbPath)});
-    const { previewMeetingCsvRows, importMeetingCsvRows } = service.default ?? service;
+    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage } = service.default ?? service;
     const { db } = database.default ?? database;
     try {
-      const { operation, actor, input } = JSON.parse(await text(process.stdin));
-      const result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
+      const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
+      if (referenceTime) Date.now = () => Date.parse(referenceTime);
+      let result;
+      if (operation === "ordinary-facts") {
+        const extraction = await import(${JSON.stringify(extractionPath)});
+        const { extractMeetingFactDrafts } = extraction.default ?? extraction;
+        const meeting = await db.meeting.findUniqueOrThrow({ where: { id: input.meetingRef }, include: { contacts: true, note: true } });
+        result = extractMeetingFactDrafts({ workspaceId: actor.workspaceId, actorName: "Synthetic fact actor", meeting })
+          .find(draft => draft.content === input.sentence)?.freshnessScore;
+      } else if (operation === "facts") {
+        result = await runMeetingCsvFactStage(actor, input.operationKey);
+      } else {
+        result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
+      }
       writeFileSync(3, JSON.stringify(result));
     } finally {
       await db.$disconnect();
@@ -54,7 +70,7 @@ async function inTimezone<T>(zone: string, operation: "preview" | "import", acto
   child.stdio[3].on("data", (chunk: Buffer) => { output += chunk.toString(); });
   child.stderr.on("data", (chunk: Buffer) => { diagnostic += chunk.toString(); });
   child.stdin.on("error", () => {});
-  child.stdin.end(JSON.stringify({ operation, actor, input }));
+  child.stdin.end(JSON.stringify({ operation, actor, input, referenceTime }));
   const [code] = await once(child, "close");
   if (code !== 0) throw new Error(diagnostic || "CSV timezone fixture exited early");
   return JSON.parse(output) as T;
@@ -342,4 +358,85 @@ async function inTimezone<T>(zone: string, operation: "preview" | "import", acto
     expect(await db.eventLog.count({ where: { workspaceId, eventName: "csv_import_completed" } })).toBe(0);
   }, 45_000);
 
+  it("retains first-run fact scoring when an unfinished row resumes on another host and day", async () => {
+    const sentence = "今天内确认方案";
+    const marker = `${sentence}。延期的基础行。`;
+    const start = "2026-01-08T06:00:00Z";
+    const input = await command(meet(
+      `Scoring committed,${start},${sentence}。`,
+      `Scoring rolled back,${start},${sentence}。`,
+      `Scoring delayed base row,${start},${marker}`,
+    ));
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_FACTS_STAGED" };
+    const before = await db.auditLog.count({ where: auditWhere });
+    const facts = (sourceId: string) => db.memoryFact.findMany({
+      where: { workspaceId, sourceId, content: sentence },
+      select: { id: true, freshnessScore: true },
+    });
+
+    await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_scoring_base_test\`
+      CHECK (content <> '${marker}')`);
+    let first: string, second: string, committed: Awaited<ReturnType<typeof facts>>;
+    try {
+      const receipt = await importMeetingCsvRows(admin, input);
+      expect(receipt).toMatchObject({ created: 2, failed: 1 });
+      const [firstRow, secondRow] = receipt.rows;
+      if (firstRow.status !== "created" || secondRow.status !== "created") throw new Error("Expected two committed rows");
+      first = firstRow.meetingRef;
+      second = secondRow.meetingRef;
+      const failedRow = await db.importItem.findFirstOrThrow({ where: { workspaceId, mappedObjectId: second } });
+      await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_scoring_facts_test\`
+        CHECK (eventName <> 'meeting_csv_facts_staged' OR targetId <> '${failedRow.id}')`);
+      try {
+        const partial = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>(
+          "UTC", "facts", admin, input, "2026-01-08T20:00:00Z",
+        );
+        expect(partial.rows).toMatchObject([{ memoryStage: "facts_ready" }, { memoryStage: "facts_failed" }, { status: "failed" }]);
+        committed = await facts(first);
+        expect(committed).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
+        expect(await facts(second)).toEqual([]);
+        expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 1);
+      } finally {
+        await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_scoring_facts_test`");
+      }
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_scoring_base_test`");
+    }
+
+    await inTimezone("Asia/Shanghai", "import", admin, input);
+    const restored = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>(
+      "Asia/Shanghai", "facts", admin, input, "2026-01-10T09:00:00Z",
+    );
+    expect(restored.rows).toMatchObject([
+      { meetingRef: first, memoryStage: "facts_ready" }, { meetingRef: second, memoryStage: "facts_ready" }, { memoryStage: "facts_ready" },
+    ]);
+    const third = restored.rows[2];
+    if (third.status !== "created") throw new Error("Expected the delayed base row to commit");
+    expect(await facts(first)).toEqual(committed);
+    expect(await facts(second)).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
+    expect(await facts(third.meetingRef)).toEqual([{ id: expect.any(String), freshnessScore: 70 }]);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 3);
+    const legacyInput = { meetingRef: first, sentence };
+    expect(await inTimezone("Asia/Shanghai", "ordinary-facts", admin, legacyInput, "2026-01-08T20:00:00Z")).toBe(85);
+    expect(await inTimezone("UTC", "ordinary-facts", admin, legacyInput, "2026-01-10T09:00:00Z")).toBe(85);
+  }, 45_000);
+
+  it("uses one scoring snapshot when two workers start the same operation", async () => {
+    const sentence = "今天内确认方案";
+    const date = "2026-01-08T06:00:00Z";
+    const input = await command(meet(`Concurrent scoring one,${date},${sentence}。`, `Concurrent scoring two,${date},${sentence}。`));
+    await importMeetingCsvRows(admin, input);
+    const [first, second] = await Promise.all([
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>("UTC", "facts", admin, input, "2026-01-08T20:00:00Z"),
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>("Asia/Shanghai", "facts", admin, input, "2026-01-08T20:00:00Z"),
+    ]);
+    expect(second).toEqual(first);
+    const refs = first.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(2);
+    expect(first.rows).toMatchObject([{ memoryStage: "facts_ready" }, { memoryStage: "facts_ready" }]);
+    const facts = await db.memoryFact.findMany({ where: { workspaceId, sourceId: { in: refs }, content: sentence } });
+    expect(facts).toHaveLength(2);
+    expect([70, 85]).toContain(facts[0].freshnessScore);
+    expect(facts[1].freshnessScore).toBe(facts[0].freshnessScore);
+  }, 45_000);
 });

@@ -6,6 +6,7 @@ import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { memoryFactData } from "@/lib/memory/memory-fact.service";
+import { type DueDateHint } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 
 const sourceRevision = z.string().regex(/^[a-f0-9]{64}$/);
@@ -63,12 +64,13 @@ export async function stageMeetingCsvFacts(
   source: NonNullable<Awaited<ReturnType<typeof readMeetingCsvFactSource>>>,
   actor: { workspaceId: string; userId: string; name: string },
   importItemId: string,
+  overdueHints: readonly DueDateHint[],
 ) {
   const { workspaceId, userId, name } = actor;
   const drafts = extractMeetingFactDrafts({
     workspaceId, actorUserId: userId, actorName: name, actorType: ActorType.USER,
     sourcePage: "/imports", meeting: source.meeting,
-  }).map(draft => ({ ...draft, title: Array.from(draft.title).slice(0, 191).join("") }));
+  }, overdueHints).map(draft => ({ ...draft, title: Array.from(draft.title).slice(0, 191).join("") }));
   const originalFacts = await tx.memoryFact.findMany({
     where: { workspaceId, sourceType: SourceType.MEETING_NOTE, sourceId: source.meeting.id },
     select: {

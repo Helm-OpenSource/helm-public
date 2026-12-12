@@ -25,6 +25,7 @@ import {
 } from "@/lib/imports/meeting-csv-facts";
 import { opportunityCsvErrors, readOpportunityCsvRow } from "@/lib/imports/opportunity-csv-row";
 import { canManageWorkspaceMemory } from "@/lib/memory/permissions";
+import { dueDateHintKinds, overdueHintKindsAt } from "@/lib/memory/shared";
 
 export type WorkspaceCsvType = "contacts" | "opportunities";
 type DurableCsvType = WorkspaceCsvType | "meetings";
@@ -218,18 +219,23 @@ async function findJob(tx: Tx, actor: Actor, type: DurableCsvType, operationKey:
   });
 }
 
-const meetingCsvInputContext = z.object({ meetingStartsAt: z.array(z.string().nullable()) }).strict();
+const meetingCsvInputContext = z.object({
+  meetingStartsAt: z.array(z.string().nullable()),
+  factsOverdueHints: z.array(z.array(z.enum(dueDateHintKinds))).optional(),
+}).strict();
 
-function readMeetingStarts(summaryJson: string | null, totalRows: number) {
+function readMeetingInputContext(summaryJson: string | null, totalRows: number) {
   try {
-    const { meetingStartsAt } = meetingCsvInputContext.parse(JSON.parse(summaryJson ?? "null"));
-    if (meetingStartsAt.length !== totalRows) throw new Error();
-    return meetingStartsAt.map(instant => {
+    const context = meetingCsvInputContext.parse(JSON.parse(summaryJson ?? "null"));
+    if (context.meetingStartsAt.length !== totalRows ||
+        (context.factsOverdueHints && context.factsOverdueHints.length !== totalRows)) throw new Error();
+    const starts = context.meetingStartsAt.map(instant => {
       if (instant === null) return null;
       const date = new Date(instant);
       if (date.toISOString() !== instant) throw new Error();
       return date;
     });
+    return { context, starts };
   } catch {
     throw new WorkspaceCsvError("processing_closed");
   }
@@ -466,7 +472,7 @@ async function applyCsvRows(actor: Actor, type: DurableCsvType, input: CsvSubmis
   if (input.expectedHash !== undefined && input.expectedHash !== contentHash) throw new WorkspaceCsvError("operation_conflict");
   const job = await begin(actor, type, input.operationKey, contentHash, rows);
   if (job.status === ImportJobStatus.COMPLETED) return true;
-  const meetingStarts = type === "meetings" ? readMeetingStarts(job.summaryJson, job.totalRecords) : null;
+  const meetingStarts = type === "meetings" ? readMeetingInputContext(job.summaryJson, job.totalRecords).starts : null;
   for (const [index, row] of rows.entries()) {
     try {
       await transaction(async tx => {
@@ -571,11 +577,21 @@ async function advanceMeetingFactRow(
 
 export async function runMeetingCsvFactStage(actor: Actor, operationKey: string) {
   assertOperation(operationKey);
-  const job = await transaction(async tx => {
+  const { job, overdueHints } = await transaction(async tx => {
     await authorize(tx, actor, "meetings", "facts");
-    const found = await findJob(tx, actor, "meetings", operationKey);
-    if (!found) throw new WorkspaceCsvError("not_found");
-    return found;
+    const job = await findJob(tx, actor, "meetings", operationKey);
+    if (!job) throw new WorkspaceCsvError("not_found");
+    const { context, starts } = readMeetingInputContext(job.summaryJson, job.totalRecords);
+    if (context.factsOverdueHints) return { job, overdueHints: context.factsOverdueHints };
+    await assertProcessing(tx, actor.workspaceId);
+    // Freeze the first run's local calendar and scoring time for every row, including rows still awaiting import.
+    const now = Date.now();
+    const overdueHints = starts.map(start => start ? overdueHintKindsAt(start, now) : []);
+    await tx.importJob.update({
+      where: { id: job.id },
+      data: { summaryJson: JSON.stringify({ ...context, factsOverdueHints: overdueHints }) },
+    });
+    return { job, overdueHints };
   });
   for (let rowNumber = 2; rowNumber < job.totalRecords + 2; rowNumber++) {
     try {
@@ -589,7 +605,9 @@ export async function runMeetingCsvFactStage(actor: Actor, operationKey: string)
           await advanceMeetingFactRow(tx, row.item, { memoryStage: "source_changed", sourceRevision });
           return;
         }
-        const facts = await stageMeetingCsvFacts(tx, source, { workspaceId: actor.workspaceId, userId: actor.userId, name: row.actorName }, row.item.id);
+        const facts = await stageMeetingCsvFacts(
+          tx, source, { workspaceId: actor.workspaceId, userId: actor.userId, name: row.actorName }, row.item.id, overdueHints[rowNumber - 2],
+        );
         await advanceMeetingFactRow(tx, row.item, { memoryStage: "facts_ready", sourceRevision, facts });
       });
     } catch (error) {

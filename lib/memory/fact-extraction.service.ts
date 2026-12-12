@@ -3,8 +3,10 @@ import {
   deriveOverdueFlag,
   inferFactType,
   inferObjectTypeFromContext,
+  matchDueDateHint,
   parseDueDateHint,
   splitIntoSentences,
+  type DueDateHint,
 } from "@/lib/memory/shared";
 
 export type MeetingFactExtractionInput = {
@@ -56,7 +58,7 @@ export type MeetingFactDraft = {
   createdBySystem?: boolean;
 };
 
-export function extractMeetingFactDrafts(input: MeetingFactExtractionInput) {
+export function extractMeetingFactDrafts(input: MeetingFactExtractionInput, overdueHints?: readonly DueDateHint[]) {
   const { meeting } = input;
   const note = meeting.note;
   if (!note) return [];
@@ -99,6 +101,10 @@ export function extractMeetingFactDrafts(input: MeetingFactExtractionInput) {
     if (seen.has(key)) continue;
     seen.add(key);
 
+    const hint = overdueHints && matchDueDateHint(sentence);
+    const overdue = overdueHints
+      ? hint !== undefined && overdueHints.includes(hint)
+      : deriveOverdueFlag({ dueDate: parseDueDateHint(meeting.startsAt, sentence) });
     drafts.push({
       workspaceId: input.workspaceId,
       actorName: input.actorName,
@@ -114,7 +120,7 @@ export function extractMeetingFactDrafts(input: MeetingFactExtractionInput) {
       sourceId: meeting.id,
       confidence: factType === MemoryFactType.PREFERENCE ? 80 : 70,
       importance: factType === MemoryFactType.RISK_SIGNAL || factType === MemoryFactType.NEXT_STEP ? 82 : 68,
-      freshnessScore: deriveOverdueFlag({ dueDate: parseDueDateHint(meeting.startsAt, sentence) }) ? 85 : 70,
+      freshnessScore: overdue ? 85 : 70,
       normalizedValue: {
         meetingId: meeting.id,
         meetingTitle: meeting.title,
