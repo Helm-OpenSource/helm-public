@@ -28,6 +28,7 @@ type Connection = {
   lastFailureCode: string | null;
   memberName?: string | null;
   memberEmail?: string | null;
+  externalMemberScope?: string | null;
 };
 
 type Overview = {
@@ -348,7 +349,9 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
   return <table className="w-full text-sm"><thead><tr className="text-left">
     {showMember && <th>成员</th>}<th>客户端</th><th>设备</th><th>状态</th><th>申请时间</th><th>到期</th><th>最近使用</th><th /></tr></thead>
     <tbody>{rows.map(row => <tr key={row.id} className="border-t align-top">
-      {showMember && <td>{row.memberName ?? row.memberEmail ?? "—"}</td>}
+      {showMember && <td>{row.memberName ?? row.memberEmail ?? "—"}
+        {row.externalMemberScope && <div className="text-xs text-muted-foreground">External member · {row.externalMemberScope}</div>}
+      </td>}
       <td>{clientLabel(row.clientType)}</td>
       <td>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
         {row.resourceType === SHARED_BUSINESS_READ_RESOURCE && <div className="text-xs text-muted-foreground">共享业务（只读）{row.destinationPolicyRef && ` · 用途策略：${row.destinationPolicyRef}`}</div>}

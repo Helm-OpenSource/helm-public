@@ -49,9 +49,9 @@ const capabilityIds = (max: number) => z.array(z.string().refine(isCapabilityId)
 export const requestedCapabilitiesSchema = capabilityIds(MAX_REQUESTED_CAPABILITIES);
 export const offeredBusinessActionCapabilitiesSchema = capabilityIds(MAX_OFFERED_CAPABILITIES);
 
-// Legacy arrays are internal approvals. An external approval binds the
-// approved capabilities to the exact member surface that requested them.
-// Only an authorized connection decision may persist this external form.
+// Legacy arrays belong to internal members. The external form binds a
+// request to its member surface. Approval retains the same capabilities and
+// surface, and the connection status determines when they can be used.
 export const BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA = "helm.business-action-external-approval/v1";
 const externalApprovalSchema = z.object({
   schema: z.literal(BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA),
