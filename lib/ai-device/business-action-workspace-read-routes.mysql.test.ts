@@ -230,9 +230,9 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
   let otherToken: string;
   let foreignMeeting: string;
   const prefix = randomUUID();
-  const meeting = (workspace = workspaceId) => db.meeting.create({ data: { workspaceId: workspace, title: "Synthetic meeting",
+  const meeting = (workspace = workspaceId, id?: string) => db.meeting.create({ data: { id, workspaceId: workspace, title: "Synthetic meeting",
     startsAt: new Date(), endsAt: new Date() } });
-  const session = (meetingId: string, timestamp: Date) => db.runtimeSession.create({ data: { workspaceId, meetingId,
+  const session = (meetingId: string, timestamp: Date, id?: string) => db.runtimeSession.create({ data: { id, workspaceId, meetingId,
     sessionKey: randomUUID(), label: "Fixture", currentStage: "test", boundaryNote: "fixture", createdAt: timestamp } });
   const candidate = (runtimeSessionId: string, suffix: string, data: Partial<Prisma.MemoryCandidateUncheckedCreateInput> = {}) =>
     db.memoryCandidate.create({ data: { workspaceId, runtimeSessionId, id: `${prefix}-${suffix}`, candidateKey: `${prefix}-${suffix}`,
@@ -354,7 +354,7 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
   });
 
   it("paginates fixed candidates, retains a newer daily snapshot, and rejects both reads and writes after role loss", async () => {
-    const selected = await meeting();
+    const selected = await meeting(workspaceId, "meeting-import-a");
     const noSession = await meeting();
     const key = randomUUID();
     expect((await post(noSession.id, key)).status).toBe(404);
@@ -363,13 +363,15 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
     snapshotDate.setUTCHours(0, 0, 0, 0);
     await db.coordinationMetricsDaily.create({ data: { workspaceId, metricDate: snapshotDate, activeSessions: 111,
       updatedAt: new Date(now.getTime() + 600_000) } });
-    const runtime = await session(selected.id, now);
-    for (let index = 0; index < 21; index += 1) await candidate(runtime.id, `page-${String(index).padStart(2, "0")}`);
+    const runtime = await session(selected.id, now, "Runtime_import_a");
+    const candidateIds = [...Array.from({ length: 19 }, (_, index) => `a-import-${String(index).padStart(2, "0")}`), "B_import_19", "c-import-20"];
+    for (const id of candidateIds.toReversed()) await candidate(runtime.id, id, { id });
     const first = await parse(await post(selected.id, key));
-    expect(first).toMatchObject({ pending: 1, totalCandidates: 21, metricsState: "PENDING" });
-    expect(first.items).toHaveLength(20);
+    expect(first).toMatchObject({ meetingId: selected.id, runtimeSessionId: runtime.id, pending: 1, totalCandidates: 21,
+      metricsState: "PENDING", nextCursor: "B_import_19" });
+    expect(first.items.map((item: { candidateId: string }) => item.candidateId)).toEqual(candidateIds.slice(0, 20));
     const second = await parse(await get(selected.id, key, token, first.nextCursor));
-    expect(second).toMatchObject({ nextCursor: null, items: [{ state: "PENDING" }] });
+    expect(second).toMatchObject({ nextCursor: null, items: [{ candidateId: "c-import-20", state: "PENDING" }] });
     expect(await parse(await post(selected.id, key))).toMatchObject({ pending: 0, metricsState: "NEWER_SNAPSHOT_KEPT", createdPromotions: 21 });
     expect((await db.coordinationMetricsDaily.findUniqueOrThrow({ where: { workspaceId_metricDate: { workspaceId, metricDate: snapshotDate } } })).activeSessions).toBe(111);
     await db.membership.update({ where: { id: member.membershipId }, data: { role: "MEMBER" } });

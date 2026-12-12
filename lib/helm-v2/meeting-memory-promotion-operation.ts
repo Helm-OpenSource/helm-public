@@ -15,10 +15,10 @@ import { buildMetricDate } from "./runtime-upgrade-handoff";
 import { readRuntimeCoordinationMetrics, recordExplicitRuntimeMemoryPromotion } from "./runtime-upgrade";
 
 export const runtimePromotionOperationKey = z.uuid().transform(key => key.toLowerCase());
-export const runtimePromotionMeetingId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
-export const runtimePromotionInput = z.strictObject({ meetingId: runtimePromotionMeetingId, operationKey: runtimePromotionOperationKey.optional() });
-export const runtimePromotionResultInput = z.strictObject({ meetingId: runtimePromotionMeetingId,
-  operationKey: runtimePromotionOperationKey, cursor: runtimePromotionMeetingId.nullable() });
+const runtimePromotionReference = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+export const runtimePromotionInput = z.strictObject({ meetingId: runtimePromotionReference, operationKey: runtimePromotionOperationKey.optional() });
+export const runtimePromotionResultInput = z.strictObject({ meetingId: runtimePromotionReference,
+  operationKey: runtimePromotionOperationKey, cursor: runtimePromotionReference.nullable() });
 const nonnegative = z.number().int().nonnegative();
 const snapshotSchema = z.strictObject({ activeSessions: nonnegative, actionReadyCount: nonnegative, reviewNeededCount: nonnegative,
   waitingOnSignalCount: nonnegative, waitingOnAuthorityCount: nonnegative, capabilityGapCount: nonnegative, openProblemSpaces: nonnegative });
@@ -158,10 +158,16 @@ async function view(tx: Prisma.TransactionClient, operation: RuntimeMemoryPromot
     tx.runtimeMemoryPromotionItem.findMany({ where: { ...where, ...(cursor ? { candidateId: { gt: cursor } } : {}) },
       select: { candidateId: true, state: true, promotionId: true, disposition: true }, orderBy: { candidateId: "asc" }, take: pageSize + 1 }),
   ]);
-  const items = page.slice(0, pageSize);
-  return { operationKey: key, meetingId: operation.meetingId, runtimeSessionId: operation.runtimeSessionId, capturedAt: operation.capturedAt,
+  const items = page.slice(0, pageSize).map(item => ({
+    candidateId: runtimePromotionReference.parse(item.candidateId),
+    promotionId: item.promotionId === null ? null : runtimePromotionReference.parse(item.promotionId),
+    state: item.state,
+    disposition: item.disposition,
+  }));
+  return { operationKey: key, meetingId: runtimePromotionReference.parse(operation.meetingId),
+    runtimeSessionId: runtimePromotionReference.parse(operation.runtimeSessionId), capturedAt: operation.capturedAt,
     metricDate: operation.metricDate, metricsState: current.metricsState, createdPromotions, totalCandidates, pending, items,
-    nextCursor: page[pageSize] ? page[pageSize - 1].candidateId : null };
+    nextCursor: page[pageSize] ? items[pageSize - 1].candidateId : null };
 }
 
 export type RuntimePromotionResult = Awaited<ReturnType<typeof view>>;
