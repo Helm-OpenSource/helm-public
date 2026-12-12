@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { type MemoryFact, type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { POST as correctFactRequest } from "@/app/api/memory/facts/[id]/correct/route";
 import { correctMemoryFactAction } from "@/features/memory/actions";
 import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
-import { importMeetingCsvRows, previewMeetingCsvRows, runMeetingCsvFactStage } from "@/lib/imports/workspace-csv.service";
+import { importMeetingCsvRows, previewMeetingCsvRows, readMeetingCsvProgress, runMeetingCsvFactStage } from "@/lib/imports/workspace-csv.service";
 import {
   confirmMemoryFact, correctMemoryFact, deleteMemoryFact, getCorrections, invalidateMemoryFact,
 } from "@/lib/memory/correction.service";
@@ -41,7 +42,7 @@ it("runs memory correction verification in the protected MySQL job after migrati
 
 const snapshot = (fact: MemoryFact) => ({
   title: fact.title, content: fact.content, status: fact.status, confidence: fact.confidence,
-  normalizedValue: JSON.parse(fact.normalizedValue ?? "{}"),
+  normalizedValue: fact.normalizedValue === null ? null : JSON.parse(fact.normalizedValue),
 });
 
 (required ? describe.sequential : describe.skip)("memory correction ledger on MySQL", () => {
@@ -59,6 +60,16 @@ const snapshot = (fact: MemoryFact) => ({
     normalizedValue: JSON.stringify({ original: "Fixture observation", references: Array.from({ length: 12 }, (_, index) => `source-${index}`) }),
   } });
 
+  async function browserSession() {
+    web.sessionKey = randomUUID();
+    const session = await db.authSession.create({ data: {
+      userId: adminId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: createHash("sha256").update(web.sessionKey).digest("hex"),
+      expiresAt: new Date(Date.now() + 300_000),
+    } });
+    return { workspaceId, userId: adminId, sessionId: session.id, channel: "browser" } as const;
+  }
+
   beforeAll(async () => {
     const [home, foreign] = await Promise.all(["memory-corrections", "other-workspace"].map(label => db.workspace.create({
       data: { name: label, slug: `${label}-${suffix}` },
@@ -71,13 +82,7 @@ const snapshot = (fact: MemoryFact) => ({
   afterAll(() => db.$disconnect());
 
   it("keeps the entire old and new fact through the normal web correction", async () => {
-    web.sessionKey = randomUUID();
-    const session = await db.authSession.create({ data: {
-      userId: adminId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
-      sessionKeyHash: createHash("sha256").update(web.sessionKey).digest("hex"),
-      expiresAt: new Date(Date.now() + 300_000),
-    } });
-    const browser = { workspaceId, userId: adminId, sessionId: session.id, channel: "browser" } as const;
+    const browser = await browserSession();
     const note = `${"合成会议纪要".repeat(14)}📆。`;
     const csvText = `title,date,notes\nSynthetic meeting,2026-12-01T09:00:00Z,${note}`;
     const preview = await previewMeetingCsvRows(browser, { csvText });
@@ -104,6 +109,51 @@ const snapshot = (fact: MemoryFact) => ({
     const audit = await db.auditLog.findFirstOrThrow({ where: { workspaceId, actionType: "MEMORY_FACT_CORRECTED", targetId: fact.id } });
     expect(audit.userId).toBe(adminId);
     expect(await db.eventLog.count({ where: { workspaceId, eventName: "memory_fact_corrected", targetId: fact.id } })).toBe(1);
+
+    const original = await readMeetingCsvProgress(browser, operationKey);
+    expect(await importMeetingCsvRows(browser, { csvText, expectedHash: preview.contentHash, operationKey })).toEqual(original);
+    expect(await runMeetingCsvFactStage(browser, operationKey)).toEqual(original);
+    expect(await db.memoryFact.findUniqueOrThrow({ where: { id: fact.id } })).toEqual(updated);
+    expect(await db.memoryCorrection.count({ where: { workspaceId, memoryFactId: fact.id } })).toBe(1);
+  }, 60_000);
+
+  it("records what the normal API actually persisted when it accepts a flexible correction record", async () => {
+    await browserSession();
+    const structured = await seedFact("Existing structured fact");
+    const empty = await seedFact("Legacy fact without normalized content");
+    const nullable = await db.memoryFact.update({ where: { id: empty.id }, data: { normalizedValue: null } });
+    const legacy = await seedFact("Legacy-compatible structured replacement");
+    const extension = "Ignored extension value";
+    const arrayValue = [{ label: "Previously accepted array value", verified: true }];
+    const cases = [
+      { fact: structured, afterValue: { title: 42, content: ["wrong type"], confidence: "99", status: false,
+        normalizedValue: null, extension }, expected: snapshot(structured) },
+      { fact: nullable, afterValue: { content: "Updated nullable fact 📆", normalizedValue: null, extension },
+        expected: { ...snapshot(nullable), content: "Updated nullable fact 📆" } },
+      { fact: legacy, afterValue: { content: "Updated array-valued fact", normalizedValue: arrayValue, extension },
+        expected: { ...snapshot(legacy), content: "Updated array-valued fact", normalizedValue: arrayValue } },
+    ];
+    for (const { fact, afterValue, expected } of cases) {
+      const request = new Request(`https://example.test/api/memory/facts/${fact.id}/correct`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ correctionType: "CONTENT_UPDATE", afterValue }),
+      });
+      const response = await correctFactRequest(request, { params: Promise.resolve({ id: fact.id }) });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ success: true, data: { updatedContent: expected.content } });
+      const current = await db.memoryFact.findUniqueOrThrow({ where: { id: fact.id } });
+      expect(snapshot(current)).toEqual(expected);
+      const [correction] = await getCorrections({ workspaceId, memoryFactId: fact.id });
+      const audit = await db.auditLog.findFirstOrThrow({
+        where: { workspaceId, targetId: fact.id, actionType: "MEMORY_FACT_CORRECTED" },
+      });
+      const event = await db.eventLog.findFirstOrThrow({
+        where: { workspaceId, targetId: fact.id, eventName: "memory_fact_corrected" },
+      });
+      expect.soft(JSON.parse(correction.afterValue ?? "")).toEqual(expected);
+      expect.soft(JSON.parse(audit.payload ?? "").afterValue).toEqual(expected);
+      expect.soft(JSON.parse(event.metadata ?? "").afterValue).toEqual(expected);
+    }
   }, 60_000);
 
   it("retains all correction fields and the exact predecessor under concurrent edits", async () => {

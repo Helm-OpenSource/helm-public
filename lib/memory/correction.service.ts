@@ -124,20 +124,20 @@ export async function confirmMemoryFact(input: FactCorrectionInput) {
   return { fact: updated, correction };
 }
 
+function factCorrectionSnapshot(fact: MemoryFact, fallback: unknown = fact.normalizedValue) {
+  return {
+    title: fact.title,
+    content: fact.content,
+    status: fact.status,
+    confidence: fact.confidence,
+    normalizedValue: safeParseJson<unknown>(fact.normalizedValue, fallback),
+  };
+}
+
 export async function correctMemoryFact(input: CorrectInput) {
   const { fact, updated, correction, previous, next } = await writeFactCorrection(input, async (tx, fact) => {
-    const previous = {
-      title: fact.title,
-      content: fact.content,
-      status: fact.status,
-      confidence: fact.confidence,
-      normalizedValue: safeParseJson<Record<string, unknown>>(fact.normalizedValue, {}),
-    };
-
-    const next: typeof previous = {
-      ...previous,
-      ...input.afterValue,
-    };
+    const previous = factCorrectionSnapshot(fact, {});
+    const requested = { ...previous, ...input.afterValue };
 
     // The status effect must follow the correctionType, not just an optional
     // afterValue.status. Previously an INVALIDATE/DELETE correction submitted
@@ -146,7 +146,7 @@ export async function correctMemoryFact(input: CorrectInput) {
     // feeding briefings/retrieval. An explicit afterValue.status still wins (e.g.
     // STATUS_CHANGE); otherwise INVALIDATE -> INVALID and DELETE -> ARCHIVED,
     // consistent with the dedicated invalidate/delete paths.
-    // Check the EXPLICITLY-supplied afterValue.status (not next.status, which
+    // Check the EXPLICITLY-supplied afterValue.status (not requested.status, which
     // always inherits the fact's current status via the spread and would make the
     // correctionType branch unreachable).
     const correctedStatus: MemoryStatus =
@@ -157,20 +157,19 @@ export async function correctMemoryFact(input: CorrectInput) {
           : input.correctionType === MemoryCorrectionType.DELETE
             ? MemoryStatus.ARCHIVED
             : fact.status;
-    // Keep the ledger's afterValue consistent with what the fact actually became.
-    next.status = correctedStatus;
-
     const updated = await tx.memoryFact.update({
       where: { id: fact.id },
       data: {
-        title: typeof next.title === "string" ? next.title : fact.title,
-        content: typeof next.content === "string" ? next.content : fact.content,
-        confidence: typeof next.confidence === "number" ? next.confidence : fact.confidence,
-        normalizedValue: next.normalizedValue ? jsonStringify(next.normalizedValue) : fact.normalizedValue,
+        title: typeof requested.title === "string" ? requested.title : fact.title,
+        content: typeof requested.content === "string" ? requested.content : fact.content,
+        confidence: typeof requested.confidence === "number" ? requested.confidence : fact.confidence,
+        normalizedValue: requested.normalizedValue ? jsonStringify(requested.normalizedValue) : fact.normalizedValue,
         status: correctedStatus,
       },
     });
 
+    // Some accepted records contain values the fact update does not use.
+    const next = factCorrectionSnapshot(updated);
     const correction = await tx.memoryCorrection.create({
       data: {
         workspaceId: input.workspaceId,
