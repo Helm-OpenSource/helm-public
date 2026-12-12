@@ -264,6 +264,72 @@ mysql("business action confirmations against MySQL", () => {
     expect((await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } })).status).toBe("confirmed");
   });
 
+  it.each([
+    ["grant", "prepare"], ["connection", "prepare"],
+    ["grant", "confirm"], ["connection", "confirm"],
+    ["grant", "reject"], ["connection", "reject"],
+    ["grant", "consume"], ["connection", "consume"],
+  ] as const)("refuses %s expiry while %s waits on its authorization read", async (expiry, action) => {
+    const intent = operation();
+    const ref = action === "prepare" ? null : (await prepare(intent)).confirmationRef;
+    if (ref && action === "consume") await confirm(ref);
+    const tickets = { where: { connectionId: actor.connectionId }, orderBy: { id: "asc" as const } };
+    const before = await db.businessActionConfirmation.findMany(tickets);
+    const audits = await db.auditLog.count({ where: { targetType: "BusinessActionConfirmation", userId: actor.userId } });
+    const workspace = await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } });
+    const grant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: actor.connectionId } });
+    const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: actor.connectionId } });
+    const locked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const blocker = db.$transaction(async tx => {
+      if (expiry === "grant") {
+        await tx.$queryRaw`SELECT id FROM AiDeviceGrant WHERE id = ${grant.id} FOR UPDATE`;
+      } else {
+        await tx.$queryRaw`SELECT id FROM MemberAgentConnection WHERE id = ${connection.id} FOR UPDATE`;
+      }
+      locked.resolve();
+      await release.promise;
+      if (expiry === "grant") {
+        await tx.$executeRaw`UPDATE AiDeviceGrant SET expiresAt = UTC_TIMESTAMP(3) WHERE id = ${grant.id}`;
+      } else {
+        await tx.$executeRaw`UPDATE MemberAgentConnection SET claimDeadlineAt = UTC_TIMESTAMP(3) WHERE id = ${connection.id}`;
+      }
+    }, { timeout: 10_000 });
+    await locked.promise;
+
+    const apply = async () => {
+      if (ref === null) return prepare(intent);
+      if (action === "confirm" || action === "reject") return decideBusinessActionConfirmation(website, ref, { kind: action });
+      return run(async tx => {
+        await consumeBusinessActionConfirmation(tx, actor, ref, intent);
+        await tx.workspace.update({ where: { id: actor.workspaceId }, data: { name: "Expired authorization effect" } });
+      });
+    };
+    const attempt = Promise.allSettled([apply()]);
+    const observed = await Promise.race([
+      attempt.then(() => "settled"),
+      new Promise(resolve => setTimeout(() => resolve("waiting"), 250)),
+    ]);
+    release.resolve();
+    const [write, authorization] = await Promise.allSettled([attempt, blocker]);
+    if (expiry === "grant") {
+      await db.aiDeviceGrant.update({ where: { id: grant.id }, data: { expiresAt: grant.expiresAt } });
+    } else {
+      await db.memberAgentConnection.update({ where: { id: connection.id }, data: { claimDeadlineAt: connection.claimDeadlineAt } });
+    }
+    expect(observed).toBe("waiting");
+    expect(authorization.status).toBe("fulfilled");
+    if (write.status === "rejected") throw write.reason;
+    const [outcome] = write.value;
+    expect(outcome).toMatchObject({
+      status: "rejected", reason: { code: ref === null ? "not_found" : "confirmation_expired" },
+    });
+    expect(await db.businessActionConfirmation.findMany(tickets)).toEqual(before);
+    expect(await db.auditLog.count({ where: { targetType: "BusinessActionConfirmation", userId: actor.userId } })).toBe(audits);
+    expect((await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } })).name).toBe(workspace.name);
+    if (ref && action !== "consume") await cancel(ref);
+  }, 15_000);
+
   it("requires real password re-verification and persists only proof timestamps", async () => {
     const intent = { ...operation(), reauth: true };
     const { confirmationRef: ref } = await prepare(intent);

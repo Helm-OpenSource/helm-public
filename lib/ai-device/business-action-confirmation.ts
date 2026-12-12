@@ -90,7 +90,16 @@ async function connectionStanding(tx: Prisma.TransactionClient, actor: Omit<Conf
     throw new BusinessActionConfirmationError("not_found");
   }
   if (!sameGenerations(grant, standing.generations)) throw new BusinessActionConfirmationError("reauthentication_required");
-  return { grantId: grant.id, deviceLabel: connection.deviceLabel, passwordSetAt: standing.generations.passwordSetAt };
+  return {
+    grantId: grant.id, deviceLabel: connection.deviceLabel, passwordSetAt: standing.generations.passwordSetAt,
+    authorizationExpiresAt: new Date(Math.min(standing.notAfter, grant.expiresAt.getTime())),
+  };
+}
+
+async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
+  const now = await aiDeviceNow(tx);
+  if (expiresAt <= now) throw new BusinessActionConfirmationError("not_found");
+  return now;
 }
 
 async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmation, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
@@ -115,7 +124,7 @@ export async function prepareBusinessActionConfirmation(
   // either the operation key or the number of live pending tickets.
   await tx.$queryRaw`SELECT id FROM Membership WHERE workspaceId = ${actor.workspaceId} AND userId = ${actor.userId} FOR UPDATE`;
   const now = await aiDeviceNow(tx);
-  const { grantId } = await connectionStanding(tx, actor, now);
+  const { grantId, authorizationExpiresAt } = await connectionStanding(tx, actor, now);
   const existing = await tx.businessActionConfirmation.findUnique({
     where: { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } },
   });
@@ -124,20 +133,22 @@ export async function prepareBusinessActionConfirmation(
     if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
       throw new BusinessActionConfirmationError("idempotency_conflict");
     }
-    return receipt(existing, now);
+    return receipt(existing, await authorizedTime(tx, authorizationExpiresAt));
   }
   const pending = await tx.businessActionConfirmation.count({
     where: { connectionId: actor.connectionId, status: "pending", expiresAt: { gt: now } },
   });
   if (pending >= PENDING_LIMIT) throw new BusinessActionConfirmationError("pending_limit");
+  const writeTime = await authorizedTime(tx, authorizationExpiresAt);
   const row = await tx.businessActionConfirmation.create({ data: {
     userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
     capability: actor.capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
     reauth: intent.reauth, status: "pending",
-    createdAt: now, expiresAt: new Date(now.getTime() + PENDING_MS),
+    createdAt: writeTime, expiresAt: new Date(writeTime.getTime() + PENDING_MS),
   } });
   await audit(tx, row, "PREPARED");
-  return receipt(row, now);
+  // Roll back both rows if the create or audit write waited past authorization.
+  return receipt(row, await authorizedTime(tx, authorizationExpiresAt));
 }
 
 async function findTicket(
@@ -197,19 +208,20 @@ export async function decideBusinessActionConfirmation(website: WebsiteSession, 
     const row = await findTicket(tx, website, ref, true);
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
-    const { passwordSetAt } = await connectionStanding(tx, row, now, row.grantId);
+    const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, row.grantId);
     requireState(row, "pending", now);
     if (decision.kind === "confirm" && row.reauth && !devicePasswordProofMatches(proof, website.userId, passwordSetAt, now)) {
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
+    const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
     const count = decision.kind === "confirm"
       ? await tx.$executeRaw`UPDATE BusinessActionConfirmation
           SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE),
               confirmedSessionId = ${website.authSessionId}, method = 'website',
               passwordVerifiedAt = ${verifiedAt}, passwordSetAt = ${row.reauth ? passwordSetAt : null}
-          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${session.expiresAt} > UTC_TIMESTAMP(3)`
+          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`
       : await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'rejected'
-          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${session.expiresAt} > UTC_TIMESTAMP(3)`;
+          WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`;
     requireOne(count);
     await audit(tx, row, decision.kind === "confirm" ? "CONFIRMED" : "REJECTED");
     return receipt(await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } }), now);
@@ -249,15 +261,15 @@ export async function consumeBusinessActionConfirmation(
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
   const now = await aiDeviceNow(tx);
-  const { passwordSetAt } = await connectionStanding(tx, row, now, row.grantId);
+  const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, row.grantId);
   requireState(row, "confirmed", now);
   if (row.method !== "website" || !row.confirmedAt || !row.confirmedSessionId ||
     (row.reauth && (!row.passwordVerifiedAt || row.passwordSetAt?.getTime() !== passwordSetAt?.getTime()))) {
     throw new BusinessActionConfirmationError("reauthentication_required");
   }
   const session = row.reauth ? await loadWebsiteSession(tx, { ...actor, authSessionId: row.confirmedSessionId }, now) : null;
-  const sessionDeadline = session ? Prisma.sql`AND ${session.expiresAt} > UTC_TIMESTAMP(3)` : Prisma.empty;
+  const deadline = session && session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
-    WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) ${sessionDeadline}`);
+    WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
   return { confirmationRef: row.id, confirmedAt: row.confirmedAt.toISOString(), method: row.method };
 }
