@@ -41,6 +41,7 @@ export default async function ProblemSpaceBriefPage({ params, searchParams }: {
       {result.brief ? (
         <article className="space-y-2">
           <h2 className="font-medium text-[color:var(--foreground)]">{result.brief.title}</h2>
+          <p className="text-sm leading-6 text-[color:var(--foreground)]">{result.brief.summary}</p>
           <pre className="whitespace-pre-wrap break-words text-sm leading-6 text-[color:var(--muted)]">{result.brief.markdown}</pre>
         </article>
       ) : <p role="status" className="text-sm text-[color:var(--muted-foreground)]">
