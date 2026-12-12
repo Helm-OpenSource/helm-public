@@ -1,15 +1,23 @@
-import { MemoryRelationType, MemoryStatus, SourceType, type Prisma } from "@prisma/client";
+import { MemoryRelationType, MemoryStatus, SourceType, type MemoryFact, type Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { lockWorkspaceMeeting } from "@/lib/memory/meeting-write-lock";
 
 export const meetingFactLinkLimit = 5;
-export const meetingLinkableFactStatuses: MemoryStatus[] = [MemoryStatus.ACTIVE, MemoryStatus.OBSERVED];
+const meetingLinkableFactStatuses: MemoryStatus[] = [MemoryStatus.ACTIVE, MemoryStatus.OBSERVED];
 
 export type MeetingFactLinkVersion = { id: string; updatedAt: string };
 
 export function meetingFactLinkVersion(fact: { id: string; updatedAt: Date }): MeetingFactLinkVersion {
   return { id: fact.id, updatedAt: fact.updatedAt.toISOString() };
+}
+
+export function selectMeetingFactLinkVersions(facts: readonly Pick<MemoryFact, "id" | "createdAt" | "updatedAt" | "status">[]) {
+  // Choose the same root and direction regardless of how either writer fetched the facts.
+  return facts.filter(fact => meetingLinkableFactStatuses.includes(fact.status))
+    .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id, "en-US"))
+    .slice(0, meetingFactLinkLimit + 1)
+    .map(meetingFactLinkVersion);
 }
 
 export async function meetingFactLinkVersionsMatch(

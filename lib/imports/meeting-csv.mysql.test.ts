@@ -16,6 +16,7 @@ import { createCommitment } from "@/lib/memory/commitment.service";
 import { correctMemoryFact, deleteMemoryFact, invalidateMemoryFact } from "@/lib/memory/correction.service";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/memory/meeting-fact-links";
+import { processMeetingMemory } from "@/lib/memory/meeting-memory-pipeline.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
@@ -1485,5 +1486,61 @@ async function inTimezone<T>(
     await registerOrdinaryMeetingFactLink({ ...ordinary, fromFact: meetingFactLinkVersion(later) });
     expect(await db.memoryLink.findMany({ where, orderBy: { id: "asc" } })).toEqual(stored);
     expect(await runMeetingCsvFactLinksStage(admin, input.operationKey)).toEqual(result);
+  }, 60_000);
+
+  it("uses the same live fact direction through the ordinary meeting pipeline and the CSV stage", async () => {
+    for (const order of ["ordinary-first", "csv-first", "concurrent"] as const) {
+      const input = await command(meet(`Meeting fact ordering ${order},${date},已经核对交付信息📆。下一次确认时间。`));
+      const imported = await importMeetingCsvRows(admin, input);
+      const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+      const seed = (idPrefix: string, content: string, instant: string, status: "ACTIVE" | "INVALID") => db.memoryFact.create({
+        data: { id: `${idPrefix}-${randomUUID()}`, workspaceId, objectType: "MEETING", objectId: meetingId,
+          sourceType: "MEETING_NOTE", sourceId: meetingId, factType: "NEXT_STEP", title: content, content, status, createdAt: new Date(instant) },
+      });
+      const later = await seed("a-later", "Existing later decision", "2026-01-02T10:00:00Z", "ACTIVE");
+      const earliest = await seed("b-earliest", "Existing earlier decision", "2026-01-01T10:00:00Z", "ACTIVE");
+      const withdrawn = await seed(order === "ordinary-first" ? "0-invalid" : "z-invalid", "Withdrawn old statement",
+        "2025-12-30T10:00:00Z", "INVALID");
+      const historic = await db.memoryLink.create({
+        data: { workspaceId, fromFactId: earliest.id, toFactId: later.id, relationType: "SUPPORTS", weight: 77 },
+      });
+      await runMeetingCsvFactStage(admin, input.operationKey);
+      const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+      const origin = await db.importItem.findFirstOrThrow({
+        where: { importJobId: job.id, externalType: "meeting_fact_links", externalId: "2" },
+      });
+      const selected = readMeetingCsvFactLinksReceipt(origin.normalizedPayload)?.sourceFacts?.map(fact => fact.id);
+      if (!selected?.length) throw new Error("Missing fact selection");
+      expect(selected[0]).toBe(earliest.id);
+      expect(selected[1]).toBe(later.id);
+      expect(selected).not.toContain(withdrawn.id);
+      const ordinary = () => processMeetingMemory({
+        workspaceId, meetingId, actorUserId: admin.userId, actorType: "USER", actorName: "Synthetic meeting owner",
+        sourcePage: "/meetings", suppressEvolutionRefresh: true,
+      });
+      const csv = () => runMeetingCsvFactLinksStage(admin, input.operationKey);
+      const checkLinks = async () => {
+        const links = await db.memoryLink.findMany({ where: { workspaceId, fromFact: { sourceId: meetingId } } });
+        expect(links).toContainEqual(historic);
+        const derived = links.filter(link => link.relationType === "DERIVED_FROM");
+        expect(derived).toHaveLength(selected.length - 1);
+        expect(derived).toEqual(expect.arrayContaining(selected.slice(1).map(fromFactId => expect.objectContaining({
+          fromFactId, toFactId: earliest.id, weight: 60,
+        }))));
+      };
+
+      if (order === "ordinary-first") {
+        await ordinary();
+        await checkLinks();
+        await csv();
+      } else if (order === "csv-first") {
+        await csv();
+        await checkLinks();
+        await ordinary();
+      } else {
+        await Promise.all([ordinary(), csv()]);
+      }
+      await checkLinks();
+    }
   }, 60_000);
 });

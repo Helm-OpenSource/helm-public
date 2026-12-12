@@ -14,7 +14,7 @@ import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extracti
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
-import { meetingFactLinkLimit, meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/memory/meeting-fact-links";
+import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeting-timeline";
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
@@ -336,10 +336,10 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
   const allFacts = [...existingFacts, ...createdFacts];
   const distillationCandidateSync = await syncDistillationCandidatesForMeetingFacts(input, allFacts);
   if (allFacts.length > 1) {
-    const toFact = meetingFactLinkVersion(allFacts[0]);
-    for (const fact of allFacts.slice(1, meetingFactLinkLimit + 1)) {
+    const [toFact, ...fromFacts] = selectMeetingFactLinkVersions(allFacts);
+    for (const fromFact of fromFacts) {
       await registerOrdinaryMeetingFactLink({
-        workspaceId: input.workspaceId, meetingId: meeting.id, fromFact: meetingFactLinkVersion(fact), toFact,
+        workspaceId: input.workspaceId, meetingId: meeting.id, fromFact, toFact,
       }).catch(() => null);
     }
   }
