@@ -305,7 +305,7 @@ const readElsewhere = "fixture.other.read";
     expect([result.status, result.headers.get("cache-control"), await result.json()]).toEqual([200, "no-store", {
       success: true, data: { state: "available", projection: "metadata_only", audience: "PLAYER_COACH",
         problemStatus: "WAITING_ON_SIGNAL", createdAt: createdAt.toISOString(), updatedAt: updatedAt.toISOString(),
-        webPath: `/api/helm-v2/runtime/problem-spaces/${own}/brief?audience=PLAYER_COACH` },
+        webPath: `/runtime/problem-spaces/${own}/brief?audience=PLAYER_COACH` },
     }]);
     expect(await getPlayerCoachQueue(workspaceId)).toEqual(queueBefore);
     expect(await db.edgeBrief.findMany({ where: { workspaceId }, orderBy: { id: "asc" } })).toEqual(rowsBefore);

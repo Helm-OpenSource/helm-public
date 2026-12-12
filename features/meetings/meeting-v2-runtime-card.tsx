@@ -46,6 +46,7 @@ import type { MeetingRuntimeSummary } from "@/lib/helm-v2/meeting-action-pack-ru
 import { buildCloseSettlementHandoffReadout } from "@/lib/helm-v2/close-settlement-handoff-readout";
 import { buildPersistedLifecycleTraceReadout } from "@/lib/helm-v2/persisted-lifecycle-trace-readout";
 import { buildTakeoverRemediationHandoffReadout } from "@/lib/helm-v2/takeover-remediation-handoff-readout";
+import { problemSpaceBriefPath } from "@/lib/helm-v2/runtime-upgrade-problem-space";
 import { formatMeetingDisplayText } from "@/features/meetings/display-copy";
 import { formatMeetingRuntimeDateLabel } from "@/features/meetings/meeting-v2-runtime-date-labels";
 
@@ -1872,6 +1873,12 @@ export function MeetingV2RuntimeCard({
                             <div className="flex flex-wrap items-center gap-2">
                               <p className="text-sm font-medium text-[color:var(--foreground)]">{item.title}</p>
                               <Badge variant={renderStatusVariant(item.status)}>{item.status}</Badge>
+                              <a
+                                href={problemSpaceBriefPath(item.id)}
+                                className="text-xs font-medium text-[color:var(--foreground)] underline underline-offset-2"
+                              >
+                                {english ? "View brief" : "查看简报"}
+                              </a>
                             </div>
                             <p className="mt-2 text-sm leading-6 text-[color:var(--muted)]">{item.summary}</p>
                             <p className="mt-2 text-xs leading-5 text-[color:var(--muted-foreground)]">

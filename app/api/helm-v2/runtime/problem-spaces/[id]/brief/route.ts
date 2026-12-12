@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { auditedBusinessActionRead, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import {
@@ -6,9 +5,13 @@ import {
   resolveApiValidationIssueMessage,
 } from "@/lib/i18n/api-message-locale";
 import { readProblemSpaceEdgeBrief } from "@/lib/helm-v2/runtime-upgrade";
+import {
+  DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE,
+  problemSpaceBriefAudienceSchema,
+  problemSpaceBriefPath,
+} from "@/lib/helm-v2/runtime-upgrade-problem-space";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
-const briefAudienceSchema = z.enum(["IC", "DRI", "PLAYER_COACH"]);
 const headers = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -18,7 +21,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { id } = await params;
-  const audience = briefAudienceSchema.safeParse(new URL(request.url).searchParams.get("audience") ?? "PLAYER_COACH");
+  const audience = problemSpaceBriefAudienceSchema.safeParse(
+    new URL(request.url).searchParams.get("audience") ?? DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE,
+  );
   if (!audience.success) {
     return Response.json(
       {
@@ -38,7 +43,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       if (!brief) return { state: "not_generated", audience: audience.data, problemStatus };
       // Stored text can include source excerpts, contact details and assignment notes.
       const webPath = /^c[a-z0-9]{24}$/.test(id)
-        ? `/api/helm-v2/runtime/problem-spaces/${id}/brief?audience=${audience.data}` : null;
+        ? problemSpaceBriefPath(id, audience.data) : null;
       return { state: "available", projection: "metadata_only", audience: brief.audience, problemStatus,
         createdAt: brief.createdAt, updatedAt: brief.updatedAt, webPath };
     }, () => Response.json({ error: { code: "problem_space_not_found" } }, { status: 404, headers }));
