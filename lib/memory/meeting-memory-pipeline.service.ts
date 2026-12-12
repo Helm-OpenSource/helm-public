@@ -1,5 +1,5 @@
 import { ordinaryPaidWriterClient } from "@/lib/llm/ordinary-paid-composition.service";
-import { ActionExecutionMode, ActionStatus, ActionType, ActorType, MemoryEntityType, MemoryRelationType, MemoryType, type ObjectType, RiskLevel, SourceType } from "@prisma/client";
+import { ActionExecutionMode, ActionStatus, ActionType, ActorType, MemoryRelationType, type ObjectType, RiskLevel, SourceType } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import { generatePostMeetingActionSuggestions } from "@/lib/ai";
 import { db } from "@/lib/db";
@@ -14,6 +14,7 @@ import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extracti
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
+import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeting-timeline";
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 
@@ -42,10 +43,6 @@ type MeetingMemoryDistillationCandidateSyncSummary = {
   }>;
   boundaryNote: string;
 };
-
-function trimSummary(input?: string | null) {
-  return input?.trim() || "会议已处理为结构化工作记忆。";
-}
 
 function uniqueFactObjectRefs(facts: MemoryFactObjectRef[]) {
   const seen = new Set<string>();
@@ -238,7 +235,7 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
       note: meeting.note,
     },
     fallback: {
-      summary: trimSummary(meeting.note.summary ?? meeting.note.keyDecisions ?? meeting.note.confirmations),
+      summary: meetingMemorySummary(meeting.note.summary ?? meeting.note.keyDecisions ?? meeting.note.confirmations),
       facts: fallbackFactDrafts,
       commitments: fallbackCommitmentDrafts,
       blockers: fallbackBlockerDrafts,
@@ -357,75 +354,8 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
     );
   }
 
-  const summary = trimSummary(llmExtraction.output.summary);
-  const timelineTasks = [
-    db.memoryEntry.create({
-      data: {
-        workspaceId: input.workspaceId,
-        meetingId: meeting.id,
-        companyId: meeting.companyId ?? undefined,
-        opportunityId: meeting.opportunityId ?? undefined,
-        entityType: MemoryEntityType.MEETING,
-        memoryType: MemoryType.SUMMARY,
-        title: "会议记忆已更新",
-        content: summary,
-        source: "记忆生成链路",
-      },
-    }),
-    ...(meeting.contacts[0]
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              contactId: meeting.contacts[0].id,
-              meetingId: meeting.id,
-              companyId: meeting.companyId ?? undefined,
-              opportunityId: meeting.opportunityId ?? undefined,
-              entityType: MemoryEntityType.CONTACT,
-              memoryType: MemoryType.RELATIONSHIP,
-              title: `${meeting.contacts[0].name} 相关会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-    ...(meeting.companyId
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              companyId: meeting.companyId,
-              meetingId: meeting.id,
-              opportunityId: meeting.opportunityId ?? undefined,
-              entityType: MemoryEntityType.COMPANY,
-              memoryType: MemoryType.SUMMARY,
-              title: `${meeting.company?.name ?? "公司"} 会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-    ...(meeting.opportunityId
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              opportunityId: meeting.opportunityId,
-              meetingId: meeting.id,
-              companyId: meeting.companyId ?? undefined,
-              entityType: MemoryEntityType.OPPORTUNITY,
-              memoryType: MemoryType.NEXT_STEP,
-              title: `${meeting.opportunity?.title ?? "机会"} 会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-  ];
-  await Promise.all(timelineTasks);
+  const summary = meetingMemorySummary(llmExtraction.output.summary);
+  await Promise.all(meetingTimelineEntries(input.workspaceId, meeting, summary).map(data => db.memoryEntry.create({ data })));
 
   const allFacts = [...existingFacts, ...createdFacts];
   const distillationCandidateSync = await syncDistillationCandidatesForMeetingFacts(input, allFacts);

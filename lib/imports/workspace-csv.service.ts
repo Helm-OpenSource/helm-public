@@ -29,6 +29,9 @@ import {
   createMeetingCsvRow, InvalidMeetingCsvRow, meetingCsvErrors, meetingCsvMemoryPending, readMeetingCsvRow, type MeetingCsvIssue,
 } from "@/lib/imports/meeting-csv-row";
 import {
+  meetingCsvTimelineItemType, readMeetingCsvTimelinePhase, stageMeetingCsvTimeline, type MeetingCsvTimelinePhase,
+} from "@/lib/imports/meeting-csv-timeline";
+import {
   readMeetingCsvFactPhase, readMeetingCsvFactSource, stageMeetingCsvFacts, type MeetingCsvFactPhase,
 } from "@/lib/imports/meeting-csv-facts";
 import { opportunityCsvErrors, readOpportunityCsvRow } from "@/lib/imports/opportunity-csv-row";
@@ -550,7 +553,7 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
       tx.importItem.findMany({
         where: {
           importJobId: job.id, workspaceId: actor.workspaceId,
-          externalType: { in: [meetingCsvBlockerItemType, meetingCsvCommitmentItemType] },
+          externalType: { in: [meetingCsvBlockerItemType, meetingCsvCommitmentItemType, meetingCsvTimelineItemType] },
           externalId: { not: meetingCsvCommitmentCalendar },
         },
         select: { externalId: true, externalType: true, normalizedPayload: true },
@@ -571,7 +574,11 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
         const blockers = receipt && readMeetingCsvBlockerPhase(receipt.normalizedPayload);
         const commitmentReceipt = phaseRows.get(`${meetingCsvCommitmentItemType}:${rowNumber}`);
         const commitmentPhase = commitmentReceipt && readMeetingCsvCommitmentReceipt(commitmentReceipt.normalizedPayload)?.phase;
-        if ((receipt && !blockers) || (commitmentReceipt && !commitmentPhase)) throw new WorkspaceCsvError("processing_closed");
+        const timelineReceipt = phaseRows.get(`${meetingCsvTimelineItemType}:${rowNumber}`);
+        const timeline = timelineReceipt && readMeetingCsvTimelinePhase(timelineReceipt.normalizedPayload);
+        if ((receipt && !blockers) || (commitmentReceipt && !commitmentPhase) || (timelineReceipt && !timeline)) {
+          throw new WorkspaceCsvError("processing_closed");
+        }
         const nextAction = commitmentPhase?.stage === "owner_changed" || commitmentPhase?.stage === "owner_unproven"
           ? "review_meeting_owner" as const
           : commitmentPhase?.stage === "calendar_unproven" ? "review_meeting_deadlines" as const
@@ -582,6 +589,7 @@ async function meetingCsvResult(actor: Actor, operationKey: string, operation: "
           ...(commitmentPhase && commitmentPhase.stage !== "pending" && {
             commitments: { ...commitmentPhase, ...(nextAction && { nextAction }) },
           }),
+          ...(timeline && { timeline }),
         } as const;
       }
       return { rowNumber, status: "failed", error: meetingCsvErrors.find(code => code === item.errorMessage) ?? "row_failed" } as const;
@@ -829,6 +837,77 @@ export async function runMeetingCsvCommitmentStage(actor: Actor, operationKey: s
       await transaction(async tx => {
         const row = await openMeetingCommitmentRow(tx, actor, operationKey, job.id, rowNumber);
         if (row) await recordMeetingCommitmentPhase(tx, actor.workspaceId, row, { stage: "failed" });
+      });
+    }
+  }
+  return meetingCsvResult(actor, operationKey, "facts");
+}
+
+async function openMeetingTimelineRow(tx: Tx, actor: Actor, operationKey: string, jobId: string, rowNumber: number) {
+  const row = await openMeetingMemoryRow(tx, actor, operationKey, jobId, rowNumber);
+  if (row?.phase.memoryStage !== "facts_ready") return null;
+  const key = { importJobId: jobId, externalType: meetingCsvTimelineItemType, externalId: String(rowNumber) };
+  const items = await tx.importItem.findMany({
+    where: { importJobId: jobId, externalId: key.externalId, workspaceId: actor.workspaceId,
+      externalType: { in: [meetingCsvBlockerItemType, meetingCsvCommitmentItemType, meetingCsvTimelineItemType] } },
+    select: { id: true, externalType: true, normalizedPayload: true },
+  });
+  const blocker = items.find(item => item.externalType === meetingCsvBlockerItemType);
+  const commitment = items.find(item => item.externalType === meetingCsvCommitmentItemType);
+  const previous = items.find(item => item.externalType === meetingCsvTimelineItemType);
+  if (previous) {
+    const phase = readMeetingCsvTimelinePhase(previous.normalizedPayload);
+    if (!phase) throw new WorkspaceCsvError("processing_closed");
+    if (phase.stage !== "failed") return null;
+  }
+  if (!blocker || readMeetingCsvBlockerPhase(blocker.normalizedPayload)?.stage !== "ready"
+      || !commitment || readMeetingCsvCommitmentReceipt(commitment.normalizedPayload)?.phase.stage !== "ready") return null;
+  return { ...row, previous, key };
+}
+
+async function recordMeetingTimelinePhase(
+  tx: Tx, workspaceId: string, row: NonNullable<Awaited<ReturnType<typeof openMeetingTimelineRow>>>, phase: MeetingCsvTimelinePhase,
+) {
+  const normalizedPayload = JSON.stringify(phase);
+  if (!row.previous) {
+    await tx.importItem.create({ data: { ...row.key, workspaceId, normalizedPayload, matchStatus: ImportMatchStatus.SKIPPED } });
+    return;
+  }
+  const changed = await tx.importItem.updateMany({
+    where: { id: row.previous.id, workspaceId, normalizedPayload: row.previous.normalizedPayload }, data: { normalizedPayload },
+  });
+  if (changed.count !== 1) throw new WorkspaceCsvError("processing_closed");
+}
+
+export async function runMeetingCsvTimelineStage(actor: Actor, operationKey: string) {
+  assertOperation(operationKey);
+  const job = await transaction(async tx => {
+    await authorize(tx, actor, "meetings", "facts");
+    const job = await findJob(tx, actor, "meetings", operationKey);
+    if (!job) throw new WorkspaceCsvError("not_found");
+    return job;
+  });
+  for (let rowNumber = 2; rowNumber < job.totalRecords + 2; rowNumber++) {
+    try {
+      await transaction(async tx => {
+        const row = await openMeetingTimelineRow(tx, actor, operationKey, job.id, rowNumber);
+        if (!row) return;
+        await assertProcessing(tx, actor.workspaceId);
+        const source = await readMeetingCsvFactSource(tx, actor.workspaceId, row.meetingId);
+        if (!source || source.revision !== row.phase.sourceRevision) {
+          await recordMeetingTimelinePhase(tx, actor.workspaceId, row, { stage: "source_changed" });
+          return;
+        }
+        const counts = await stageMeetingCsvTimeline(
+          tx, source, { workspaceId: actor.workspaceId, userId: actor.userId, name: row.actorName }, row.item.id,
+        );
+        await recordMeetingTimelinePhase(tx, actor.workspaceId, row, { stage: "ready", ...counts });
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceCsvError) throw error;
+      await transaction(async tx => {
+        const row = await openMeetingTimelineRow(tx, actor, operationKey, job.id, rowNumber);
+        if (row) await recordMeetingTimelinePhase(tx, actor.workspaceId, row, { stage: "failed" });
       });
     }
   }
