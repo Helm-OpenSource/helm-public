@@ -146,7 +146,10 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
     try {
       const { expectedHash, expectedScope, operationKey } = parsed.data;
       const { actor, scope } = await contactCsvBrowserBinding(session.authSessionId);
-      if (scope !== expectedScope || !expectedHash || operationKey !== `contact-csv:${expectedHash}`) {
+      const newKey = operationKey && /^contact-csv:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(operationKey);
+      // Reopening an older unfinished browser import keeps the reference already written to its job.
+      const legacyKey = operationKey === `contact-csv:${expectedHash}`;
+      if (scope !== expectedScope || !expectedHash || !operationKey || (!newKey && !legacyKey)) {
         throw new ContactCsvError("operation_conflict");
       }
       const receipt = await importContactCsv(actor, { ...parsed.data, operationKey, expectedHash });

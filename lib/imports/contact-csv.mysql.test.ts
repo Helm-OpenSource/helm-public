@@ -216,7 +216,7 @@ const read = (credential: string, operationKey: string) =>
       vi.mocked(getSessionId).mockResolvedValue(session.id);
       return session.id;
     };
-    const input = { type: "contacts", csvText: "name\nBrowser synthetic", mapping: { name: "name" } } as const;
+    const input = { type: "contacts", csvText: "name,email\nBrowser synthetic,website@example.test", mapping: { name: "name", email: "email" } } as const;
     await asWebsite(member);
     expect(await previewCsvImportAction(input)).toMatchObject({ ok: false });
     expect(await contactCsvBrowserStateAction()).toMatchObject({ ok: false });
@@ -240,6 +240,11 @@ const read = (credential: string, operationKey: string) =>
       ok: true, state: "complete", scope: recoveryScope, result: { importedCount: 1, failedCount: 0 },
     });
     expect(await runCsvImportAction(command)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0 } });
+    const separate = { ...command, operationKey: "contact-csv:" + randomUUID() };
+    await db.contact.updateMany({ where: { workspaceId, name: "Browser synthetic" }, data: { name: "Browser changed" } });
+    expect(await runCsvImportAction(separate)).toMatchObject({ ok: true, result: { importedCount: 1, failedCount: 0, stats: { updatedCount: 1 } } });
+    expect(await contactCsvBrowserStateAction(separate.operationKey)).toMatchObject({ state: "complete", result: { importedCount: 1 } });
+    expect(await db.usageLedger.count({ where: { workspaceId, userId: operator.actor.userId, usageType: "CRM_IMPORT" } })).toBe(2);
     await db.authSession.update({ where: { id: sessionId }, data: { revokedAt: new Date() } });
     expect(await previewCsvImportAction(input)).toMatchObject({ ok: false });
     expect(await runCsvImportAction(command)).toMatchObject({ ok: false });
@@ -249,7 +254,7 @@ const read = (credential: string, operationKey: string) =>
     expect(isolated).toMatchObject({ ok: true, enabled: true, result: null });
     expect(isolated).not.toMatchObject({ scope: recoveryScope });
     expect(await runCsvImportAction(command)).toMatchObject({ ok: false });
-    expect(await operations(operator.actor.userId)).toBe(1);
+    expect(await operations(operator.actor.userId)).toBe(2);
     expect(await db.contact.count({ where: { workspaceId, name: "Browser synthetic" } })).toBe(1);
     vi.mocked(getCurrentWorkspaceSession).mockReset();
     vi.mocked(getSessionId).mockReset();
