@@ -12,9 +12,10 @@ import { resolveUiLocale, supportedUiLocales } from "@/lib/i18n/config";
 import { getCurrentWorkspaceSession, getSessionId } from "@/lib/auth/session";
 import { previewCsvImport, runCsvImport, type ImportResult, type ImportType } from "@/lib/imports";
 import {
-  contactCsvBrowserBinding, ContactCsvError, importContactCsv, previewContactCsvForBrowser, readContactCsvResult,
-  type ContactCsvResult,
-} from "@/lib/imports/contact-csv.service";
+  importWorkspaceCsv, isWorkspaceCsvBrowserReference, isWorkspaceCsvType, previewWorkspaceCsvForBrowser,
+  readWorkspaceCsvResult, workspaceCsvBrowserBinding, workspaceCsvEnabled, WorkspaceCsvError, type WorkspaceCsvResult,
+  type WorkspaceCsvType,
+} from "@/lib/imports/workspace-csv.service";
 
 const previewSchema = z.object({
   type: z.enum(["contacts", "opportunities", "meetings"]),
@@ -32,9 +33,7 @@ const importSchema = z.object({
   expectedScope: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
-const durableContactImportsEnabled = () => process.env.HELM_CONTACT_CSV_WEB_IMPORT === "1";
-
-function webResult(receipt: ContactCsvResult, english: boolean): ImportResult {
+function webResult(receipt: WorkspaceCsvResult, english: boolean): ImportResult {
   const errors = receipt.rows.flatMap(row => row.status === "failed" ? [{
     rowNumber: row.rowNumber,
     message: {
@@ -44,37 +43,47 @@ function webResult(receipt: ContactCsvResult, english: boolean): ImportResult {
       company_ambiguous: english ? "More than one company matches" : "有多家公司匹配",
       contact_unavailable: english ? "Contact is archived, merged or ambiguous" : "联系人已归档、合并或有多条匹配",
       row_failed: english ? "This row could not be imported" : "这一行暂时无法导入",
+      missing_title: english ? "Opportunity title is required" : "缺少商机标题",
+      invalid_type: english ? "Opportunity type is invalid" : "商机类型无效",
+      invalid_stage: english ? "Opportunity stage is invalid" : "商机阶段无效",
+      invalid_due_date: english ? "Due date is invalid" : "截止日期无效",
+      invalid_priority: english ? "Priority is invalid" : "优先级无效",
     }[row.error],
   }] : []);
-  const withCompany = receipt.rows.filter(row => row.status === "created" || row.status === "updated");
+  const withCompany = receipt.rows.filter(row => "company" in row);
   return {
     importedCount: receipt.created + receipt.updated, failedCount: receipt.failed, errors,
     stats: {
       createdCount: receipt.created, updatedCount: receipt.updated,
       autoCreatedCompanies: withCompany.filter(row => row.company === "created").length,
       linkedCompanies: withCompany.filter(row => row.company !== null).length,
-      linkedContacts: 0, linkedOpportunities: 0, generatedMeetingActions: 0, hydratedMeetings: 0,
+      linkedContacts: withCompany.filter(row => row.contactLinked === true).length, linkedOpportunities: 0, generatedMeetingActions: 0, hydratedMeetings: 0,
     },
   };
 }
 
 export async function contactCsvBrowserStateAction(operationKey?: string, locale?: (typeof supportedUiLocales)[number]) {
-  if (!durableContactImportsEnabled()) return { ok: true, enabled: false } as const;
+  return workspaceCsvBrowserStateAction("contacts", operationKey, locale);
+}
+
+export async function workspaceCsvBrowserStateAction(type: WorkspaceCsvType, operationKey?: string, locale?: (typeof supportedUiLocales)[number]) {
+  if (!isWorkspaceCsvType(type)) return { ok: false } as const;
+  if (!workspaceCsvEnabled(type)) return { ok: true, enabled: false } as const;
   try {
-    const { actor, scope } = await contactCsvBrowserBinding(await getSessionId());
+    const { actor, scope } = await workspaceCsvBrowserBinding(type, await getSessionId());
     if (!operationKey) return { ok: true, enabled: true, scope, state: null, result: null } as const;
     try {
-      const receipt = await readContactCsvResult(actor, operationKey);
+      const receipt = await readWorkspaceCsvResult(actor, type, operationKey);
       return {
         ok: true, enabled: true, scope, state: receipt.state,
         result: receipt.state === "in_progress" ? null : webResult(receipt, resolveUiLocale(locale) === "en-US"),
       } as const;
     } catch (error) {
-      if (!(error instanceof ContactCsvError) || error.code !== "not_found") throw error;
+      if (!(error instanceof WorkspaceCsvError) || error.code !== "not_found") throw error;
       return { ok: true, enabled: true, scope, state: null, result: null } as const;
     }
   } catch (error) {
-    if (!(error instanceof ContactCsvError)) throw error;
+    if (!(error instanceof WorkspaceCsvError)) throw error;
     return { ok: false } as const;
   }
 }
@@ -90,11 +99,11 @@ export async function previewCsvImportAction(input: z.infer<typeof previewSchema
     };
   }
 
-  if (parsed.data.type === "contacts" && durableContactImportsEnabled()) {
+  if (isWorkspaceCsvType(parsed.data.type) && workspaceCsvEnabled(parsed.data.type)) {
     try {
-      return { ok: true, preview: await previewContactCsvForBrowser(await getSessionId(), parsed.data, english) };
+      return { ok: true, preview: await previewWorkspaceCsvForBrowser(parsed.data.type, await getSessionId(), parsed.data, english) };
     } catch (error) {
-      if (!(error instanceof ContactCsvError)) throw error;
+      if (!(error instanceof WorkspaceCsvError)) throw error;
       return {
         ok: false,
         error: error.code === "forbidden" ? getImportManagementDeniedMessage(english)
@@ -137,29 +146,27 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
     };
   }
 
-  const durableContacts = parsed.data.type === "contacts" && durableContactImportsEnabled();
-  if (!durableContacts && parsed.data.expectedScope) {
-    return { ok: false, error: english ? "Contact CSV import is unavailable" : "联系人 CSV 导入暂不可用" };
+  const type = parsed.data.type;
+  const durableType = isWorkspaceCsvType(type) && workspaceCsvEnabled(type) ? type : null;
+  if (!durableType && parsed.data.expectedScope) {
+    return { ok: false, error: english ? "CSV import is unavailable" : "CSV 导入暂不可用" };
   }
   let result: ImportResult;
-  if (durableContacts) {
+  if (durableType) {
     try {
       const { expectedHash, expectedScope, operationKey } = parsed.data;
-      const { actor, scope } = await contactCsvBrowserBinding(session.authSessionId);
-      const newKey = operationKey && /^contact-csv:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(operationKey);
-      // Reopening an older unfinished browser import keeps the reference already written to its job.
-      const legacyKey = operationKey === `contact-csv:${expectedHash}`;
-      if (scope !== expectedScope || !expectedHash || !operationKey || (!newKey && !legacyKey)) {
-        throw new ContactCsvError("operation_conflict");
+      const { actor, scope } = await workspaceCsvBrowserBinding(durableType, session.authSessionId);
+      if (scope !== expectedScope || !expectedHash || !operationKey || !isWorkspaceCsvBrowserReference(durableType, operationKey, expectedHash)) {
+        throw new WorkspaceCsvError("operation_conflict");
       }
-      const receipt = await importContactCsv(actor, { ...parsed.data, operationKey, expectedHash });
+      const receipt = await importWorkspaceCsv(actor, durableType, { ...parsed.data, operationKey, expectedHash });
       if (receipt.state === "in_progress") {
         return { ok: false, error: english ? "Import is still processing. Retry this same import." : "导入仍在进行，请用同一文件重试。" };
       }
       result = webResult(receipt, english);
     } catch (error) {
-      if (!(error instanceof ContactCsvError)) throw error;
-      return { ok: false, error: english ? "Contact CSV import refused" : "联系人 CSV 导入已拒绝" };
+      if (!(error instanceof WorkspaceCsvError)) throw error;
+      return { ok: false, error: english ? "CSV import refused" : "CSV 导入已拒绝" };
     }
   } else {
     await ensureWorkspaceProcessingAllowed({ workspaceId: workspace.id, english, operation: "CSV_IMPORT_RUN" });
@@ -173,7 +180,7 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
   revalidatePath("/memory");
   revalidatePath("/dashboard");
   revalidatePath("/search");
-  if (!durableContacts) await recordUsageLedgerEntry({
+  if (!durableType) await recordUsageLedgerEntry({
     workspaceId: workspace.id,
     userId: user.id,
     usageType: UsageType.CRM_IMPORT,

@@ -281,7 +281,7 @@ function splitMultiValue(value?: string) {
     .filter(Boolean);
 }
 
-function parseOpportunityType(value: string) {
+export function parseOpportunityType(value: string) {
   const normalized = value.trim();
   const map: Record<string, OpportunityType> = {
     CLIENT: OpportunityType.CLIENT,
@@ -294,10 +294,10 @@ function parseOpportunityType(value: string) {
     内部事项: OpportunityType.INTERNAL,
   };
 
-  return map[normalized] ?? null;
+  return Object.hasOwn(map, normalized) ? map[normalized] : null;
 }
 
-function parseOpportunityStage(value: string) {
+export function parseOpportunityStage(value: string) {
   const normalized = value.trim();
   const map: Record<string, OpportunityStage> = {
     NEW: OpportunityStage.NEW,
@@ -316,10 +316,10 @@ function parseOpportunityStage(value: string) {
     已失效: OpportunityStage.LOST,
   };
 
-  return map[normalized] ?? null;
+  return Object.hasOwn(map, normalized) ? map[normalized] : null;
 }
 
-function parsePriorityScore(value: string) {
+export function parsePriorityScore(value: string) {
   const normalized = value.trim();
   if (!normalized) return 60;
   if (/^\d+$/.test(normalized)) return Number(normalized);
@@ -328,7 +328,7 @@ function parsePriorityScore(value: string) {
   return 60;
 }
 
-function parseDateValue(value: string) {
+export function parseDateValue(value: string) {
   if (!value.trim()) return null;
 
   const normalized = value.includes("T")
