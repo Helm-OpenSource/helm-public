@@ -3,11 +3,13 @@
  */
 
 import "@testing-library/jest-dom/vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { createElement } from "react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamPermissionsCard } from "@/features/settings/components/permissions-settings";
 import { parseDingTalkDirectoryInviteDryRunSummary } from "@/features/settings/queries";
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("dingtalk dry-run detail readout", () => {
   it("parses dry-run payload from usage metadata shape", () => {
@@ -129,6 +131,19 @@ describe("dingtalk dry-run detail readout", () => {
   });
 
   it("renders dry-run details on team permissions card when connectors are manageable", () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false,
+      media: query,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+    }));
     const parsed = parseDingTalkDirectoryInviteDryRunSummary({
       createdAt: new Date("2026-04-28T10:00:00.000Z"),
       payload: {
@@ -252,6 +267,7 @@ describe("dingtalk dry-run detail readout", () => {
       }),
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "成员邀请与坐席绑定" }));
     expect(screen.getByText("钉钉待邀请人员明细（最近 dry-run）")).toBeInTheDocument();
     expect(screen.getByText("张三")).toBeInTheDocument();
     expect(screen.getByText("+8613800138000")).toBeInTheDocument();

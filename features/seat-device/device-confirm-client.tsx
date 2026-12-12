@@ -84,17 +84,18 @@ export function SeatDeviceDecisionPanel(props: {
         <fieldset className="space-y-1 text-sm">
           <legend>选择这台设备的授权对象</legend>
           {options.map((option) => (
-            <label key={option.value} className="flex items-center gap-2">
-              <Radio
-                name="seat-device-audience"
-                value={option.value}
-                checked={audience === option.value}
-                onChange={() => setAudience(option.value)}
-                // Like the password field: Enter here must not submit the form, which rejects.
-                onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }}
-              />
+            <Radio
+              key={option.value}
+              className="flex items-center"
+              name="seat-device-audience"
+              value={option.value}
+              checked={audience === option.value}
+              onChange={() => setAudience(option.value)}
+              // Enter here must not submit the form, which rejects.
+              onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }}
+            >
               {option.label}
-            </label>
+            </Radio>
           ))}
         </fieldset>
       ) : null}

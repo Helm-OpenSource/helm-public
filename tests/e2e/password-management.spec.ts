@@ -38,7 +38,11 @@ test("member changes own password at narrow width and must sign in again", async
   const member = await identity("MEMBER");
   await context.addCookies([{ name: "helm-auth-session", value: member.key, url: baseURL! }, { name: "helm-active-workspace", value: ws, url: baseURL! }]);
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/account/security");
+  const accountSettings = await page.goto("/account/security");
+  expect(accountSettings?.headers()["cache-control"]).toContain("no-store");
+  expect(accountSettings?.headers()["referrer-policy"]).toBe("no-referrer");
+  expect(accountSettings?.headers()["x-frame-options"]).toBe("DENY");
+  expect(accountSettings?.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
   await page.getByRole("button", { name: "修改密码", exact: true }).click();
   await expect(page.getByLabel(/^操作账号/)).toHaveCount(0);
   await expect(page.getByRole("dialog").locator("form")).toHaveAttribute("method", "post");

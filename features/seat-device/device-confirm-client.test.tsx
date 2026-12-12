@@ -118,7 +118,7 @@ describe("seat device verification page", () => {
     expect(onApprove).toHaveBeenCalledWith("typed password");
   });
 
-  it.each(["/device", "/settings/seat-devices"])("refuses framing of %s", async (source) => {
+  it.each(["/device", "/settings/seat-devices", "/settings"])("refuses framing of %s", async (source) => {
     const rules = (await nextConfig.headers?.()) ?? [];
     const page = rules.find((rule) => rule.source === source);
     expect(page?.headers).toEqual(
@@ -126,6 +126,7 @@ describe("seat device verification page", () => {
         { key: "X-Frame-Options", value: "DENY" },
         { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
         { key: "Cache-Control", value: "no-store, private" },
+        { key: "Referrer-Policy", value: "no-referrer" },
       ]),
     );
   });
@@ -157,6 +158,7 @@ describe("seat device verification page", () => {
     const html = panel(WITH_OPTIONS);
     expect(html).toContain("选择这台设备的授权对象");
     expect(html.match(/type="radio"/g)).toHaveLength(2);
+    expect(html.match(/<label\b/g)).toHaveLength(3);
     expect(html).toContain("&lt;b&gt;对象乙&lt;/b&gt;");
     expect(html).not.toContain("<b>对象乙</b>");
     // Nothing preselected.
