@@ -6,7 +6,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { meetingCsvFactLinksKey, readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import { type readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
 import { persistReviewRequiredDistillationCandidates } from "@/lib/memory/distillation-candidate-store";
-import { meetingDistillationSubjectLimit, selectMeetingDistillationSubjects, type MeetingDistillationSubject } from "@/lib/memory/meeting-distillation-subjects";
+import { meetingDistillationSubjectLimit, selectMeetingDistillationSubjects, type MeetingDistillationSourceFact, type MeetingDistillationSubject } from "@/lib/memory/meeting-distillation-subjects";
 import { meetingFactLinkLimit, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 
 export const meetingCsvDistillationItemType = "meeting_distillation";
@@ -74,10 +74,9 @@ function isLinkedSubject(source: FactSource, { objectType, objectId }: MeetingDi
 
 export function selectMeetingCsvDistillationSubjects(
   source: FactSource,
-  facts: readonly { objectType: ObjectType; objectId: string | null; id: string; createdAt: Date }[],
+  facts: readonly MeetingDistillationSourceFact[],
 ) {
-  const ordered = [...facts].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id, "en-US"));
-  const subjects = selectMeetingDistillationSubjects(ordered);
+  const subjects = selectMeetingDistillationSubjects(facts);
   return subjects.every(subject => isLinkedSubject(source, subject)) ? subjects : null;
 }
 

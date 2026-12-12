@@ -21,6 +21,7 @@ import { processMeetingMemory } from "@/lib/memory/meeting-memory-pipeline.servi
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
+import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-distillation";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
@@ -1844,5 +1845,48 @@ async function inTimezone<T>(
     ]);
     expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(result);
     expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(result);
+  }, 60_000);
+
+  it("selects the same eight related objects from the ordinary and CSV meeting entries", async () => {
+    const contacts = [];
+    for (let rank = 1; rank <= 9; rank++) {
+      contacts.push(await db.contact.create({ data: {
+        workspaceId, name: `Related fact attendee ${rank}`, email: email(`p${rank}`),
+      } }));
+    }
+    const input = await command(meet(
+      `Meeting with nine linked attendees,${date},市场情况,"${contacts.map(contact => contact.email).join(";")}"`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    for (const rank of [5, 2, 9, 1, 8, 4, 6, 3, 7]) {
+      const day = rank === 8 ? 7 : rank;
+      await db.memoryFact.create({ data: {
+        id: `z-related-fact-${10 - rank}-${suffix}`, workspaceId, objectType: "CONTACT", objectId: contacts[rank - 1].id,
+        factType: "NEXT_STEP", title: "Recorded note evidence", content: `Recorded observation for attendee ${rank}`,
+        sourceType: "MEETING_NOTE", sourceId: meetingId, status: "ACTIVE", createdAt: new Date(`2026-01-0${day}T09:00:00Z`),
+      } });
+    }
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const csv = await runMeetingCsvDistillationStage(admin, input.operationKey);
+    expect(csv.rows).toMatchObject([{ distillation: { stage: "ready", objects: 8, processed: 8 } }]);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const receipt = await db.importItem.findFirstOrThrow({
+      where: { workspaceId, importJobId: job.id, externalType: "meeting_distillation", externalId: "2" },
+    });
+    const expected = [1, 2, 3, 4, 5, 6, 8, 7].map(rank => ({ objectType: "CONTACT", objectId: contacts[rank - 1].id }));
+    expect(readMeetingCsvDistillationReceipt(receipt.normalizedPayload)?.subjects.map(({ objectType, objectId }) => ({ objectType, objectId })))
+      .toEqual(expected);
+    const ordinaryWhere = { workspaceId, actionType: "MEMORY_DISTILLATION_CANDIDATES_SYNCED", sourcePage: "/meetings" };
+    const prior = new Set((await db.auditLog.findMany({ where: ordinaryWhere, select: { id: true } })).map(event => event.id));
+    await processMeetingMemory({
+      workspaceId, meetingId, actorType: "USER", actorName: "Synthetic meeting owner", actorUserId: admin.userId,
+      sourcePage: "/meetings", suppressEvolutionRefresh: true,
+    });
+    const ordinary = (await db.auditLog.findMany({ where: ordinaryWhere, select: { id: true, targetId: true } }))
+      .filter(event => !prior.has(event.id)).map(event => event.targetId).sort();
+    expect(ordinary).toEqual(expected.map(subject => `${subject.objectType}:${subject.objectId}`).sort());
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(csv);
+    expect(await db.importItem.findUniqueOrThrow({ where: { id: receipt.id } })).toEqual(receipt);
   }, 60_000);
 });

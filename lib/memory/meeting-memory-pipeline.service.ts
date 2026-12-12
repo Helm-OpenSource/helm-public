@@ -14,7 +14,7 @@ import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extracti
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
-import { selectMeetingDistillationSubjects } from "@/lib/memory/meeting-distillation-subjects";
+import { selectMeetingDistillationSubjects, type MeetingDistillationSourceFact } from "@/lib/memory/meeting-distillation-subjects";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
 import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
@@ -25,11 +25,6 @@ import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 const DISTILLATION_SYNC_BOUNDARY_NOTE =
   "Memory distillation candidate sync only writes review-required candidate records; " +
   "it does not write canonical facts, does not auto-promote memory, and does not change recommendation ranking.";
-
-type MemoryFactObjectRef = {
-  objectType: ObjectType;
-  objectId: string | null;
-};
 
 type MeetingMemoryDistillationCandidateSyncSummary = {
   objectCount: number;
@@ -49,7 +44,7 @@ type MeetingMemoryDistillationCandidateSyncSummary = {
 
 async function syncDistillationCandidatesForMeetingFacts(
   input: MemoryActorContext,
-  facts: MemoryFactObjectRef[],
+  facts: readonly MeetingDistillationSourceFact[],
 ): Promise<MeetingMemoryDistillationCandidateSyncSummary> {
   const objectRefs = selectMeetingDistillationSubjects(facts);
   const summary: MeetingMemoryDistillationCandidateSyncSummary = {
