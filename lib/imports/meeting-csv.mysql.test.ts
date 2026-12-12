@@ -4,9 +4,12 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { GET as meetingResultRoute, POST as meetingApplyRoute } from "@/app/api/imports/csv/meetings/route";
+import { POST as meetingPreviewRoute } from "@/app/api/imports/csv/meetings/preview/route";
 import { previewCsvImportAction, runCsvImportAction, workspaceCsvBrowserStateAction } from "@/features/imports/actions";
 import { generateMeetingActionItemsAction } from "@/features/meetings/actions";
-import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
+import { BUSINESS_ACTION_ROUTES, MEETING_CSV_CAPABILITIES, MEETING_CSV_ROUTES } from "@/lib/ai-device/business-action-caller";
+import { addBusinessMember, claimBusinessAccessToken, createBusinessWorkspace, databaseNow, enableBusinessActionChannel } from "@/lib/ai-device/business-action.mysql-test-fixtures";
 import { generatePostMeetingActionSuggestions } from "@/lib/ai";
 import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
@@ -22,6 +25,7 @@ import { meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/m
 import { processMeetingMemory } from "@/lib/memory/meeting-memory-pipeline.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
+import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
 import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-distillation";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
@@ -45,7 +49,7 @@ if (process.env.CONTACT_CSV_MYSQL_REQUIRED === "1" && (!databaseUrl || databaseU
   throw new Error("Meeting CSV verification requires its migrated MySQL database.");
 }
 
-it("runs the meeting suite after migration and does not register a public meeting import", () => {
+it("runs the meeting suite after migration and registers only the scoped meeting routes", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   const job = workflow.match(/^  caio-access-gateway-mysql:[\s\S]+?(?=^  [\w-]+:)/m)?.[0] ?? "";
   expect(job).toContain("contains(github.event.pull_request.labels.*.name, 'ci:required-checks')");
@@ -53,7 +57,11 @@ it("runs the meeting suite after migration and does not register a public meetin
   expect(job.indexOf("prisma/setup-db.ts prepare")).toBeGreaterThan(0);
   expect(job.indexOf("lib/imports/meeting-csv.mysql.test.ts")).toBeGreaterThan(job.indexOf("prisma/setup-db.ts prepare"));
   expect(isWorkspaceCsvType("meetings")).toBe(false);
-  expect(Object.keys(BUSINESS_ACTION_ROUTES).some(route => route.startsWith("imports/csv/meetings"))).toBe(false);
+  expect(Object.fromEntries(Object.entries(BUSINESS_ACTION_ROUTES).filter(([route]) => route.startsWith("imports/csv/meetings")))).toEqual({
+    "imports/csv/meetings/preview:POST": "platform.meeting-csv.preview",
+    "imports/csv/meetings:POST": "platform.meeting-csv.run",
+    "imports/csv/meetings:GET": "platform.meeting-csv.result",
+  });
 });
 
 async function inTimezone<T>(
@@ -2197,6 +2205,80 @@ async function inTimezone<T>(
       expect(await workspaceCsvBrowserStateAction("meetings", operationKey)).toEqual({ ok: false });
     } finally {
       web.sessionKey = "";
+      vi.unstubAllEnvs();
+    }
+  }, 60_000);
+  it("registers separate terminal authority and verifies the receipt against the original content hash", async () => {
+    enableBusinessActionChannel(Object.values(MEETING_CSV_ROUTES));
+    const main = await createBusinessWorkspace("meeting-terminal-" + suffix, Object.values(MEETING_CSV_CAPABILITIES));
+    const elsewhere = await createBusinessWorkspace("other-meeting-terminal-" + suffix, Object.values(MEETING_CSV_CAPABILITIES));
+    const now = await databaseNow();
+    try {
+      const member = await addBusinessMember(main, email("terminal"), "ADMIN", now);
+      const approver = await addBusinessMember(main, email("terminal-approver"), "OWNER", now);
+      const other = await addBusinessMember(elsewhere, email("terminal-other"), "ADMIN", now);
+      const otherApprover = await addBusinessMember(elsewhere, email("terminal-other-approver"), "OWNER", now);
+      const preview = await claimBusinessAccessToken(member, approver, [MEETING_CSV_CAPABILITIES.preview], now);
+      const writer = await claimBusinessAccessToken(member, approver, [MEETING_CSV_CAPABILITIES.import], now);
+      const reader = await claimBusinessAccessToken(member, approver, [MEETING_CSV_CAPABILITIES.result], now);
+      const otherUser = await claimBusinessAccessToken(approver, member, [MEETING_CSV_CAPABILITIES.result], now);
+      const foreignReader = await claimBusinessAccessToken(other, otherApprover, [MEETING_CSV_CAPABILITIES.result], now);
+      const endpoint = "http://127.0.0.1/api/imports/csv/meetings";
+      const request = (token: string | null, path: string, input?: object, headers: Record<string, string> = {}) =>
+        new Request(endpoint + path, {
+          ...(input && { method: "POST", body: JSON.stringify(input) }),
+          headers: { ...headers, ...(token && { authorization: `Bearer ${token}` }), ...(input && { "content-type": "application/json" }) },
+        });
+      const csvText = meet(`Terminal confidential fixture,${date},Market update`);
+      const previewInput = { csvText };
+      vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", "");
+      expect((await meetingPreviewRoute(request(preview.accessToken, "/preview", previewInput))).status).toBe(404);
+      enableBusinessActionChannel(Object.values(MEETING_CSV_ROUTES));
+      expect((await meetingPreviewRoute(request(null, "/preview", previewInput))).status).toBe(404);
+      expect((await meetingPreviewRoute(request(writer.accessToken, "/preview", previewInput))).status).toBe(403);
+      const prepared = await meetingPreviewRoute(request(preview.accessToken, "/preview", previewInput));
+      expect(prepared.status).toBe(200);
+      const { contentHash } = await prepared.json();
+      const operationKey = randomUUID();
+      const command = { csvText, operationKey, expectedHash: contentHash };
+      const query = `?operationKey=${operationKey}`;
+      expect((await meetingApplyRoute(request(preview.accessToken, "", command))).status).toBe(403);
+      expect((await meetingApplyRoute(request(reader.accessToken, "", command))).status).toBe(403);
+      expect((await meetingResultRoute(request(writer.accessToken, query))).status).toBe(403);
+      expect(await db.importJob.count({ where: { workspaceId: main } })).toBe(0);
+      const applied = await meetingApplyRoute(request(writer.accessToken, "", command));
+      expect(applied.status).toBe(200);
+      expect(applied.headers.get("cache-control")).toBe("no-store");
+      const receipt = await applied.json();
+      expect(receipt).toMatchObject({ state: "complete", created: 1, memoryPending: 0, rows: [
+        { status: "created", meetingRef: expect.any(String), briefing: { stage: "ready", briefingRef: expect.any(String) } },
+      ] });
+      expect(JSON.stringify(receipt)).not.toContain("Terminal confidential fixture");
+      expect(JSON.stringify(receipt)).not.toContain("Market update");
+      const lookup = (token: string, hash?: string) => meetingResultRoute(request(token, query, undefined,
+        hash === undefined ? {} : { "x-import-expected-hash": hash }));
+      const ordinary = await lookup(reader.accessToken);
+      expect(ordinary.headers.get("x-import-hash-verified")).toBeNull();
+      expect(await ordinary.json()).toEqual(receipt);
+      for (const [token, digest, status] of [
+        [reader.accessToken, "different", 400], [reader.accessToken, "f".repeat(64), 409],
+        [foreignReader.accessToken, contentHash, 404], [otherUser.accessToken, contentHash, 404],
+      ] as const) {
+        const refused = await lookup(token, digest);
+        expect(refused.status).toBe(status);
+        expect(refused.headers.get("x-import-hash-verified")).toBeNull();
+      }
+      const verified = await lookup(reader.accessToken, contentHash);
+      expect(verified.headers.get("x-import-hash-verified")).toBe("1");
+      expect(verified.headers.get("cache-control")).toBe("no-store");
+      expect(await verified.json()).toEqual(receipt);
+      expect(await (await meetingApplyRoute(request(writer.accessToken, "", command))).json()).toEqual(receipt);
+      await revokeMemberAgentConnection({ workspaceId: main, connectionId: reader.connectionId, actor: member.actor });
+      const revoked = await lookup(reader.accessToken, contentHash);
+      expect(revoked.status).toBe(401);
+      expect(revoked.headers.get("x-import-hash-verified")).toBeNull();
+      expect(await db.usageLedger.count({ where: { workspaceId: main, usageType: "CRM_IMPORT" } })).toBe(1);
+    } finally {
       vi.unstubAllEnvs();
     }
   }, 60_000);

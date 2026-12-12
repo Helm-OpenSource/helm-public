@@ -36,6 +36,17 @@ export const OPPORTUNITY_CSV_ROUTES = {
   result: "imports/csv/opportunities:GET",
 } as const;
 
+export const MEETING_CSV_CAPABILITIES = {
+  preview: "platform.meeting-csv.preview",
+  import: "platform.meeting-csv.run",
+  result: "platform.meeting-csv.result",
+} as const;
+export const MEETING_CSV_ROUTES = {
+  preview: "imports/csv/meetings/preview:POST",
+  import: "imports/csv/meetings:POST",
+  result: "imports/csv/meetings:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
   [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
@@ -43,6 +54,9 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   [OPPORTUNITY_CSV_ROUTES.preview]: OPPORTUNITY_CSV_CAPABILITIES.preview,
   [OPPORTUNITY_CSV_ROUTES.import]: OPPORTUNITY_CSV_CAPABILITIES.import,
   [OPPORTUNITY_CSV_ROUTES.result]: OPPORTUNITY_CSV_CAPABILITIES.result,
+  [MEETING_CSV_ROUTES.preview]: MEETING_CSV_CAPABILITIES.preview,
+  [MEETING_CSV_ROUTES.import]: MEETING_CSV_CAPABILITIES.import,
+  [MEETING_CSV_ROUTES.result]: MEETING_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",

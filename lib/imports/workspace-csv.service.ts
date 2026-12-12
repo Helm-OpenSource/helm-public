@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ActorType, ImportJobStatus, ImportMatchStatus, ImportSourceType, Prisma, UsageType } from "@prisma/client";
 import {
-  businessActionNotFound, CONTACT_CSV_CAPABILITIES, OPPORTUNITY_CSV_CAPABILITIES, type BusinessActionRouteCaller,
+  businessActionNotFound, CONTACT_CSV_CAPABILITIES, MEETING_CSV_CAPABILITIES, OPPORTUNITY_CSV_CAPABILITIES, type BusinessActionRouteCaller,
 } from "@/lib/ai-device/business-action-caller";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
 import { writeAuditLog } from "@/lib/audit";
@@ -69,7 +69,7 @@ const imports = {
     targetType: "ContactCsvImportJob", capabilities: CONTACT_CSV_CAPABILITIES },
   opportunities: { prefix: "opportunity-csv", entityType: "opportunity", sourceName: "Opportunity CSV",
     targetType: "OpportunityCsvImportJob", capabilities: OPPORTUNITY_CSV_CAPABILITIES },
-  meetings: { prefix: "meeting-csv", entityType: "meeting", sourceName: "Meeting CSV", targetType: "MeetingCsvImportJob", capabilities: null },
+  meetings: { prefix: "meeting-csv", entityType: "meeting", sourceName: "Meeting CSV", targetType: "MeetingCsvImportJob", capabilities: MEETING_CSV_CAPABILITIES },
 } as const;
 
 export const isWorkspaceCsvType = (type: unknown): type is WorkspaceCsvType => type === "contacts" || type === "opportunities";
@@ -86,6 +86,7 @@ export function workspaceCsvEnabled(type: DurableCsvType) {
     : process.env.HELM_OPPORTUNITY_CSV_WEB_IMPORT === "1";
 }
 const CONTACT_CSV_LIMIT_BYTES = 128 * 1024;
+const csvContentHash = z.string().regex(/^[0-9a-f]{64}$/);
 const contactCsvOperationKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const contactCsvInput = z.object({
   csvText: z.string().min(1).max(CONTACT_CSV_LIMIT_BYTES),
@@ -93,7 +94,7 @@ const contactCsvInput = z.object({
 }).strict();
 const contactCsvApplyInput = contactCsvInput.extend({
   operationKey: contactCsvOperationKey,
-  expectedHash: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedHash: csvContentHash,
 });
 
 const CONTACT_CSV_LIMIT_ROWS = 100;
@@ -165,11 +166,11 @@ function validateRow(type: WorkspaceCsvType, mapped: CsvRow["mapped"]): RowError
 async function authorize(tx: Tx, actor: Actor, type: DurableCsvType, operation: Operation | "facts") {
   const now = new Date();
   if (actor.channel === "cli") {
-    const capabilities = imports[type].capabilities;
-    if (!capabilities || operation === "facts") throw new WorkspaceCsvError("forbidden");
+    if (operation === "facts" && type !== "meetings") throw new WorkspaceCsvError("forbidden");
+    const capability = imports[type].capabilities[operation === "facts" ? "import" : operation];
     const credential = await classifyBusinessActionAccessToken(actor.credential, { client: tx });
     if (!credential.ok || credential.workspaceId !== actor.workspaceId || credential.userId !== actor.userId
-        || credential.connectionId !== actor.connectionId || !credential.scopes.includes(capabilities[operation])) {
+        || credential.connectionId !== actor.connectionId || !credential.scopes.includes(capability)) {
       throw new WorkspaceCsvError("forbidden");
     }
   } else {
@@ -590,13 +591,16 @@ export async function importMeetingCsvRows(actor: Actor, input: CsvSubmission & 
   return meetingCsvResult(actor, input.operationKey, "import");
 }
 
-async function meetingCsvResult(actor: Actor, operationKey: string, operation: "import" | "result" | "facts" | "settle" | "submission_result") {
+async function meetingCsvResult(
+  actor: Actor, operationKey: string, operation: "import" | "result" | "facts" | "settle" | "submission_result", expectedHash?: string,
+) {
   assertOperation(operationKey);
   return transaction(async tx => {
     const authorization = operation === "settle" ? "facts" : operation === "submission_result" ? "result" : operation;
     const actorName = await authorize(tx, actor, "meetings", authorization);
     const job = await findJob(tx, actor, "meetings", operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
+    if (expectedHash !== undefined && job.contentHash !== expectedHash) throw new WorkspaceCsvError("operation_conflict");
     const [items, phaseReceipts] = await Promise.all([
       storedRows(tx, "meetings", job),
       tx.importItem.findMany({
@@ -716,8 +720,8 @@ export function settleMeetingCsvImport(actor: Actor, operationKey: string) {
   return meetingCsvResult(actor, operationKey, "settle");
 }
 
-export function readMeetingCsvImportResult(actor: Actor, operationKey: string) {
-  return meetingCsvResult(actor, operationKey, "submission_result");
+export function readMeetingCsvImportResult(actor: Actor, operationKey: string, expectedHash?: string) {
+  return meetingCsvResult(actor, operationKey, "submission_result", expectedHash);
 }
 
 export type MeetingCsvImportReceipt = Awaited<ReturnType<typeof readMeetingCsvImportResult>>;
@@ -1529,7 +1533,7 @@ async function readBody(request: Request): Promise<unknown> {
   try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body.bytes)); } catch { return null; }
 }
 
-export async function workspaceCsvTerminal(request: Request, type: WorkspaceCsvType, operation: Operation, caller: BusinessActionRouteCaller) {
+export async function workspaceCsvTerminal(request: Request, type: DurableCsvType, operation: Operation, caller: BusinessActionRouteCaller) {
   if (caller.kind === "refused") return caller.response;
   if (caller.kind === "browser") return businessActionNotFound();
   const credential = /^Bearer (hba_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
@@ -1540,17 +1544,26 @@ export async function workspaceCsvTerminal(request: Request, type: WorkspaceCsvT
       const query = new URL(request.url).searchParams;
       const key = contactCsvOperationKey.safeParse(query.get("operationKey"));
       if (query.size !== 1 || !key.success) return fail("invalid_operation", 400);
+      if (type === "meetings") {
+        const condition = csvContentHash.optional().safeParse(request.headers.get("x-import-expected-hash") ?? undefined);
+        if (!condition.success) return fail("invalid_operation", 400);
+        const receipt = await readMeetingCsvImportResult(actor, key.data, condition.data);
+        const resultHeaders = condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" };
+        return Response.json(receipt, { headers: resultHeaders });
+      }
       return Response.json(await readWorkspaceCsvResult(actor, type, key.data), { headers });
     }
     const body = await readBody(request);
     if (operation === "preview") {
       const input = contactCsvInput.safeParse(body);
       if (!input.success) return fail("invalid_csv", 400);
-      return Response.json(await previewWorkspaceCsv(actor, type, input.data), { headers });
+      const receipt = type === "meetings" ? await previewMeetingCsvRows(actor, input.data) : await previewWorkspaceCsv(actor, type, input.data);
+      return Response.json(receipt, { headers });
     }
     const input = contactCsvApplyInput.safeParse(body);
     if (!input.success) return fail("invalid_csv", 400);
-    return Response.json(await importWorkspaceCsv(actor, type, input.data), { headers });
+    const receipt = type === "meetings" ? await runMeetingCsvImport(actor, input.data) : await importWorkspaceCsv(actor, type, input.data);
+    return Response.json(receipt, { headers });
   } catch (error) {
     if (error instanceof WorkspaceCsvError) {
       if (error.code === "not_found") return businessActionNotFound();
