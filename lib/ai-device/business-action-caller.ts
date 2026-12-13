@@ -122,7 +122,7 @@ export async function auditedBusinessActionRead(
     const input = {
       workspaceId: caller.workspace.id, userId: caller.user.id, actor: "Operator terminal", actorType: ActorType.USER,
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
-      summary: "Operator terminal read", payload: { route: caller.route, capability: caller.capability },
+      summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
     if (client) await writeAuditLog(input, { client });
     else await writeAuditLog(input);

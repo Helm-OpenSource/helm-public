@@ -14847,26 +14847,82 @@ export async function getProblemSpaceEdgeBrief(input: {
   });
 }
 
-export async function getPlayerCoachQueue(workspaceId: string) {
-  const briefs = await db.edgeBrief.findMany({
+function readStoredPlayerCoachBriefs(workspaceId: string, take: number) {
+  return db.edgeBrief.findMany({
     where: {
       workspaceId,
       audience: "PLAYER_COACH",
+      runtimeSession: { is: { workspaceId } },
+      OR: [{ problemSpaceId: null }, { problemSpace: { is: { workspaceId } } }],
     },
-    include: {
-      problemSpace: true,
-    },
+    select: { id: true, title: true, summary: true, updatedAt: true, problemSpaceId: true, runtimeSessionId: true },
     orderBy: { updatedAt: "desc" },
-    take: 12,
+    take,
   });
+}
 
-  return briefs.map((brief) => ({
-    id: brief.id,
-    title: brief.title,
-    summary: brief.summary,
-    problemSpaceId: brief.problemSpaceId,
-    problemSpaceTitle: brief.problemSpace?.title ?? null,
-  }));
+export async function getPlayerCoachQueue(workspaceId: string) {
+  const briefs = await readStoredPlayerCoachBriefs(workspaceId, 12);
+  const problems = await db.problemSpace.findMany({
+    where: { workspaceId, id: { in: briefs.flatMap((brief) => brief.problemSpaceId ?? []) } },
+    select: { id: true, title: true },
+  });
+  const problemsById = new Map(problems.map((problem) => [problem.id, problem]));
+  return briefs.map((brief) => {
+    const problem = brief.problemSpaceId === null ? undefined : problemsById.get(brief.problemSpaceId);
+    return {
+      id: brief.id,
+      title: brief.title,
+      summary: brief.summary,
+      problemSpaceId: problem?.id ?? null,
+      problemSpaceTitle: problem?.title ?? null,
+    };
+  });
+}
+
+async function readPlayerCoachOverviewBriefs(workspaceId: string) {
+  const briefs = await readStoredPlayerCoachBriefs(workspaceId, 6);
+  if (briefs.length === 0) return [];
+
+  // Queue links follow the same workspace boundary as their stored briefs.
+  const [problems, sessions] = await Promise.all([
+    db.problemSpace.findMany({
+      where: { workspaceId, id: { in: briefs.flatMap((brief) => brief.problemSpaceId ?? []) } },
+      select: {
+        id: true, title: true, meetingId: true, status: true, ownerHint: true, evidenceRefs: true,
+        driAssignments: {
+          where: { workspaceId },
+          orderBy: { updatedAt: "desc" },
+          take: 1,
+          select: { assignedUserName: true, assignedByName: true, note: true },
+        },
+      },
+    }),
+    db.runtimeSession.findMany({
+      where: { workspaceId, id: { in: briefs.map((brief) => brief.runtimeSessionId) } },
+      select: { id: true, meetingId: true },
+    }),
+  ]);
+  const meetings = await db.meeting.findMany({
+    where: { workspaceId, id: { in: [...problems, ...sessions].flatMap((record) => record.meetingId ?? []) } },
+    select: { id: true },
+  });
+  const problemsById = new Map(problems.map((problem) => [problem.id, problem]));
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+  const meetingIds = new Set(meetings.map((meeting) => meeting.id));
+  return briefs.map((brief) => {
+    const problem = brief.problemSpaceId === null ? undefined : problemsById.get(brief.problemSpaceId);
+    const session = sessionsById.get(brief.runtimeSessionId);
+    return {
+      id: brief.id,
+      title: brief.title,
+      summary: brief.summary,
+      updatedAt: brief.updatedAt,
+      problemSpaceId: problem?.id ?? null,
+      problemSpace: problem ? { ...problem, meetingId: problem.meetingId && meetingIds.has(problem.meetingId) ? problem.meetingId : null } : null,
+      runtimeSession: { meetingId: session?.meetingId && meetingIds.has(session.meetingId) ? session.meetingId : null },
+    };
+  });
 }
 
 export async function getRuntimeCacheHealth(workspaceId: string) {
@@ -15130,40 +15186,7 @@ export async function getWorkspaceRuntimeOperatorOverview(
       orderBy: { updatedAt: "desc" },
       take: 6,
     }),
-    db.edgeBrief.findMany({
-      where: {
-        workspaceId,
-        audience: "PLAYER_COACH",
-      },
-      include: {
-        runtimeSession: {
-          select: {
-            meetingId: true,
-          },
-        },
-        problemSpace: {
-          select: {
-            id: true,
-            title: true,
-            meetingId: true,
-            status: true,
-            ownerHint: true,
-            evidenceRefs: true,
-            driAssignments: {
-              orderBy: { updatedAt: "desc" },
-              take: 1,
-              select: {
-                assignedUserName: true,
-                assignedByName: true,
-                note: true,
-              },
-            },
-          },
-        },
-      },
-      orderBy: { updatedAt: "desc" },
-      take: 6,
-    }),
+    readPlayerCoachOverviewBriefs(workspaceId),
     db.compositionFailure.findMany({
       where: {
         workspaceId,

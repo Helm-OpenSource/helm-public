@@ -52,6 +52,17 @@ describe("maintainer-selected protected PR workflows", () => {
     }
   });
 
+  it("runs workspace-read database tests on labelled PRs using the migrated MySQL service", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const run = job.steps.findIndex((step) => step.run?.includes("lib/ai-device/business-action-workspace-read-routes.mysql.test.ts"));
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(run).toBeGreaterThan(prepare);
+    expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"');
+    expect(job.steps[run]["continue-on-error"]).not.toBe(true);
+  });
+
   it("accepts PR updates and checks the persisted opt-in label on each event", () => {
     // GitHub's default pull_request events include opened, reopened and synchronize.
     for (const definition of [ci, preflight]) {
@@ -59,6 +70,26 @@ describe("maintainer-selected protected PR workflows", () => {
       if (definition.on.pull_request) expect(definition.on.pull_request.types).toContain("synchronize");
     }
     expect(preflight.jobs.preflight.if).toBe(selection);
+  });
+
+  it("runs the business-action device session regression after MySQL migration on selected PRs", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const matches = job.steps.filter((step) => step.run?.includes("lib/ai-device/business-action-device.mysql.test.ts"));
+    expect(matches).toHaveLength(1);
+    const [step] = matches;
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(job.steps.indexOf(step)).toBeGreaterThan(prepare);
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    expect(step.run?.trim().split("\n")).toEqual([
+      "set -euo pipefail",
+      ': "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"',
+      'test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      'export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      "npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-device.mysql.test.ts",
+    ]);
   });
 
   it("activates exactly the protected CI jobs and their existing prerequisites", () => {
@@ -79,5 +110,19 @@ describe("maintainer-selected protected PR workflows", () => {
     const validation = ci.jobs["validate-env"].steps.find((step) => step.run === "npm run validate:env");
     expect(validation).toBeDefined();
     expect(validation?.["continue-on-error"]).not.toBe(true);
+  });
+
+  it("runs the coach queue MySQL regression after migrations on a labelled PR", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const run = job.steps.findIndex((step) => step.run?.includes("lib/helm-v2/player-coach-queue.mysql.test.ts"));
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(run).toBeGreaterThan(prepare);
+    expect(job.steps[run].run).toContain("set -euo pipefail");
+    expect(job.steps[run].run).toContain('"${CAIO_ACCESS_GATEWAY_DATABASE_URL:?');
+    expect(job.steps[run].run).toContain('test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
+    expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
+    expect(job.steps[run]["continue-on-error"]).not.toBe(true);
   });
 });

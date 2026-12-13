@@ -826,8 +826,24 @@ jobs:
       - name: Replay migrations on an empty database
         run: npx tsx prisma/setup-db.ts prepare
 
+      - name: Verify stored player-coach queues against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/helm-v2/player-coach-queue.mysql.test.ts
+
       - name: Verify the CAIO access token store against MySQL
         run: npm run test:caio-access-gateway:mysql
+
+      - name: Verify business-action device sessions against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-device.mysql.test.ts
 
       # Shares this job's MySQL 8.4 service and its already-migrated isolated
       # database rather than provisioning a second one. The suite inherits the
@@ -846,6 +862,13 @@ jobs:
 
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
+
+      - name: Verify terminal workspace reads against MySQL
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?Isolated MySQL database URL is required}"
+          export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-workspace-read-routes.mysql.test.ts
 
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
