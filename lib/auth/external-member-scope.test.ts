@@ -94,6 +94,8 @@ describe("external member scope", () => {
       ["core-dashboard", "/dashboard/x", ["/dashboard/x"]],
       ["core-login", "/login/x", ["/login/x"]],
       ["core-settings", "/settings/x", ["/settings/x"]],
+      ["core-runtime", "/runtime/partner-portal", ["/runtime/partner-portal"]],
+      ["core-runtime-prefix", "/ext-demo/portal", ["/ext-demo/portal", "/runtime/problem-spaces"]],
       ["api-namespace", "/ext-demo/portal", ["/ext-demo/portal", "/api/ext-demo"]],
       ["dot-segment", "/ext-demo/../dashboard", ["/ext-demo/../dashboard"]],
       ["api-landing", "/api/ext-demo/portal", ["/api/ext-demo/portal"]],

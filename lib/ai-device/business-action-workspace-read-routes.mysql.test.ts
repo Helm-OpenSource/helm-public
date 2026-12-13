@@ -26,6 +26,7 @@ vi.mock("@/lib/helm-v2/runtime-upgrade", async (importOriginal) => {
     getPlayerCoachQueue: vi.fn(actual.getPlayerCoachQueue),
     listConsolidationJobsForWorkspace: vi.fn(actual.listConsolidationJobsForWorkspace),
     listProblemSpacesForWorkspace: vi.fn(actual.listProblemSpacesForWorkspace),
+    readProblemSpaceEdgeBrief: vi.fn(actual.readProblemSpaceEdgeBrief),
     listReflectionJobsForWorkspace: vi.fn(actual.listReflectionJobsForWorkspace),
   };
 });
@@ -35,6 +36,7 @@ import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as cacheHealthRoute } from "@/app/api/helm-v2/runtime/cache-health/route";
 import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consolidation/jobs/route";
 import { GET as playerCoachQueueRoute } from "@/app/api/helm-v2/runtime/player-coach/queue/route";
+import { GET as problemSpaceBriefRoute } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
 import { writeAuditLog } from "@/lib/audit";
@@ -46,13 +48,14 @@ import {
   listConsolidationJobsForWorkspace,
   listProblemSpacesForWorkspace,
   listReflectionJobsForWorkspace,
+  readProblemSpaceEdgeBrief,
 } from "@/lib/helm-v2/runtime-upgrade";
 import { getBlockers } from "@/lib/memory/blocker.service";
 import { getCommitments } from "@/lib/memory/commitment.service";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
 import {
   addBusinessMember, businessRequest, claimBusinessAccessToken, createBusinessWorkspace,
-  databaseNow, enableBusinessActionChannel,
+  databaseNow, enableBusinessActionChannel, type FixtureMember,
 } from "./business-action.mysql-test-fixtures";
 
 // The cache health answer is counts only, so each workspace's rows save a different number of tokens.
@@ -202,5 +205,163 @@ const cacheHealthUrl = "https://site.example.test/api/helm-v2/runtime/cache-heal
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+const briefKey = "helm-v2/runtime/problem-spaces/[id]/brief:GET";
+const briefCapability = "platform.runtime-problem-space.brief";
+const readElsewhere = "fixture.other.read";
+
+(databaseUrl ? describe.sequential : describe.skip)("read-only problem-space brief against MySQL", () => {
+  let member: FixtureMember;
+  let workspaceId: string;
+  let own: string;
+  let empty: string;
+  let foreign: string;
+  let stored: string;
+  let approved: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let wrongScope: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  const createdAt = new Date("2026-01-01T00:00:00.000Z");
+  const updatedAt = new Date("2026-01-03T00:00:00.000Z");
+  const privateText = "Synthetic source passage, contact name and assignment note";
+  const access = (id: string, audience: string | null, token: string | null) => {
+    const url = new URL(`https://site.example.test/api/helm-v2/runtime/problem-spaces/${id}/brief`);
+    if (audience !== null) url.searchParams.set("audience", audience);
+    return problemSpaceBriefRoute(businessRequest(url.href, token), { params: Promise.resolve({ id }) });
+  };
+  const terminal = (id = own, audience: string | null = null, token = approved.accessToken) => access(id, audience, token);
+  const audits = () => db.auditLog.findMany({
+    where: { targetId: approved.connectionId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" },
+    select: { workspaceId: true, userId: true, targetId: true, payload: true },
+  });
+  async function browser(id: string, audience: string | null = null) {
+    const record = await db.membership.findUniqueOrThrow({ where: { id: member.membershipId },
+      include: { user: { include: { memberships: { include: { workspace: true } } } }, workspace: true } });
+    vi.mocked(requireCurrentUser).mockResolvedValue(record.user);
+    vi.mocked(getCurrentWorkspace).mockResolvedValue(record.workspace);
+    try { return await access(id, audience, null); }
+    finally {
+      vi.mocked(requireCurrentUser).mockReset();
+      vi.mocked(getCurrentWorkspace).mockReset();
+    }
+  }
+
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    enableBusinessActionChannel([briefKey]);
+    const now = await databaseNow();
+    const suffix = `${process.pid.toString(36)}-${now.getTime().toString(36)}`;
+    workspaceId = await createBusinessWorkspace(`brief-home-${suffix}`, [briefCapability, readElsewhere]);
+    const elsewhere = await createBusinessWorkspace(`brief-other-${suffix}`, [briefCapability]);
+    member = await addBusinessMember(workspaceId, `brief-member-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const admin = await addBusinessMember(workspaceId, `brief-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    approved = await claimBusinessAccessToken(member, admin, [briefCapability], now);
+    wrongScope = await claimBusinessAccessToken(member, admin, [readElsewhere], now);
+    const session = (ws: string, key: string) => db.runtimeSession.create({ data: {
+      workspaceId: ws, sessionKey: `${key}-${suffix}`, label: "fixture", currentStage: "fixture", boundaryNote: "fixture",
+    } });
+    const homeSession = await session(workspaceId, "home");
+    const otherHomeSession = await session(workspaceId, "other-home");
+    const otherSession = await session(elsewhere, "other");
+    const problem = (ws: string, runtimeSessionId: string, key: string) => db.problemSpace.create({ data: {
+      workspaceId: ws, runtimeSessionId, problemKey: `${key}-${suffix}`, title: "Fixture", summary: "Fixture",
+      nextStep: "Fixture", status: "WAITING_ON_SIGNAL",
+    } });
+    const owned = await problem(workspaceId, homeSession.id, "owned");
+    own = owned.id;
+    empty = (await problem(workspaceId, homeSession.id, "empty")).id;
+    foreign = (await problem(elsewhere, otherSession.id, "foreign")).id;
+    const brief = (args: { ws: string; runtimeSessionId: string; problemSpaceId: string; key: string;
+      updatedAt: Date; audience: "IC" | "PLAYER_COACH" }) => db.edgeBrief.create({ data: {
+      workspaceId: args.ws, runtimeSessionId: args.runtimeSessionId, problemSpaceId: args.problemSpaceId,
+      briefKey: `${args.key}-${suffix}`, title: privateText, summary: privateText, markdown: privateText,
+      audience: args.audience, createdAt, updatedAt: args.updatedAt,
+    } });
+    stored = (await brief({ ws: workspaceId, runtimeSessionId: homeSession.id, problemSpaceId: own,
+      key: "stored", updatedAt, audience: "PLAYER_COACH" })).id;
+    await brief({ ws: workspaceId, runtimeSessionId: homeSession.id, problemSpaceId: own,
+      key: "prior", updatedAt: createdAt, audience: "PLAYER_COACH" });
+    // These rows have a valid FK but do not belong to the visible problem's workspace and session together.
+    await brief({ ws: elsewhere, runtimeSessionId: otherSession.id, problemSpaceId: empty,
+      key: "wrong-workspace", updatedAt: now, audience: "PLAYER_COACH" });
+    await brief({ ws: workspaceId, runtimeSessionId: otherHomeSession.id, problemSpaceId: own,
+      key: "wrong-session", updatedAt: now, audience: "IC" });
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("keeps the stored browser brief and returns an audited, metadata-only terminal projection without reordering the queue", async () => {
+    const rowsBefore = await db.edgeBrief.findMany({ where: { workspaceId }, orderBy: { id: "asc" } });
+    const queueBefore = await getPlayerCoachQueue(workspaceId);
+    expect(queueBefore.map(({ id }) => id)[0]).toBe(stored);
+    const page = await browser(own);
+    expect([page.status, await page.json()]).toEqual([200, { success: true,
+      data: JSON.parse(JSON.stringify(rowsBefore.find(({ id }) => id === stored))) }]);
+    expect(await audits()).toEqual([]);
+    const result = await terminal();
+    expect([result.status, result.headers.get("cache-control"), await result.json()]).toEqual([200, "no-store", {
+      success: true, data: { state: "available", projection: "metadata_only", audience: "PLAYER_COACH",
+        problemStatus: "WAITING_ON_SIGNAL", createdAt: createdAt.toISOString(), updatedAt: updatedAt.toISOString(),
+        webPath: `/runtime/problem-spaces/${own}/brief?audience=PLAYER_COACH` },
+    }]);
+    expect(await getPlayerCoachQueue(workspaceId)).toEqual(queueBefore);
+    expect(await db.edgeBrief.findMany({ where: { workspaceId }, orderBy: { id: "asc" } })).toEqual(rowsBefore);
+    expect((await audits()).map(({ payload, ...identity }) => ({ ...identity, payload: JSON.parse(payload ?? "null") }))).toEqual([{
+      workspaceId, userId: member.actor.userId, targetId: approved.connectionId,
+      payload: { route: briefKey, capability: briefCapability },
+    }]);
+  });
+
+  it("identifies an ungenerated audience and never takes a row from a different workspace or runtime session", async () => {
+    const before = await db.edgeBrief.count();
+    const website = await browser(empty);
+    expect(website.status).toBe(200);
+    expect(await website.json()).toEqual({ success: true, data: null, message: "这份问题空间简报尚未生成。" });
+    for (const [id, audience] of [[empty, "PLAYER_COACH"], [own, "IC"], [own, "DRI"]] as const) {
+      const response = await terminal(id, audience);
+      expect([response.status, await response.json()]).toEqual([200, { success: true,
+        data: { state: "not_generated", audience, problemStatus: "WAITING_ON_SIGNAL" } }]);
+    }
+    expect(await db.edgeBrief.count()).toBe(before);
+  });
+
+  it("distinguishes refused callers, disabled routes and missing problems from an ungenerated brief", async () => {
+    const successBefore = await audits();
+    vi.mocked(readProblemSpaceEdgeBrief).mockClear();
+    const refused = await terminal(own, null, wrongScope.accessToken);
+    expect([refused.status, await refused.json()]).toEqual([403, { error: { code: "route_not_allowed" } }]);
+    vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", "");
+    try {
+      const disabled = await terminal();
+      expect([disabled.status, await disabled.text()]).toEqual([404, ""]);
+    } finally { vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", briefKey); }
+    const invalid = await terminal(own, "UNKNOWN");
+    expect(invalid.status).toBe(400);
+    expect(readProblemSpaceEdgeBrief).not.toHaveBeenCalled();
+    for (const id of [foreign, "missing-brief-fixture"]) {
+      const response = await terminal(id);
+      expect([response.status, await response.json()]).toEqual([404, { error: { code: "problem_space_not_found" } }]);
+      expect((await browser(id)).status).toBe(404);
+    }
+    expect(await audits()).toEqual(successBefore);
+  });
+
+  it("withholds metadata on read and audit failures", async () => {
+    const successBefore = await audits();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rejected = Object.assign(new Error(privateText), { code: "P2024" });
+      vi.mocked(readProblemSpaceEdgeBrief).mockRejectedValueOnce(rejected);
+      const readFailure = await terminal();
+      expect([readFailure.status, await readFailure.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      vi.mocked(writeAuditLog).mockRejectedValueOnce(rejected);
+      const auditFailure = await terminal();
+      expect([auditFailure.status, await auditFailure.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      expect(await audits()).toEqual(successBefore);
+      expect(warn.mock.calls.flat().join(" ")).not.toContain(privateText);
+    } finally { warn.mockRestore(); }
   });
 });
