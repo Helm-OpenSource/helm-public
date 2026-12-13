@@ -1,6 +1,11 @@
-import { vi } from "vitest";
+import { WorkspaceRole } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Call counters around the real session functions and the real read services.
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+});
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
   return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace) };
@@ -32,6 +37,7 @@ import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consoli
 import { GET as playerCoachQueueRoute } from "@/app/api/helm-v2/runtime/player-coach/queue/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
+import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import {
@@ -44,6 +50,10 @@ import {
 import { getBlockers } from "@/lib/memory/blocker.service";
 import { getCommitments } from "@/lib/memory/commitment.service";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
+import {
+  addBusinessMember, businessRequest, claimBusinessAccessToken, createBusinessWorkspace,
+  databaseNow, enableBusinessActionChannel,
+} from "./business-action.mysql-test-fixtures";
 
 // The cache health answer is counts only, so each workspace's rows save a different number of tokens.
 const tokensSaved = { alpha: 7101, beta: 7202 } as const;
@@ -97,4 +107,100 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
       path: () => "/api/helm-v2/runtime/reflection/jobs", get: (request) => reflectionJobsRoute(request),
       reached: vi.mocked(listReflectionJobsForWorkspace) },
   ],
+});
+
+const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
+const cacheHealthKey = "helm-v2/runtime/cache-health:GET";
+const cacheHealthCapability = "platform.runtime-cache.health";
+const cacheHealthUrl = "https://site.example.test/api/helm-v2/runtime/cache-health";
+
+(databaseUrl ? describe.sequential : describe.skip)("audited runtime cache health against MySQL", () => {
+  let workspaceId: string;
+  let userId: string;
+  let accessToken: string;
+  let connectionId: string;
+  const access = () => cacheHealthRoute(businessRequest(cacheHealthUrl, accessToken));
+  const reads = () => db.auditLog.findMany({
+    where: { targetId: connectionId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" },
+    select: { workspaceId: true, userId: true, actor: true, actorType: true, targetType: true, targetId: true, payload: true },
+  });
+
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    enableBusinessActionChannel([cacheHealthKey]);
+    const now = await databaseNow();
+    const suffix = `${process.pid.toString(36)}-${now.getTime().toString(36)}`;
+    workspaceId = await createBusinessWorkspace(`cache-health-${suffix}`, [cacheHealthCapability]);
+    const operator = await addBusinessMember(workspaceId, `cache-health-member-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const approver = await addBusinessMember(workspaceId, `cache-health-approver-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    userId = operator.actor.userId;
+    ({ accessToken, connectionId } = await claimBusinessAccessToken(operator, approver, [cacheHealthCapability], now));
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("preserves an empty workspace and summarizes only the newest 50 samples with identity-only audit rows", async () => {
+    const empty = await access();
+    expect([empty.status, empty.headers.get("cache-control"), await empty.json()]).toEqual([
+      200, "no-store", { success: true, data: { entries: 0, hitRate: 0, tokensSaved: 0 } },
+    ]);
+    const initialAudit = (await reads()).map(({ payload, ...identity }) => ({ ...identity, payload: JSON.parse(payload ?? "null") }));
+    expect(initialAudit).toEqual([{
+      workspaceId, userId, targetId: connectionId, actor: "Operator terminal", actorType: "USER",
+      targetType: "MemberAgentConnection", payload: { route: cacheHealthKey, capability: cacheHealthCapability },
+    }]);
+    await db.promptCacheTelemetry.createMany({ data: Array.from({ length: 51 }, (_, index) => ({
+      workspaceId, cacheKey: `${workspaceId}-cache-${index}`, promptLabel: "synthetic label",
+      cacheStatus: index % 2 === 0 ? "hit" : "miss", tokensBefore: 200, tokensAfter: index === 0 ? 100 : 198,
+      tokensSaved: index === 0 ? 100 : 2, createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)),
+    })) });
+    const sampled = await access();
+    expect([sampled.status, await sampled.json()]).toEqual([
+      200, { success: true, data: { entries: 50, hitRate: 50, tokensSaved: 100 } },
+    ]);
+    const audit = await reads();
+    expect(audit).toHaveLength(2);
+    expect(audit[1]).toEqual(audit[0]);
+  });
+
+  it("returns unavailable when the cache read fails, without attempting a success audit", async () => {
+    const baseline = await reads();
+    const audits = vi.mocked(writeAuditLog).mock.calls.length;
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(getRuntimeCacheHealth).mockRejectedValueOnce(Object.assign(new Error("fixture-only cache read error"), { code: "P2024" }));
+    try {
+      const response = await access();
+      expect([response.status, response.headers.get("cache-control"), await response.json()]).toEqual([
+        503, "no-store", { error: { code: "temporarily_unavailable" } },
+      ]);
+      expect(writeAuditLog).toHaveBeenCalledTimes(audits);
+      expect(await reads()).toEqual(baseline);
+      expect(log).toHaveBeenCalledWith("[business-action]", JSON.stringify({
+        event: "read_failed", route: cacheHealthKey, error: "Error:P2024",
+      }));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("withholds the summary when the audit write fails, leaving no success row", async () => {
+    const baseline = await reads();
+    const log = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(writeAuditLog).mockRejectedValueOnce(Object.assign(new Error("fixture-only audit error"), { code: "P2024" }));
+    try {
+      const response = await access();
+      expect([response.status, response.headers.get("cache-control"), await response.json()]).toEqual([
+        503, "no-store", { error: { code: "temporarily_unavailable" } },
+      ]);
+      expect(await reads()).toEqual(baseline);
+      expect(log).toHaveBeenCalledWith("[business-action]", JSON.stringify({
+        event: "read_audit_failed", route: cacheHealthKey, error: "Error:P2024",
+      }));
+    } finally {
+      log.mockRestore();
+    }
+  });
 });

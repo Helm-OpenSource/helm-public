@@ -103,6 +103,27 @@ async function refuseIdentified(
   return answer(REFUSALS[reason]);
 }
 
+/** Return a terminal read only after recording its identified access. */
+export async function auditedBusinessActionRead(
+  caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  read: () => Promise<unknown>,
+): Promise<Response> {
+  let event = "read_failed";
+  try {
+    const data = await read();
+    event = "read_audit_failed";
+    await writeAuditLog({
+      workspaceId: caller.workspace.id, userId: caller.user.id, actor: "Operator terminal", actorType: ActorType.USER,
+      actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
+      summary: "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
+    });
+    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    log(event, { route: caller.route, error: errorForm(error) });
+    return answer("temporarily_unavailable");
+  }
+}
+
 /** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
 export function businessActionNotFound(): Response {
   return answer(null);

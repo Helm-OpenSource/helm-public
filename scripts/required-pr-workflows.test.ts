@@ -32,6 +32,17 @@ describe("maintainer-selected protected PR workflows", () => {
     }
   });
 
+  it("runs workspace-read database tests on labelled PRs using the migrated MySQL service", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const run = job.steps.findIndex((step) => step.run?.includes("lib/ai-device/business-action-workspace-read-routes.mysql.test.ts"));
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(run).toBeGreaterThan(prepare);
+    expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"');
+    expect(job.steps[run]["continue-on-error"]).not.toBe(true);
+  });
+
   it("accepts PR updates and checks the persisted opt-in label on each event", () => {
     // GitHub's default pull_request events include opened, reopened and synchronize.
     for (const definition of [ci, preflight]) {
