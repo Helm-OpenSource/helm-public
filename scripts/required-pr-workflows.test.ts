@@ -80,4 +80,18 @@ describe("maintainer-selected protected PR workflows", () => {
     expect(validation).toBeDefined();
     expect(validation?.["continue-on-error"]).not.toBe(true);
   });
+
+  it("runs the coach queue MySQL regression after migrations on a labelled PR", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const run = job.steps.findIndex((step) => step.run?.includes("lib/helm-v2/player-coach-queue.mysql.test.ts"));
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(run).toBeGreaterThan(prepare);
+    expect(job.steps[run].run).toContain("set -euo pipefail");
+    expect(job.steps[run].run).toContain('"${CAIO_ACCESS_GATEWAY_DATABASE_URL:?');
+    expect(job.steps[run].run).toContain('test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
+    expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
+    expect(job.steps[run]["continue-on-error"]).not.toBe(true);
+  });
 });

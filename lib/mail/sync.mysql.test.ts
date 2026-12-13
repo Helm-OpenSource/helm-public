@@ -417,17 +417,15 @@ describeMysql("member mail IMAP sync on MySQL", () => {
         select: { userId: true, actorType: true, targetType: true, targetId: true, summary: true, payload: true },
         orderBy: { createdAt: "asc" },
       })
-    ).map(({ payload, summary, ...row }) => {
-      // Neither the address nor the owner reaches the row.
-      expect(`${summary} ${payload}`).not.toMatch(/@|alice|bob/u);
-      return { ...row, payload: JSON.parse(payload ?? "null") as unknown };
-    });
-  // A system row naming the mailbox and the closed reason only.
+    ).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
+  // The entire summary and payload are closed. The mailbox key is opaque
+  // and can contain the same characters as a person's name.
   const autoDisconnectAudit = (mailboxId: string) => ({
     userId: null,
     actorType: "SYSTEM",
     targetType: "Mailbox",
     targetId: mailboxId,
+    summary: "A personal mailbox was disconnected because its owner is no longer an active member.",
     payload: { mailboxId, reason: "owner_departed" },
   });
 
@@ -1446,7 +1444,7 @@ describeMysql("member mail IMAP sync on MySQL", () => {
   it("the departed-owner check disconnects only personal mailboxes whose owner is not active", async () => {
     const alice = await seedMailbox();
     const { id: bob } = await mailAdmin.mailbox.create({
-      data: { workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "AUTH_FAILED", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
+      data: { id: "fixture-mailbox-bob", workspaceId, kind: "PERSONAL", address: "bob@example.com", ownerUserId: users.bob, status: "AUTH_FAILED", credentialRef: "ref-bob", consentVersion: "v1", consentAt: T0, consentByUserId: users.bob },
       select: { id: true },
     });
     const { id: shared } = await mailAdmin.mailbox.create({
