@@ -1,6 +1,6 @@
 import "server-only";
 
-import { ActorType, MembershipStatus, type Membership, type User, type Workspace } from "@prisma/client";
+import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
@@ -108,6 +108,10 @@ export function businessActionNotFound(): Response {
   return answer(null);
 }
 
+export function businessActionUnavailable(): Response {
+  return answer("temporarily_unavailable");
+}
+
 /**
  * A route's own role check turned down an operator terminal caller. The
  * terminal gets the closed set's 403 and one audit row, as for a missing
@@ -137,10 +141,11 @@ function errorForm(error: unknown) {
  * classified. The connection must hold the key's capability, and the member's
  * records, role included, are read at this moment.
  *
- * `table` replaces the code's route table in tests only.
+ * `table` replaces the code's route table in tests only. `client` keeps the
+ * authorization reads in the business action's transaction.
  */
 export async function resolveBusinessActionCaller(
-  request: Request, route: string, options: { table?: Readonly<Record<string, string>> } = {},
+  request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},
 ): Promise<BusinessActionRouteCaller> {
   if (!readBusinessActionConfig()) return BROWSER;
   const header = request.headers.get("authorization");
@@ -156,12 +161,14 @@ export async function resolveBusinessActionCaller(
   if (!bearer) return refuse("malformed", route);
   const capability = table[route];
   try {
-    const caller = await classifyBusinessActionAccessToken(bearer[1]);
+    const caller = options.client
+      ? await classifyBusinessActionAccessToken(bearer[1], { client: options.client })
+      : await classifyBusinessActionAccessToken(bearer[1]);
     if (!caller.ok) return refuse(caller.code, route);
     if (!caller.scopes.includes(capability)) {
       return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
     }
-    const membership = await db.membership.findUnique({
+    const membership = await (options.client ?? db).membership.findUnique({
       // Handlers name the caller by ID and name; nothing more of the user is loaded.
       where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
     });
