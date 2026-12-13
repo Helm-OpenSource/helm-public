@@ -230,10 +230,15 @@ export async function revokeBusinessActionsOfDepartedMemberInTx(
 // Live device sessions by connection, for the connection list.
 export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
   if (connectionIds.length === 0) return {};
-  const grants = await db.aiDeviceGrant.findMany({
-    where: { connectionId: { in: [...connectionIds] }, revokedAt: null, expiresAt: { gt: now } },
-    select: { connectionId: true, expiresAt: true },
-  });
+  // The settings list can predate a connection revocation. Read both states together.
+  const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt">[]>`
+    SELECT deviceGrant.connectionId, deviceGrant.expiresAt
+    FROM AiDeviceGrant AS deviceGrant
+    JOIN MemberAgentConnection AS connection ON connection.id = deviceGrant.connectionId
+    WHERE deviceGrant.connectionId IN (${Prisma.join(connectionIds)})
+      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt > ${now}
+      AND connection.resourceType = ${BUSINESS_ACTION_RESOURCE} AND connection.status = ${ACTION_APPROVED}
+  `;
   return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
 }
 

@@ -25,14 +25,14 @@ const nextConfig: NextConfig = {
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "X-Robots-Tag", value: "noindex, nofollow" },
     ];
-    // Seat device pairing pages refuse to be framed (design D1 §4.3, clickjacking).
+    // Device pairing and password management pages refuse to be framed.
     const noFraming = [
       { key: "X-Frame-Options", value: "DENY" },
       { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
     ];
     return [
       ...["/activate-member", "/settings/member-activation"].map(source => ({ source, headers: privatePage })),
-      ...["/device", "/ai-device", "/operator-device", "/settings/seat-devices", "/account/security"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
+      ...["/device", "/ai-device", "/operator-device", "/settings/seat-devices", "/account/security", "/settings"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
     ];
   },
   generateBuildId: releaseBuildId ? async () => releaseBuildId : undefined,
