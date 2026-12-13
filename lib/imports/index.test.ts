@@ -9,6 +9,14 @@ describe("imports", () => {
     expect(parsed.rows[0]).toEqual(["复盘会", "第一行\n第二行"]);
   });
 
+  it("refuses an open quoted CSV cell when the caller opts in", () => {
+    const unclosed = 'name,company\n"Unclosed contact';
+    expect(() => parseCsv(unclosed, { requireClosedQuotes: true })).toThrow("invalid_csv_unclosed_quote");
+    expect(parseCsv(unclosed).rows).toEqual([["Unclosed contact"]]);
+    const escaped = 'name,company\n"Name, Inc.","Also ""Quoted"""';
+    expect(parseCsv(escaped, { requireClosedQuotes: true }).rows).toEqual([["Name, Inc.", 'Also "Quoted"']]);
+  });
+
   it("builds template config for contacts", () => {
     const config = getImportConfig("contacts");
 

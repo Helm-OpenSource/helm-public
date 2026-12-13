@@ -1,6 +1,6 @@
 "use client";
 
-import { useId } from "react";
+import { useId, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 type WorkspaceFormAssistAction = {
@@ -14,6 +14,7 @@ type WorkspaceFormAssistPanelProps = {
   title: string;
   summary: string;
   actions?: WorkspaceFormAssistAction[];
+  actionButtons?: ReactNode;
   bullets?: string[];
   boundary?: string;
   className?: string;
@@ -24,6 +25,7 @@ export function WorkspaceFormAssistPanel({
   title,
   summary,
   actions = [],
+  actionButtons,
   bullets = [],
   boundary,
   className,
@@ -63,9 +65,9 @@ export function WorkspaceFormAssistPanel({
         </ul>
       ) : null}
 
-      {actions.length ? (
+      {actions.length || actionButtons ? (
         <div className="workspace-form-assist-actions">
-          {actions.map((action) => (
+          {actionButtons ?? actions.map((action) => (
             <button
               key={action.label}
               type="button"
