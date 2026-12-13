@@ -15,6 +15,7 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  "evolution/delta-events:GET": "platform.evolution-delta-events.list",
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
@@ -34,6 +35,7 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
+  "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
@@ -124,7 +126,7 @@ export async function auditedBusinessActionRead(
     const input = {
       workspaceId: caller.workspace.id, userId: caller.user.id, actor: "Operator terminal", actorType: ActorType.USER,
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
-      summary: "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
+      summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
     if (client) await writeAuditLog(input, { client });
     else await writeAuditLog(input);
