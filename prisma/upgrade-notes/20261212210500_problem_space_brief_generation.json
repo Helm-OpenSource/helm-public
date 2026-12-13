@@ -28,7 +28,7 @@
       "en": "Disable the terminal write route and roll back the application to remove browser write controls. Preserve committed receipts and the nullable projection."
     }
   },
-  "order": "independent",
+  "order": "migrate-before-code",
   "env": [],
   "verification": [
     {
