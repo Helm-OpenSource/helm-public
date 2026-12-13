@@ -247,6 +247,7 @@ function buildSuggestedMapping(type: ImportType, headers: string[]) {
       field.key.toLowerCase(),
       field.label.replace(/\s+/g, "").toLowerCase(),
     ];
+    if (type === "meetings" && field.key === "actionItems") matches.push("行动项");
     const matchedHeader = matches.find((item) => lookup[item]);
     acc[field.key] = matchedHeader ? lookup[matchedHeader] : "__ignore__";
     return acc;
