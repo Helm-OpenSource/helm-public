@@ -82,6 +82,7 @@ describe("business action route entry: configuration", () => {
       "llm/logs:GET": "platform.llm-log.list",
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
+      "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
     });
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
@@ -89,11 +90,11 @@ describe("business action route entry: configuration", () => {
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
       expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
-      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+      expect(source, key).toMatch(new RegExp(`resolveBusinessActionCaller\\(request, "${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[,)]`));
     }
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
-      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"(?:,|\))/g)].map((match) => match[1]));
     expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);

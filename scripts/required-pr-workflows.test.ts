@@ -24,6 +24,26 @@ const failOnSkippedPrerequisite = new Set(["build", "test", "quality-regression"
 const dependentSelection = "${{ always() && (" + selection.slice(4, -3) + ") }}";
 
 describe("maintainer-selected protected PR workflows", () => {
+  it("runs the own connection list regression after MySQL migration on selected PRs", () => {
+    const job = ci.jobs["caio-access-gateway-mysql"];
+    expect(job.if).toBe(selection);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const matches = job.steps.filter((step) => step.run?.includes("lib/ai-device/business-action-ai-access-list.mysql.test.ts"));
+    expect(matches).toHaveLength(1);
+    const [step] = matches;
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(job.steps.indexOf(step)).toBeGreaterThan(prepare);
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    expect(step.run?.trim().split("\n")).toEqual([
+      "set -euo pipefail",
+      ': "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"',
+      'test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      'export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      "npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-ai-access-list.mysql.test.ts",
+    ]);
+  });
+
   it("publishes each MySQL service on runner loopback only", () => {
     const mysqlJobs = Object.entries(ci.jobs).filter(([, job]) => job.services?.mysql);
     expect(mysqlJobs.length).toBeGreaterThan(0);
