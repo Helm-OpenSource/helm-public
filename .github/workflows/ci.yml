@@ -826,6 +826,14 @@ jobs:
       - name: Replay migrations on an empty database
         run: npx tsx prisma/setup-db.ts prepare
 
+      - name: Verify stored player-coach queues against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/helm-v2/player-coach-queue.mysql.test.ts
+
       - name: Verify the CAIO access token store against MySQL
         run: npm run test:caio-access-gateway:mysql
 
