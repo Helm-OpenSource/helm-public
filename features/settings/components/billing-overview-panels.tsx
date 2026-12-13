@@ -1,9 +1,11 @@
 "use client";
 
+import { Collapse } from "antd";
+import { Card as AntCard, Descriptions } from "antd";
 import type { ComponentProps } from "react";
 import { OperatingFoundationSummaryCard } from "@/components/shared/operating-foundation-summary";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ACCESS_STATE } from "@/lib/billing/runtime-constants";
 import { getChinaCheckoutActionLabel } from "@/lib/billing/china-renew-restore";
@@ -83,24 +85,7 @@ export function BillingOverviewPanels({
 
   return (
     <>
-      {data.organizationSummary.selfServeTrialWorkspace ? (
-        <Card className="workspace-panel-muted border-[color:var(--border-strong)]">
-          <CardContent className="space-y-3 py-5 text-sm leading-6 text-[color:var(--muted)]">
-            <p className="font-semibold text-[color:var(--foreground)]">
-              {english ? "Self-serve trial organization" : "当前是自助试用组织"}
-            </p>
-            <p>
-              {english
-                ? "This organization was created through self-serve signup. Trial, seats, included core workers, and active-organization runtime are already live. Use setup to finish persona and connector choices, then use billing overview here for lifecycle, purchase, and restore paths."
-                : "这个组织是通过自助试用创建的。试用、席位、基础能力和当前组织运行状态已经到位。接下来在初始化向导里完成身份和连接器配置，再在这里查看生命周期、购买和恢复路径。"}
-            </p>
-          </CardContent>
-        </Card>
-      ) : null}
-
-      <OperatingFoundationSummaryCard {...billingOperatingFoundationSummary} />
-
-      {billingState.status ? (
+   {billingState.status ? (
         <Card
           className={
             billingState.status === "checkout-completed" || billingState.status === "portal-returned"
@@ -142,153 +127,15 @@ export function BillingOverviewPanels({
           </CardContent>
         </Card>
       ) : null}
-
-      <Card className="workspace-panel-muted">
-        <CardHeader>
-          <CardTitle>{english ? "Organization summary" : "组织摘要"}</CardTitle>
-          <CardDescription>
-              {english
-                ? "Workspace, lifecycle, payment rail, commercial state."
-                : "工作区、订阅状态、支付通道、商业状态。"}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
-          <Info
-            label={english ? "Organization" : "当前组织"}
-            value={data.workspace?.name ?? (english ? "Unknown workspace" : "未知工作区")}
-          />
-          <Info
-            label={english ? "Current state" : "当前状态"}
-            value={accessStateLabels[data.billingOverview.currentState][english ? "en" : "zh"]}
-          />
-          <Info
-            label={english ? "Current plan" : "当前方案"}
-            value={formatBillingPlanLabel(data.billingOverview.currentPlan, english)}
-          />
-          <Info label={english ? "Base fee" : "组织基础费"} value={formatMoney(data.billingOverview.baseFeeCents)} />
-          <Info label={english ? "Payment rail" : "当前支付通道"} value={paymentProviderLabel} />
-          <Info label={english ? "Region" : "支付区域"} value={paymentRegionLabel} />
-          <Info
-            label={english ? "Included admin seats" : "包含管理员席位"}
-            value={
-              english
-                ? `${data.billingOverview.includedAdminSeats}`
-                : `${data.billingOverview.includedAdminSeats} 个`
-            }
-          />
-          <Info
-            label={english ? "Active seat posture" : "当前活跃席位"}
-            value={english ? `${data.seatSummary.activeSeatCount}` : `${data.seatSummary.activeSeatCount} 个`}
-          />
-          <Info
-            label={english ? "Additional active seat price" : "额外活跃席位单价"}
-            value={formatMoney(data.billingOverview.activeSeatPriceCents)}
-          />
-        </CardContent>
-      </Card>
-
-      <div className="grid gap-6 lg:grid-cols-[1fr_1fr]">
-        <Card>
-          <CardHeader>
-            <CardTitle>{english ? "Payment rail" : "支付接入"}</CardTitle>
-            <CardDescription>
-              {english
-                ? "Global: hosted checkout + subscription. China: checkout + notify + lifecycle sync."
-                : "全球：托管购买 + 订阅。中国：购买 + 通知 + 生命周期同步。"}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid gap-4 md:grid-cols-2">
-              <Info label={english ? "Provider" : "支付提供方"} value={paymentProviderLabel} />
-              <Info label={english ? "Region" : "支付区域"} value={paymentRegionLabel} />
-              <Info label={english ? "Checkout mode" : "购买模式"} value={paymentCheckoutModeLabel} />
-              <Info label={english ? "Portal mode" : "门户模式"} value={billingPortalModeLabel} />
-              <Info label={english ? "Callback mode" : "回调模式"} value={paymentCallbackModeLabel} />
-              <Info
-                label={english ? "Lifecycle mapping" : "订阅状态映射"}
-                value={paymentLifecycleMappingModeLabel}
-              />
-              <Info
-                label={english ? "Lifecycle source" : "订阅状态来源"}
-                value={paymentLifecycleSourceLabel}
-              />
-              <Info
-                label={english ? "Subscription status" : "支付侧订阅状态"}
-                value={paymentSubscriptionLabel}
-              />
-              <Info label={english ? "Rail stage" : "支付通道阶段"} value={paymentRailStageLabel} />
-              <Info
-                label={english ? "Checkout readiness" : "购买可用性"}
-                value={
-                  data.billingOverview.checkoutReady
-                    ? english
-                      ? "Ready"
-                      : "可购买"
-                    : english
-                      ? "Not now"
-                      : "当前不可用"
-                }
-              />
-              <Info
-                label={english ? "Portal readiness" : "门户可用性"}
-                value={
-                  data.billingOverview.portalReady
-                    ? english
-                      ? "Ready"
-                      : "可进入"
-                    : english
-                      ? "Not ready"
-                      : "尚不可用"
-                }
-              />
-              <Info
-                label={english ? "Lifecycle sync" : "订阅状态同步"}
-                value={paymentLifecycleConnectionLabel}
-              />
-              <Info
-                label={english ? "Additional billable seats" : "额外计费席位"}
-                value={
-                  english
-                    ? `${data.billingOverview.additionalBillableSeats}`
-                    : `${data.billingOverview.additionalBillableSeats} 个`
-                }
-              />
-              <Info
-                label={english ? "Billing period end" : "当前计费周期结束"}
-                value={formatBillingDateLabel(
-                  data.billingOverview.billingPeriodEndsAt,
-                  english,
-                )}
-              />
-            </div>
-            <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
-              {paymentRailNarrative}
-              <div className="mt-2 text-xs text-[color:var(--muted-foreground)]">
-                {english
-                  ? `Current available rail set: ${paymentAvailableRailsLabel}. This remains a billing overview, not a finance console.`
-                  : `当前可用支付通道集合：${paymentAvailableRailsLabel}。这里仍然只是订阅概览，不是财务控制台。`}
-              </div>
-              <div className="mt-2 text-xs text-[color:var(--muted-foreground)]">
-                {english
-                  ? `Billing management is ${canManageBilling ? "enabled" : "read-only"} for the current role. Checkout, portal, and refresh stay capability-gated.`
-                  : `当前角色的订阅管理为${canManageBilling ? "可操作" : "只读"}；购买、订阅门户和刷新继续受能力边界控制。`}
-              </div>
-            </div>
-            {data.billingOverview.paymentRegion === "CN" && chinaRenewRestoreSummary ? (
-              <div className="theme-surface-panel rounded-2xl px-4 py-4">
-                <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                  {english ? "China renew / restore path" : "中国区续费 / 恢复路径"}
-                </p>
-                <div className="mt-3 space-y-3 text-sm leading-6 text-[color:var(--muted)]">
-                  <p>{chinaRenewRestoreSummary.currentAction}</p>
-                  <p>{chinaRenewRestoreSummary.whyThisState}</p>
-                  <p>{chinaRenewRestoreSummary.refreshPath}</p>
-                  <p>{chinaRenewRestoreSummary.currentBoundary}</p>
-                  <p className="text-xs text-[color:var(--muted-foreground)]">{chinaRenewRestoreSummary.noPortalNote}</p>
-                </div>
-              </div>
-            ) : null}
-            <div className="flex flex-wrap gap-2">
+   <AntCard size="small" title={english ? "Subscription and usage" : "订阅与用量"}>
+     <section className="space-y-3 rounded-lg border border-[color:var(--border)] p-3">
+       <h2 className="font-medium">{english ? "Subscription and payment" : "订阅与支付"}</h2>
+       <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} items={[
+         { key: "organization", label: english ? "Organization" : "当前组织", children: data.workspace?.name ?? "—" },
+         { key: "state", label: english ? "Subscription state" : "订阅状态", children: accessStateLabels[data.billingOverview.currentState][english ? "en" : "zh"] },
+         { key: "payment", label: english ? "Payment rail" : "支付接入", children: paymentAvailableRailsLabel },
+       ]} />
+       <div className="flex flex-wrap gap-2">
               {data.billingOverview.paymentRegion === "CN" ? (
                 <>
                   {chinaCheckoutButtonsVisible
@@ -350,99 +197,9 @@ export function BillingOverviewPanels({
                 </>
               )}
             </div>
-            {data.billingOverview.paymentRegion === "CN" ? (
-              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-xs leading-6 text-[color:var(--muted-foreground)]">
-                {chinaRenewRestoreSummary?.noPortalNote ??
-                  (english
-                    ? "Alipay / WeChat Pay: purchase, restore, lifecycle sync. Duplicate purchases are blocked."
-                    : "支付宝 / 微信：购买、恢复、状态同步。已激活组织不会重复购买。")}
-              </div>
-            ) : null}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>{english ? "Lifecycle summary" : "订阅状态摘要"}</CardTitle>
-            <CardDescription>
-              {english
-                ? "What's open, what's paused, and why."
-                : "什么开放、什么暂停、为什么。"}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <Info
-              label={english ? "Current state" : "当前状态"}
-              value={accessStateLabels[data.billingOverview.currentState][english ? "en" : "zh"]}
-            />
-            <Info
-              label={english ? "Trial started" : "试用开始"}
-              value={formatBillingDateLabel(
-                data.billingOverview.trialStartedAt,
-                english,
-              )}
-            />
-            <Info
-              label={english ? "Trial ends" : "试用结束"}
-              value={formatBillingDateLabel(
-                data.billingOverview.trialEndsAt,
-                english,
-              )}
-            />
-            <Info
-              label={english ? "Grace ends" : "宽限结束"}
-              value={formatBillingDateLabel(
-                data.billingOverview.graceEndsAt,
-                english,
-              )}
-            />
-            <Info
-              label={english ? "Billing period end" : "计费周期结束"}
-              value={formatBillingDateLabel(
-                data.billingOverview.billingPeriodEndsAt,
-                english,
-              )}
-            />
-            <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
-              {data.lifecycleBoundarySummary.note}
-            </div>
-            <div className="grid gap-4 lg:grid-cols-2">
-              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4">
-                <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                  {english ? "Still available in this state" : "当前状态下仍然开放"}
-                </p>
-                <ul className="mt-3 space-y-2 text-sm leading-6 text-[color:var(--muted)]">
-                  {data.lifecycleBoundarySummary.stillAvailable.map((item) => (
-                    <li key={item}>• {item}</li>
-                  ))}
-                </ul>
-              </div>
-              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4">
-                <p className="text-sm font-semibold text-[color:var(--foreground)]">
-                  {english ? "Paused high-cost processing" : "已暂停的高成本处理"}
-                </p>
-                {data.lifecycleBoundarySummary.pausedHighCostProcessing.length > 0 ? (
-                  <ul className="mt-3 space-y-2 text-sm leading-6 text-[color:var(--muted)]">
-                    {data.lifecycleBoundarySummary.pausedHighCostProcessing.map((item) => (
-                      <li key={item}>• {item}</li>
-                    ))}
-                  </ul>
-                ) : (
-                  <p className="mt-3 text-sm leading-6 text-[color:var(--muted)]">
-                    {english
-                      ? "No high-cost processing is paused in the current state."
-                      : "当前状态下没有额外暂停的高成本处理。"}
-                  </p>
-                )}
-              </div>
-            </div>
-            <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
-              {data.lifecycleBoundarySummary.scopeNote}
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
+     </section>
+   </AntCard>
+   <Collapse size="small" items={[{ key: "details", label: <>{english ? "Entitlements" : "能力权益"}</>, children: <><div className="flex min-w-0 flex-col gap-3"><Card>
           <CardHeader>
             <CardTitle>{english ? "Worker entitlement summary" : "能力权益摘要"}</CardTitle>
             <CardDescription>
@@ -579,9 +336,250 @@ export function BillingOverviewPanels({
               </div>
             ))}
           </CardContent>
+        </Card></div></> }]} />
+   <Collapse size="small" items={[{ key: "details", label: <>{english ? "More subscription details" : "更多订阅信息"}</>, children: <><div className="flex min-w-0 flex-col gap-3">{data.organizationSummary.selfServeTrialWorkspace ? (
+        <Card className="workspace-panel-muted border-[color:var(--border-strong)]">
+          <CardContent className="space-y-3 py-5 text-sm leading-6 text-[color:var(--muted)]">
+            <p className="font-semibold text-[color:var(--foreground)]">
+              {english ? "Self-serve trial organization" : "当前是自助试用组织"}
+            </p>
+            <p>
+              {english
+                ? "This organization was created through self-serve signup. Trial, seats, included core workers, and active-organization runtime are already live. Use setup to finish persona and connector choices, then use billing overview here for lifecycle, purchase, and restore paths."
+                : "这个组织是通过自助试用创建的。试用、席位、基础能力和当前组织运行状态已经到位。接下来在初始化向导里完成身份和连接器配置，再在这里查看生命周期、购买和恢复路径。"}
+            </p>
+          </CardContent>
         </Card>
-      </div>
-    </>
+      ) : null}
+<OperatingFoundationSummaryCard {...billingOperatingFoundationSummary} />
+<Card className="workspace-panel-muted">
+        <CardHeader>
+          <CardTitle>{english ? "Organization summary" : "组织摘要"}</CardTitle>
+          <CardDescription>
+              {english
+                ? "Workspace, lifecycle, payment rail, commercial state."
+                : "工作区、订阅状态、支付通道、商业状态。"}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-6">
+          <Info
+            label={english ? "Organization" : "当前组织"}
+            value={data.workspace?.name ?? (english ? "Unknown workspace" : "未知工作区")}
+          />
+          <Info
+            label={english ? "Current state" : "当前状态"}
+            value={accessStateLabels[data.billingOverview.currentState][english ? "en" : "zh"]}
+          />
+          <Info
+            label={english ? "Current plan" : "当前方案"}
+            value={formatBillingPlanLabel(data.billingOverview.currentPlan, english)}
+          />
+          <Info label={english ? "Base fee" : "组织基础费"} value={formatMoney(data.billingOverview.baseFeeCents)} />
+          <Info label={english ? "Payment rail" : "当前支付通道"} value={paymentProviderLabel} />
+          <Info label={english ? "Region" : "支付区域"} value={paymentRegionLabel} />
+          <Info
+            label={english ? "Included admin seats" : "包含管理员席位"}
+            value={
+              english
+                ? `${data.billingOverview.includedAdminSeats}`
+                : `${data.billingOverview.includedAdminSeats} 个`
+            }
+          />
+          <Info
+            label={english ? "Active seat posture" : "当前活跃席位"}
+            value={english ? `${data.seatSummary.activeSeatCount}` : `${data.seatSummary.activeSeatCount} 个`}
+          />
+          <Info
+            label={english ? "Additional active seat price" : "额外活跃席位单价"}
+            value={formatMoney(data.billingOverview.activeSeatPriceCents)}
+          />
+        </CardContent>
+      </Card>
+<Card>
+          <CardHeader>
+            <CardTitle>{english ? "Lifecycle summary" : "订阅状态摘要"}</CardTitle>
+            <CardDescription>
+              {english
+                ? "What's open, what's paused, and why."
+                : "什么开放、什么暂停、为什么。"}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Info
+              label={english ? "Current state" : "当前状态"}
+              value={accessStateLabels[data.billingOverview.currentState][english ? "en" : "zh"]}
+            />
+            <Info
+              label={english ? "Trial started" : "试用开始"}
+              value={formatBillingDateLabel(
+                data.billingOverview.trialStartedAt,
+                english,
+              )}
+            />
+            <Info
+              label={english ? "Trial ends" : "试用结束"}
+              value={formatBillingDateLabel(
+                data.billingOverview.trialEndsAt,
+                english,
+              )}
+            />
+            <Info
+              label={english ? "Grace ends" : "宽限结束"}
+              value={formatBillingDateLabel(
+                data.billingOverview.graceEndsAt,
+                english,
+              )}
+            />
+            <Info
+              label={english ? "Billing period end" : "计费周期结束"}
+              value={formatBillingDateLabel(
+                data.billingOverview.billingPeriodEndsAt,
+                english,
+              )}
+            />
+            <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
+              {data.lifecycleBoundarySummary.note}
+            </div>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4">
+                <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                  {english ? "Still available in this state" : "当前状态下仍然开放"}
+                </p>
+                <ul className="mt-3 space-y-2 text-sm leading-6 text-[color:var(--muted)]">
+                  {data.lifecycleBoundarySummary.stillAvailable.map((item) => (
+                    <li key={item}>• {item}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4">
+                <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                  {english ? "Paused high-cost processing" : "已暂停的高成本处理"}
+                </p>
+                {data.lifecycleBoundarySummary.pausedHighCostProcessing.length > 0 ? (
+                  <ul className="mt-3 space-y-2 text-sm leading-6 text-[color:var(--muted)]">
+                    {data.lifecycleBoundarySummary.pausedHighCostProcessing.map((item) => (
+                      <li key={item}>• {item}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-3 text-sm leading-6 text-[color:var(--muted)]">
+                    {english
+                      ? "No high-cost processing is paused in the current state."
+                      : "当前状态下没有额外暂停的高成本处理。"}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
+              {data.lifecycleBoundarySummary.scopeNote}
+            </div>
+          </CardContent>
+        </Card><CardHeader>
+            <CardTitle>{english ? "Payment rail" : "支付接入"}</CardTitle>
+            <CardDescription>
+              {english
+                ? "Global: hosted checkout + subscription. China: checkout + notify + lifecycle sync."
+                : "全球：托管购买 + 订阅。中国：购买 + 通知 + 生命周期同步。"}
+            </CardDescription>
+          </CardHeader><div className="grid gap-4 md:grid-cols-2">
+              <Info label={english ? "Provider" : "支付提供方"} value={paymentProviderLabel} />
+              <Info label={english ? "Region" : "支付区域"} value={paymentRegionLabel} />
+              <Info label={english ? "Checkout mode" : "购买模式"} value={paymentCheckoutModeLabel} />
+              <Info label={english ? "Portal mode" : "门户模式"} value={billingPortalModeLabel} />
+              <Info label={english ? "Callback mode" : "回调模式"} value={paymentCallbackModeLabel} />
+              <Info
+                label={english ? "Lifecycle mapping" : "订阅状态映射"}
+                value={paymentLifecycleMappingModeLabel}
+              />
+              <Info
+                label={english ? "Lifecycle source" : "订阅状态来源"}
+                value={paymentLifecycleSourceLabel}
+              />
+              <Info
+                label={english ? "Subscription status" : "支付侧订阅状态"}
+                value={paymentSubscriptionLabel}
+              />
+              <Info label={english ? "Rail stage" : "支付通道阶段"} value={paymentRailStageLabel} />
+              <Info
+                label={english ? "Checkout readiness" : "购买可用性"}
+                value={
+                  data.billingOverview.checkoutReady
+                    ? english
+                      ? "Ready"
+                      : "可购买"
+                    : english
+                      ? "Not now"
+                      : "当前不可用"
+                }
+              />
+              <Info
+                label={english ? "Portal readiness" : "门户可用性"}
+                value={
+                  data.billingOverview.portalReady
+                    ? english
+                      ? "Ready"
+                      : "可进入"
+                    : english
+                      ? "Not ready"
+                      : "尚不可用"
+                }
+              />
+              <Info
+                label={english ? "Lifecycle sync" : "订阅状态同步"}
+                value={paymentLifecycleConnectionLabel}
+              />
+              <Info
+                label={english ? "Additional billable seats" : "额外计费席位"}
+                value={
+                  english
+                    ? `${data.billingOverview.additionalBillableSeats}`
+                    : `${data.billingOverview.additionalBillableSeats} 个`
+                }
+              />
+              <Info
+                label={english ? "Billing period end" : "当前计费周期结束"}
+                value={formatBillingDateLabel(
+                  data.billingOverview.billingPeriodEndsAt,
+                  english,
+                )}
+              />
+            </div>
+<div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-sm leading-6 text-[color:var(--muted)]">
+              {paymentRailNarrative}
+              <div className="mt-2 text-xs text-[color:var(--muted-foreground)]">
+                {english
+                  ? `Current available rail set: ${paymentAvailableRailsLabel}. This remains a billing overview, not a finance console.`
+                  : `当前可用支付通道集合：${paymentAvailableRailsLabel}。这里仍然只是订阅概览，不是财务控制台。`}
+              </div>
+              <div className="mt-2 text-xs text-[color:var(--muted-foreground)]">
+                {english
+                  ? `Billing management is ${canManageBilling ? "enabled" : "read-only"} for the current role. Checkout, portal, and refresh stay capability-gated.`
+                  : `当前角色的订阅管理为${canManageBilling ? "可操作" : "只读"}；购买、订阅门户和刷新继续受能力边界控制。`}
+              </div>
+            </div>
+{data.billingOverview.paymentRegion === "CN" && chinaRenewRestoreSummary ? (
+              <div className="theme-surface-panel rounded-2xl px-4 py-4">
+                <p className="text-sm font-semibold text-[color:var(--foreground)]">
+                  {english ? "China renew / restore path" : "中国区续费 / 恢复路径"}
+                </p>
+                <div className="mt-3 space-y-3 text-sm leading-6 text-[color:var(--muted)]">
+                  <p>{chinaRenewRestoreSummary.currentAction}</p>
+                  <p>{chinaRenewRestoreSummary.whyThisState}</p>
+                  <p>{chinaRenewRestoreSummary.refreshPath}</p>
+                  <p>{chinaRenewRestoreSummary.currentBoundary}</p>
+                  <p className="text-xs text-[color:var(--muted-foreground)]">{chinaRenewRestoreSummary.noPortalNote}</p>
+                </div>
+              </div>
+            ) : null}
+{data.billingOverview.paymentRegion === "CN" ? (
+              <div className="theme-surface-panel-soft rounded-2xl px-4 py-4 text-xs leading-6 text-[color:var(--muted-foreground)]">
+                {chinaRenewRestoreSummary?.noPortalNote ??
+                  (english
+                    ? "Alipay / WeChat Pay: purchase, restore, lifecycle sync. Duplicate purchases are blocked."
+                    : "支付宝 / 微信：购买、恢复、状态同步。已激活组织不会重复购买。")}
+              </div>
+            ) : null}</div></> }]} />
+ </>
   );
 }
 

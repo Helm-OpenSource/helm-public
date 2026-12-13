@@ -1,6 +1,7 @@
 "use client";
+import { Badge, Button as AntButton, Card, Modal, Table, type TableColumnsType } from "antd";
+import { DeviceConfirmClient } from "./device-confirm-client";
 import { useCallback, useEffect, useState, useTransition } from "react";
-import { Button } from "@/components/ui/button";
 
 export type SeatDeviceListItem = {
   deviceId: string;
@@ -40,37 +41,29 @@ const REVOKE_REASON_LABELS: Record<string, string> = {
 const time = (value: string | null) => (value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—");
 
 export function SeatDeviceTable(props: { devices: SeatDeviceListItem[]; showMember: boolean; pending: boolean; onRevoke: (device: SeatDeviceListItem) => void }) {
-  if (props.devices.length === 0) return <p className="text-sm">暂无设备。</p>;
-  return (
-    <table className="w-full text-sm">
-      <thead>
-        <tr className="text-left">
-          {props.showMember ? <th>成员</th> : null}
-          <th>设备（客户端自报）</th><th>状态</th><th>授权时间与来源</th><th>最近使用</th><th>到期</th><th />
-        </tr>
-      </thead>
-      <tbody>
-        {props.devices.map((device) => (
-          <tr key={device.deviceId}>
-            {props.showMember ? <td>{device.memberName ?? "—"}</td> : null}
-            <td>{device.deviceName}（{device.clientVersion ?? "—"}）</td>
-            <td>
-              {STATUS_LABELS[device.status ?? ""] ?? "—"}
-              {device.revokeReason ? `：${REVOKE_REASON_LABELS[device.revokeReason] ?? "其他原因"}` : null}
-            </td>
-            <td>{time(device.approvedAt)}{device.approvalSource ? `，${device.approvalSource}` : null}</td>
-            <td>{time(device.lastUsedAt)}</td>
-            <td>{time(device.expiresAt)}</td>
-            <td>
-              {device.status === "active" || device.status === "approved" ? (
-                <Button type="button" size="sm" variant="danger" disabled={props.pending} onClick={() => props.onRevoke(device)}>撤销</Button>
-              ) : null}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
+  const columns: TableColumnsType<SeatDeviceListItem> = [
+    { title: "设备（客户端自报）", key: "device", render: (_, device) => <strong>{device.deviceName}（{device.clientVersion ?? "—"}）</strong> },
+    ...(props.showMember ? [{ title: "成员", dataIndex: "memberName", render: (value: string | null) => value ?? "—" }] : []),
+    {
+      title: "状态", key: "status",
+      render: (_, device) => {
+        const label = STATUS_LABELS[device.status ?? ""] ?? "—";
+        const reason = device.revokeReason ? `：${REVOKE_REASON_LABELS[device.revokeReason] ?? "其他原因"}` : "";
+        return <Badge status={device.status === "active" || device.status === "approved" ? "success" : "default"} text={label + reason} />;
+      },
+    },
+    { title: "授权时间与来源", key: "approved", render: (_, device) => time(device.approvedAt) + (device.approvalSource ? `，${device.approvalSource}` : "") },
+    { title: "最近使用", key: "lastUsed", render: (_, device) => time(device.lastUsedAt) },
+    { title: "到期", key: "expires", render: (_, device) => time(device.expiresAt) },
+    {
+      title: "操作", key: "actions", align: "right",
+      render: (_, device) => device.status === "active" || device.status === "approved" ? (
+        <AntButton type="link" danger disabled={props.pending} onClick={() => props.onRevoke(device)}>撤销</AntButton>
+      ) : null,
+    },
+  ];
+  return <Table<SeatDeviceListItem> rowKey="deviceId" dataSource={props.devices}
+    columns={columns} size="small" pagination={false} scroll={{ x: 680 }} locale={{ emptyText: "暂无设备。" }} />;
 }
 
 type DeviceList = { mine: SeatDeviceListItem[]; workspace: SeatDeviceListItem[] | null };
@@ -80,7 +73,8 @@ async function fetchDevices(): Promise<DeviceList | null> {
   return response?.ok ? response.json() : null;
 }
 
-export function SeatDevicesClient() {
+export function SeatDevicesClient({ embedded = false, english = false }: { embedded?: boolean; english?: boolean }) {
+  const [authorizationOpen, setAuthorizationOpen] = useState(false);
   const [list, setList] = useState<DeviceList | null>(null);
   const [message, setMessage] = useState("");
   const [pending, startTransition] = useTransition();
@@ -115,17 +109,24 @@ export function SeatDevicesClient() {
   }
 
   return (
-    <div className="space-y-6">
-      <h1 className="text-xl font-semibold">坐席客户端设备</h1>
-      <p className="text-sm">在坐席客户端上点“登录”后，到 <a className="underline" href="/device">授权页</a> 输入客户端上显示的配对码。不认识的设备请立即撤销。</p>
+    <div className="flex min-w-0 flex-col gap-4">
+      {!embedded && <h1 className="text-xl font-semibold">坐席客户端设备</h1>}
       {message ? <p className="text-sm">{message}</p> : null}
-      <h2 className="font-semibold">我的设备</h2>
-      {list ? <SeatDeviceTable devices={list.mine} showMember={false} pending={pending} onRevoke={revoke} /> : <p className="text-sm">读取中…</p>}
+      <Card size="small" styles={{ body: { padding: 0 } }} title={english ? "My devices" : "我的设备"} extra={
+        <AntButton type="primary" classNames={{ content: "text-white" }} onClick={() => setAuthorizationOpen(true)}>
+          {english ? "Authorize new device" : "授权新设备"}
+        </AntButton>
+      }>
+        {list ? <SeatDeviceTable devices={list.mine} showMember={false} pending={pending} onRevoke={revoke} /> : <p className="text-sm">读取中…</p>}
+      </Card>
+      <Modal title={english ? "Authorize new device" : "授权新设备"} open={authorizationOpen}
+        onCancel={() => setAuthorizationOpen(false)} footer={null} destroyOnHidden>
+        <DeviceConfirmClient embedded onAuthorized={() => void load()} />
+      </Modal>
       {list?.workspace ? (
-        <>
-          <h2 className="font-semibold">本机构全部设备（管理员可见）</h2>
+        <Card size="small" styles={{ body: { padding: 0 } }} title={english ? "All organization devices" : "本机构全部设备"}>
           <SeatDeviceTable devices={list.workspace} showMember pending={pending} onRevoke={revoke} />
-        </>
+        </Card>
       ) : null}
     </div>
   );
