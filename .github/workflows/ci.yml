@@ -1768,8 +1768,9 @@ jobs:
   # starts the production bundle and drives the object-first wave-1 path
   # (contacts -> opportunity -> approval) and the mobile surface.
   browser-regression:
+    # Maintainers can request the full browser suite by rerunning CI on a labelled internal PR.
     if: >-
-      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'ci/core-jenkins-receipts' || github.run_attempt > 1) && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: Browser Regression
     # Playwright 1.59.1 does not support Ubuntu 26.04 yet; keep the browser
     # runner on a supported image until the Playwright toolchain is upgraded.
@@ -1939,7 +1940,15 @@ jobs:
           PASSWORD_MANAGEMENT_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: npx vitest run lib/db.test.ts lib/auth/session-read.mysql.test.ts lib/auth/password-management.mysql.test.ts lib/auth/session.test.ts features/auth/actions.test.ts lib/seat-device/password-write-gate.test.ts lib/seat-device/revocation-observer.test.ts lib/auth/external-member-scope.test.ts lib/auth/workspace-route-guard.test.ts --config vitest.public.config.ts --fileParallelism=false
       - run: npx playwright install --with-deps chromium
-      - name: Password management browser regression
+      - name: Password management browser regression (features enabled)
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
+          HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
+        run: npx playwright test tests/e2e/password-management.spec.ts
+      - name: Password management browser regression (default configuration)
+        env:
+          PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'false'
+          HELM_SEAT_DEVICE_AUTH_ENABLED: 'false'
         run: npx playwright test tests/e2e/password-management.spec.ts
