@@ -1,7 +1,7 @@
 "use client";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { formatSettingsBoundaryNote } from "@/features/settings/display-copy";
 import { formatSettingsDateLabel } from "@/features/settings/formatters/settings-date-labels";
 import {
@@ -176,14 +176,9 @@ export function OrgAdminGovernanceSupportPack({
           </p>
         </div>
         {capabilities.canReadOrganizationAudit && capabilities.canExportOrganizationSupportPack ? (
-          <Button variant="secondary" size="sm" asChild>
-            <a
-              href="/api/settings/org-admin/support-pack"
-              data-testid="organization-support-pack-download"
-            >
+          <Button variant="secondary" size="sm" href="/api/settings/org-admin/support-pack" data-testid="organization-support-pack-download">
               {english ? "Download support pack" : "下载支持包"}
-            </a>
-          </Button>
+            </Button>
         ) : null}
       </div>
       {capabilities.canReadOrganizationAudit && organizationGovernance ? (

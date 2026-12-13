@@ -20,14 +20,14 @@ The switch never accepts an invitation or activates a membership on another pers
 
 ## Account password management / 账号密码管理
 
-Open `/account/security` from the desktop topbar or mobile settings menu. The page uses the current workspace membership; it adds no deployment switch or secret.
-从顶部「账号安全」或移动端设置进入。成员修改自己的密码时必须验证当前密码；成功后重新登录。
+Open **Settings → Workspace → Login password** to change your own password. Existing bookmarks to `/account/security` redirect to this section.
+本人改密位于「设置 → 工作区 → 登录密码」。旧书签 `/account/security` 会跳转到该区块。修改成功后请重新登录。
 
 - Self change requires an active, unscoped membership, active workspace and live PASSWORD session, plus the current password.
-- Owner can reset another active member of the same workspace. Admin can reset non-Owner/non-Admin members. An explicit member selection and reset submission are required; the administrator types their own current password.
+- Owner can reset another active member of the same workspace. Admin can reset non-Owner/non-Admin members. Open Reset password on the eligible member’s row in **Settings → Team management** and enter your own current password to confirm. The same list offers First activation on eligible invited member rows when first activation is enabled.
 - Global identities with any non-inactive membership in another workspace are excluded from administrative reset. Use self change for these identities. Invited/passwordless users continue through first activation.
 - New passwords follow the existing 8–256 character policy with letters and digits. Unchanged passwords are refused. There is no automatic delivery, forced-change flag, recovery link or external message. Direct administrator-set passwords are intentional: members decide whether to change them again. Private delivery does not attest that the member has taken control.
-- 重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。管理员不能重置其他组织的账号；Admin 不能重置 Owner 或其他 Admin。
+- 管理员在「设置 → 团队管理」的对应成员行重置密码，或为符合条件的受邀成员发放首次激活凭证。重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。管理员不能重置其他组织的账号；Admin 不能重置 Owner 或其他 Admin。
 
 ## Atomicity and failure behavior / 原子性与失败行为
 
