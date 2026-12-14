@@ -17,7 +17,8 @@ import {
 } from "@/lib/member-mcp/connection-service";
 import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
-  readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite, type ConfirmationIntent,
+  readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
+  type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
 import { handleBusinessActionConfirmationWebsiteRequest } from "./website-routes";
 import { businessActionConfirmationApiPath } from "./business-action-confirmation-paths";
@@ -49,6 +50,16 @@ const route = "fixture/records:POST";
 const issuer = "https://issuer.example.test";
 const summary = "Approve record ••• 1 <sample>";
 const password = `Fixture-${randomUUID()}`;
+
+function prepareTicket(actor: ConfirmationActor, intent: ConfirmationIntent, surface?: ConfirmationSurface) {
+  return runWithWriteConflictRetry(
+    () => db.$transaction(
+      tx => prepareBusinessActionConfirmation(tx, actor, intent, summary, surface),
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    ),
+    { maxAttempts: 8 },
+  );
+}
 
 mysql("operator terminal action confirmation website against MySQL", () => {
   let workspaceId: string, otherWorkspaceId: string, userId: string, membershipId: string, connectionId: string;
@@ -96,16 +107,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
   });
 
   async function ticket(reauth = false) {
-    const intent = {
-      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" } as const, reauth,
-    };
-    const row = await runWithWriteConflictRetry(
-      () => db.$transaction(
-        tx => prepareBusinessActionConfirmation(tx, { userId, workspaceId, connectionId, capability, route }, intent, summary),
-        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
-      ),
-      { maxAttempts: 8 },
-    );
+    const row = await prepareTicket({ userId, workspaceId, connectionId, capability, route }, {
+      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" }, reauth,
+    });
     cookie.sessionKey = ownerKey;
     return row.confirmationRef;
   }
@@ -330,18 +334,14 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const notFound = { code: "not_found" };
     try {
       const a = await open(first, "192.0.2.11"), b = await open(second, "198.51.100.11");
-      const prepare = (draft: ConfirmationIntent, surface?: typeof first) => runWithWriteConflictRetry(
-        () => transact(tx => prepareBusinessActionConfirmation(tx, a.actor, draft, summary, surface)),
-        { maxAttempts: 8 },
-      );
       const action = intent();
-      const prepared = await prepare(action, first);
+      const prepared = await prepareTicket(a.actor, action, first);
       const ref = prepared.confirmationRef;
       expect(prepared.state).toBe("pending");
-      expect(await prepare(action, first)).toEqual(prepared);
-      await expect(prepare(intent())).rejects.toMatchObject(notFound);
-      await expect(prepare(intent(), second)).rejects.toMatchObject(notFound);
-      await expect(prepare({
+      expect(await prepareTicket(a.actor, action, first)).toEqual(prepared);
+      await expect(prepareTicket(a.actor, intent())).rejects.toMatchObject(notFound);
+      await expect(prepareTicket(a.actor, intent(), second)).rejects.toMatchObject(notFound);
+      await expect(prepareTicket(a.actor, {
         ...intent(), approval: { kind: "dual_approval", requesterUserId: userId },
       }, first)).rejects.toMatchObject({ code: "self_approval" });
       await expect(readBusinessActionConfirmation(b.actor, ref, second)).rejects.toMatchObject(notFound);
@@ -386,16 +386,16 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       }
       expect(await transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).toMatchObject({ confirmationRef: ref, method: "website" });
       await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, ref, action, first))).rejects.toMatchObject({ code: "confirmation_consumed" });
-      const pending = await prepare(intent(), first);
+      const pending = await prepareTicket(a.actor, intent(), first);
       expect(await transact(tx => cancelBusinessActionConfirmation(tx, a.actor, pending.confirmationRef, first))).toMatchObject({ state: "cancelled" });
       const abandoned = intent();
-      const rejected = await prepare(abandoned, first);
+      const rejected = await prepareTicket(a.actor, abandoned, first);
       expect(await (await post(first, rejected.confirmationRef, { kind: "reject" })).json()).toEqual({ state: "rejected" });
       await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, rejected.confirmationRef, abandoned, first)))
         .rejects.toMatchObject({ code: "confirmation_rejected" });
       expect((await stored(rejected.confirmationRef)).status).toBe("rejected");
       const noPassword = intent(false);
-      const signed = await prepare(noPassword, first);
+      const signed = await prepareTicket(a.actor, noPassword, first);
       expect((await post(first, signed.confirmationRef, { kind: "confirm" })).status).toBe(200);
       await db.authSession.update({ where: { id: a.sessionId }, data: { revokedAt: await databaseNow() } });
       await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, signed.confirmationRef, noPassword, first))).rejects.toMatchObject({ code: "reauthentication_required" });
