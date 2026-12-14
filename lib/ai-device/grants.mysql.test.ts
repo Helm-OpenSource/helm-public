@@ -148,8 +148,13 @@ mysql("shared AI grant persistence", () => {
       await db.membership.update({ where: { id: membershipId }, data: change });
       expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
     } finally {
-      await db.membership.update({ where: { id: membershipId }, data: restore });
-      await revokeAiDevice(grant.refreshToken, now);
+      // Revoke after the restore (standing is back) even if the restore throws,
+      // so a stray grant cannot count against later cases' connection cap.
+      try {
+        await db.membership.update({ where: { id: membershipId }, data: restore });
+      } finally {
+        await revokeAiDevice(grant.refreshToken, now);
+      }
     }
   });
 
