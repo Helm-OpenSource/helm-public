@@ -5,6 +5,8 @@ import { InvalidBody, readJson } from "@/lib/seat-device/device-routes";
 import { readSeatDeviceTrustedProxyHops, resolveSeatDeviceTrustedSource } from "@/lib/seat-device/contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing, type BindingInput } from "./binding";
 import { readBusinessActionConfig } from "./business-action-contract";
+import { BusinessActionConfirmationError, decideBusinessActionConfirmation } from "./business-action-confirmation";
+import { isBusinessActionConfirmationRef } from "./business-action-confirmation-paths";
 import { bindBusinessActionPairing, lookupBusinessActionPairing, rejectBusinessActionPairing } from "./business-action-device";
 import { readAiDeviceConfig } from "./device-contract";
 import { aiDeviceErrorStatus, aiDeviceNotFound } from "./device-routes";
@@ -52,7 +54,7 @@ async function handleDeviceWebsiteRequest(family: WebsiteFamily, request: Reques
   if (!config) return aiDeviceNotFound();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
-    if (request.headers.get("origin") !== config.issuer || request.headers.get("sec-fetch-site") !== "same-origin") {
+    if (!isSameOrigin(request, config.issuer)) {
       throw new AiDeviceError("forbidden");
     }
     const actor = await session();
@@ -69,5 +71,51 @@ async function handleDeviceWebsiteRequest(family: WebsiteFamily, request: Reques
       ? new AiDeviceError("invalid_input") : new AiDeviceError("unavailable", 1);
     if (fault.retryAfter !== undefined) headers.set("Retry-After", String(fault.retryAfter));
     return Response.json({ error: { code: fault.code } }, { status: aiDeviceErrorStatus[fault.code], headers });
+  }
+}
+
+function isSameOrigin(request: Request, issuer: string) {
+  return request.headers.get("origin") === issuer && request.headers.get("sec-fetch-site") === "same-origin";
+}
+
+const confirmationDecision = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("confirm"), password: z.string().min(1).max(256).optional() }).strict(),
+  z.object({ kind: z.literal("reject") }).strict(),
+]);
+const confirmationStatuses: Partial<Record<BusinessActionConfirmationError["code"], number>> = {
+  reauthentication_required: 401, password_invalid: 400, rate_limited: 429,
+  confirmation_pending: 409, confirmation_confirmed: 409, confirmation_consumed: 409,
+  confirmation_cancelled: 409, confirmation_rejected: 409, confirmation_expired: 410, state_conflict: 409,
+};
+
+// All identity, workspace and capability facts come from the cookie and
+// the locked ticket. The form can send a decision and, when required, a password.
+export async function handleBusinessActionConfirmationWebsiteRequest(
+  request: Request, ref: string, session: () => Promise<Parameters<typeof decideBusinessActionConfirmation>[0] | null>,
+) {
+  const config = readBusinessActionConfig();
+  if (!config || !isBusinessActionConfirmationRef(ref)) return aiDeviceNotFound();
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  const failure = (code: string, status: number) => Response.json({ error: { code } }, { status, headers });
+  if (!isSameOrigin(request, config.issuer)) return failure("forbidden", 403);
+  try {
+    const actor = await session();
+    if (!actor) return failure("reauthentication_required", 401);
+    const decision = confirmationDecision.safeParse(await readJson(request));
+    if (!decision.success) return failure("invalid_input", 400);
+    const { state } = await decideBusinessActionConfirmation(actor, ref, decision.data);
+    return Response.json({ state }, { headers });
+  } catch (error) {
+    if (error instanceof InvalidBody) return failure("invalid_input", 400);
+    if (error instanceof BusinessActionConfirmationError) {
+      if (error.code === "not_found") return aiDeviceNotFound();
+      const status = confirmationStatuses[error.code];
+      if (status) {
+        if (status === 429) headers.set("Retry-After", String(error.retryAfter ?? 1));
+        return failure(error.code, status);
+      }
+    }
+    headers.set("Retry-After", "1");
+    return failure("unavailable", 503);
   }
 }

@@ -25,14 +25,14 @@ const nextConfig: NextConfig = {
       { key: "Referrer-Policy", value: "no-referrer" },
       { key: "X-Robots-Tag", value: "noindex, nofollow" },
     ];
-    // Device pairing and password management pages refuse to be framed.
+    // Pairing, confirmation and security settings refuse framing.
     const noFraming = [
       { key: "X-Frame-Options", value: "DENY" },
       { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
     ];
     return [
       ...["/activate-member", "/settings/member-activation"].map(source => ({ source, headers: privatePage })),
-      ...["/device", "/ai-device", "/operator-device", "/settings/seat-devices", "/account/security", "/settings"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
+      ...["/device", "/ai-device", "/operator-device", "/operator-device/confirmations/:confirmationRef", "/api/settings/operator-device/confirmations/:confirmationRef", "/settings/seat-devices", "/account/security", "/settings"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
     ];
   },
   generateBuildId: releaseBuildId ? async () => releaseBuildId : undefined,
