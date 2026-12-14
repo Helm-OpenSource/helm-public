@@ -100,6 +100,7 @@ const SCOPE_LABELS: Record<string, string> = {
   "finance.wallet-summary.read": "查看计费钱包余额",
   "bd.my-opportunities.read": "查看本人商机",
   "seat.dial-status.read": "查看坐席拨号状态",
+  "management.funnel.read": "查看经营漏斗汇总",
 };
 
 const RESPONSE_KIND_LABELS: Record<string, string> = {

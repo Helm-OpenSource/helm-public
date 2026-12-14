@@ -105,7 +105,7 @@ describe("member connection settings", () => {
     const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
     await act(async () => setValue(purpose, "shared_business_read"));
     const labels = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent ?? "");
-    expect(labels).toHaveLength(9);
+    expect(labels).toHaveLength(10);
     for (const label of labels) expect(label).toMatch(/^[\u4e00-\u9fff、]+$/);
     await view.done();
   });
