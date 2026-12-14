@@ -28,9 +28,9 @@ function overview(businessOn: boolean) {
   };
 }
 
-async function render(businessOn: boolean) {
+async function render(businessOn: boolean, data = overview(businessOn)) {
   const fetch = vi.fn(async (_url: string, init?: RequestInit) => new Response(
-    JSON.stringify(init?.method === "POST" ? {} : overview(businessOn)), { status: 200 },
+    JSON.stringify(init?.method === "POST" ? {} : data), { status: 200 },
   ));
   vi.stubGlobal("fetch", fetch);
   const container = document.createElement("div");
@@ -55,6 +55,18 @@ function setValue(element: HTMLInputElement | HTMLSelectElement, value: string) 
 const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
 
 describe("member connection settings", () => {
+  it("shows the bound external scope and requested capabilities on the approval row", async () => {
+    const data = overview(true);
+    const external = { ...row("external-terminal", "external", "business_action", "requested"), externalMemberScope: "fixture-surface" };
+    data.approvable.connections.push(external);
+    const view = await render(true, data);
+    const approval = [...view.approvals.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("external-terminal"));
+    expect(approval?.cells[0]?.querySelector("div")?.textContent).toBe("外部成员 · fixture-surface");
+    expect(approval?.textContent).toContain("fixture.record.read");
+    expect(view.names("external-terminal")).toEqual(["批准", "驳回"]);
+    await view.done();
+  });
+
   it("never offers a member a decision on their own business request, and leaves other decisions as they were", async () => {
     const view = await render(true);
     expect(view.names("own-terminal")).toEqual([]);
