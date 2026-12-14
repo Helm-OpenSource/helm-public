@@ -8,6 +8,7 @@ import { hashPassword } from "@/lib/auth/formal-auth";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { ACTIVE_WORKSPACE_COOKIE, SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
+import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { UI_LOCALE_COOKIE } from "@/lib/i18n/config";
 import { prepareBusinessActionConfirmation } from "./business-action-confirmation";
 import { businessActionConfirmationApiPath } from "./business-action-confirmation-paths";
@@ -79,9 +80,16 @@ mysql("operator terminal action confirmation website against MySQL", () => {
   });
 
   async function ticket(reauth = false) {
-    const row = await db.$transaction(tx => prepareBusinessActionConfirmation(tx, { userId, workspaceId, connectionId, capability, route }, {
-      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" }, reauth,
-    }, summary), { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const intent = {
+      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" } as const, reauth,
+    };
+    const row = await runWithWriteConflictRetry(
+      () => db.$transaction(
+        tx => prepareBusinessActionConfirmation(tx, { userId, workspaceId, connectionId, capability, route }, intent, summary),
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      ),
+      { maxAttempts: 8 },
+    );
     cookie.sessionKey = ownerKey;
     return row.confirmationRef;
   }
