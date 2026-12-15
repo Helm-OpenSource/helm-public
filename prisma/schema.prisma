@@ -6361,10 +6361,10 @@ model MemoryCorrection {
   workspaceId       String
   memoryFactId      String
   correctionType    MemoryCorrectionType
-  beforeValue       String?
-  afterValue        String?
+  beforeValue       String?              @db.LongText
+  afterValue        String?              @db.LongText
   correctedByUserId String
-  reason            String?
+  reason            String?              @db.LongText
   createdAt         DateTime             @default(now())
   workspace         Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   memoryFact        MemoryFact           @relation(fields: [memoryFactId], references: [id], onDelete: Cascade)
