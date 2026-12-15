@@ -134,13 +134,17 @@ describe("business action route entry: configuration", () => {
       const body = source.slice(start, next === -1 ? undefined : next);
       if (!roleCheck.test(body)) continue;
       refusing.push(key);
-      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      if (key === "helm-v2/runtime/player-coach/queue:GET") {
+        expect(body, key).toContain("return result instanceof Response ? result : refuseBusinessActionRole(result);");
+      } else {
+        expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      }
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET", "llm/logs:GET",
     ]);
   });
 });

@@ -23,7 +23,6 @@ vi.mock("@/lib/helm-v2/runtime-upgrade", async (importOriginal) => {
   return {
     ...actual,
     getRuntimeCacheHealth: vi.fn(actual.getRuntimeCacheHealth),
-    getPlayerCoachQueue: vi.fn(actual.getPlayerCoachQueue),
     listConsolidationJobsForWorkspace: vi.fn(actual.listConsolidationJobsForWorkspace),
     listProblemSpacesForWorkspace: vi.fn(actual.listProblemSpacesForWorkspace),
     readProblemSpaceEdgeBrief: vi.fn(actual.readProblemSpaceEdgeBrief),
@@ -35,7 +34,6 @@ import { GET as blockersRoute } from "@/app/api/blockers/route";
 import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as cacheHealthRoute } from "@/app/api/helm-v2/runtime/cache-health/route";
 import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consolidation/jobs/route";
-import { GET as playerCoachQueueRoute } from "@/app/api/helm-v2/runtime/player-coach/queue/route";
 import { GET as problemSpaceBriefRoute } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
@@ -77,10 +75,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
     await db.problemSpace.create({ data: {
       workspaceId, runtimeSessionId: session.id, problemKey: `problem-${marker}-${suffix}`, title: `Problem ${marker}`, summary: "fixture", nextStep: "fixture",
     } });
-    await db.edgeBrief.create({ data: {
-      workspaceId, runtimeSessionId: session.id, briefKey: `brief-${marker}-${suffix}`, audience: "PLAYER_COACH",
-      title: `Brief ${marker}`, summary: "fixture", markdown: "fixture",
-    } });
     for (const [jobType, label] of [["fixture_consolidation", "Consolidation"], ["meeting_reflection", "Reflection"]] as const) {
       await db.consolidationJob.create({ data: {
         workspaceId, runtimeSessionId: session.id, jobKey: `${jobType}-${marker}-${suffix}`, jobType,
@@ -100,9 +94,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
     { key: "helm-v2/runtime/consolidation/jobs:GET", capability: "platform.runtime-consolidation-job.list",
       path: () => "/api/helm-v2/runtime/consolidation/jobs", get: (request) => consolidationJobsRoute(request),
       reached: vi.mocked(listConsolidationJobsForWorkspace) },
-    { key: "helm-v2/runtime/player-coach/queue:GET", capability: "platform.runtime-player-coach.queue",
-      path: () => "/api/helm-v2/runtime/player-coach/queue", get: (request) => playerCoachQueueRoute(request),
-      reached: vi.mocked(getPlayerCoachQueue) },
     { key: "helm-v2/runtime/problem-spaces:GET", capability: "platform.runtime-problem-space.list",
       path: () => "/api/helm-v2/runtime/problem-spaces", get: (request) => problemSpacesRoute(request),
       reached: vi.mocked(listProblemSpacesForWorkspace) },
