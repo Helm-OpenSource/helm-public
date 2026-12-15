@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 describe("business action route entry: configuration", () => {
-  it("admits the reviewed read routes in code, each calling the entry with its own key, and lists none by default", () => {
+  it("admits the reviewed routes in code, each calling the entry with its own key, and lists none by default", () => {
     expect(BUSINESS_ACTION_ROUTES).toEqual({
       "evolution/delta-events:GET": "platform.evolution-delta-events.list",
       "evolution/insights:GET": "platform.evolution-insights.list",
@@ -77,6 +77,8 @@ describe("business action route entry: configuration", () => {
       "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
       "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
       "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+      "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+      "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",

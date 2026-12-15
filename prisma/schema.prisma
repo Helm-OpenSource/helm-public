@@ -1818,6 +1818,7 @@ model Workspace {
   sessionCheckpoints                       SessionCheckpoint[]
   memoryCandidates                         MemoryCandidate[]
   memoryPromotions                         MemoryPromotion[]
+  memoryPromotionOperations               RuntimeMemoryPromotionOperation[]
   verificationReports                      VerificationReport[]
   signalEvents                             SignalEvent[]
   truthConflicts                           TruthConflict[]
@@ -3495,6 +3496,52 @@ model MemoryPromotion {
   runtimeSession    RuntimeSession               @relation(fields: [runtimeSessionId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, runtimeSessionId, createdAt])
+}
+
+enum RuntimePromotionItemState {
+  PENDING
+  RECORDED
+  CANDIDATE_CHANGED
+  SCOPE_CONFLICT
+}
+
+enum RuntimePromotionMetricsState {
+  PENDING
+  RECORDED
+  NEWER_SNAPSHOT_KEPT
+}
+
+model RuntimeMemoryPromotionOperation {
+  id               String                        @id @default(cuid())
+  workspaceId      String
+  actorUserId      String
+  operationDigest  String                        @db.Char(64)
+  meetingId        String
+  runtimeSessionId String
+  capturedAt       DateTime
+  metricDate       DateTime
+  metricSnapshot   String                        @db.Text
+  metricsState     RuntimePromotionMetricsState  @default(PENDING)
+  workspace        Workspace                     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "RuntimePromotionOperation_workspace_fkey")
+  items            RuntimeMemoryPromotionItem[]
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "RuntimePromotionOperation_actor_op_key")
+  @@index([workspaceId, meetingId, capturedAt], map: "RuntimePromotionOperation_meeting_time_idx")
+}
+
+model RuntimeMemoryPromotionItem {
+  operationId       String
+  candidateId       String
+  candidateVersion  DateTime
+  candidateStatus   RuntimeMemoryCandidateStatus
+  state             RuntimePromotionItemState     @default(PENDING)
+  promotionId       String?
+  disposition       RuntimeMemoryPromotionStatus?
+  createdPromotion  Boolean                       @default(false)
+  operation         RuntimeMemoryPromotionOperation @relation(fields: [operationId], references: [id], onDelete: Cascade, map: "RuntimePromotionItem_operation_fkey")
+
+  @@id([operationId, candidateId])
+  @@index([operationId, state, candidateId], map: "RuntimePromotionItem_op_state_idx")
 }
 
 model VerificationReport {
