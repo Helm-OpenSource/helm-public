@@ -25,11 +25,25 @@ export const CONTACT_CSV_ROUTES = {
   result: "imports/csv/contacts:GET",
 } as const;
 
+export const OPPORTUNITY_CSV_CAPABILITIES = {
+  preview: "platform.opportunity-csv.preview",
+  import: "platform.opportunity-csv.run",
+  result: "platform.opportunity-csv.result",
+} as const;
+export const OPPORTUNITY_CSV_ROUTES = {
+  preview: "imports/csv/opportunities/preview:POST",
+  import: "imports/csv/opportunities:POST",
+  result: "imports/csv/opportunities:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   "evolution/delta-events:GET": "platform.evolution-delta-events.list",
   [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
   [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
   [CONTACT_CSV_ROUTES.result]: CONTACT_CSV_CAPABILITIES.result,
+  [OPPORTUNITY_CSV_ROUTES.preview]: OPPORTUNITY_CSV_CAPABILITIES.preview,
+  [OPPORTUNITY_CSV_ROUTES.import]: OPPORTUNITY_CSV_CAPABILITIES.import,
+  [OPPORTUNITY_CSV_ROUTES.result]: OPPORTUNITY_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
