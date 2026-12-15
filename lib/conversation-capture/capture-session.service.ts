@@ -6,6 +6,7 @@ import {
   CaptureSourceType,
   ConversationInsightType,
   ObjectType,
+  Prisma,
   SourceType,
   type WorkspaceRole,
 } from "@prisma/client";
@@ -486,33 +487,52 @@ export async function getCaptureSessionDetails(workspaceId: string, captureSessi
   };
 }
 
-/**
- * What the operator terminal gets of a capture session: its title, states,
- * times and counts. No transcript, insight text, people or linked records;
- * whether the terminal may read the transcript is a separate decision.
- */
-export function summarizeCaptureSessionForTerminal(
-  session: NonNullable<Awaited<ReturnType<typeof getCaptureSessionDetails>>>,
-) {
-  return {
-    id: session.id,
-    title: session.title,
-    status: session.status,
-    sourceType: session.sourceType,
-    transcriptStatus: session.transcriptStatus,
-    processingStatus: session.processingStatus,
-    startedAt: session.startedAt,
-    endedAt: session.endedAt,
-    durationSeconds: session.durationSeconds,
-    createdAt: session.createdAt,
-    updatedAt: session.updatedAt,
-    counts: {
-      transcriptSegments: session.transcript?.segments.length ?? 0,
-      insights: session.insights.length,
-      actions: session.actions.length,
-      approvals: session.approvals.length,
+export async function getTerminalCaptureDetails(workspaceId: string, captureSessionId: string, viewer: CaptureSessionViewer) {
+  return db.captureSession.findFirst({
+    where: { workspaceId, id: captureSessionId, ...captureSessionsVisibleTo(viewer) },
+    select: {
+      id: true,
+      status: true,
+      startedAt: true,
+      endedAt: true,
+      durationSeconds: true,
+      createdAt: true,
+      updatedAt: true,
     },
-  };
+  });
+}
+
+export async function getTerminalCaptureResults(workspaceId: string, captureSessionId: string, viewer: CaptureSessionViewer) {
+  return db.$transaction(async (tx) => {
+    const session = await tx.captureSession.findFirst({
+      where: { workspaceId, id: captureSessionId, ...captureSessionsVisibleTo(viewer) },
+      select: {
+        transcriptStatus: true,
+        processingStatus: true,
+        transcript: { select: { segments: true } },
+        _count: { select: { insights: true } },
+      },
+    });
+    if (!session) return null;
+
+    const actionItem = { workspaceId, sourceType: SourceType.CAPTURE_SESSION, sourceId: captureSessionId };
+    const [actions, approvals] = await Promise.all([
+      tx.actionItem.count({ where: actionItem }),
+      tx.approvalTask.count({ where: { workspaceId, actionItem } }),
+    ]);
+    // Segments are stored as serialized JSON. Only their count leaves the service.
+    const segments = safeParseJson<unknown>(session.transcript?.segments, []);
+    return {
+      transcriptStatus: session.transcriptStatus,
+      processingStatus: session.processingStatus,
+      counts: {
+        transcriptSegments: Array.isArray(segments) ? segments.length : 0,
+        insights: session._count.insights,
+        actions,
+        approvals,
+      },
+    };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 
 export async function getRecentCaptureSessions(workspaceId: string, viewer: CaptureSessionViewer, limit = 10) {
