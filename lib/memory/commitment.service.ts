@@ -1,4 +1,5 @@
 import { ActorType, CommitmentStatus, ObjectType, SourceType, type Prisma } from "@prisma/client";
+import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
   assertWorkspaceCommitmentOwnership,
@@ -54,6 +55,39 @@ export function commitmentData(input: CreateCommitmentInput, referenceTime?: num
   };
 }
 
+const commitmentOrder = [{ dueDate: "asc" }, { updatedAt: "desc" }] satisfies Prisma.CommitmentOrderByWithRelationInput[];
+
+export async function readCommitmentReferences(client: Prisma.TransactionClient, workspaceId: string, cursor: string | null, pageSize: number) {
+  const select = { id: true, status: true, dueDate: true, updatedAt: true } as const;
+  const anchor = cursor ? await client.commitment.findFirst({ where: { id: cursor, workspaceId }, select }) : null;
+  if (cursor && !anchor) return null;
+
+  const rows = await client.commitment.findMany({
+    where: {
+      workspaceId,
+      ...(anchor && { OR: [
+        { dueDate: anchor.dueDate === null ? { not: null } : { gt: anchor.dueDate } },
+        { dueDate: anchor.dueDate, updatedAt: { lt: anchor.updatedAt } },
+        { dueDate: anchor.dueDate, updatedAt: anchor.updatedAt, id: { lt: anchor.id } },
+      ] }),
+    },
+    select,
+    orderBy: [...commitmentOrder, { id: "desc" }],
+    take: pageSize + 1,
+  });
+  const referenceTime = (await aiDeviceNow(client)).getTime();
+  const page = rows.slice(0, pageSize);
+  return {
+    rows: page.map(row => ({
+      commitmentRef: row.id,
+      status: deriveCommitmentStatus(row, referenceTime),
+      dueAt: row.dueDate?.toISOString() ?? null,
+      updatedAt: row.updatedAt.toISOString(),
+    })),
+    nextCursor: rows.length > pageSize ? page.at(-1)!.id : null,
+  };
+}
+
 export async function getCommitments(input: {
   workspaceId: string;
   relatedContactId?: string;
@@ -85,7 +119,7 @@ export async function getCommitments(input: {
           }
         : {}),
     },
-    orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
+    orderBy: commitmentOrder,
   });
 
   return rows.map(row => {
