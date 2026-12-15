@@ -64,6 +64,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "blockers/references:GET": "platform.blocker.references",
+  "commitments/references:GET": "platform.commitment.references",
   "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
   "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
   "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",

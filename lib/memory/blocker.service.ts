@@ -68,6 +68,33 @@ export function blockerMemoryFactInput(
   };
 }
 
+const blockerOrder = [{ severity: "desc" }, { updatedAt: "desc" }] satisfies Prisma.BlockerOrderByWithRelationInput[];
+
+export async function readBlockerReferences(client: Prisma.TransactionClient, workspaceId: string, cursor: string | null, pageSize: number) {
+  const select = { id: true, severity: true, status: true, updatedAt: true } as const;
+  const anchor = cursor ? await client.blocker.findFirst({ where: { id: cursor, workspaceId }, select }) : null;
+  if (cursor && !anchor) return null;
+
+  const rows = await client.blocker.findMany({
+    where: {
+      workspaceId,
+      ...(anchor && { OR: [
+        { severity: { lt: anchor.severity } },
+        { severity: anchor.severity, updatedAt: { lt: anchor.updatedAt } },
+        { severity: anchor.severity, updatedAt: anchor.updatedAt, id: { lt: anchor.id } },
+      ] }),
+    },
+    select,
+    orderBy: [...blockerOrder, { id: "desc" }],
+    take: pageSize + 1,
+  });
+  const page = rows.slice(0, pageSize);
+  return {
+    rows: page.map(row => ({ blockerRef: row.id, status: row.status, updatedAt: row.updatedAt.toISOString() })),
+    nextCursor: rows.length > pageSize ? page.at(-1)!.id : null,
+  };
+}
+
 export async function getBlockers(input: {
   workspaceId: string;
   relatedContactId?: string;
@@ -99,7 +126,7 @@ export async function getBlockers(input: {
           }
         : {}),
     },
-    orderBy: [{ severity: "desc" }, { updatedAt: "desc" }],
+    orderBy: blockerOrder,
   });
 }
 

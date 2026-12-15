@@ -82,6 +82,8 @@ describe("business action route entry: configuration", () => {
       "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
       "blockers:GET": "platform.blocker.list",
       "commitments:GET": "platform.commitment.list",
+      "blockers/references:GET": "platform.blocker.references",
+      "commitments/references:GET": "platform.commitment.references",
       "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
       "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
       "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
@@ -108,12 +110,18 @@ describe("business action route entry: configuration", () => {
       expect(isCapabilityId(capability), capability).toBe(true);
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      if (key === "blockers/references:GET" || key === "commitments/references:GET") {
+        expect(source, key).toContain('export const GET = workspaceMemoryReferences("' + key + '",');
+        const shared = readFileSync(path.join(root, "lib/memory/terminal-references.ts"), "utf8");
+        expect(shared).toContain("resolveBusinessActionCaller(request, route, { client })");
+        continue;
+      }
       expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
       expect(source, key).toMatch(new RegExp(`resolveBusinessActionCaller\\(request, "${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[,)]`));
     }
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
-      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"(?:,|\))/g)].map((match) => match[1]));
+      [...readFileSync(file, "utf8").matchAll(/(?:resolveBusinessActionCaller\(request, |workspaceMemoryReferences\()"([^"]+)"(?:,|\))/g)].map((match) => match[1]));
     expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
