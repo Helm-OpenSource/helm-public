@@ -1,7 +1,7 @@
 import "server-only";
 
 import { Prisma, type BusinessActionConfirmation } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog } from "@/lib/audit";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
@@ -127,7 +127,7 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
 }
 
 async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmation, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
-  await writeAuditLog({
+  await insertAuditLog({
     workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
     targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
