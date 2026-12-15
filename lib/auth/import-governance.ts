@@ -1,4 +1,4 @@
-import { MembershipStatus, WorkspaceRole } from "@prisma/client";
+import { MembershipStatus, WorkspaceRole, type Prisma } from "@prisma/client";
 import { WORKSPACE_CAPABILITIES, workspaceRoleHasCapability } from "@/lib/auth/authorization";
 import { db } from "@/lib/db";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
@@ -36,8 +36,9 @@ export function getImportConflictResolutionDeniedMessage(english: boolean) {
 export async function getWorkspaceRoleForUser(args: {
   workspaceId: string;
   userId: string;
+  client?: Pick<Prisma.TransactionClient, "membership">;
 }) {
-  const membership = await db.membership.findUnique({
+  const membership = await (args.client ?? db).membership.findUnique({
     where: {
       workspaceId_userId: {
         workspaceId: args.workspaceId,

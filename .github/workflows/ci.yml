@@ -893,10 +893,26 @@ jobs:
           npx --no-install vitest run --config vitest.public.config.ts \
             lib/ai-device/business-action-workspace-read-routes.mysql.test.ts \
             lib/ai-device/business-action-delta-events.mysql.test.ts
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-support-pack-reads.mysql.test.ts
 
       - name: Remove isolated delta event bootstrap credential
         if: always()
         run: rm -f "${RUNNER_TEMP}/helm-delta-events-root"
+
+      - name: Verify durable CSV imports against MySQL
+        env:
+          CONTACT_CSV_MYSQL_REQUIRED: '1'
+        run: |
+          export MEMBER_MCP_DATABASE_URL="${DATABASE_URL:?}"
+          npx vitest run lib/imports/contact-csv.mysql.test.ts lib/imports/opportunity-csv.mysql.test.ts lib/imports/meeting-csv.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
+
+      - name: Verify memory correction snapshots and rollback against MySQL
+        env:
+          MEMORY_CORRECTION_MYSQL_REQUIRED: '1'
+          LLM_ENABLED: 'false'
+        run: |
+          export MEMORY_CORRECTION_DATABASE_URL="${DATABASE_URL:?}"
+          npx vitest run lib/memory/correction.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
 
       - name: Verify external member business action standing and connection decisions against MySQL
         env:
@@ -2011,6 +2027,16 @@ jobs:
           HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
           HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
         run: npx playwright test tests/e2e/password-management.spec.ts
+      - name: Member access catalog browser regression
+        env:
+          PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          APP_URL: https://issuer.example.test
+          HELM_MEMBER_MCP_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_RESOURCE: https://terminal.example.test/business-actions
+          HELM_SHARED_AI_DEVICE_ENABLED: 'true'
+          HELM_SHARED_AI_DEVICE_RESOURCE: https://gateway.example.test:8743/mcp
+        run: npx playwright test tests/e2e/member-access-catalog.spec.ts
       - name: Password management browser regression (default configuration)
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'

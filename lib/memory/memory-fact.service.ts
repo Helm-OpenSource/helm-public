@@ -255,6 +255,26 @@ export async function getMemoryFacts(input: GetFactsInput) {
   });
 }
 
+export function memoryFactData(input: CreateFactInput) {
+  return {
+    workspaceId: input.workspaceId,
+    objectType: input.objectType,
+    objectId: input.objectId,
+    factType: input.factType,
+    title: input.title,
+    content: input.content,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    normalizedValue: input.normalizedValue ? jsonStringify(input.normalizedValue) : undefined,
+    confidence: input.confidence ?? 65,
+    importance: input.importance ?? 60,
+    freshnessScore: input.freshnessScore ?? 60,
+    status: input.status ?? MemoryStatus.ACTIVE,
+    confirmedByUser: input.confirmedByUser ?? false,
+    createdBySystem: input.createdBySystem ?? true,
+  };
+}
+
 export async function createMemoryFact(input: CreateFactInput) {
   await assertWorkspaceMemoryServiceAccess({
     workspaceId: input.workspaceId,
@@ -268,25 +288,7 @@ export async function createMemoryFact(input: CreateFactInput) {
     throw new Error("未找到对应对象");
   }
 
-  const created = await db.memoryFact.create({
-    data: {
-      workspaceId: input.workspaceId,
-      objectType: input.objectType,
-      objectId: input.objectId,
-      factType: input.factType,
-      title: input.title,
-      content: input.content,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      normalizedValue: input.normalizedValue ? jsonStringify(input.normalizedValue) : undefined,
-      confidence: input.confidence ?? 65,
-      importance: input.importance ?? 60,
-      freshnessScore: input.freshnessScore ?? 60,
-      status: input.status ?? MemoryStatus.ACTIVE,
-      confirmedByUser: input.confirmedByUser ?? false,
-      createdBySystem: input.createdBySystem ?? true,
-    },
-  });
+  const created = await db.memoryFact.create({ data: memoryFactData(input) });
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,
@@ -366,7 +368,7 @@ export async function getRelevantMemoryFacts(args: {
   workspaceId: string;
   objectRefs: ObjectReference[];
   limit?: number;
-}) {
+}, client: Pick<Prisma.TransactionClient, "memoryFact"> = db) {
   const byObject = args.objectRefs.map((item) => ({
     objectType: item.objectType,
     objectId: item.objectId,
@@ -377,7 +379,7 @@ export async function getRelevantMemoryFacts(args: {
     maxLimit: MEMORY_OBJECT_RETRIEVAL_LIMIT.max,
   });
 
-  const facts = await db.memoryFact.findMany({
+  const facts = await client.memoryFact.findMany({
     where: {
       workspaceId: args.workspaceId,
       OR: byObject,

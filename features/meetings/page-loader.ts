@@ -33,6 +33,7 @@ import {
 } from "@/lib/auth/action-governance";
 import { findMembershipsWithExistingUsers } from "@/lib/auth/membership-with-user";
 import { getWorkspaceFirstLoopModel } from "@/lib/operating-system/first-loop-query";
+import { canManageWorkspaceMemory } from "@/lib/memory/permissions";
 
 export async function loadMeetingsPageData() {
   const workspace = await getCurrentWorkspace();
@@ -147,6 +148,12 @@ export async function loadMeetingDetailPageData(meetingId: string) {
     english,
     stageLabels,
   });
+  if (canManageWorkspaceMemory(membership.role)) {
+    chainModel.actions.push({
+      label: english ? "Add blockers and commitments" : "新增阻碍或承诺",
+      href: `/meetings/${meeting.id}/memory`,
+    });
+  }
 
   return {
     actionGovernance: {

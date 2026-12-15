@@ -1,5 +1,5 @@
 import { ordinaryPaidWriterClient } from "@/lib/llm/ordinary-paid-composition.service";
-import { ActionExecutionMode, ActionStatus, ActionType, ActorType, MemoryEntityType, MemoryRelationType, MemoryType, type ObjectType, RiskLevel, SourceType } from "@prisma/client";
+import { ActorType, type ObjectType, SourceType } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import { generatePostMeetingActionSuggestions } from "@/lib/ai";
 import { db } from "@/lib/db";
@@ -13,19 +13,18 @@ import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
+import { selectMeetingDistillationSubjects, type MeetingDistillationSourceFact } from "@/lib/memory/meeting-distillation-subjects";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
+import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
+import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
+import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeting-timeline";
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 
-const DISTILLATION_SYNC_OBJECT_LIMIT = 8;
 const DISTILLATION_SYNC_BOUNDARY_NOTE =
   "Memory distillation candidate sync only writes review-required candidate records; " +
   "it does not write canonical facts, does not auto-promote memory, and does not change recommendation ranking.";
-
-type MemoryFactObjectRef = {
-  objectType: ObjectType;
-  objectId: string | null;
-};
 
 type MeetingMemoryDistillationCandidateSyncSummary = {
   objectCount: number;
@@ -43,31 +42,11 @@ type MeetingMemoryDistillationCandidateSyncSummary = {
   boundaryNote: string;
 };
 
-function trimSummary(input?: string | null) {
-  return input?.trim() || "会议已处理为结构化工作记忆。";
-}
-
-function uniqueFactObjectRefs(facts: MemoryFactObjectRef[]) {
-  const seen = new Set<string>();
-  const refs: Array<{ objectType: ObjectType; objectId: string }> = [];
-
-  for (const fact of facts) {
-    if (!fact.objectId) continue;
-    const key = `${fact.objectType}:${fact.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    refs.push({ objectType: fact.objectType, objectId: fact.objectId });
-    if (refs.length >= DISTILLATION_SYNC_OBJECT_LIMIT) break;
-  }
-
-  return refs;
-}
-
 async function syncDistillationCandidatesForMeetingFacts(
   input: MemoryActorContext,
-  facts: MemoryFactObjectRef[],
+  facts: readonly MeetingDistillationSourceFact[],
 ): Promise<MeetingMemoryDistillationCandidateSyncSummary> {
-  const objectRefs = uniqueFactObjectRefs(facts);
+  const objectRefs = selectMeetingDistillationSubjects(facts);
   const summary: MeetingMemoryDistillationCandidateSyncSummary = {
     objectCount: objectRefs.length,
     candidateCount: 0,
@@ -238,7 +217,7 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
       note: meeting.note,
     },
     fallback: {
-      summary: trimSummary(meeting.note.summary ?? meeting.note.keyDecisions ?? meeting.note.confirmations),
+      summary: meetingMemorySummary(meeting.note.summary ?? meeting.note.keyDecisions ?? meeting.note.confirmations),
       facts: fallbackFactDrafts,
       commitments: fallbackCommitmentDrafts,
       blockers: fallbackBlockerDrafts,
@@ -326,122 +305,22 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
 
   const actionSuggestions = meeting.actionItems.length === 0 ? llmExtraction.output.candidateActions : [];
 
-  const createdActionItems = [];
-  for (const suggestion of actionSuggestions.slice(0, 3)) {
-    createdActionItems.push(
-      await db.actionItem.create({
-        data: {
-          workspaceId: input.workspaceId,
-          meetingId: meeting.id,
-          opportunityId: meeting.opportunityId ?? undefined,
-          contactId: meeting.contacts[0]?.id ?? undefined,
-          ownerId: meeting.ownerId ?? input.actorUserId ?? undefined,
-          actionType: ActionType.CREATE_TASK,
-          title: suggestion.length > 26 ? `${suggestion.slice(0, 26)}...` : suggestion,
-          description: suggestion,
-          aiReason: "会议记忆链路已识别出明确下一步动作，建议先作为任务进入工作流。",
-          sourceType: SourceType.SYSTEM_INFERENCE,
-          sourceId: meeting.id,
-          riskLevel: meeting.opportunity?.riskLevel ?? RiskLevel.MEDIUM,
-          executionMode: ActionExecutionMode.SUGGEST_ONLY,
-          requiresApproval: false,
-          status: ActionStatus.SUGGESTED,
-          executionStatus: "suggested",
-          policyName: "会议记忆建议",
-          policySnapshot: JSON.stringify({
-            source: "meeting_memory_pipeline",
-          }),
-          statusReason: "由会议记忆处理链生成，等待人工确认。",
-        },
-      }),
-    );
-  }
+  const createdActionItems = await registerAutomaticMeetingSuggestions({
+    workspaceId: input.workspaceId, meetingId: meeting.id, opportunityId: meeting.opportunityId, contactId: meeting.contacts[0]?.id,
+    ownerId: meeting.ownerId ?? input.actorUserId, riskLevel: meeting.opportunity?.riskLevel,
+  }, actionSuggestions);
 
-  const summary = trimSummary(llmExtraction.output.summary);
-  const timelineTasks = [
-    db.memoryEntry.create({
-      data: {
-        workspaceId: input.workspaceId,
-        meetingId: meeting.id,
-        companyId: meeting.companyId ?? undefined,
-        opportunityId: meeting.opportunityId ?? undefined,
-        entityType: MemoryEntityType.MEETING,
-        memoryType: MemoryType.SUMMARY,
-        title: "会议记忆已更新",
-        content: summary,
-        source: "记忆生成链路",
-      },
-    }),
-    ...(meeting.contacts[0]
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              contactId: meeting.contacts[0].id,
-              meetingId: meeting.id,
-              companyId: meeting.companyId ?? undefined,
-              opportunityId: meeting.opportunityId ?? undefined,
-              entityType: MemoryEntityType.CONTACT,
-              memoryType: MemoryType.RELATIONSHIP,
-              title: `${meeting.contacts[0].name} 相关会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-    ...(meeting.companyId
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              companyId: meeting.companyId,
-              meetingId: meeting.id,
-              opportunityId: meeting.opportunityId ?? undefined,
-              entityType: MemoryEntityType.COMPANY,
-              memoryType: MemoryType.SUMMARY,
-              title: `${meeting.company?.name ?? "公司"} 会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-    ...(meeting.opportunityId
-      ? [
-          db.memoryEntry.create({
-            data: {
-              workspaceId: input.workspaceId,
-              opportunityId: meeting.opportunityId,
-              meetingId: meeting.id,
-              companyId: meeting.companyId ?? undefined,
-              entityType: MemoryEntityType.OPPORTUNITY,
-              memoryType: MemoryType.NEXT_STEP,
-              title: `${meeting.opportunity?.title ?? "机会"} 会议记忆已更新`,
-              content: summary,
-              source: "记忆生成链路",
-            },
-          }),
-        ]
-      : []),
-  ];
-  await Promise.all(timelineTasks);
+  const summary = meetingMemorySummary(llmExtraction.output.summary);
+  await Promise.all(meetingTimelineEntries(input.workspaceId, meeting, summary).map(data => db.memoryEntry.create({ data })));
 
   const allFacts = [...existingFacts, ...createdFacts];
   const distillationCandidateSync = await syncDistillationCandidatesForMeetingFacts(input, allFacts);
-  if (allFacts[0]) {
-    for (const fact of allFacts.slice(1, 6)) {
-      await db.memoryLink
-        .create({
-          data: {
-            workspaceId: input.workspaceId,
-            fromFactId: fact.id,
-            toFactId: allFacts[0].id,
-            relationType: MemoryRelationType.DERIVED_FROM,
-            weight: 60,
-          },
-        })
-        .catch(() => null);
+  if (allFacts.length > 1) {
+    const [toFact, ...fromFacts] = selectMeetingFactLinkVersions(allFacts);
+    for (const fromFact of fromFacts) {
+      await registerOrdinaryMeetingFactLink({
+        workspaceId: input.workspaceId, meetingId: meeting.id, fromFact, toFact,
+      }).catch(() => null);
     }
   }
 
@@ -454,8 +333,8 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
 
   if (meeting.companyId) {
     await db.company
-      .update({
-        where: { id: meeting.companyId },
+      .updateMany({
+        where: { workspaceId: input.workspaceId, id: meeting.companyId, ...olderMeetingInteraction(meeting.startsAt) },
         data: {
           lastInteractionAt: meeting.startsAt,
         },
@@ -464,20 +343,25 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
   }
 
   if (meeting.opportunityId) {
-    await db.opportunity
-      .update({
-        where: { id: meeting.opportunityId },
-        data: {
-          lastProgressAt: meeting.startsAt,
-          nextStepSummary: createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined,
-        },
-      })
-      .catch(() => null);
+    const target = { workspaceId: input.workspaceId, id: meeting.opportunityId };
+    const advance = db.opportunity.updateMany({
+      where: { ...target, ...olderMeetingProgress(meeting.startsAt) },
+      data: { lastProgressAt: meeting.startsAt },
+    });
+    const nextStepSummary = createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined;
+    // The ordinary summary is due even when a newer meeting already set the activity date.
+    const update = nextStepSummary === undefined ? advance : db.$transaction([
+      advance,
+      db.opportunity.update({ where: target, data: { nextStepSummary } }),
+    ]);
+    await update.catch(() => null);
   }
 
   if (meeting.contacts.length) {
     await db.contact.updateMany({
       where: {
+        workspaceId: input.workspaceId,
+        ...olderMeetingInteraction(meeting.startsAt),
         id: {
           in: meeting.contacts.map((contact) => contact.id),
         },

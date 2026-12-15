@@ -152,6 +152,42 @@ mysql("external member connection requests and decisions against MySQL", () => {
     expect(await db.aiDeviceGrant.count({ where: { connectionId: row.id } })).toBe(0);
   });
 
+  it("keeps the internal capability catalog requestable after a member leaves an external surface", async () => {
+    const approvedScope = "platform.blocker.list", pendingScope = "platform.commitment.list";
+    registerSurface([approvedScope, pendingScope]);
+    await setOffered([approvedScope, pendingScope]);
+    const originalMember = await db.membership.findUniqueOrThrow({ where: { id: external.membershipId } });
+    const onSurface = { externalMemberSurface: surface };
+    const approved = await request(external, { ...onSurface, scopeIds: [approvedScope] });
+    await decide(admin, approved.id);
+    const pending = await request(external, { ...onSurface, scopeIds: [pendingScope] });
+    const priorRows = await Promise.all([stored(approved.id), stored(pending.id)]);
+
+    const internalMember = await changeMember({ accessScope: null });
+    expect(internalMember.id).toBe(originalMember.id);
+    expect(internalMember.joinedAt).toEqual(originalMember.joinedAt);
+    await signIn(external);
+    const catalog = async () => {
+      const response = await listConnections();
+      expect(response.status).toBe(200);
+      return (await response.json()).capabilityCatalog.business.map(({ id, state }: { id: string; state: string }) => [id, state]);
+    };
+    expect(await catalog()).toEqual([[approvedScope, "unapproved"], [pendingScope, "unapproved"]]);
+
+    const internalRequest = await changeConnection(post("/api/settings/member-agent-connections", {
+      ...requestBody, scopeIds: [approvedScope],
+    }));
+    expect(internalRequest.ok).toBe(true);
+    expect(await catalog()).toEqual([[approvedScope, "pending"], [pendingScope, "unapproved"]]);
+
+    const added = await db.memberAgentConnection.findFirstOrThrow({
+      where: { membershipId: originalMember.id, id: { notIn: [approved.id, pending.id] } },
+    });
+    await decide(admin, added.id);
+    expect(await catalog()).toEqual([[approvedScope, "approved"], [pendingScope, "unapproved"]]);
+    expect(await Promise.all([stored(approved.id), stored(pending.id)])).toEqual(priorRows);
+  });
+
   it("commits one approval and one approval audit when workspace approvers compete", async () => {
     registerSurface([read, update]);
     await signIn(external);
