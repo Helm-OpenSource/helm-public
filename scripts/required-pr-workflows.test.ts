@@ -7,7 +7,7 @@ type Job = {
   services?: { mysql?: { ports: string[] } };
   if?: string;
   needs?: string[];
-  steps: Array<{ run?: string; "continue-on-error"?: boolean }>;
+  steps: Array<{ name?: string; run?: string; "continue-on-error"?: boolean }>;
 };
 type Workflow = { on: { pull_request: null | { types: string[] } }; jobs: Record<string, Job> };
 
@@ -42,6 +42,32 @@ describe("maintainer-selected protected PR workflows", () => {
       'export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
       "npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-ai-access-list.mysql.test.ts",
     ]);
+  });
+
+  it("requires all confirmed memory status MySQL suites after migration on labelled PRs", () => {
+    const jobId = "caio-access-gateway-mysql";
+    const job = ci.jobs[jobId];
+    expect(job.if).toBe(selection);
+    expect(ci.jobs.build.needs).toContain(jobId);
+    expect(ci.jobs.test.needs).toContain(jobId);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const run = job.steps.findIndex((step) => step.name === "Verify confirmed blocker and commitment status changes against MySQL");
+    const workspaceReads = job.steps.findIndex((step) => step.name === "Verify terminal workspace reads against MySQL");
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(run).toBeGreaterThan(prepare);
+    expect(workspaceReads).toBeGreaterThan(run);
+    const step = job.steps[run];
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    expect(step.run).toContain("set -euo pipefail");
+    expect(step.run).toContain('test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
+    expect(step.run).toContain('bash scripts/core-memory-status-fixture-grants.sh "${HELM_CI_MYSQL_DATABASE}" % with-commitment');
+    expect(step.run).toContain('export HELM_MEMORY_STATUS_DATABASE_URL="mysql://${fixture_identity}@');
+    expect(step.run).toContain('export MEMBER_MCP_DATABASE_URL="$DATABASE_URL"');
+    expect(step.run).toContain(String.raw`npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false \
+  lib/ai-device/business-action-blocker-status.mysql.test.ts \
+  lib/ai-device/business-action-blocker-evolution.mysql.test.ts \
+  lib/ai-device/business-action-commitment-status.mysql.test.ts`);
   });
 
   it("publishes each MySQL service on runner loopback only", () => {

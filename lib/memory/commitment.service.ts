@@ -1,4 +1,4 @@
-import { ActorType, CommitmentStatus, ObjectType, SourceType, type Prisma } from "@prisma/client";
+import { ActorType, CommitmentStatus, ObjectType, SourceType, type Commitment, type Prisma } from "@prisma/client";
 import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
@@ -218,15 +218,7 @@ export async function updateCommitmentStatus(input: MemoryActorContext & {
     throw new Error("未找到对应承诺");
   }
 
-  const updated = await db.commitment.update({
-    where: { id: existing.id },
-    data: {
-      status: input.status,
-      overdueFlag: input.status === CommitmentStatus.OVERDUE,
-      fulfilledAt: input.status === CommitmentStatus.FULFILLED ? new Date() : null,
-      statusNote: input.statusNote ?? existing.statusNote,
-    },
-  });
+  const updated = await persistCommitmentStatus(db, existing, input.status, input.statusNote);
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,
@@ -250,23 +242,7 @@ export async function updateCommitmentStatus(input: MemoryActorContext & {
   });
 
   try {
-    await recordCommitmentDelta({
-      workspaceId: input.workspaceId,
-      actorId: input.actorUserId,
-      actorType: input.actorType ?? ActorType.USER,
-      sourcePage: input.sourcePage,
-      commitmentId: updated.id,
-      relatedOpportunityId: updated.relatedOpportunityId,
-      eventType:
-        updated.status === CommitmentStatus.OVERDUE
-          ? "commitment_overdue"
-          : updated.status === CommitmentStatus.FULFILLED
-            ? "commitment_fulfilled"
-            : "commitment_status_updated",
-      previousStatus: existing.status,
-      nextStatus: updated.status,
-      title: updated.title,
-    });
+    await recordCommitmentStatusDelta(existing, updated, input);
 
     if (!input.suppressEvolutionRefresh) {
       await refreshEvolutionState({
@@ -282,6 +258,38 @@ export async function updateCommitmentStatus(input: MemoryActorContext & {
   }
 
   return updated;
+}
+
+export function persistCommitmentStatus(
+  client: Pick<Prisma.TransactionClient, "commitment">, existing: Commitment, status: CommitmentStatus,
+  statusNote?: string | null, now = new Date(),
+) {
+  return client.commitment.update({
+    where: { id: existing.id, workspaceId: existing.workspaceId },
+    data: commitmentStatusData(existing, status, statusNote, now),
+  });
+}
+
+export function commitmentStatusData(existing: Pick<Commitment, "statusNote" | "updatedAt">, status: CommitmentStatus,
+  statusNote: string | null | undefined, now: Date) {
+  return { status, overdueFlag: status === CommitmentStatus.OVERDUE,
+    fulfilledAt: status === CommitmentStatus.FULFILLED ? now : null, statusNote: statusNote ?? existing.statusNote,
+    updatedAt: new Date(Math.max(now.getTime(), existing.updatedAt.getTime() + 1)) };
+}
+
+export function recordCommitmentStatusDelta(
+  existing: Pick<Commitment, "status">,
+  updated: Pick<Commitment, "id" | "status" | "title" | "relatedOpportunityId">,
+  actor: Pick<MemoryActorContext, "workspaceId" | "actorUserId" | "actorType" | "sourcePage">,
+  client?: Prisma.TransactionClient,
+) {
+  return recordCommitmentDelta({
+    workspaceId: actor.workspaceId, actorId: actor.actorUserId, actorType: actor.actorType ?? ActorType.USER,
+    sourcePage: actor.sourcePage, commitmentId: updated.id, relatedOpportunityId: updated.relatedOpportunityId,
+    eventType: updated.status === CommitmentStatus.OVERDUE ? "commitment_overdue"
+      : updated.status === CommitmentStatus.FULFILLED ? "commitment_fulfilled" : "commitment_status_updated",
+    previousStatus: existing.status, nextStatus: updated.status, title: updated.title,
+  }, client, Boolean(client));
 }
 
 export function buildMeetingCommitmentDrafts(input: MemoryActorContext & MeetingCommitmentExtractionInput) {

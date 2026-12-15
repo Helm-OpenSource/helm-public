@@ -10,7 +10,7 @@ import {
   SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
 import { readBusinessActionConfig } from "./business-action-contract";
-import { readBusinessActionStanding } from "./business-action-device";
+import { businessActionStandingColumns, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
 import { sameGenerations } from "./grants";
@@ -99,9 +99,14 @@ async function connectionStanding(
   if (!config || (surface && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
   const connection = await tx.memberAgentConnection.findFirst({
     where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
+    select: { ...businessActionStandingColumns, version: true, deviceLabel: true },
   });
   const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface?.externalMemberSurface);
-  const grant = standing && await tx.aiDeviceGrant.findUnique({ where: { connectionId: actor.connectionId } });
+  const grant = standing && await tx.aiDeviceGrant.findUnique({
+    where: { connectionId: actor.connectionId },
+    select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true,
+      passwordSetAt: true, membershipJoinedAt: true, accessDigest: true, accessExpiresAt: true },
+  });
   if (!connection || !standing?.identity.scopes.includes(actor.capability) || !grant || (grantId && grant.id !== grantId)
     || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now
     || (accessDigest && (grant.accessDigest !== accessDigest || grant.accessExpiresAt <= now))) {
@@ -136,12 +141,20 @@ async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmati
 /** Call inside the retried Serializable business transaction, after role, scope, object and version checks. */
 export async function prepareBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string, surface?: ConfirmationSurface,
+  options?: { lock: "pending_tickets" },
 ) {
   const inputDigest = bindIntent(actor, intent);
   const operationKeyDigest = digestAiDeviceSecret(intent.operationKey);
-  // Serialize preparation across this subject's connections before reading
-  // either the operation key or the number of live pending tickets.
-  await tx.$queryRaw`SELECT id FROM Membership WHERE workspaceId = ${actor.workspaceId} AND userId = ${actor.userId} FOR UPDATE`;
+  if (options?.lock === "pending_tickets") {
+    // A dedicated caller has no Membership write privilege. Lock the pending
+    // index range for this connection, including the insertion gap when empty.
+    // The workspace/member operation-key uniqueness and transaction retry
+    // still arbitrate operation-key races across connections.
+    await tx.$queryRaw`SELECT id FROM BusinessActionConfirmation
+      WHERE connectionId = ${actor.connectionId} AND status = 'pending' FOR UPDATE`;
+  } else {
+    await tx.$queryRaw`SELECT id FROM Membership WHERE workspaceId = ${actor.workspaceId} AND userId = ${actor.userId} FOR UPDATE`;
+  }
   const now = await aiDeviceNow(tx);
   const { grantId, authorizationExpiresAt } = await connectionStanding(tx, actor, now, surface, terminalGrant(actor, surface));
   const existing = await tx.businessActionConfirmation.findUnique({
@@ -187,10 +200,17 @@ async function findTicket(
   return row;
 }
 
-export async function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface) {
-  const row = await findTicket(db, actor, ref, false);
-  const now = await aiDeviceNow(db);
-  await connectionStanding(db, row, now, surface, terminalGrant(actor, surface, row));
+function requireTicketAction(row: BusinessActionConfirmation, actor: ConfirmationActor) {
+  if (row.route !== actor.route || row.capability !== actor.capability) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+export async function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface, client: Prisma.TransactionClient = db) {
+  const row = await findTicket(client, actor, ref, false);
+  requireTicketAction(row, actor);
+  const now = await aiDeviceNow(client);
+  await connectionStanding(client, row, now, surface, terminalGrant(actor, surface, row));
   return receipt(row, now);
 }
 
@@ -264,6 +284,7 @@ export async function cancelBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface,
 ) {
   const row = await findTicket(tx, actor, ref, true);
+  requireTicketAction(row, actor);
   const now = await aiDeviceNow(tx);
   const { authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
   requireState(row, "pending", now);

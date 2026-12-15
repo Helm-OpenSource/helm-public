@@ -1758,6 +1758,8 @@ model Workspace {
   memoryDistillationCandidates             MemoryDistillationCandidate[]
   commitments                              Commitment[]
   blockers                                 Blocker[]
+  commitmentStatusWriteReceipts CommitmentStatusWriteReceipt[]
+  blockerStatusWriteReceipts BlockerStatusWriteReceipt[]
   meetingMemoryWriteReceipts                MeetingMemoryWriteReceipt[]
   briefingSnapshots                        BriefingSnapshot[]
   recommendationLogs                       RecommendationLog[]
@@ -6476,6 +6478,44 @@ model Blocker {
   @@index([workspaceId, relatedMeetingId, createdAt, id], map: "Blocker_workspace_meeting_created_idx")
   @@index([workspaceId, relatedOpportunityId])
   @@index([workspaceId, severity])
+}
+
+model BlockerStatusWriteReceipt {
+  id                   String        @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  connectionId         String
+  operationDigest      String        @db.Char(64)
+  payloadDigest        String        @db.Char(64)
+  blockerId            String
+  status               BlockerStatus
+  revision             String        @db.Char(64)
+  resolvedAt           DateTime?
+  createdAt            DateTime      @default(now())
+  evolutionStartedAt   DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "BlockerStatusWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "BlockerStatusWrite_workspace_actor_op_key")
+}
+
+model CommitmentStatusWriteReceipt {
+  id                   String        @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  connectionId         String
+  operationDigest      String        @db.Char(64)
+  payloadDigest        String        @db.Char(64)
+  commitmentId            String
+  status               CommitmentStatus
+  revision             String        @db.Char(64)
+  fulfilledAt           DateTime?
+  createdAt            DateTime      @default(now())
+  evolutionStartedAt   DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "CommitmentStatusWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "CommitmentStatusWrite_workspace_actor_op_key")
 }
 
 enum MeetingMemoryRecordKind {

@@ -32,7 +32,7 @@ const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 type ConnectionRow = Prisma.MemberAgentConnectionGetPayload<object>;
 type Grant = Prisma.AiDeviceGrantGetPayload<object>;
 
-const businessActionStandingColumns = {
+export const businessActionStandingColumns = {
   id: true, userId: true, membershipId: true, workspaceId: true, clientType: true,
   resourceType: true, scopesJson: true, status: true, claimDeadlineAt: true, decidedAt: true,
 } as const satisfies Prisma.MemberAgentConnectionSelect;
