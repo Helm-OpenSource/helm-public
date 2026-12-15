@@ -114,19 +114,28 @@ export function grantedBusinessCapabilities(stored: readonly string[], policy: B
 export const BUSINESS_ACTION_AUDIENCE_PATH = "/business-actions";
 export const BUSINESS_ACTION_VERIFICATION_PATH = "/operator-device";
 
+export function readBusinessActionAudience(raw: string | undefined): string | null {
+  if (!raw || raw.length > 191) return null;
+  try {
+    const resource = new URL(raw);
+    if (resource.href !== raw || resource.protocol !== "https:" || resource.username || resource.password ||
+      resource.pathname !== BUSINESS_ACTION_AUDIENCE_PATH || resource.search || resource.hash) return null;
+    return resource.href;
+  } catch {
+    return null;
+  }
+}
+
 // Off unless both deployment switches are on and the audience is one canonical
 // HTTPS URL. The member connection management surface sits behind
 // HELM_MEMBER_MCP_ENABLED, so this channel cannot be on without it.
 export function readBusinessActionConfig(env: Readonly<Record<string, string | undefined>> = process.env) {
   if (env.HELM_MEMBER_MCP_ENABLED !== "true" || env.HELM_BUSINESS_ACTION_ENABLED !== "true") return null;
+  const audience = readBusinessActionAudience(env.HELM_BUSINESS_ACTION_RESOURCE);
+  if (!audience) return null;
   try {
     const issuer = resolveTrustedPublicOrigin(env);
-    const raw = env.HELM_BUSINESS_ACTION_RESOURCE;
-    if (!raw || raw.length > 191) return null;
-    const resource = new URL(raw);
-    if (resource.href !== raw || resource.protocol !== "https:" || resource.username || resource.password ||
-      resource.pathname !== BUSINESS_ACTION_AUDIENCE_PATH || resource.search || resource.hash) return null;
-    return { issuer, audience: resource.href, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
+    return { issuer, audience, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
   } catch {
     return null;
   }

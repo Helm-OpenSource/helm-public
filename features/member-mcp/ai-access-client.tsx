@@ -1,4 +1,5 @@
 "use client";
+import { Modal } from "antd";
 import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
@@ -44,6 +45,8 @@ type Overview = {
   capabilityCatalog?: { business: CapabilityCatalogEntry[]; shared: CapabilityCatalogEntry[] };
   // Live operator terminal sessions: connection id to session end.
   businessSessions: Record<string, string>;
+  ownBusinessSessionRefs?: Record<string, string>;
+  ownBusinessSessionReceipts?: Array<{ receiptRef: string; endedAt: string }>;
   mine: Connection[];
   approvable: { scope: "none" | "group" | "workspace"; connections: Connection[] };
   canManageApprovers: boolean;
@@ -143,6 +146,8 @@ function setupSnippets(url: string, clientType: string) {
   return `{\n  "mcpServers": {\n    "helm": {\n      "url": "${url}",\n      "headers": { "Authorization": "Bearer <上面的令牌>" }\n    }\n  }\n}`;
 }
 
+type SessionEndSelection = { connectionId: string; label: string; sessionRef: string; error?: string };
+
 export function AiAccessClient() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [message, setMessage] = useState("");
@@ -158,6 +163,8 @@ export function AiAccessClient() {
   const [claimed, setClaimed] = useState<{ token: string; clientType: string } | null>(null);
   const [grantUser, setGrantUser] = useState("");
   const [grantTag, setGrantTag] = useState("");
+  const [endingSession, setEndingSession] = useState<SessionEndSelection | null>(null);
+
 
   const fetchOverview = useCallback(async (): Promise<Overview | null> => {
     const response = await fetch("/api/settings/member-agent-connections", { cache: "no-store" });
@@ -184,6 +191,26 @@ export function AiAccessClient() {
         setMessage(error instanceof Error ? error.message : "操作失败");
       }
     });
+
+  const confirmOwnSessionEnd = (selection: SessionEndSelection) => startTransition(async () => {
+    const { connectionId, sessionRef } = selection;
+    setMessage("");
+    try {
+      const data = await post({ action: "end_own_session", connectionId, sessionRef });
+      setEndingSession(null);
+      setMessage(`已结束会话，原批准保留。回执 ${String(data.receiptRef)}`);
+    } catch (error) {
+      setEndingSession({ ...selection, error: error instanceof Error ? error.message : "操作失败" });
+    }
+    setOverview(current => {
+      if (current?.ownBusinessSessionRefs?.[connectionId] !== sessionRef) return current;
+      const refs = { ...current.ownBusinessSessionRefs };
+      delete refs[connectionId];
+      return { ...current, ownBusinessSessionRefs: refs };
+    });
+    // Keep the old selection discarded even when the overview is unavailable.
+    await load().catch(() => {});
+  });
 
   if (!overview) return <p>加载中…</p>;
   const endpoint = typeof window === "undefined" ? overview.endpointPath : `${window.location.origin}${overview.endpointPath}`;
@@ -223,6 +250,21 @@ export function AiAccessClient() {
     </header>
 
     <p role="status" className="text-sm">{message}</p>
+
+    {endingSession && <Modal open title="确认结束本人终端会话" footer={null}
+      closable={!pending} keyboard={!pending} maskClosable={false} onCancel={() => setEndingSession(null)}>
+      <section className="space-y-2" aria-label="确认结束本人终端会话">
+        <p>结束「{endingSession.label}」当前会话。原批准会保留，{overview.businessAction
+          ? "可使用本人密码重新配对。"
+          : "业务操作终端通道开启后可使用本人密码重新配对。"}</p>
+        <p>连接引用 <code className="break-all">{endingSession.connectionId}</code></p>
+        {endingSession.error && <p role="alert">{endingSession.error} 请关闭窗口，从列表重新选择会话。</p>}
+        <div className="flex gap-2">
+          <Button variant="outline" disabled={pending} onClick={() => setEndingSession(null)}>{endingSession.error ? "关闭" : "取消"}</Button>
+          <Button disabled={pending || Boolean(endingSession.error)} onClick={() => confirmOwnSessionEnd(endingSession)}>确认结束</Button>
+        </div>
+      </section>
+    </Modal>}
 
     {claimed && <div className="space-y-2 rounded border border-[color:var(--status-warning-border)] p-4">
       <p className="font-medium">令牌只显示这一次。关闭后无法找回；不要贴到群聊、工单或日志里。</p>
@@ -294,11 +336,15 @@ export function AiAccessClient() {
         </>}
         <Button type="submit" disabled={!requestOpen || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length) || (business && !businessScopes.length)}>申请接入</Button>
       </form>
-      <ConnectionTable rows={overview.mine} sessions={sessions} actions={row => <>
+      <ConnectionTable own rows={overview.mine} sessions={sessions} actions={row => <>
         {row.status === "approved" && row.resourceType === BUSINESS_ACTION_RESOURCE && (overview.businessAction
           ? <a className="text-sm underline" href="/operator-device">确认设备配对</a>
           : <span className="text-sm text-muted-foreground">已批准；暂不能配对</span>)}
-        {row.resourceType === BUSINESS_ACTION_RESOURCE && endSession(row)}
+        {row.resourceType === BUSINESS_ACTION_RESOURCE && overview.ownBusinessSessionRefs?.[row.id] &&
+          <Button size="sm" variant="outline" disabled={pending} onClick={() => {
+            const sessionRef = overview.ownBusinessSessionRefs?.[row.id];
+            if (sessionRef) setEndingSession({ connectionId: row.id, label: row.deviceLabel, sessionRef });
+          }}>结束会话</Button>}
         {row.status === "approved" && row.resourceType !== BUSINESS_ACTION_RESOURCE && (row.resourceType === SHARED_BUSINESS_READ_RESOURCE
           ? overview.sharedDevicePairingAvailable
             ? <a className="text-sm underline" href="/ai-device">确认设备配对</a>
@@ -307,6 +353,16 @@ export function AiAccessClient() {
         {["requested", "approved", "active", "membership_changed"].includes(row.status ?? "") && <Button size="sm" variant="outline" disabled={pending} onClick={() => run({ action: "revoke", connectionId: row.id })}>吊销</Button>}
       </>} />
     </section>
+
+    {!!overview.ownBusinessSessionReceipts?.length && <section className="space-y-2">
+      <h2 className="text-lg font-medium">本人终端会话结束回执</h2>
+      <ul className="space-y-1 text-sm">
+        {overview.ownBusinessSessionReceipts.map(receipt => <li key={receipt.receiptRef}>
+          <time dateTime={receipt.endedAt}>{new Date(receipt.endedAt).toLocaleString()}</time>{" "}
+          <code>{receipt.receiptRef}</code>
+        </li>)}
+      </ul>
+    </section>}
 
     {overview.approvable.scope !== "none" && <section className="space-y-3">
       <h2 className="text-lg font-medium">审批{overview.approvable.scope === "group" ? "（本组同事）" : "（全体成员）"}</h2>
@@ -400,17 +456,20 @@ function CapabilityList({ title, entries, disabled, onRequest }: {
 
 const CONNECTION_CELL = "px-3 py-2.5 [overflow-wrap:anywhere]";
 
-export function ConnectionTable({ rows, actions, showMember = false, sessions = {} }: {
+export function ConnectionTable({ rows, actions, showMember = false, sessions = {}, own = false }: {
   rows: Connection[];
   actions: (row: Connection) => React.ReactNode;
   showMember?: boolean;
   sessions?: Record<string, string>;
+  own?: boolean;
 }) {
   if (rows.length === 0) return <p className="text-sm text-muted-foreground">暂无记录。</p>;
+  const ownCell = own ? `block px-3 py-1 md:table-cell md:py-2.5 [overflow-wrap:anywhere]` : CONNECTION_CELL;
+  const narrowLabel = (label: string) => own ? <span className="md:hidden">{label}：</span> : null;
   return <div role="region" aria-label={showMember ? "接入审批记录" : "本人接入记录"} tabIndex={0}
     className="max-w-full min-w-0 overflow-x-auto rounded-xl border border-[color:var(--border)] focus-visible:outline focus-visible:outline-[color:var(--ring)]">
-    <table className={`w-full table-fixed text-left text-sm ${showMember ? "min-w-[56rem]" : "min-w-[48rem]"}`}>
-      <thead className="bg-[color:var(--surface-subtle)] text-muted-foreground">
+    <table className={`w-full table-fixed text-left text-sm ${own ? "block md:table md:min-w-[48rem]" : showMember ? "min-w-[56rem]" : "min-w-[48rem]"}`}>
+      <thead className={`bg-[color:var(--surface-subtle)] text-muted-foreground ${own ? "hidden md:table-header-group" : ""}`}>
         <tr>
           {showMember && <th scope="col" className="w-28 px-3 py-2 font-medium">成员</th>}
           <th scope="col" className="w-24 px-3 py-2 font-medium">客户端</th>
@@ -422,22 +481,25 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
           <th scope="col" className="w-36 px-3 py-2 font-medium">操作</th>
         </tr>
       </thead>
-      <tbody>{rows.map(row => <tr key={row.id} className="border-t border-[color:var(--border)] align-top">
+      <tbody className={own ? "block space-y-3 md:table-row-group md:space-y-0" : undefined}>{rows.map(row => <tr key={row.id} className={`border-t border-[color:var(--border)] align-top ${own ? "block py-2 md:table-row md:py-0" : ""}`}>
         {showMember && <td className={CONNECTION_CELL}>{row.memberName ?? row.memberEmail ?? "—"}
           {row.externalMemberScope && <div className="text-xs text-muted-foreground">外部成员 · {row.externalMemberScope}</div>}
         </td>}
-        <td className={CONNECTION_CELL}>{clientLabel(row.clientType)}</td>
-        <td className={CONNECTION_CELL}>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
+        <td className={ownCell}>{narrowLabel("客户端")}{clientLabel(row.clientType)}</td>
+        <td className={ownCell}>{narrowLabel("设备")}{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
           {row.resourceType === SHARED_BUSINESS_READ_RESOURCE && <div className="text-xs text-muted-foreground">共享业务（只读）{row.destinationPolicyRef && ` · 用途策略：${row.destinationPolicyRef}`}</div>}
+          {own && row.resourceType === BUSINESS_ACTION_RESOURCE && <div className="text-xs text-muted-foreground">
+            连接引用 <code className="break-all">{row.id}</code>
+          </div>}
           {sessions[row.id] && <div className="text-xs text-muted-foreground">终端会话至 {time(sessions[row.id] ?? null)}</div>}
           <div className="text-xs text-muted-foreground">{scopeSummary(row.scopes)}</div>
         </td>
-        <td className={CONNECTION_CELL}>{row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved" ? "已批准" : STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}
+        <td className={ownCell}>{narrowLabel("状态")}{row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved" ? "已批准" : STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}
           {row.status === "approved" && <div className="text-xs text-muted-foreground">{row.resourceType === BUSINESS_ACTION_RESOURCE ? "批准有效至" : "领取截止"} {time(row.claimDeadlineAt)}</div>}</td>
-        <td className={CONNECTION_CELL}>{time(row.requestedAt)}</td>
-        <td className={CONNECTION_CELL}>{time(row.expiresAt)}</td>
-        <td className={CONNECTION_CELL}>{time(row.lastUsedAt)}{row.lastClientName && <div className="text-xs text-muted-foreground">{row.lastClientName}</div>}</td>
-        <td className={CONNECTION_CELL}><div className="flex flex-wrap items-center gap-2">{actions(row)}</div></td>
+        <td className={ownCell}>{narrowLabel("申请时间")}{time(row.requestedAt)}</td>
+        <td className={ownCell}>{narrowLabel("到期")}{time(row.expiresAt)}</td>
+        <td className={ownCell}>{narrowLabel("最近使用")}{time(row.lastUsedAt)}{row.lastClientName && <div className="text-xs text-muted-foreground">{row.lastClientName}</div>}</td>
+        <td className={ownCell}><div className="flex flex-wrap items-center gap-2">{actions(row)}</div></td>
       </tr>)}</tbody>
     </table>
   </div>;

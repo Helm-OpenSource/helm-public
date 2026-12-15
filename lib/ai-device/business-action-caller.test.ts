@@ -104,6 +104,7 @@ describe("business action route entry: configuration", () => {
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
       "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+      "settings/member-agent-connections/session-receipt:GET": "platform.ai-access.session-receipt",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
       "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
       "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",

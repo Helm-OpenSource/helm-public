@@ -28,7 +28,10 @@ function overview(businessOn: boolean) {
   };
 }
 
-async function render(businessOn: boolean, data = overview(businessOn)) {
+async function render(businessOn: boolean, data: ReturnType<typeof overview> & {
+  ownBusinessSessionRefs?: Record<string, string>;
+  ownBusinessSessionReceipts?: Array<{ receiptRef: string; endedAt: string }>;
+} = overview(businessOn)) {
   const fetch = vi.fn(async (_url: string, init?: RequestInit) => new Response(
     JSON.stringify(init?.method === "POST" ? {} : data), { status: 200 },
   ));
@@ -132,4 +135,75 @@ describe("member connection settings", () => {
     expect(box().checked).toBe(false);
     await view.done();
   });
+});
+
+it.each([true, false])("requires personal selection and confirmation with the business channel open=%s", async (businessOn) => {
+  const selectedRef = "a".repeat(64);
+  const view = await render(businessOn, {
+    ...overview(businessOn),
+    mine: [
+      { ...row("own-other-terminal", "owner", "business_action", "approved"), deviceLabel: "Same terminal" },
+      { ...row("own-live-terminal", "owner", "business_action", "approved"), deviceLabel: "Same terminal" },
+    ],
+    ownBusinessSessionRefs: { "own-other-terminal": "b".repeat(64), "own-live-terminal": selectedRef },
+    ownBusinessSessionReceipts: [{ receiptRef: "synthetic-ended-session", endedAt: "2026-12-13T07:00:00.000Z" }],
+  });
+  const own = [...view.container.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("own-live-terminal"))!;
+  expect(Boolean(own.querySelector('a[href="/operator-device"]'))).toBe(businessOn);
+  const start = [...own.querySelectorAll("button")].find((button) => button.textContent === "结束会话")!;
+  const dialog = () => document.body.querySelector('[aria-label="确认结束本人终端会话"]');
+  const select = async () => act(async () => start.click());
+  const postCalls = () => view.fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+  await select();
+  expect(own.textContent).toContain("Same terminal");
+  expect(dialog()?.textContent).toContain("Same terminal");
+  expect(dialog()?.textContent).toContain("own-live-terminal");
+  expect(dialog()?.textContent).not.toContain("own-other-terminal");
+  expect(dialog()?.textContent).toContain("原批准会保留");
+  if (!businessOn) expect(dialog()?.textContent).toContain("通道开启后可使用本人密码重新配对");
+  expect(postCalls()).toHaveLength(0);
+  const cancel = [...dialog()!.querySelectorAll("button")].find((btn) => btn.textContent === "取消")!;
+  await act(async () => cancel.click());
+  expect(dialog()).toBeNull();
+  expect(postCalls()).toHaveLength(0);
+  await select();
+  const confirm = [...dialog()!.querySelectorAll("button")].find((btn) => btn.textContent === "确认结束")!;
+  await act(async () => confirm.click());
+  await settle();
+  expect(postCalls()).toHaveLength(1);
+  expect(JSON.parse(String(postCalls()[0][1]?.body))).toEqual({
+    action: "end_own_session", connectionId: "own-live-terminal", sessionRef: selectedRef,
+  });
+  expect(view.container.textContent).toContain("synthetic-ended-session");
+  await view.done();
+});
+
+it.each([true, false])("discards a rejected selection and shows the modal error even when reload succeeds=%s", async (reloadSucceeds) => {
+  const selection = { connectionId: "stale-terminal", sessionRef: "a".repeat(64) };
+  const data = {
+    ...overview(false),
+    mine: [row(selection.connectionId, "owner", "business_action", "approved"), row("other-terminal", "owner", "business_action", "approved")],
+    ownBusinessSessionRefs: { [selection.connectionId]: selection.sessionRef, "other-terminal": "b".repeat(64) },
+  };
+  const view = await render(false, data);
+  view.fetch.mockResolvedValueOnce(Response.json({ error: "STATE_CONFLICT" }, { status: 409 }));
+  if (reloadSucceeds) {
+    view.fetch.mockResolvedValueOnce(Response.json({ ...data, ownBusinessSessionRefs: { "other-terminal": "b".repeat(64) } }));
+  } else {
+    view.fetch.mockRejectedValueOnce(new Error("Fixture overview unavailable"));
+  }
+  const myTable = view.container.querySelector("table")!;
+  const endButton = (ref: string) => [...[...myTable.querySelectorAll("tr")]
+    .find((tr) => tr.textContent?.includes(ref))!.querySelectorAll("button")].find((button) => button.textContent === "结束会话");
+  const dialog = () => document.body.querySelector('[aria-label="确认结束本人终端会话"]')!;
+  await act(async () => endButton(selection.connectionId)!.click());
+  const confirm = [...dialog().querySelectorAll("button")].find((button) => button.textContent === "确认结束")!;
+  await act(async () => confirm.click());
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("状态已变化");
+  expect(confirm.disabled).toBe(true);
+  expect(endButton(selection.connectionId)).toBeUndefined();
+  expect(endButton("other-terminal")).toBeDefined();
+  await act(async () => confirm.click());
+  expect(view.fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "POST", "GET"]);
+  await view.done();
 });

@@ -1,11 +1,12 @@
 import "server-only";
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ActorType, MembershipStatus, Prisma, type WorkspaceRole } from "@prisma/client";
+import { ActorType, MembershipStatus, Prisma, type AiDeviceGrant, type MemberAgentConnection, type WorkspaceRole } from "@prisma/client";
 import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
+import { jsonStringify } from "@/lib/utils";
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import type { MemberObjectClassification } from "@/lib/member-gateway/types";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
@@ -27,13 +28,22 @@ import {
   BUSINESS_ACTION_APPROVAL_DAYS,
   BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
   BUSINESS_ACTION_RESOURCE,
+  readBusinessActionAudience,
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionApproval,
   readStoredBusinessActionScopes,
   requestedCapabilitiesSchema,
 } from "@/lib/ai-device/business-action-contract";
-import { endBusinessActionInTx } from "@/lib/ai-device/business-action-device";
+import {
+  endBusinessActionInTx,
+  readBusinessActionApprovalStanding,
+  readLiveBusinessActionApprovalScopes,
+  resolveBusinessActionApprovalStanding,
+} from "@/lib/ai-device/business-action-device";
+import { sameGenerations } from "@/lib/ai-device/grants";
+import { aiDeviceNow } from "@/lib/ai-device/device-clock";
+import { projectDeviceMemberStanding } from "@/lib/ai-device/shared-device-standing";
 import { BUSINESS_CAPABILITY_LABELS, SHARED_CAPABILITY_LABELS, type CapabilityCatalogEntry } from "@/lib/member-mcp/capability-catalog";
 import { OPERATOR_CLI_CLIENT_TYPE, type OperatorCliClientType } from "@/lib/member-mcp/client-types";
 import {
@@ -590,12 +600,14 @@ export async function endBusinessActionSession(input: {
   connectionId: string;
   actor: MemberMcpActor;
   now?: Date;
+  managementOnly?: boolean;
 }) {
   const now = input.now ?? new Date();
   const row = await db.memberAgentConnection.findFirst({
     where: { id: input.connectionId, workspaceId: input.workspaceId, resourceType: BUSINESS_ACTION_RESOURCE },
   });
   if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
+  if (input.managementOnly && row.userId === input.actor.userId) conflict();
   if (row.userId !== input.actor.userId) {
     const { approval } = await judgeApproval(input.workspaceId, input.actor, row, "close");
     if (!approval.allowed) throw new MemberAgentConnectionError("FORBIDDEN", approval.reason);
@@ -608,6 +620,150 @@ export async function endBusinessActionSession(input: {
       now, reason: "session_ended", by: { userId: input.actor.userId, name: input.actor.name }, grant,
     });
     return serializeMemberAgentConnection(current, now);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
+}
+
+const selfSessionAudit = { actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection" } as const;
+
+function selfSessionRef(connectionId: string, grantId: string) {
+  return createHash("sha256").update(JSON.stringify(["self-session/v1", connectionId, grantId])).digest("hex");
+}
+
+function projectSelfSessionReceipt(row: { id: string; createdAt: Date }) {
+  return { receiptRef: row.id, state: "ended", endedAt: row.createdAt.toISOString(), approvalRetained: true } as const;
+}
+
+function selfSessionReceiptPayload(sessionRef: string) {
+  return { reason: "session_ended", approvalRevoked: false, selfSessionRef: sessionRef };
+}
+
+function ownSessionEndConfig() {
+  const configuredResource = process.env.HELM_BUSINESS_ACTION_RESOURCE;
+  const audience = readBusinessActionAudience(configuredResource);
+  if (configuredResource && !audience) return null;
+  return { audience, channelEnabled: audience !== null && process.env.HELM_BUSINESS_ACTION_ENABLED === "true" };
+}
+
+type OwnSessionGrant = Pick<AiDeviceGrant, "audience" | "connectionVersion" | "passwordSetAt" | "membershipJoinedAt">;
+
+function matchesOwnSessionGrant(
+  standing: Awaited<ReturnType<typeof resolveBusinessActionApprovalStanding>>,
+  version: number, grant: OwnSessionGrant, config: NonNullable<ReturnType<typeof ownSessionEndConfig>>,
+) {
+  if (!standing || grant.connectionVersion !== version || (config.audience !== null && grant.audience !== config.audience) ||
+      !sameGenerations(grant, standing.member.generations)) return false;
+  const policy = config.channelEnabled ? readBusinessActionPolicy(standing.member.featureFlagsJson) : null;
+  return !policy || readLiveBusinessActionApprovalScopes(standing, policy).length > 0;
+}
+
+type OwnSessionCandidate = Pick<MemberAgentConnection, "id" | "userId" | "membershipId" | "workspaceId" |
+  "clientType" | "resourceType" | "scopesJson" | "status" | "claimDeadlineAt" | "decidedAt" | "version"> &
+  OwnSessionGrant & { grantId: string };
+
+type CurrentMemberRecords = Parameters<typeof projectDeviceMemberStanding>;
+
+export async function listOwnBusinessSessionRefs(
+  workspace: NonNullable<CurrentMemberRecords[2]> & { id: string },
+  membership: NonNullable<CurrentMemberRecords[3]> & { id: string },
+  user: NonNullable<CurrentMemberRecords[4]> & { id: string },
+  now: Date,
+) {
+  const config = ownSessionEndConfig();
+  if (!config) return {};
+  const candidates = await db.$queryRaw<OwnSessionCandidate[]>`
+    SELECT connection.id, connection.userId, connection.membershipId, connection.workspaceId, connection.clientType,
+      connection.resourceType, connection.scopesJson, connection.status, connection.claimDeadlineAt,
+      connection.decidedAt, connection.version, deviceGrant.id AS grantId, deviceGrant.connectionVersion,
+      deviceGrant.audience, deviceGrant.passwordSetAt, deviceGrant.membershipJoinedAt
+    FROM AiDeviceGrant AS deviceGrant
+    JOIN MemberAgentConnection AS connection ON connection.id=deviceGrant.connectionId
+    WHERE connection.workspaceId=${workspace.id} AND connection.userId=${user.id} AND connection.membershipId=${membership.id}
+      AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
+      AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.status=${ACTION_APPROVED}
+      AND connection.version=deviceGrant.connectionVersion AND connection.claimDeadlineAt>${now}
+      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}
+    ORDER BY connection.requestedAt DESC, connection.id
+    LIMIT 50
+  `;
+  const refs = await Promise.all(candidates.map(async (row) => {
+    const standing = await resolveBusinessActionApprovalStanding(row, now,
+      (scope) => projectDeviceMemberStanding(row, scope, workspace, membership, user));
+    return matchesOwnSessionGrant(standing, row.version, row, config) ? [row.id, selfSessionRef(row.id, row.grantId)] as const : null;
+  }));
+  return Object.fromEntries(refs.filter((ref) => ref !== null));
+}
+
+async function readOwnBusinessSessionReceipts(client: Prisma.TransactionClient, workspaceId: string, userId: string, receiptRef?: string) {
+  const rows = await client.$queryRaw<{ id: string; createdAt: Date }[]>`
+    SELECT audit.id,audit.createdAt
+    FROM AuditLog audit
+    JOIN MemberAgentConnection connection ON connection.id=audit.targetId AND connection.userId=audit.userId
+      AND connection.workspaceId=audit.workspaceId
+    WHERE audit.workspaceId=${workspaceId} AND audit.userId=${userId}
+      ${receiptRef === undefined ? Prisma.empty : Prisma.sql`AND audit.id=${receiptRef}`}
+      AND audit.actionType=${selfSessionAudit.actionType} AND audit.targetType=${selfSessionAudit.targetType}
+      AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
+      AND CASE WHEN JSON_VALID(audit.payload) THEN
+        JSON_UNQUOTE(JSON_EXTRACT(audit.payload,'$.reason'))='session_ended'
+        AND JSON_EXTRACT(audit.payload,'$.approvalRevoked')=CAST('false' AS JSON)
+        AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(audit.payload,'$.selfSessionRef')),'^[a-f0-9]{64}$','c')
+      ELSE FALSE END
+    ORDER BY audit.createdAt DESC,audit.id DESC LIMIT 20
+  `;
+  return rows.map(projectSelfSessionReceipt);
+}
+
+export function listOwnBusinessSessionReceipts(workspaceId: string, userId: string) {
+  return readOwnBusinessSessionReceipts(db, workspaceId, userId);
+}
+
+export async function readOwnBusinessSessionReceipt(
+  client: Prisma.TransactionClient, workspaceId: string, userId: string, receiptRef: string,
+) {
+  const [receipt] = await readOwnBusinessSessionReceipts(client, workspaceId, userId, receiptRef);
+  return receipt ?? null;
+}
+
+export async function endOwnBusinessActionSession(input: {
+  workspaceId: string;
+  connectionId: string;
+  actor: MemberMcpActor;
+  sessionRef: string;
+  authSessionId: string;
+  now?: Date;
+}) {
+  const config = ownSessionEndConfig();
+  if (!input.actor.membershipActive || !config) conflict();
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const now = await aiDeviceNow(tx, input.now);
+    const session = await tx.authSession.findFirst({ where: {
+      id: input.authSessionId, userId: input.actor.userId, activeWorkspaceId: input.workspaceId,
+      revokedAt: null, expiresAt: { gt: now },
+    }, select: { id: true } });
+    if (!session) throw new MemberAgentConnectionError("FORBIDDEN", "The active website session is required");
+    const row = await tx.memberAgentConnection.findFirst({ where: {
+      id: input.connectionId, userId: input.actor.userId, workspaceId: input.workspaceId,
+      resourceType: BUSINESS_ACTION_RESOURCE, clientType: OPERATOR_CLI_CLIENT_TYPE,
+    } });
+    if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
+    const standing = await readBusinessActionApprovalStanding(tx, row, now);
+    const grant = await tx.aiDeviceGrant.findUnique({ where: { connectionId: row.id } });
+    if (!grant || !matchesOwnSessionGrant(standing, row.version, grant, config) ||
+        input.sessionRef !== selfSessionRef(row.id, grant.id)) conflict();
+    if (grant.revokedAt) {
+      const saved = await tx.auditLog.findFirst({
+        where: { ...selfSessionAudit, targetId: row.id, workspaceId: row.workspaceId, userId: row.userId,
+          payload: jsonStringify(selfSessionReceiptPayload(input.sessionRef)) },
+        select: { id: true, createdAt: true },
+      });
+      if (!saved) conflict();
+      return projectSelfSessionReceipt(saved);
+    }
+    if (grant.expiresAt <= now) conflict();
+    const audit = await endBusinessActionInTx(tx, row, {
+      now, reason: "session_ended", by: { userId: row.userId, name: input.actor.name }, grant, selfSessionRef: input.sessionRef,
+    });
+    return projectSelfSessionReceipt(audit);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
 }
 
