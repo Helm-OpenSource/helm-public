@@ -1,6 +1,6 @@
 import "server-only";
 
-import { ActorType, MembershipStatus, type Membership, type User, type Workspace } from "@prisma/client";
+import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
@@ -14,23 +14,86 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 //
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
+export const CONTACT_CSV_CAPABILITIES = {
+  preview: "platform.contact-csv.preview",
+  import: "platform.contact-csv.run",
+  result: "platform.contact-csv.result",
+} as const;
+export const CONTACT_CSV_ROUTES = {
+  preview: "imports/csv/contacts/preview:POST",
+  import: "imports/csv/contacts:POST",
+  result: "imports/csv/contacts:GET",
+} as const;
+
+export const OPPORTUNITY_CSV_CAPABILITIES = {
+  preview: "platform.opportunity-csv.preview",
+  import: "platform.opportunity-csv.run",
+  result: "platform.opportunity-csv.result",
+} as const;
+export const OPPORTUNITY_CSV_ROUTES = {
+  preview: "imports/csv/opportunities/preview:POST",
+  import: "imports/csv/opportunities:POST",
+  result: "imports/csv/opportunities:GET",
+} as const;
+
+export const MEETING_CSV_CAPABILITIES = {
+  preview: "platform.meeting-csv.preview",
+  import: "platform.meeting-csv.run",
+  result: "platform.meeting-csv.result",
+} as const;
+export const MEETING_CSV_ROUTES = {
+  preview: "imports/csv/meetings/preview:POST",
+  import: "imports/csv/meetings:POST",
+  result: "imports/csv/meetings:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
+  "evolution/delta-events:GET": "platform.evolution-delta-events.list",
+  [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
+  [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
+  [CONTACT_CSV_ROUTES.result]: CONTACT_CSV_CAPABILITIES.result,
+  [OPPORTUNITY_CSV_ROUTES.preview]: OPPORTUNITY_CSV_CAPABILITIES.preview,
+  [OPPORTUNITY_CSV_ROUTES.import]: OPPORTUNITY_CSV_CAPABILITIES.import,
+  [OPPORTUNITY_CSV_ROUTES.result]: OPPORTUNITY_CSV_CAPABILITIES.result,
+  [MEETING_CSV_ROUTES.preview]: MEETING_CSV_CAPABILITIES.preview,
+  [MEETING_CSV_ROUTES.import]: MEETING_CSV_CAPABILITIES.import,
+  [MEETING_CSV_ROUTES.result]: MEETING_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "blockers/[id]/terminal-status:GET": "platform.blocker.status-read",
+  "blockers/[id]/terminal-status:POST": "platform.blocker.change-status",
+  "blockers/[id]/terminal-resolve:POST": "platform.blocker.resolve",
+  "blockers/references:GET": "platform.blocker.references",
+  "commitments/[id]/terminal-status:GET": "platform.commitment.status-read",
+  "commitments/[id]/terminal-status:POST": "platform.commitment.change-status",
+  "commitments/references:GET": "platform.commitment.references",
+  "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
+  "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
+  "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
   "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
   "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
   "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
   "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+  "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+  "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST": "platform.runtime-problem-space.brief-generate",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET": "platform.runtime-problem-space.brief-generation-result",
   "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
   "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
+  "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+  "settings/member-agent-connections/session-receipt:GET": "platform.ai-access.session-receipt",
+  "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+  "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
@@ -90,22 +153,55 @@ function refuse(reason: RefusalReason, route: string): BusinessActionRouteCaller
 async function refuseIdentified(
   reason: "scope_missing" | "standing_lost" | "role_refused",
   caller: Pick<BusinessActionCaller, "workspaceId" | "userId" | "connectionId">, route: string, capability: string,
+  client?: Prisma.TransactionClient,
 ): Promise<Response> {
   try {
-    await writeAuditLog({
+    const input = {
       workspaceId: caller.workspaceId, userId: caller.userId, actor: "Operator terminal", actorType: ActorType.USER,
       actionType: "BUSINESS_ACTION_CALL_REFUSED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: "拒绝业务操作终端调用", payload: { route, capability, code: reason },
-    });
+    };
+    if (client) await writeAuditLog(input, { client });
+    else await writeAuditLog(input);
   } catch (error) {
     log("refusal_audit_failed", { route, error: errorForm(error) });
   }
   return answer(REFUSALS[reason]);
 }
 
+/** Return a terminal read only after recording its identified access. */
+export async function auditedBusinessActionRead(
+  caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  read: () => Promise<unknown>,
+  notFound?: () => Response,
+  client?: Prisma.TransactionClient,
+): Promise<Response> {
+  let event = "read_failed";
+  try {
+    const data = await read();
+    if (data === null && notFound) return notFound();
+    event = "read_audit_failed";
+    const input = {
+      workspaceId: caller.workspace.id, userId: caller.user.id, actor: "Operator terminal", actorType: ActorType.USER,
+      actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
+      summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
+    };
+    if (client) await writeAuditLog(input, { client });
+    else await writeAuditLog(input);
+    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+  } catch (error) {
+    log(event, { route: caller.route, error: errorForm(error) });
+    return answer("temporarily_unavailable");
+  }
+}
+
 /** The closed set's bodiless 404, for a terminal caller asking for a record that is not there. */
 export function businessActionNotFound(): Response {
   return answer(null);
+}
+
+export function businessActionUnavailable(): Response {
+  return answer("temporarily_unavailable");
 }
 
 /**
@@ -115,9 +211,10 @@ export function businessActionNotFound(): Response {
  */
 export function refuseBusinessActionRole(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  client?: Prisma.TransactionClient,
 ): Promise<Response> {
   const identified = { workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId };
-  return refuseIdentified("role_refused", identified, caller.route, caller.capability);
+  return refuseIdentified("role_refused", identified, caller.route, caller.capability, client);
 }
 
 // The class name and a driver code such as P2024 only, both fixed shapes.
@@ -137,10 +234,11 @@ function errorForm(error: unknown) {
  * classified. The connection must hold the key's capability, and the member's
  * records, role included, are read at this moment.
  *
- * `table` replaces the code's route table in tests only.
+ * `table` replaces the code's route table in tests only. `client` keeps the
+ * authorization reads in the business action's transaction.
  */
 export async function resolveBusinessActionCaller(
-  request: Request, route: string, options: { table?: Readonly<Record<string, string>> } = {},
+  request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},
 ): Promise<BusinessActionRouteCaller> {
   if (!readBusinessActionConfig()) return BROWSER;
   const header = request.headers.get("authorization");
@@ -156,18 +254,19 @@ export async function resolveBusinessActionCaller(
   if (!bearer) return refuse("malformed", route);
   const capability = table[route];
   try {
-    const caller = await classifyBusinessActionAccessToken(bearer[1]);
+    const caller = options.client ? await classifyBusinessActionAccessToken(bearer[1], { client: options.client })
+      : await classifyBusinessActionAccessToken(bearer[1]);
     if (!caller.ok) return refuse(caller.code, route);
     if (!caller.scopes.includes(capability)) {
-      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability) };
+      return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability, options.client) };
     }
-    const membership = await db.membership.findUnique({
+    const membership = await (options.client ?? db).membership.findUnique({
       // Handlers name the caller by ID and name; nothing more of the user is loaded.
-      where: { id: caller.membershipId }, include: { user: { select: { id: true, name: true } }, workspace: true },
+      where: { id: caller.membershipId, workspaceId: caller.workspaceId, userId: caller.userId }, include: { user: { select: { id: true, name: true } }, workspace: true },
     });
     // The same live re-read the browser session makes before it seats a member.
     if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
-      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability) };
+      return { kind: "refused", response: await refuseIdentified("standing_lost", caller, route, capability, options.client) };
     }
     const { user, workspace, ...member } = membership;
     return { kind: "business_action", user, membership: member, workspace, connectionId: caller.connectionId, capability, route };

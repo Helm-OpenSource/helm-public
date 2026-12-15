@@ -18,7 +18,7 @@ export async function readApprovalMembership(
   const [member, workspace] = await Promise.all([
     tx.membership.findUnique({
       where: { workspaceId_userId: { workspaceId, userId: subjectId } },
-      select: { id: true, status: true, accessScope: true },
+      select: { id: true, status: true, accessScope: true, joinedAt: true },
     }),
     tx.workspace.findUnique({
       where: { id: workspaceId },
@@ -27,12 +27,12 @@ export async function readApprovalMembership(
   ]);
   if (member?.status !== MembershipStatus.ACTIVE || externalScopeOf(member) !== null
     || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace)) return null;
-  return { membershipId: member.id, featureFlagsJson: workspace.featureFlagsJson };
+  return { membershipId: member.id, joinedAt: member.joinedAt, featureFlagsJson: workspace.featureFlagsJson };
 }
 
 export async function readApprovalProjection(
   tx: Prisma.TransactionClient, identity: ApprovalIdentity,
-  { membershipId, featureFlagsJson }: NonNullable<Awaited<ReturnType<typeof readApprovalMembership>>>, now: Date,
+  { membershipId, joinedAt, featureFlagsJson }: NonNullable<Awaited<ReturnType<typeof readApprovalMembership>>>, now: Date,
 ) {
   const { subjectId, workspaceId, resource, clientType } = identity;
   const flags = readMemberMcpWorkspaceFlags(featureFlagsJson);
@@ -41,7 +41,8 @@ export async function readApprovalProjection(
     || (policy.notAfter && policy.notAfter <= now)) return { ...identity, state: "disabled" as const };
   const approved = await tx.memberAgentConnection.findMany({
     where: { workspaceId, userId: subjectId, membershipId, clientType,
-      resourceType: SHARED_BUSINESS_READ_RESOURCE, status: SHARED_APPROVED, claimDeadlineAt: { gt: now } },
+      resourceType: SHARED_BUSINESS_READ_RESOURCE, status: SHARED_APPROVED,
+      decidedAt: { gte: joinedAt }, claimDeadlineAt: { gt: now } },
     select: { ...sharedDeviceStandingSelect, claimDeadlineAt: true },
     take: 2,
   });

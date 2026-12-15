@@ -27,6 +27,8 @@ export type OperatorReadRoute<Seeded> = {
   path: (seeded: Seeded) => string;
   // A call-counter on code the handler runs only once past the entry.
   reached: Mock;
+  // When the browser and terminal reach different services, count both.
+  terminalReached?: Mock;
   // Text the answer shows for one workspace's rows. Defaults to the marker itself.
   shows?: (marker: Marker) => string;
   // For a route that hands the terminal a summary: the terminal's answer, given
@@ -46,6 +48,7 @@ const write = "fixture.record-change.submit";
 // Another read, offered but behind no route, so a one-route suite still has a read that is not the route's.
 const spareRead = "fixture.record.read";
 const site = "https://site.example.test";
+let fixtureSequence = 0;
 
 export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   routes: OperatorReadRoute<Seeded>[];
@@ -59,7 +62,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   readerRole?: WorkspaceRole;
 }) {
   const { routes, website, readerRole = WorkspaceRole.OPERATOR } = options;
-  const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
+  const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}-${++fixtureSequence}`;
   // Several routes may share one capability.
   const reads = [...new Set(routes.map((route) => route.capability))];
   const offer = (capabilities: string[]) => JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: capabilities });
@@ -108,7 +111,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       }
     });
     beforeEach(() => {
-      for (const spy of [...Object.values(website), ...routes.map((route) => route.reached)]) spy?.mockClear();
+      for (const spy of [...Object.values(website), ...routes.flatMap((route) => [route.reached, route.terminalReached])]) spy?.mockClear();
     });
     afterAll(async () => {
       vi.unstubAllEnvs();
@@ -153,6 +156,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
     const neitherReached = (route: OperatorReadRoute<Seeded>) => {
       for (const spy of Object.values(website)) expect(spy).not.toHaveBeenCalled();
       expect(route.reached).not.toHaveBeenCalled();
+      if (route.terminalReached) expect(route.terminalReached).not.toHaveBeenCalled();
     };
 
     describe.each(routes)("$key", (route) => {
@@ -161,11 +165,13 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         const browser = await asWebsite(member.operator, () => get(route, seeded.alpha, null));
         const websiteEvents = await eventsSince(home, beforeWebsite);
         expect(route.reached).toHaveBeenCalledTimes(1);
+        if (route.terminalReached) expect(route.terminalReached).not.toHaveBeenCalled();
         const beforeTerminal = await events(home);
         const terminal = await get(route, seeded.alpha, tokens.full);
         const terminalEvents = await eventsSince(home, beforeTerminal);
         for (const spy of Object.values(website)) expect(spy).not.toHaveBeenCalled();
-        expect(route.reached).toHaveBeenCalledTimes(2);
+        expect(route.reached).toHaveBeenCalledTimes(route.terminalReached ? 1 : 2);
+        if (route.terminalReached) expect(route.terminalReached).toHaveBeenCalledTimes(1);
         expect([browser.status, terminal.status]).toEqual([200, 200]);
         const body = await terminal.json();
         const websiteBody = await browser.json();
@@ -203,6 +209,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         await db.workspace.update({ where: { id: other }, data: { featureFlagsJson: offer([write]) } });
         try {
           route.reached.mockClear();
+          route.terminalReached?.mockClear();
           const refused = await get(route, seeded.beta, tokens.other);
           expect([refused.status, await refused.text()]).toEqual([403, JSON.stringify({ error: { code: "route_not_allowed" } })]);
           neitherReached(route);
@@ -258,6 +265,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         expect(websiteBody).not.toContain("route_not_allowed");
         expect(await auditRows(home)).toBe(beforeWebsite);
         route.reached.mockClear();
+        route.terminalReached?.mockClear();
         const beforeTerminal = await auditRows(home);
         const terminal = await get(route, seeded.alpha, tokens.refused);
         expect([terminal.status, terminal.headers.get("cache-control"), await terminal.text()])

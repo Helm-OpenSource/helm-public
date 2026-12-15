@@ -1,4 +1,4 @@
-import { ActorType } from "@prisma/client";
+import { ActorType, type Prisma } from "@prisma/client";
 import { WorkspaceCapability, WORKSPACE_CAPABILITIES, workspaceRoleHasCapability } from "@/lib/auth/authorization";
 import {
   getGovernedActionManagementDeniedMessage,
@@ -34,6 +34,7 @@ type AssertWorkspaceUserCapabilityInput = {
   actorType?: ActorType | null;
   capability: WorkspaceCapability;
   deniedMessage: string;
+  client?: Pick<Prisma.TransactionClient, "membership">;
 };
 
 export class WorkspaceServiceGovernanceError extends Error {
@@ -73,6 +74,7 @@ async function assertWorkspaceUserCapability(input: AssertWorkspaceUserCapabilit
   const role = await getWorkspaceRoleForUser({
     workspaceId: input.workspaceId,
     userId: input.userId!,
+    ...(input.client && { client: input.client }),
   });
 
   if (!role || !workspaceRoleHasCapability(role, input.capability)) {
@@ -186,11 +188,13 @@ export async function assertWorkspaceMemoryServiceAccess(input: {
   userId?: string | null;
   actorType?: ActorType | null;
   english: boolean;
+  client?: Pick<Prisma.TransactionClient, "membership">;
 }) {
   return assertWorkspaceUserCapability({
     workspaceId: input.workspaceId,
     userId: input.userId,
     actorType: input.actorType,
+    client: input.client,
     capability: WORKSPACE_CAPABILITIES.MANAGE_MEMORY_FACTS,
     deniedMessage: getMemoryManagementDeniedMessage(input.english),
   });

@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { startOfDay } from "date-fns";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
@@ -77,13 +78,16 @@ function buildSnapshotUpdate(counter?: SnapshotCounterKey) {
   };
 }
 
-export async function logEvent(input: AnalyticsEventInput) {
+export async function logEvent(input: AnalyticsEventInput, options?: { client?: Prisma.TransactionClient; strict?: boolean }) {
+  const client = options?.client;
+  const run = client ? <T>(write: () => Promise<T>) => write() : runWithWriteConflictRetry;
+  const database = client ?? db;
   try {
     const createdAt = input.createdAt ?? new Date();
     const counter = input.userId ? snapshotEventMap[input.eventName] : undefined;
 
-    await runWithWriteConflictRetry(() =>
-      db.eventLog.create({
+    await run(() =>
+      database.eventLog.create({
         data: {
           workspaceId: input.workspaceId,
           userId: input.userId ?? undefined,
@@ -109,8 +113,8 @@ export async function logEvent(input: AnalyticsEventInput) {
     // many concurrent event writes target the same (workspace, user, date)
     // row. The retry helper absorbs MySQL 1020 / Prisma P2034 before they
     // become silent drops in the outer catch.
-    await runWithWriteConflictRetry(() =>
-      db.dailyUsageSnapshot.upsert({
+    await run(() =>
+      database.dailyUsageSnapshot.upsert({
         where: {
           workspaceId_userId_date: {
             workspaceId: input.workspaceId,
@@ -123,6 +127,7 @@ export async function logEvent(input: AnalyticsEventInput) {
       }),
     );
   } catch (error) {
+    if (client || options?.strict) throw error;
     const message = error instanceof Error ? error.message : String(error);
     if (message.toLowerCase().includes("readonly database")) {
       console.warn("analytics.logEvent skipped: sqlite is readonly for current process");

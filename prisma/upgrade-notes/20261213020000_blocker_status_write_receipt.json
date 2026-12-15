@@ -1,0 +1,57 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261213020000_blocker_status_write_receipt",
+  "summary": {
+    "zh": "新增阻碍状态写入回执表，以工作区、操作者和操作摘要为唯一键，支持同一操作的安全重放。迁移不回填已有阻碍记录。",
+    "en": "Adds blocker status write receipts keyed by workspace, actor, and operation digest to support safe replay. Existing blockers are not backfilled."
+  },
+  "ddl": [
+    {
+      "table": "BlockerStatusWriteReceipt",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先停用依赖回执的写入口，再回退应用。保留已记录的回执及唯一键，避免丢失重放依据。",
+      "en": "Disable receipt-dependent writes before rolling back the application. Retain stored receipts and their unique keys so prior operations remain recoverable."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_MEMORY_STATUS_DATABASE_URL",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "应用迁移后，才为隔离的状态写入进程配置对 BlockerStatusWriteReceipt 的所需权限。",
+          "en": "Apply the migration before granting the isolated status-write process its required access to BlockerStatusWriteReceipt."
+        }
+      ]
+    },
+    {
+      "key": "HELM_MEMORY_STATUS_WEBSITE_DB_USER",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "登记网页运行时的 MySQL 用户，并确认此用户与隔离的状态写入用户不同。",
+          "en": "Identify the website runtime MySQL user and verify that it differs from the isolated status-write user."
+        }
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "先在同版本 MySQL 的隔离库演练，核对工作区外键及工作区、操作者、操作摘要的三列唯一索引。",
+      "en": "Rehearse on an isolated database running the same MySQL version, then verify the workspace foreign key and the unique index over workspace, actor, and operation digest."
+    },
+    {
+      "zh": "验证相同操作重放只读取一份回执，回执写入失败时状态变更一并回滚。",
+      "en": "Verify that replay returns the same receipt and that a receipt write failure rolls back the status change."
+    }
+  ]
+}

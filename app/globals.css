@@ -1,4 +1,14 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+
+/* Scan application sources, excluding generated bundles, fixtures and caches. */
+@source "../app/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../components/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../features/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../extensions/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../hooks/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../lib/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../data/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
+@source "../integrations/**/*.{ts,tsx,js,jsx,mjs,mdx,html}";
 
 :root {
   --font-plex-sans:
@@ -1151,7 +1161,9 @@ html body .workspace-preference-note {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* Even a tiny transition returns stale offsets during synchronous popup measurement. */
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
   }
 }
 

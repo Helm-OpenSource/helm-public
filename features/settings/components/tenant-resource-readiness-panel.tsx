@@ -1,5 +1,6 @@
 "use client";
 
+import { Collapse } from "antd";
 import { useRouter } from "next/navigation";
 import { startTransition, useState } from "react";
 import { toast } from "sonner";
@@ -20,7 +21,7 @@ import type {
 } from "@/lib/tenant-resources/guarded-write-evaluation";
 import type { TenantResourceGuardedWritePilotReadout } from "@/lib/tenant-resources/guarded-write-pilot";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,
@@ -28,7 +29,8 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Textarea } from "@/components/ui/textarea";
+import { Input as TextInput } from "antd";
+const Textarea = TextInput.TextArea;
 import {
   acknowledgeTenantResourceGuardedWritePilotAction,
   requestTenantResourceGuardedWritePilotAction,
@@ -444,10 +446,10 @@ function TenantResourceEvidenceDisclosure({
   }
 
   return (
-    <details className="mt-4 rounded-2xl border border-[color:var(--border)] bg-[color:var(--background-elevated)] px-4 py-3">
-      <summary className="cursor-pointer text-sm font-semibold text-[color:var(--foreground)]">
+    <Collapse size="small" items={[{ key: "details", label: <>
         {english ? detail.ui.disclosureLabel.en : detail.ui.disclosureLabel.zh}
-      </summary>
+      </>, children: <>
+
       <div className="mt-4 grid gap-4 text-sm leading-6 text-[color:var(--muted-foreground)] lg:grid-cols-[1fr_1fr]">
         <div className="space-y-3">
           <EvidenceLine
@@ -588,7 +590,7 @@ function TenantResourceEvidenceDisclosure({
           />
         </div>
       </div>
-    </details>
+    </> }]} />
   );
 }
 

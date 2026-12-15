@@ -25,6 +25,10 @@ export const SHARED_REQUESTED = "shared_requested";
 export const SHARED_APPROVED = "shared_approved";
 export const SHARED_ACTIVE = "shared_active";
 
+export function sharedApprovalInMembership(decidedAt: Date | null, joinedAt: Date) {
+  return decidedAt !== null && decidedAt >= joinedAt;
+}
+
 export const sharedScopesSchema = z.array(z.enum(SHARED_BUSINESS_SCOPES))
   .min(1)
   .max(SHARED_BUSINESS_SCOPES.length)

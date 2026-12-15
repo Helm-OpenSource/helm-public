@@ -179,6 +179,12 @@ LLM 预算交付请核对 [签名金额元数据注册与原子预约边界](ope
 
 - [可信公共入口 / Trusted public origin](security/TRUSTED_PUBLIC_ORIGIN.md) — 邀请与 demo 链接的 canonical `APP_URL` 配置及失败关闭行为 / Canonical origin configuration and fail-closed invitation/demo links.
 
+- 组织治理支持包 / Organization governance support pack. Open Settings → Permissions → Governance support pack and sessions. The authorized download displays a copyable audit reference from the same response. The reference confirms server registration. File saving is handled by the browser. Refresh the settings tab if the active workspace changed in another tab. The separately enabled operator-terminal GET routes `guide` and `receipt` under `/api/settings/org-admin/support-pack/` require the `platform.support-pack.export-guide` and `platform.support-pack.export-receipt` scopes, respectively. They give the settings path and verify the caller’s own audit reference. / 打开设置 → 权限 → 组织治理支持包与认证会话。有导出权的成员点击后可复制同一响应返回的审计引用。引用确认服务端已登记导出，文件由浏览器保存。若已在另一标签页切换工作区，请刷新设置页。操作终端可单独启用引导和本人审计回执查验。
+
+- 本人终端会话 / Personal terminal sessions. Members can select an existing session in Settings → AI access, confirm ending that session, and find its receipt there while the business-action channel is closed. The approval is retained. Terminal receipt lookup requires an enabled channel and an active session with the receipt scope. / 通道关闭时，成员可在「设置 → AI 工具接入」选择已有的本人会话、逐单确认结束并找回回执。原批准保留。终端查回执需通道开启，并使用有效且具回执权限的会话。
+
+- 阻碍和承诺状态 / Blocker and commitment status. Authorized workspace owners, administrators, operators and reviewers can read the current revision and request a status change or blocker resolution. Confirm the exact request on the signed-in website. The dedicated service records the change, event and receipt together. If the outcome is unclear, look up the original operation. A pending background refresh requires separate verification. / 有相应权限的工作区所有者、管理员、运营和复核人可以读取当前版本，申请调整阻碍或承诺状态，或解决阻碍。本人在已登录网页核对并确认。专用服务一并记录变更、事件和回执。结果不明时按原操作号查验。后台刷新待核时请单独核实。
+
 通用资源预留的纯协议见 [Core SDK 合同](contracts/helm-core-sdk.contract.json) 中 `resource-reservation-contract`；仅规范化与存储端口义务，不提供数据库原子性、身份认证或生产准入。
 
 The resource reservation SDK contract defines canonical demand and atomic store obligations only; it supplies no database atomicity, identity authentication or runtime admission.
