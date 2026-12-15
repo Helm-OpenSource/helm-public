@@ -1,11 +1,12 @@
 import "server-only";
 
 import { z } from "zod";
+import { isPathInExternalScope } from "@/lib/auth/external-member-scope";
 import { InvalidBody, readJson } from "@/lib/seat-device/device-routes";
 import { readSeatDeviceTrustedProxyHops, resolveSeatDeviceTrustedSource } from "@/lib/seat-device/contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing, type BindingInput } from "./binding";
 import { readBusinessActionConfig } from "./business-action-contract";
-import { BusinessActionConfirmationError, decideBusinessActionConfirmation } from "./business-action-confirmation";
+import { BusinessActionConfirmationError, decideBusinessActionConfirmation, type ConfirmationSurface } from "./business-action-confirmation";
 import { isBusinessActionConfirmationRef } from "./business-action-confirmation-paths";
 import { bindBusinessActionPairing, lookupBusinessActionPairing, rejectBusinessActionPairing } from "./business-action-device";
 import { readAiDeviceConfig } from "./device-contract";
@@ -92,18 +93,20 @@ const confirmationStatuses: Partial<Record<BusinessActionConfirmationError["code
 // the locked ticket. The form can send a decision and, when required, a password.
 export async function handleBusinessActionConfirmationWebsiteRequest(
   request: Request, ref: string, session: () => Promise<Parameters<typeof decideBusinessActionConfirmation>[0] | null>,
+  surface?: ConfirmationSurface,
 ) {
   const config = readBusinessActionConfig();
-  if (!config || !isBusinessActionConfirmationRef(ref)) return aiDeviceNotFound();
+  if (!config || !isBusinessActionConfirmationRef(ref)
+    || (surface && !isPathInExternalScope(surface.externalMemberSurface, new URL(request.url).pathname))) return aiDeviceNotFound();
   const headers = new Headers({ "Cache-Control": "no-store" });
   const failure = (code: string, status: number) => Response.json({ error: { code } }, { status, headers });
-  if (!isSameOrigin(request, config.issuer)) return failure("forbidden", 403);
+  if (!isSameOrigin(request, config.issuer) || (surface && request.headers.has("authorization"))) return failure("forbidden", 403);
   try {
     const actor = await session();
     if (!actor) return failure("reauthentication_required", 401);
     const decision = confirmationDecision.safeParse(await readJson(request));
     if (!decision.success) return failure("invalid_input", 400);
-    const { state } = await decideBusinessActionConfirmation(actor, ref, decision.data);
+    const { state } = await decideBusinessActionConfirmation(actor, ref, decision.data, surface);
     return Response.json({ state }, { headers });
   } catch (error) {
     if (error instanceof InvalidBody) return failure("invalid_input", 400);

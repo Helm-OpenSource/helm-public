@@ -77,9 +77,12 @@ async function readBusinessActionCredentialStanding(
   return { identity, externalScope: member.externalScope, notAfter: row.claimDeadlineAt.getTime(), generations: member.generations };
 }
 
-// The existing service boundary, including the public confirmation website, is internal-only.
-export function readBusinessActionStanding(tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date) {
-  return readBusinessActionCredentialStanding(tx, row, audience, now, null);
+// The public service boundary still defaults to internal standing. Only an
+// extension's server composition can opt in by naming its registered surface.
+export function readBusinessActionStanding(
+  tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date, externalMemberSurface?: string,
+) {
+  return readBusinessActionCredentialStanding(tx, row, audience, now, externalMemberSurface ?? null);
 }
 
 export async function requestBusinessActionPairing(input: { deviceLabel: string; source: string | null; now?: Date }) {
