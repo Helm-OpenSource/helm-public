@@ -49,6 +49,7 @@ import { GET as playerCoachQueueRoute } from "@/app/api/helm-v2/runtime/player-c
 import { GET as problemSpaceBriefRoute } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
+import { GET as sessionTraceRoute } from "@/app/api/helm-v2/runtime/session-trace/route";
 import { GET as readPromotion, POST as runPromotion } from "@/app/api/helm-v2/runtime/memory/promote/route";
 import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { aiDeviceNow } from "@/lib/ai-device/device-clock";
@@ -567,5 +568,86 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
     expect(await parse(await get(selected.id, key))).toMatchObject({ pending: 1, totalCandidates: 2, metricsState: "PENDING" });
     expect(await parse(await post(selected.id, key))).toMatchObject({ pending: 0, totalCandidates: 2, createdPromotions: 2 });
     expect(await db.memoryPromotion.count({ where: { workspaceId, runtimeSessionId: runtime.id } })).toBe(2);
+  });
+});
+
+(databaseUrl ? describe.sequential : describe.skip)("meeting session trace against MySQL", () => {
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("reads only the permitted meeting's current trace, across pages and scope changes", async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw Error("Use the isolated fixture database.");
+    const route = "helm-v2/runtime/session-trace:GET";
+    const capability = "platform.runtime-session.trace";
+    enableBusinessActionChannel([route]);
+    const now = await databaseNow();
+    const stamp = now.toISOString();
+    const suffix = randomUUID();
+    const workspaceId = await createBusinessWorkspace(`trace-${suffix}`, [capability]);
+    const foreign = await createBusinessWorkspace(`trace-other-${suffix}`, []);
+    const reviewer = await addBusinessMember(workspaceId, `trace-reviewer-${suffix}@example.test`, WorkspaceRole.REVIEWER, now);
+    const admin = await addBusinessMember(workspaceId, `trace-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    const { accessToken, connectionId } = await claimBusinessAccessToken(reviewer, admin, [capability], now);
+    const createMeeting = async (workspaceId: string) => db.meeting.create({
+      data: { workspaceId, title: "Fixture meeting", startsAt: now, endsAt: now },
+    });
+    const meeting = await createMeeting(workspaceId);
+    const other = await createMeeting(workspaceId);
+    const foreignMeeting = await createMeeting(foreign);
+    const createSession = (scope: string, meetingId: string | null) => db.runtimeSession.create({ data: {
+      workspaceId: scope, meetingId, sessionKey: randomUUID(), label: "Private label", boundaryNote: "Fixture",
+      currentStage: "review_confirmed", status: "AWAITING_REVIEW",
+      replayableEventLog: JSON.stringify([
+        { stage: "meeting_ingest", at: stamp, objective: "Sensitive fixture" },
+        { stage: "review_confirmed", at: stamp, reviewState: "draft", payload: "Sensitive fixture" },
+      ]),
+    } });
+    const session = await createSession(workspaceId, meeting.id);
+    const foreignSession = await createSession(foreign, foreignMeeting.id);
+    const unbound = await createSession(workspaceId, null);
+    const request = (options: { meetingId?: string; sessionId?: string; cursor?: string } = {}, token: string | null = accessToken) => {
+      const params = new URLSearchParams({ meetingId: meeting.id, sessionId: session.id, pageSize: "1", ...options });
+      return sessionTraceRoute(businessRequest(`https://site.example.test/api/helm-v2/runtime/session-trace?${params}`, token));
+    };
+    const unanswered = await request({}, null);
+    expect([unanswered.status, await unanswered.text()]).toEqual([404, ""]);
+    for (const options of [
+      { meetingId: other.id }, { meetingId: foreignMeeting.id, sessionId: foreignSession.id }, { sessionId: unbound.id },
+    ]) {
+      const missing = await request(options);
+      expect([missing.status, await missing.json()]).toEqual([404, { error: { code: "trace_not_found" } }]);
+    }
+
+    const first = await request();
+    expect(first.status).toBe(200);
+    const firstPage = await first.json();
+    expect(firstPage).toEqual({ success: true, data: {
+      events: [{ eventType: "meeting_ingest", at: stamp }], sessionStatus: "AWAITING_REVIEW", eventCount: 2,
+      nextCursor: expect.stringMatching(/^[a-f0-9]{64}\.1$/),
+    } });
+    const cursor = firstPage.data.nextCursor;
+    expect(await (await request({ cursor })).json()).toEqual({ success: true, data: {
+      events: [{ eventType: "review_recorded", at: stamp }], sessionStatus: "AWAITING_REVIEW", eventCount: 2, nextCursor: null,
+    } });
+    const reads = await db.auditLog.findMany({
+      where: { targetId: connectionId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" }, select: { payload: true },
+    });
+    expect(reads.map(({ payload }) => JSON.parse(payload!))).toEqual(Array.from({ length: 2 }, () => ({ route, capability })));
+    expect(await db.runtimeSession.findUniqueOrThrow({ where: { id: session.id } })).toEqual(session);
+
+    await db.runtimeSession.update({ where: { id: session.id }, data: { status: "BLOCKED" } });
+    const changed = await request({ cursor });
+    expect([changed.status, await changed.json()]).toEqual([409, { error: { code: "trace_cursor_changed" } }]);
+    await db.runtimeSession.update({ where: { id: session.id }, data: { replayableEventLog: "x".repeat(65_537) } });
+    const oversized = await request();
+    expect([oversized.status, await oversized.json()]).toEqual([503, { error: { code: "trace_unavailable" } }]);
+
+    await db.membership.update({ where: { id: reviewer.membershipId }, data: { role: WorkspaceRole.MEMBER } });
+    expect((await request()).status).toBe(403);
+    vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", "");
+    const disabled = await request();
+    expect([disabled.status, await disabled.text()]).toEqual([404, ""]);
   });
 });

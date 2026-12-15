@@ -83,6 +83,7 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
       "llm/logs:GET": "platform.llm-log.list",
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
@@ -136,13 +137,18 @@ describe("business action route entry: configuration", () => {
       const body = source.slice(start, next === -1 ? undefined : next);
       if (!roleCheck.test(body)) continue;
       refusing.push(key);
-      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      if (key === "helm-v2/runtime/session-trace:GET") {
+        expect(body, key).toMatch(/if \(caller\.kind === "browser"\) return businessActionNotFound\(\);/);
+        expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
+      } else {
+        expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      }
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "llm/logs:GET",
+      "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });
