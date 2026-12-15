@@ -868,7 +868,7 @@ jobs:
         env:
           MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
           HELM_CONFIRMATION_MYSQL_TEST: '1'
-        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts --config vitest.public.config.ts
+        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts lib/ai-device/business-action-confirmation-website.mysql.test.ts --config vitest.public.config.ts
 
       - name: Verify terminal workspace reads against MySQL
         env:
