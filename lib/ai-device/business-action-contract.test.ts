@@ -13,6 +13,8 @@ import {
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionScopes,
+  readStoredBusinessActionApproval,
+  BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
 } from "./business-action-contract";
 import { aiDeviceSchemas, digestAiDeviceSecret, mintAiDeviceSecret, readAiDeviceConfig } from "./device-contract";
 
@@ -187,4 +189,17 @@ describe("business action credential family", () => {
       { ...base, audience: "https://site.example.test/business-actions" }, { ...base, connectionId: "other" },
     ]) expect(businessActionDeviceSchemas.pair.safeParse(body).success).toBe(false);
   });
+});
+
+it("treats stored legacy approvals as internal and rejects malformed external approvals", () => {
+  const capabilities = ["fixture.record.read"];
+  expect(readStoredBusinessActionApproval(JSON.stringify(capabilities))).toEqual({ capabilities, externalScope: null });
+  const external = { schema: BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA, externalScope: "fixture-surface", capabilities };
+  expect(readStoredBusinessActionApproval(JSON.stringify(external))).toEqual({ capabilities, externalScope: "fixture-surface" });
+  expect(readStoredBusinessActionScopes(JSON.stringify(external))).toEqual(capabilities);
+  for (const malformed of [
+    { ...external, schema: "unknown-version" }, { ...external, externalScope: "unknown" },
+    { ...external, externalScope: "" }, { ...external, externalScope: " Fixture" },
+    { ...external, capabilities: ["fixture.*"] }, { ...external, extra: true },
+  ]) expect(readStoredBusinessActionApproval(JSON.stringify(malformed))).toBeNull();
 });

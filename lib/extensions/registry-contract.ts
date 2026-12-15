@@ -23,7 +23,9 @@ import type {
 } from "@/lib/bi-report-skill/types";
 import type { IndustryDemoPack } from "@/lib/demo/industry-fixtures/types";
 import type { SignalCollectionJob } from "@/lib/signal-collection/types";
+import { offeredBusinessActionCapabilitiesSchema } from "@/lib/ai-device/business-action-contract";
 import { PUBLIC_PAGE_PREFIXES, WORKSPACE_PAGE_PREFIXES } from "@/lib/auth/workspace-route-guard";
+import { isExternalMemberScopeKey } from "@/lib/auth/external-member-scope-key";
 import type { SeatDeviceAudienceOptionsContribution } from "@/lib/seat-device/contract";
 import type { LoginWorkspaceLabels } from "@/lib/auth/workspace-choices";
 import type { CustomerIntakeSource } from "@/features/opportunities/customer-intake";
@@ -219,6 +221,8 @@ export type ExternalMemberSurfaceContribution = {
   scope: string;
   landingPath: string;
   pathPrefixes: ReadonlyArray<string>;
+  /** A closed list for the business-action credential family. Omission closes operator terminal access. */
+  businessActionCapabilities?: ReadonlyArray<string>;
 };
 
 // ---------------------------------------------------------------------------
@@ -369,7 +373,6 @@ export function registerPackContributions(
     }
 }
 
-const EXTERNAL_SCOPE = /^[a-z][a-z0-9-]{1,62}$/;
 const SURFACE_PATH = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/;
 /**
  * First path segments an extension surface may not claim: Core's own sign-in, setup and shell pages (an external
@@ -396,14 +399,19 @@ function isSurfacePath(path: unknown): path is string {
 function normalizeExternalMemberSurface(value: unknown): ExternalMemberSurfaceContribution | null {
   if (!value || typeof value !== "object") return null;
   const v = value as Record<string, unknown>;
-  if (typeof v.scope !== "string" || !EXTERNAL_SCOPE.test(v.scope)) return null;
+  if (!isExternalMemberScopeKey(v.scope)) return null;
   if (!Array.isArray(v.pathPrefixes) || v.pathPrefixes.length < 1 || v.pathPrefixes.length > 16) return null;
   if (!v.pathPrefixes.every(isSurfacePath)) return null;
   const prefixes = v.pathPrefixes as string[];
   if (!isSurfacePath(v.landingPath) || v.landingPath.split("/")[1] === "api") return null;
   const landing = v.landingPath;
   if (!prefixes.some((p) => landing === p || landing.startsWith(p + "/"))) return null;
-  return Object.freeze({ scope: v.scope, landingPath: landing, pathPrefixes: Object.freeze([...prefixes]) });
+  const capabilities = offeredBusinessActionCapabilitiesSchema.safeParse(v.businessActionCapabilities);
+  return Object.freeze({
+    scope: v.scope, landingPath: landing, pathPrefixes: Object.freeze([...prefixes]),
+    // A malformed opt-in closes this credential family without changing the browser surface.
+    ...(capabilities.success ? { businessActionCapabilities: Object.freeze(capabilities.data) } : {}),
+  });
 }
 
 const AUDIT_DISPLAY_LABEL_KINDS = [

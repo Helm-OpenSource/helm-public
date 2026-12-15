@@ -306,7 +306,7 @@ mysql("business action device pairing and claim", () => {
     const audits = await db.auditLog.count({ where: { workspaceId } });
     const live = {
       ok: true, userId: member.userId, membershipId, workspaceId, connectionId: connection.id, grantId: grant.id,
-      accessDigest: digestAiDeviceSecret(session.accessToken), scopes: offered.slice(0, 2), expiresAt: at(900),
+      accessDigest: digestAiDeviceSecret(session.accessToken), externalScope: null, scopes: offered.slice(0, 2), expiresAt: at(900),
     };
     expect(await classify(session.accessToken, at(10))).toEqual(live);
     expect(await db.$transaction((tx) => classifyBusinessActionAccessToken(session.accessToken, { client: tx, now: at(10) }))).toEqual(live);
