@@ -6,7 +6,7 @@ const {
   evolutionInsightsMock,
   skillSuggestionMock,
   strategySuggestionMock,
-  dbMock,
+  deltaReadMock,
 } = vi.hoisted(() => ({
   sessionMock: {
     getCurrentWorkspaceSession: vi.fn(),
@@ -25,10 +25,9 @@ const {
   strategySuggestionMock: {
     listStrategySuggestions: vi.fn(),
   },
-  dbMock: {
-    deltaEvent: {
-      findMany: vi.fn(),
-    },
+  deltaReadMock: {
+    parseDeltaEventPage: vi.fn(),
+    readDeltaEventPage: vi.fn(),
   },
 }));
 
@@ -54,9 +53,7 @@ vi.mock("@/lib/evolution/strategy-suggestion.service", () => ({
   listStrategySuggestions: strategySuggestionMock.listStrategySuggestions,
 }));
 
-vi.mock("@/lib/db", () => ({
-  db: dbMock,
-}));
+vi.mock("@/lib/evolution/delta-event-read", () => deltaReadMock);
 
 import { GET as evolutionInsightsRoute } from "@/app/api/evolution/insights/route";
 import { GET as evolutionPatternsRoute } from "@/app/api/evolution/patterns/route";
@@ -104,7 +101,7 @@ describe("evolution read routes insight governance", () => {
     expect(evolutionInsightsMock.getActivePatternFacts).not.toHaveBeenCalled();
     expect(skillSuggestionMock.listSkillSuggestions).not.toHaveBeenCalled();
     expect(strategySuggestionMock.listStrategySuggestions).not.toHaveBeenCalled();
-    expect(dbMock.deltaEvent.findMany).not.toHaveBeenCalled();
+    expect(deltaReadMock.readDeltaEventPage).not.toHaveBeenCalled();
   });
 
   it("allows evolution insight read routes once MANAGE_INSIGHTS is present", async () => {
@@ -113,7 +110,11 @@ describe("evolution read routes insight governance", () => {
     evolutionInsightsMock.getActivePatternFacts.mockResolvedValue([{ id: "pattern-1" }]);
     skillSuggestionMock.listSkillSuggestions.mockResolvedValue([{ id: "skill-1" }]);
     strategySuggestionMock.listStrategySuggestions.mockResolvedValue([{ id: "suggestion-1" }]);
-    dbMock.deltaEvent.findMany.mockResolvedValue([{ id: "delta-1" }]);
+    deltaReadMock.parseDeltaEventPage.mockReturnValue({ limit: 20, after: null });
+    deltaReadMock.readDeltaEventPage.mockResolvedValue({
+      deltaEvents: [{ eventType: "blocker_created", objectType: "BLOCKER", createdAt: "2026-01-01T00:00:00.000Z", count: 2 }],
+      nextCursor: null,
+    });
 
     const insightsResponse = await evolutionInsightsRoute(
       new Request("http://localhost/api/evolution/insights?limit=3"),
@@ -154,7 +155,7 @@ describe("evolution read routes insight governance", () => {
     expect(deltaResponse.status).toBe(200);
     await expect(deltaResponse.json()).resolves.toMatchObject({
       success: true,
-      data: { deltaEvents: [{ id: "delta-1" }] },
+      data: { deltaEvents: [{ eventType: "blocker_created", objectType: "BLOCKER", createdAt: "2026-01-01T00:00:00.000Z", count: 2 }], nextCursor: null },
     });
 
     expect(evolutionInsightsMock.getEvolutionInsights).toHaveBeenCalledWith({
@@ -170,10 +171,7 @@ describe("evolution read routes insight governance", () => {
     });
     expect(skillSuggestionMock.listSkillSuggestions).toHaveBeenCalledWith("workspace-1", "OPEN");
     expect(strategySuggestionMock.listStrategySuggestions).toHaveBeenCalledWith("workspace-1", "OPEN");
-    expect(dbMock.deltaEvent.findMany).toHaveBeenCalledWith({
-      where: { workspaceId: "workspace-1" },
-      orderBy: { createdAt: "desc" },
-      take: 20,
-    });
+    expect(deltaReadMock.parseDeltaEventPage).toHaveBeenCalledWith("workspace-1", "20", null);
+    expect(deltaReadMock.readDeltaEventPage).toHaveBeenCalledWith("workspace-1", { limit: 20, after: null });
   });
 });

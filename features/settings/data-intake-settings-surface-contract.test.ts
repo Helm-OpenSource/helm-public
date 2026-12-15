@@ -8,18 +8,20 @@ const settingsClientSource = readFileSync(
 const settingsActionSource = readFileSync("features/settings/actions.ts", "utf8");
 
 describe("settings data intake surface contract", () => {
-  it("puts resource access catalog and proof package before live connector operations", () => {
+  it("keeps the resource access catalog and proof package discoverable below connector controls", () => {
     const catalogIndex = settingsClientSource.indexOf(
       'data-testid="resource-access-catalog"',
     );
     const proofPackageIndex = settingsClientSource.indexOf(
       'data-testid="signal-first-mile-proof-viewer"',
     );
-    const connectorIndex = settingsClientSource.indexOf("Read-only connectors");
+    const connectorIndex = settingsClientSource.indexOf('<AntCard size="small" title={english ? "Connectors"');
+    const referencesIndex = settingsClientSource.indexOf('"More connectors" : "更多连接器"');
 
-    expect(catalogIndex).toBeGreaterThan(-1);
+    expect(connectorIndex).toBeGreaterThan(-1);
+    expect(referencesIndex).toBeGreaterThan(connectorIndex);
+    expect(catalogIndex).toBeGreaterThan(referencesIndex);
     expect(proofPackageIndex).toBeGreaterThan(catalogIndex);
-    expect(connectorIndex).toBeGreaterThan(proofPackageIndex);
   });
 
   it("keeps connector page copy read-only and review-first", () => {
