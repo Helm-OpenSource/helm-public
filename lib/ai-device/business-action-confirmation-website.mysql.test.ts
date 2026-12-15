@@ -133,6 +133,79 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     return db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
   }
 
+  function auditRows(action: "PREPARED" | "CONFIRMED" | "REJECTED") {
+    return db.auditLog.findMany({
+      where: { workspaceId, actionType: `BUSINESS_ACTION_CONFIRMATION_${action}` },
+      orderBy: { id: "asc" },
+      select: { id: true, targetId: true },
+    });
+  }
+
+  async function failAuditInsert(
+    action: "PREPARED" | "CONFIRMED" | "REJECTED",
+    verifyFailure: (constraint: string) => Promise<void>,
+  ) {
+    // MySQL supports CHECK DDL through Prisma's prepared statement protocol.
+    // Scope the fault to the unique connection ID serialized in the fixture audit payload.
+    const constraint = `fixture_confirmation_${randomUUID().replaceAll("-", "")}`;
+    const connectionMarker = Buffer.from(connectionId).toString("hex");
+    await db.$executeRawUnsafe(`ALTER TABLE AuditLog ADD CONSTRAINT ${constraint}
+      CHECK (actionType <> 'BUSINESS_ACTION_CONFIRMATION_${action}' OR LOCATE(X'${connectionMarker}', payload) = 0)`);
+    try {
+      await verifyFailure(constraint);
+    } finally {
+      await db.$executeRawUnsafe(`ALTER TABLE AuditLog DROP CHECK ${constraint}`);
+    }
+  }
+
+  it("rolls back ticket preparation when MySQL rejects its audit insert", async () => {
+    const actor = { userId, workspaceId, connectionId, capability, route };
+    const intent: ConfirmationIntent = {
+      operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 },
+      approval: { kind: "presence" }, reauth: false,
+    };
+    const where = { workspaceId, userId, operationKeyDigest: createHash("sha256").update(intent.operationKey).digest("hex") };
+    const before = await auditRows("PREPARED");
+    await failAuditInsert("PREPARED", async constraint => {
+      await expect(prepareTicket(actor, intent)).rejects.toThrow(constraint);
+      expect(await db.businessActionConfirmation.findMany({ where })).toEqual([]);
+      expect(await auditRows("PREPARED")).toEqual(before);
+    });
+    const retry = await prepareTicket(actor, intent);
+    expect(retry.state).toBe("pending");
+    expect(await prepareTicket(actor, intent)).toEqual(retry);
+    expect(await db.businessActionConfirmation.findMany({ where })).toEqual([await stored(retry.confirmationRef)]);
+    expect((await auditRows("PREPARED")).filter(row => row.targetId === retry.confirmationRef)).toHaveLength(1);
+    expect(await auditRows("PREPARED")).toHaveLength(before.length + 1);
+    await db.$transaction(tx => cancelBusinessActionConfirmation(tx, actor, retry.confirmationRef));
+  });
+
+  it.each([
+    { kind: "confirm", state: "confirmed", action: "CONFIRMED" },
+    { kind: "reject", state: "rejected", action: "REJECTED" },
+  ] as const)("rolls back a website $kind when MySQL rejects its audit insert", async ({ kind, state, action }) => {
+    const ref = await ticket(true);
+    const pending = await stored(ref);
+    expect(pending.status).toBe("pending");
+    const before = await auditRows(action);
+    const decision = kind === "confirm" ? { kind, password } : { kind };
+    await failAuditInsert(action, async () => {
+      const failure = await decide(ref, decision);
+      expect(failure.status).toBe(503);
+      expect(failure.headers.get("Retry-After")).toBe("1");
+      expect(await failure.json()).toEqual({ error: { code: "unavailable" } });
+      expect(await stored(ref)).toEqual(pending);
+      expect(await auditRows(action)).toEqual(before);
+    });
+    const retry = await decide(ref, decision);
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ state });
+    expect((await stored(ref)).status).toBe(state);
+    expect((await decide(ref, decision)).status).toBe(409);
+    expect((await auditRows(action)).filter(row => row.targetId === ref)).toHaveLength(1);
+    expect(await auditRows(action)).toHaveLength(before.length + 1);
+  });
+
   it("closes both website entries while the channel is disabled", async () => {
     const ref = await ticket();
     vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
