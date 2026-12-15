@@ -14,26 +14,80 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 //
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
+export const CONTACT_CSV_CAPABILITIES = {
+  preview: "platform.contact-csv.preview",
+  import: "platform.contact-csv.run",
+  result: "platform.contact-csv.result",
+} as const;
+export const CONTACT_CSV_ROUTES = {
+  preview: "imports/csv/contacts/preview:POST",
+  import: "imports/csv/contacts:POST",
+  result: "imports/csv/contacts:GET",
+} as const;
+
+export const OPPORTUNITY_CSV_CAPABILITIES = {
+  preview: "platform.opportunity-csv.preview",
+  import: "platform.opportunity-csv.run",
+  result: "platform.opportunity-csv.result",
+} as const;
+export const OPPORTUNITY_CSV_ROUTES = {
+  preview: "imports/csv/opportunities/preview:POST",
+  import: "imports/csv/opportunities:POST",
+  result: "imports/csv/opportunities:GET",
+} as const;
+
+export const MEETING_CSV_CAPABILITIES = {
+  preview: "platform.meeting-csv.preview",
+  import: "platform.meeting-csv.run",
+  result: "platform.meeting-csv.result",
+} as const;
+export const MEETING_CSV_ROUTES = {
+  preview: "imports/csv/meetings/preview:POST",
+  import: "imports/csv/meetings:POST",
+  result: "imports/csv/meetings:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   "evolution/delta-events:GET": "platform.evolution-delta-events.list",
+  [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
+  [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
+  [CONTACT_CSV_ROUTES.result]: CONTACT_CSV_CAPABILITIES.result,
+  [OPPORTUNITY_CSV_ROUTES.preview]: OPPORTUNITY_CSV_CAPABILITIES.preview,
+  [OPPORTUNITY_CSV_ROUTES.import]: OPPORTUNITY_CSV_CAPABILITIES.import,
+  [OPPORTUNITY_CSV_ROUTES.result]: OPPORTUNITY_CSV_CAPABILITIES.result,
+  [MEETING_CSV_ROUTES.preview]: MEETING_CSV_CAPABILITIES.preview,
+  [MEETING_CSV_ROUTES.import]: MEETING_CSV_CAPABILITIES.import,
+  [MEETING_CSV_ROUTES.result]: MEETING_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "blockers/references:GET": "platform.blocker.references",
+  "commitments/references:GET": "platform.commitment.references",
+  "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
+  "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
+  "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
   "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
   "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
   "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
   "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+  "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
   "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST": "platform.runtime-problem-space.brief-generate",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET": "platform.runtime-problem-space.brief-generation-result",
   "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+  "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
   "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
   "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+  "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+  "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
@@ -140,6 +194,10 @@ export function businessActionNotFound(): Response {
   return answer(null);
 }
 
+export function businessActionUnavailable(): Response {
+  return answer("temporarily_unavailable");
+}
+
 /**
  * A route's own role check turned down an operator terminal caller. The
  * terminal gets the closed set's 403 and one audit row, as for a missing
@@ -147,9 +205,10 @@ export function businessActionNotFound(): Response {
  */
 export function refuseBusinessActionRole(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  client?: Prisma.TransactionClient,
 ): Promise<Response> {
   const identified = { workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId };
-  return refuseIdentified("role_refused", identified, caller.route, caller.capability);
+  return refuseIdentified("role_refused", identified, caller.route, caller.capability, client);
 }
 
 // The class name and a driver code such as P2024 only, both fixed shapes.
@@ -169,7 +228,8 @@ function errorForm(error: unknown) {
  * classified. The connection must hold the key's capability, and the member's
  * records, role included, are read at this moment.
  *
- * `table` replaces the code's route table in tests only.
+ * `table` replaces the code's route table in tests only. `client` keeps the
+ * authorization reads in the business action's transaction.
  */
 export async function resolveBusinessActionCaller(
   request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},

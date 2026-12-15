@@ -1,13 +1,15 @@
 import { ordinaryPaidWriterClient } from "@/lib/llm/ordinary-paid-composition.service";
-import { ActorType, ObjectType } from "@prisma/client";
+import { ActorType, ObjectType, type Prisma } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import { db } from "@/lib/db";
 import { prepareOrdinaryPaidOperationOrFallback } from "@/lib/llm/ordinary-paid-operation.service";
 import { isLLMEnabledByEnv } from "@/lib/llm/config";
 import { generateBriefingWithLLM } from "@/lib/llm-workflows/generate-briefing.workflow";
 import { getBlockers } from "@/lib/memory/blocker.service";
+import { type BriefingPayload } from "@/lib/memory/briefing-content";
 import { getAcceptedBriefing, persistAcceptedBriefingInTransaction, readBriefingUsageReceipt } from "@/lib/memory/briefing-usage.service";
 import { getCommitments } from "@/lib/memory/commitment.service";
+import { lockWorkspaceMeeting } from "@/lib/memory/meeting-write-lock";
 import { getRelevantMemoryFacts } from "@/lib/memory/memory-fact.service";
 import {
   buildMemoryFactRetrievalPack,
@@ -16,19 +18,7 @@ import {
 import { deserializeIds, serializeIds, type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { jsonStringify, safeParseJson } from "@/lib/utils";
 
-export type BriefingPayload = {
-  summary: string;
-  recentFacts: Array<Record<string, unknown>>;
-  openCommitments: Array<Record<string, unknown>>;
-  activeBlockers: Array<Record<string, unknown>>;
-  recommendedQuestions: string[];
-  recommendedNextSteps: string[];
-  recentMeetings: Array<Record<string, unknown>>;
-  recentThreads: Array<Record<string, unknown>>;
-  retrievalPackTrace?: MemoryRetrievalPackSurfaceTrace | null;
-  generationMode?: string;
-  llmMeta?: Record<string, unknown>;
-};
+export type { BriefingPayload } from "@/lib/memory/briefing-content";
 
 type GenericBriefingInput = MemoryActorContext & {
   objectType: ObjectType;
@@ -139,30 +129,7 @@ export async function generateObjectBriefingSnapshot(input: GenericBriefingInput
     };
   }
 
-  const [candidateFacts, commitments, blockers] = await Promise.all([
-    getRelevantMemoryFacts({
-      workspaceId: input.workspaceId,
-      objectRefs: resource.objectRefs,
-      limit: 24,
-    }),
-    getOpenCommitmentsForResource(input.workspaceId, input.objectType, input.objectId),
-    getActiveBlockersForResource(input.workspaceId, input.objectType, input.objectId),
-  ]);
-  const retrievalPack = buildMemoryFactRetrievalPack({
-    surface: "briefing",
-    objectType: input.objectType,
-    objectId: input.objectId,
-    facts: candidateFacts,
-  });
-  const facts = retrievalPack.selectedFacts;
-
-  const fallbackPayload = buildBriefingPayload({
-    resource,
-    facts,
-    commitments,
-    blockers,
-    retrievalPackTrace: retrievalPack.trace,
-  });
+  const { facts, commitments, blockers, retrievalPack, fallbackPayload } = await readBriefingInputs(input.workspaceId, resource);
   const paidSourceType = input.objectType === ObjectType.CONTACT ? "contact"
     : input.objectType === ObjectType.COMPANY ? "company"
       : input.objectType === ObjectType.OPPORTUNITY ? "opportunity"
@@ -194,7 +161,37 @@ export async function generateObjectBriefingSnapshot(input: GenericBriefingInput
   };
   let snapshot;
   let usageReceipt: Awaited<ReturnType<typeof readBriefingUsageReceipt>> = null;
-  if (ordinaryOperation && llmBriefing.success && !llmBriefing.fallbackUsed) {
+  if (input.objectType === ObjectType.MEETING) {
+    const acceptedOperation = llmBriefing.success && !llmBriefing.fallbackUsed ? ordinaryOperation : null;
+    const saved = await db.$transaction(async tx => {
+      if (!await lockWorkspaceMeeting(tx, input.workspaceId, input.objectId)) throw new Error("Meeting is no longer available");
+      const scope = { workspaceId: input.workspaceId, objectType: input.objectType, objectId: input.objectId, snapshotType: input.snapshotType };
+      const latest = await tx.briefingSnapshot.findFirst({ where: scope, orderBy: [{ version: "desc" }, { id: "desc" }] });
+      if (latest?.expiresAt === null && !input.force && !acceptedOperation) {
+        return { snapshot: latest, usageReceipt: await readBriefingUsageReceipt(tx, latest), reused: true };
+      }
+      const accepted = acceptedOperation
+        ? await persistAcceptedBriefingInTransaction(tx, {
+          operationId: acceptedOperation.id, actorUserId: input.actorUserId!, sourcePage: input.sourcePage, data: snapshotData,
+        })
+        : null;
+      if (accepted?.snapshot.expiresAt) return { ...accepted, reused: true };
+      if (!accepted) {
+        await tx.briefingSnapshot.updateMany({ where: { ...scope, expiresAt: null }, data: { expiresAt: new Date() } });
+      }
+      const snapshot = accepted?.snapshot ?? await tx.briefingSnapshot.create({
+        data: { ...snapshotData, version: (latest?.version ?? 0) + 1 },
+      });
+      await tx.meeting.update({
+        where: { workspaceId: input.workspaceId, id: input.objectId }, data: { briefingSnapshotId: snapshot.id },
+      });
+      return { snapshot, usageReceipt: accepted?.usageReceipt ?? null, reused: false };
+    }, { maxWait: 5000, timeout: 10000 });
+    if (saved.reused) return { snapshot: saved.snapshot, payload: parseBriefingPayload(saved.snapshot.content), usageReceipt: saved.usageReceipt };
+    snapshot = saved.snapshot;
+    usageReceipt = saved.usageReceipt;
+    payload = parseBriefingPayload(snapshot.content);
+  } else if (ordinaryOperation && llmBriefing.success && !llmBriefing.fallbackUsed) {
     const accepted = await db.$transaction(tx => persistAcceptedBriefingInTransaction(tx, {
       operationId: ordinaryOperation.id, actorUserId: input.actorUserId!, sourcePage: input.sourcePage, data: snapshotData,
     }), { maxWait: 5000, timeout: 10000 });
@@ -209,15 +206,6 @@ export async function generateObjectBriefingSnapshot(input: GenericBriefingInput
       });
     }
     snapshot = await db.briefingSnapshot.create({ data: snapshotData });
-  }
-
-  if (input.objectType === ObjectType.MEETING) {
-    await db.meeting.update({
-      where: { id: input.objectId },
-      data: {
-        briefingSnapshotId: snapshot.id,
-      },
-    }).catch(() => null);
   }
 
   await writeMemoryAuditAndEvent({
@@ -296,10 +284,42 @@ function parseBriefingPayload(content: string) {
   });
 }
 
-export async function loadBriefingResource(workspaceId: string, objectType: ObjectType, objectId: string): Promise<BriefingResource> {
+export async function readBriefingInputs(
+  workspaceId: string, resource: BriefingResource,
+  { client = db, now }: { client?: Prisma.TransactionClient; now?: Date } = {},
+) {
+  const [candidateFacts, commitments, blockers] = await Promise.all([
+    getRelevantMemoryFacts({
+      workspaceId,
+      objectRefs: resource.objectRefs,
+      limit: 24,
+    }, client),
+    getOpenCommitmentsForResource(workspaceId, resource.objectType, resource.objectId, client, now?.getTime()),
+    getActiveBlockersForResource(workspaceId, resource.objectType, resource.objectId, client),
+  ]);
+  const retrievalPack = buildMemoryFactRetrievalPack({
+    surface: "briefing",
+    objectType: resource.objectType,
+    objectId: resource.objectId,
+    facts: candidateFacts,
+    now,
+  });
+  const facts = retrievalPack.selectedFacts;
+
+  const fallbackPayload = buildBriefingPayload({
+    resource,
+    facts,
+    commitments,
+    blockers,
+    retrievalPackTrace: retrievalPack.trace,
+  });
+  return { facts, commitments, blockers, retrievalPack, fallbackPayload };
+}
+
+export async function loadBriefingResource(workspaceId: string, objectType: ObjectType, objectId: string, client: Prisma.TransactionClient = db): Promise<BriefingResource> {
   switch (objectType) {
     case ObjectType.CONTACT: {
-      const contact = await db.contact.findFirst({
+      const contact = await client.contact.findFirst({
         where: { workspaceId, id: objectId },
         include: {
           company: true,
@@ -345,7 +365,7 @@ export async function loadBriefingResource(workspaceId: string, objectType: Obje
       };
     }
     case ObjectType.COMPANY: {
-      const company = await db.company.findFirst({
+      const company = await client.company.findFirst({
         where: { workspaceId, id: objectId },
         include: {
           contacts: { orderBy: { lastInteractionAt: "desc" }, take: 4 },
@@ -395,7 +415,7 @@ export async function loadBriefingResource(workspaceId: string, objectType: Obje
       };
     }
     case ObjectType.OPPORTUNITY: {
-      const opportunity = await db.opportunity.findFirst({
+      const opportunity = await client.opportunity.findFirst({
         where: { workspaceId, id: objectId },
         include: {
           company: true,
@@ -442,7 +462,7 @@ export async function loadBriefingResource(workspaceId: string, objectType: Obje
       };
     }
     case ObjectType.MEETING: {
-      const meeting = await db.meeting.findFirst({
+      const meeting = await client.meeting.findFirst({
         where: { workspaceId, id: objectId },
         include: {
           company: true,
@@ -485,7 +505,9 @@ export async function loadBriefingResource(workspaceId: string, objectType: Obje
   }
 }
 
-async function getOpenCommitmentsForResource(workspaceId: string, objectType: ObjectType, objectId: string) {
+async function getOpenCommitmentsForResource(
+  workspaceId: string, objectType: ObjectType, objectId: string, client: Prisma.TransactionClient, referenceTime?: number,
+) {
   return getCommitments({
     workspaceId,
     ...(objectType === ObjectType.CONTACT ? { relatedContactId: objectId } : {}),
@@ -493,10 +515,12 @@ async function getOpenCommitmentsForResource(workspaceId: string, objectType: Ob
     ...(objectType === ObjectType.OPPORTUNITY ? { relatedOpportunityId: objectId } : {}),
     ...(objectType === ObjectType.MEETING ? { relatedMeetingId: objectId } : {}),
     onlyOpen: true,
-  });
+  }, { client, referenceTime });
 }
 
-async function getActiveBlockersForResource(workspaceId: string, objectType: ObjectType, objectId: string) {
+async function getActiveBlockersForResource(
+  workspaceId: string, objectType: ObjectType, objectId: string, client: Prisma.TransactionClient,
+) {
   return getBlockers({
     workspaceId,
     ...(objectType === ObjectType.CONTACT ? { relatedContactId: objectId } : {}),
@@ -504,7 +528,7 @@ async function getActiveBlockersForResource(workspaceId: string, objectType: Obj
     ...(objectType === ObjectType.OPPORTUNITY ? { relatedOpportunityId: objectId } : {}),
     ...(objectType === ObjectType.MEETING ? { relatedMeetingId: objectId } : {}),
     onlyActive: true,
-  });
+  }, client);
 }
 
 export function buildBriefingPayload(args: {

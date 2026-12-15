@@ -7,6 +7,8 @@ import { hashSeatDevicePairingCode } from "@/lib/seat-device/contract";
 const integrationUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const describeMysql = integrationUrl ? describe.sequential : describe.skip;
 const start = new Date("2026-12-02T07:00:00.000Z");
+// Shared MySQL suites use the same pairing table. Reserve distinct benchmark
+// network buckets so other terminal fixtures cannot consume this test's budget.
 const pair = (source: string, now = start) =>
   requestAiDevicePairing({ clientType: "codex", deviceLabel: "Fixture Mac", source, now });
 
@@ -24,7 +26,7 @@ describeMysql("shared AI pairing with isolated MySQL", () => {
   });
 
   it("stores digests only, gives an unparameterized trusted URL, and cancels only by the polling secret", async () => {
-    const requested = await pair("192.0.2.18");
+    const requested = await pair("198.18.240.18");
     expect(requested).toMatchObject({ verificationUri: "https://issuer.example.test/ai-device", expiresIn: 600, interval: 5 });
     const where = { pollDigest: digestAiDeviceSecret(requested.pollSecret) };
     const row = await db.aiDevicePairing.findUniqueOrThrow({ where });
@@ -45,11 +47,11 @@ describeMysql("shared AI pairing with isolated MySQL", () => {
 
   it("bounds unauthenticated requests by source network even when requests cancel", async () => {
     for (let i = 1; i <= 10; i++) {
-      const requested = await pair(`198.51.100.${i}`);
+      const requested = await pair(`198.18.241.${i}`);
       await cancelAiDevicePairing(requested.pollSecret, start);
     }
-    await expect(pair("198.51.100.22")).rejects.toMatchObject({ code: "rate_limited" });
-    await expect(pair("203.0.113.7")).resolves.toMatchObject({ interval: 5 });
-    await expect(pair("198.51.100.22", new Date(start.getTime() + 600_000))).resolves.toMatchObject({ interval: 5 });
+    await expect(pair("198.18.241.22")).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(pair("198.18.242.7")).resolves.toMatchObject({ interval: 5 });
+    await expect(pair("198.18.241.22", new Date(start.getTime() + 600_000))).resolves.toMatchObject({ interval: 5 });
   });
 });

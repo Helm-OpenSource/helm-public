@@ -13,6 +13,15 @@ vi.mock("@/lib/db", async (importOriginal) => {
   }) };
 });
 
+vi.mock("@/lib/auth/session", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/session")>();
+  return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace) };
+});
+vi.mock("@/lib/ai-device/business-action-device", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai-device/business-action-device")>();
+  return { ...actual, classifyBusinessActionAccessToken: vi.fn(actual.classifyBusinessActionAccessToken) };
+});
+
 import { GET } from "@/app/api/helm-v2/runtime/player-coach/queue/route";
 import { getInternalOperatingRuntimeOverview } from "@/features/internal-operating-workspace/queries";
 import {
@@ -20,6 +29,9 @@ import {
   enableBusinessActionChannel,
 } from "@/lib/ai-device/business-action.mysql-test-fixtures";
 import { db } from "@/lib/db";
+import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
+import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
+import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const route = "helm-v2/runtime/player-coach/queue:GET";
@@ -73,13 +85,24 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
     enableBusinessActionChannel([route]);
     const now = await databaseNow();
-    const own = await createBusinessWorkspace(`coach-own-${suffix}`, [capability]);
+    const spare = "fixture.record.read";
+    const own = await createBusinessWorkspace(`coach-own-${suffix}`, [capability, spare]);
     const other = await createBusinessWorkspace(`coach-other-${suffix}`, []);
-    const reader = await addBusinessMember(own, `coach-reader-${suffix}@example.test`, WorkspaceRole.MEMBER, now);
+    const ordinary = await addBusinessMember(own, `coach-reader-${suffix}@example.test`, WorkspaceRole.MEMBER, now);
     const admin = await addBusinessMember(own, `coach-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
-    const device = await claimBusinessAccessToken(reader, admin, [capability], now);
+    const owner = await addBusinessMember(own, `coach-owner-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const operator = await addBusinessMember(own, `coach-operator-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const device = await claimBusinessAccessToken(admin, owner, [capability], now);
     const call = () => GET(businessRequest(endpoint, device.accessToken));
     const scope = { workspaceId: own };
+    for (const [member, scopes] of [[ordinary, [capability]], [operator, [capability]], [admin, [spare]]] as const) {
+      const refused = await claimBusinessAccessToken(member, owner, [...scopes], now);
+      const response = await GET(businessRequest(endpoint, refused.accessToken));
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: { code: "route_not_allowed" } });
+    }
+    const ownerDevice = await claimBusinessAccessToken(owner, admin, [capability], now);
+    expect(await (await GET(businessRequest(endpoint, ownerDevice.accessToken))).json()).toEqual({ success: true, data: [] });
     expect(await (await call()).json()).toEqual({ success: true, data: [] });
     expect((await getInternalOperatingRuntimeOverview(own)).playerCoachQueue).toEqual([]);
     expect(await db.edgeBrief.count({ where: scope })).toBe(0);
@@ -119,12 +142,25 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     const unlinked = await brief("Fixture unlinked brief", -1, ownSession.id);
     const snapshot = () => db.edgeBrief.findMany({ where: scope, orderBy: { id: "asc" } });
     const before = await snapshot();
+    const browserMember = await db.membership.findUniqueOrThrow({
+      where: { id: ordinary.membershipId },
+      include: { user: { include: { memberships: { include: { workspace: true } } } },
+        workspace: { include: { billingAccount: true, trialState: true, workerEntitlements: true } } },
+    });
 
     await withQueueReader(async () => {
       const response = await call();
       expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
       const { data: json } = await response.json();
-      expect(json).toEqual([
+      expect(json).toEqual([legitimate, fallback, unlinked].map(({ id, updatedAt }) => ({
+        briefRef: id, updatedAt: updatedAt.toISOString(),
+      })));
+      vi.mocked(requireCurrentUser).mockResolvedValueOnce(browserMember.user);
+      vi.mocked(getCurrentWorkspace).mockResolvedValueOnce(browserMember.workspace);
+      const browser = await GET(businessRequest(endpoint, null));
+      expect(browser.status).toBe(200);
+      expect((await browser.json()).data).toEqual([
         { id: legitimate.id, title: legitimate.title, summary: legitimate.summary,
           problemSpaceId: homeProblem.id, problemSpaceTitle: homeProblem.title },
         { id: fallback.id, title: fallback.title, summary: fallback.summary,
@@ -148,5 +184,38 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     });
     expect(await snapshot()).toEqual(before);
     expect(await db.driAssignment.count({ where: { problemSpaceId: homeProblem.id } })).toBe(2);
+
+    await db.edgeBrief.create({ data: {
+      workspaceId: other, runtimeSessionId: otherSession.id, briefKey: `other-coach-${suffix}`,
+      audience: "PLAYER_COACH", title: "Fixture peer workspace", summary: "Fixture", markdown: "Fixture", updatedAt: now,
+    } });
+    for (const index of Array.from({ length: 13 }, (_, i) => i + 1)) {
+      await brief(`Fixture sorted ${index}`, 10, ownSession.id);
+    }
+    const sortedBefore = await snapshot();
+    const sorted = sortedBefore.filter(({ title }) => title.startsWith("Fixture sorted")).slice(0, 12);
+    const [auditBefore, eventsBefore] = await Promise.all([
+      db.auditLog.count({ where: scope }), db.eventLog.count({ where: scope }),
+    ]);
+    await withQueueReader(async () => {
+      const sortedRead = await call();
+      expect(await sortedRead.json()).toEqual({ success: true, data: sorted.map(({ id, updatedAt }) => ({ briefRef: id, updatedAt: updatedAt.toISOString() })) });
+    });
+    expect(await db.auditLog.count({ where: scope })).toBe(auditBefore);
+    expect(await db.eventLog.count({ where: scope })).toBe(eventsBefore);
+    expect(await snapshot()).toEqual(sortedBefore);
+
+    const classify = vi.mocked(classifyBusinessActionAccessToken);
+    const actual = await vi.importActual<typeof import("@/lib/ai-device/business-action-device")>("@/lib/ai-device/business-action-device");
+    classify.mockImplementationOnce(async (...args) => {
+      const seen = await actual.classifyBusinessActionAccessToken(...args);
+      expect(seen.ok).toBe(true);
+      await revokeMemberAgentConnection({ workspaceId: own, connectionId: device.connectionId, actor: admin.actor, now });
+      return seen;
+    });
+    const revoked = await call();
+    expect(revoked.status).toBe(401);
+    expect(await revoked.json()).toEqual({ error: { code: "sign_in_required" } });
+    expect(await snapshot()).toEqual(sortedBefore);
   });
 });

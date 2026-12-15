@@ -1274,6 +1274,36 @@ export async function clearSession() {
 }
 
 /**
+ * Verify a password-session cookie forwarded to a trusted server. The digest
+ * is derived from this cookie and is for server-side use only. The operation
+ * does not realign the active workspace or create workspace state.
+ */
+export async function readPasswordSessionForService(sessionKey: string, client: Prisma.TransactionClient = db) {
+  return readSessionForService(sessionKey, client, AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
+}
+
+/** Verify a forwarded browser cookie against the deployment's current provider and workspace policy. */
+export async function readBrowserSessionForService(sessionKey: string, client: Prisma.TransactionClient) {
+  return readSessionForService(sessionKey, client);
+}
+
+async function readSessionForService(sessionKey: string, client: Prisma.TransactionClient, provider?: AuthSessionProviderType) {
+  const sessionKeyHash = hashAuthSessionKey(sessionKey);
+  const session = usableSession(await client.authSession.findUnique({
+    where: { sessionKeyHash },
+    select: { id: true, userId: true, activeWorkspaceId: true, providerType: true, expiresAt: true, revokedAt: true },
+  }));
+  if (!session?.activeWorkspaceId || (provider !== undefined && session.providerType !== provider)) return null;
+  const membership = await client.membership.findUnique({
+    where: { workspaceId_userId: { workspaceId: session.activeWorkspaceId, userId: session.userId } },
+    select: { status: true, role: true, accessScope: true, workspace: { select: { slug: true, systemKey: true, status: true } } },
+  });
+  if (!membership || membership.status !== MembershipStatus.ACTIVE || membership.workspace.status !== WorkspaceStatus.ACTIVE ||
+      externalScopeOf(membership) !== null || !isWorkspaceAllowedForDeployment(membership.workspace)) return null;
+  return { sessionId: session.id, sessionKeyHash, workspaceId: session.activeWorkspaceId, userId: session.userId, role: membership.role };
+}
+
+/**
  * The current auth session's id, for extensions that authorize the request themselves. An external member's
  * session is returned only to the surface that names the member's scope (`{ externalMemberSurface }`); every
  * other caller sees no session, so an extension route that does not opt in refuses external members by default.
