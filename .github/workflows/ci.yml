@@ -893,6 +893,7 @@ jobs:
           npx --no-install vitest run --config vitest.public.config.ts \
             lib/ai-device/business-action-workspace-read-routes.mysql.test.ts \
             lib/ai-device/business-action-delta-events.mysql.test.ts
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-support-pack-reads.mysql.test.ts
 
       - name: Remove isolated delta event bootstrap credential
         if: always()
