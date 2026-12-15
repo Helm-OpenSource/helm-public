@@ -3,6 +3,7 @@ import {
   MemoryStatus,
   type MemoryDistillationCandidate,
   type ObjectType,
+  type Prisma,
 } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import { db } from "@/lib/db";
@@ -32,6 +33,8 @@ type ExistingCandidateForSync = Pick<
   | "decidedAt"
   | "updatedAt"
 >;
+
+type DistillationSubject = { workspaceId: string; objectType: ObjectType; objectId: string };
 
 export type SyncMemoryDistillationCandidatesSummary = {
   candidateCount: number;
@@ -80,7 +83,7 @@ function statusForReviewDecision(decision: ReviewMemoryDistillationCandidateDeci
 }
 
 export async function syncMemoryDistillationCandidatesForObject(
-  input: MemoryActorContext & { objectType: ObjectType; objectId: string },
+  input: MemoryActorContext & DistillationSubject,
 ): Promise<SyncMemoryDistillationCandidatesSummary> {
   await assertWorkspaceMemoryServiceAccess({
     workspaceId: input.workspaceId,
@@ -89,8 +92,46 @@ export async function syncMemoryDistillationCandidatesForObject(
     english: input.english ?? false,
   });
 
-  const [facts, existingCandidatesResult] = await Promise.all([
-    db.memoryFact.findMany({
+  const synced = await persistReviewRequiredDistillationCandidates(db, input);
+  const summary = synced ?? {
+    candidateCount: 0,
+    createdCount: 0,
+    updatedCount: 0,
+    omittedCount: 0,
+    skippedReviewedCount: 0,
+    boundaryNote: `${SYNC_BOUNDARY_NOTE} MemoryDistillationCandidate table is unavailable, so candidate persistence was skipped.`,
+  };
+
+  await writeMemoryAuditAndEvent({
+    workspaceId: input.workspaceId,
+    actorName: input.actorName,
+    actorUserId: input.actorUserId,
+    actorType: input.actorType,
+    sourcePage: input.sourcePage,
+    actionType: "MEMORY_DISTILLATION_CANDIDATES_SYNCED",
+    targetType: "MemoryDistillationCandidate",
+    targetId: `${input.objectType}:${input.objectId}`,
+    summary: synced ? `Synced ${summary.candidateCount} memory distillation candidates for review.`
+      : "Skipped memory distillation candidate persistence because MemoryDistillationCandidate table is unavailable.",
+    eventName: "memory_distillation_candidates_synced",
+    eventCategory: "memory",
+    metadata: {
+      ...summary,
+      objectType: input.objectType,
+      objectId: input.objectId,
+      ...(!synced && { tableMissing: true }),
+    },
+  });
+
+  return summary;
+}
+
+/** The calling service authorizes the subject and records its outcome. */
+export async function persistReviewRequiredDistillationCandidates(
+  client: Prisma.TransactionClient, input: DistillationSubject,
+): Promise<SyncMemoryDistillationCandidatesSummary | null> {
+  const [facts, existingCandidates] = await Promise.all([
+    client.memoryFact.findMany({
       where: {
         workspaceId: input.workspaceId,
         objectType: input.objectType,
@@ -103,7 +144,7 @@ export async function syncMemoryDistillationCandidatesForObject(
       ],
       take: FACT_SYNC_LIMIT,
     }),
-    db.memoryDistillationCandidate
+    client.memoryDistillationCandidate
       .findMany({
         where: {
           workspaceId: input.workspaceId,
@@ -115,49 +156,14 @@ export async function syncMemoryDistillationCandidatesForObject(
           { id: "asc" },
         ],
       })
-      .then((rows) => ({ rows, tableMissing: false as const }))
       .catch((error) => {
         if (isMissingMemoryDistillationCandidateTableError(error)) {
-          return { rows: [] as ExistingCandidateForSync[], tableMissing: true as const };
+          return null;
         }
         throw error;
       }),
   ]);
-  const existingCandidates = existingCandidatesResult.rows;
-
-  if (existingCandidatesResult.tableMissing) {
-    const summary = {
-      candidateCount: 0,
-      createdCount: 0,
-      updatedCount: 0,
-      omittedCount: 0,
-      skippedReviewedCount: 0,
-      boundaryNote: `${SYNC_BOUNDARY_NOTE} MemoryDistillationCandidate table is unavailable, so candidate persistence was skipped.`,
-    };
-
-    await writeMemoryAuditAndEvent({
-      workspaceId: input.workspaceId,
-      actorName: input.actorName,
-      actorUserId: input.actorUserId,
-      actorType: input.actorType,
-      sourcePage: input.sourcePage,
-      actionType: "MEMORY_DISTILLATION_CANDIDATES_SYNCED",
-      targetType: "MemoryDistillationCandidate",
-      targetId: `${input.objectType}:${input.objectId}`,
-      summary:
-        "Skipped memory distillation candidate persistence because MemoryDistillationCandidate table is unavailable.",
-      eventName: "memory_distillation_candidates_synced",
-      eventCategory: "memory",
-      metadata: {
-        ...summary,
-        objectType: input.objectType,
-        objectId: input.objectId,
-        tableMissing: true,
-      },
-    });
-
-    return summary;
-  }
+  if (!existingCandidates) return null;
 
   const existingByGroupKey = new Map(existingCandidates.map((candidate) => [candidate.groupKey, candidate]));
   const priorReviewDecisions = existingCandidates
@@ -192,7 +198,7 @@ export async function syncMemoryDistillationCandidatesForObject(
   for (const candidate of detected.candidates) {
     const existing = existingByGroupKey.get(candidate.groupKey);
     if (!existing) {
-      await db.memoryDistillationCandidate.create({
+      await client.memoryDistillationCandidate.create({
         data: {
           workspaceId: input.workspaceId,
           groupKey: candidate.groupKey,
@@ -226,25 +232,22 @@ export async function syncMemoryDistillationCandidatesForObject(
       continue;
     }
 
-    await db.memoryDistillationCandidate.update({
-      where: { id: existing.id },
-      data: {
-        title: candidate.title,
-        summary: candidate.summary,
-        sourceFactIds: jsonStringify(candidate.sourceFactIds),
-        evidenceRefs: jsonStringify(candidate.evidenceRefs),
-        sourceRefs: jsonStringify(candidate.sourceRefs),
-        repeatCount: candidate.repeatCount,
-        confidence: candidate.confidence,
-        boundaryNote: candidate.boundaryNote,
-        latestSourceAt: candidate.latestSourceAt,
-        auditPayload: jsonStringify({
-          boundaryNote: SYNC_BOUNDARY_NOTE,
-          detectorCandidateId: candidate.candidateId,
-        }),
-      },
-    });
-    updatedCount += 1;
+    // Keep the state condition in the SQL write so an intervening human review keeps its audit payload.
+    const auditPayload = jsonStringify({ boundaryNote: SYNC_BOUNDARY_NOTE, detectorCandidateId: candidate.candidateId });
+    const updated = await client.$executeRaw`
+      UPDATE MemoryDistillationCandidate
+      SET title = ${candidate.title}, summary = ${candidate.summary},
+          sourceFactIds = ${jsonStringify(candidate.sourceFactIds)}, evidenceRefs = ${jsonStringify(candidate.evidenceRefs)},
+          sourceRefs = ${jsonStringify(candidate.sourceRefs)}, repeatCount = ${candidate.repeatCount},
+          confidence = ${candidate.confidence}, boundaryNote = ${candidate.boundaryNote},
+          latestSourceAt = ${candidate.latestSourceAt}, auditPayload = ${auditPayload}, updatedAt = UTC_TIMESTAMP(3)
+      WHERE id = ${existing.id} AND workspaceId = ${input.workspaceId} AND status = ${MemoryDistillationCandidateStatus.PENDING_REVIEW}
+    `;
+    updatedCount += updated;
+    if (updated === 0 && await client.memoryDistillationCandidate.findFirst({
+      where: { id: existing.id, workspaceId: input.workspaceId, status: { not: MemoryDistillationCandidateStatus.PENDING_REVIEW } },
+      select: { id: true },
+    })) skippedReviewedGroupKeys.add(candidate.groupKey);
   }
 
   for (const omitted of detected.omitted) {
@@ -254,7 +257,7 @@ export async function syncMemoryDistillationCandidatesForObject(
     }
   }
 
-  const summary = {
+  return {
     candidateCount: detected.candidates.length,
     createdCount,
     updatedCount,
@@ -262,28 +265,6 @@ export async function syncMemoryDistillationCandidatesForObject(
     skippedReviewedCount: skippedReviewedGroupKeys.size,
     boundaryNote: SYNC_BOUNDARY_NOTE,
   };
-
-  await writeMemoryAuditAndEvent({
-    workspaceId: input.workspaceId,
-    actorName: input.actorName,
-    actorUserId: input.actorUserId,
-    actorType: input.actorType,
-    sourcePage: input.sourcePage,
-    actionType: "MEMORY_DISTILLATION_CANDIDATES_SYNCED",
-    targetType: "MemoryDistillationCandidate",
-    targetId: `${input.objectType}:${input.objectId}`,
-    summary: `Synced ${summary.candidateCount} memory distillation candidates for review.`,
-    eventName: "memory_distillation_candidates_synced",
-    eventCategory: "memory",
-    metadata: {
-      ...summary,
-      objectType: input.objectType,
-      objectId: input.objectId,
-      boundaryNote: SYNC_BOUNDARY_NOTE,
-    },
-  });
-
-  return summary;
 }
 
 export async function reviewMemoryDistillationCandidate(

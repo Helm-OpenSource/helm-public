@@ -1,4 +1,5 @@
-import { ActorType, CommitmentStatus, ObjectType, SourceType } from "@prisma/client";
+import { ActorType, CommitmentStatus, ObjectType, SourceType, type Prisma } from "@prisma/client";
+import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
   assertWorkspaceCommitmentOwnership,
@@ -32,6 +33,61 @@ export type CreateCommitmentInput = MemoryActorContext & {
   statusNote?: string | null;
 };
 
+export function commitmentData(input: CreateCommitmentInput, referenceTime?: number): Prisma.CommitmentUncheckedCreateInput {
+  const status = deriveCommitmentStatus({ dueDate: input.dueDate, status: input.status }, referenceTime);
+  return {
+    workspaceId: input.workspaceId,
+    title: input.title,
+    commitmentText: input.commitmentText,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    relatedContactId: input.relatedContactId ?? undefined,
+    relatedCompanyId: input.relatedCompanyId ?? undefined,
+    relatedOpportunityId: input.relatedOpportunityId ?? undefined,
+    relatedMeetingId: input.relatedMeetingId ?? undefined,
+    ownerUserId: input.ownerUserId ?? undefined,
+    dueDate: input.dueDate ?? undefined,
+    status,
+    priority: input.priority ?? 60,
+    overdueFlag: status === CommitmentStatus.OVERDUE,
+    confidence: input.confidence ?? 72,
+    statusNote: input.statusNote ?? undefined,
+  };
+}
+
+const commitmentOrder = [{ dueDate: "asc" }, { updatedAt: "desc" }] satisfies Prisma.CommitmentOrderByWithRelationInput[];
+
+export async function readCommitmentReferences(client: Prisma.TransactionClient, workspaceId: string, cursor: string | null, pageSize: number) {
+  const select = { id: true, status: true, dueDate: true, updatedAt: true } as const;
+  const anchor = cursor ? await client.commitment.findFirst({ where: { id: cursor, workspaceId }, select }) : null;
+  if (cursor && !anchor) return null;
+
+  const rows = await client.commitment.findMany({
+    where: {
+      workspaceId,
+      ...(anchor && { OR: [
+        { dueDate: anchor.dueDate === null ? { not: null } : { gt: anchor.dueDate } },
+        { dueDate: anchor.dueDate, updatedAt: { lt: anchor.updatedAt } },
+        { dueDate: anchor.dueDate, updatedAt: anchor.updatedAt, id: { lt: anchor.id } },
+      ] }),
+    },
+    select,
+    orderBy: [...commitmentOrder, { id: "desc" }],
+    take: pageSize + 1,
+  });
+  const referenceTime = (await aiDeviceNow(client)).getTime();
+  const page = rows.slice(0, pageSize);
+  return {
+    rows: page.map(row => ({
+      commitmentRef: row.id,
+      status: deriveCommitmentStatus(row, referenceTime),
+      dueAt: row.dueDate?.toISOString() ?? null,
+      updatedAt: row.updatedAt.toISOString(),
+    })),
+    nextCursor: rows.length > pageSize ? page.at(-1)!.id : null,
+  };
+}
+
 export async function getCommitments(input: {
   workspaceId: string;
   relatedContactId?: string;
@@ -41,8 +97,8 @@ export async function getCommitments(input: {
   query?: string;
   status?: CommitmentStatus;
   onlyOpen?: boolean;
-}) {
-  const rows = await db.commitment.findMany({
+}, { client = db, referenceTime }: { client?: Pick<Prisma.TransactionClient, "commitment">; referenceTime?: number } = {}) {
+  const rows = await client.commitment.findMany({
     where: {
       workspaceId: input.workspaceId,
       ...(input.relatedContactId ? { relatedContactId: input.relatedContactId } : {}),
@@ -63,14 +119,13 @@ export async function getCommitments(input: {
           }
         : {}),
     },
-    orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
+    orderBy: commitmentOrder,
   });
 
-  return rows.map((row) => ({
-    ...row,
-    status: deriveCommitmentStatus(row),
-    overdueFlag: deriveOverdueFlag(row),
-  }));
+  return rows.map(row => {
+    const status = deriveCommitmentStatus(row, referenceTime);
+    return { ...row, status, overdueFlag: referenceTime === undefined ? deriveOverdueFlag(row) : status === CommitmentStatus.OVERDUE };
+  });
 }
 
 export async function createCommitment(input: CreateCommitmentInput) {
@@ -89,31 +144,7 @@ export async function createCommitment(input: CreateCommitmentInput) {
     meetingId: input.relatedMeetingId,
   });
 
-  const nextStatus = deriveCommitmentStatus({
-    dueDate: input.dueDate,
-    status: input.status,
-  });
-
-  const created = await db.commitment.create({
-    data: {
-      workspaceId: input.workspaceId,
-      title: input.title,
-      commitmentText: input.commitmentText,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      relatedContactId: input.relatedContactId ?? undefined,
-      relatedCompanyId: input.relatedCompanyId ?? undefined,
-      relatedOpportunityId: input.relatedOpportunityId ?? undefined,
-      relatedMeetingId: input.relatedMeetingId ?? undefined,
-      ownerUserId: input.ownerUserId ?? undefined,
-      dueDate: input.dueDate ?? undefined,
-      status: nextStatus,
-      priority: input.priority ?? 60,
-      overdueFlag: deriveOverdueFlag({ dueDate: input.dueDate, status: nextStatus }),
-      confidence: input.confidence ?? 72,
-      statusNote: input.statusNote ?? undefined,
-    },
-  });
+  const created = await db.commitment.create({ data: commitmentData(input) });
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,
