@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { ActorType, SourceType, type Prisma } from "@prisma/client";
 import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
+import { selectMeetingCsvDistillationSubjects } from "@/lib/imports/meeting-csv-distillation";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { memoryFactData } from "@/lib/memory/memory-fact.service";
@@ -84,10 +85,12 @@ export async function stageMeetingCsvFacts(
   const createdFacts = [];
   for (const draft of createDrafts) {
     createdFacts.push(await tx.memoryFact.create({
-      data: memoryFactData(draft), select: { id: true, status: true, createdAt: true, updatedAt: true },
+      data: memoryFactData(draft), select: { id: true, objectType: true, objectId: true, status: true, createdAt: true, updatedAt: true },
     }));
   }
-  const sourceFacts = selectMeetingFactLinkVersions([...originalFacts, ...createdFacts]);
+  const allFacts = [...originalFacts, ...createdFacts];
+  const sourceFacts = selectMeetingFactLinkVersions(allFacts);
+  const distillationSubjects = selectMeetingCsvDistillationSubjects(source, allFacts);
 
   const counts = { created: createDrafts.length, duplicates: duplicateSuppressions.length, conflicts: conflictCandidates.length };
   await writeAuditLog({
@@ -98,5 +101,5 @@ export async function stageMeetingCsvFacts(
     data: { workspaceId, userId, eventName: "meeting_csv_facts_staged", eventCategory: "memory", targetType: "ImportItem",
       targetId: importItemId, sourcePage: "/imports", metadata: JSON.stringify(counts) },
   });
-  return { counts, sourceFacts };
+  return { counts, sourceFacts, distillationSubjects };
 }

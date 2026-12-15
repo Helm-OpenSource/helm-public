@@ -19,6 +19,7 @@ const {
     assertWorkspaceMemoryServiceAccess: vi.fn(),
   },
   dbMock: {
+    $transaction: vi.fn((updates: Promise<unknown>[]) => Promise.all(updates)),
     meeting: {
       findFirst: vi.fn(),
       update: vi.fn(),
@@ -42,10 +43,11 @@ const {
       create: vi.fn(),
     },
     company: {
-      update: vi.fn(),
+      updateMany: vi.fn(),
     },
     opportunity: {
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
     contact: {
       updateMany: vi.fn(),
@@ -360,8 +362,9 @@ describe("meeting memory pipeline write failure boundary", () => {
     dbMock.meeting.update.mockResolvedValue({ id: "meeting-1" });
     dbMock.memoryEntry.create.mockResolvedValue({ id: "entry-1" });
     dbMock.memoryLink.create.mockResolvedValue({ id: "link-1" });
-    dbMock.company.update.mockResolvedValue({ id: "company-1" });
+    dbMock.company.updateMany.mockResolvedValue({ count: 1 });
     dbMock.opportunity.update.mockResolvedValue({ id: "opp-1" });
+    dbMock.opportunity.updateMany.mockResolvedValue({ count: 1 });
     dbMock.contact.updateMany.mockResolvedValue({ count: 1 });
 
     const result = await processMeetingMemory({
@@ -453,8 +456,9 @@ describe("meeting memory pipeline write failure boundary", () => {
     });
     dbMock.meeting.update.mockResolvedValue({ id: "meeting-1" });
     dbMock.memoryEntry.create.mockResolvedValue({ id: "entry-1" });
-    dbMock.company.update.mockResolvedValue({ id: "company-1" });
+    dbMock.company.updateMany.mockResolvedValue({ count: 1 });
     dbMock.opportunity.update.mockResolvedValue({ id: "opp-1" });
+    dbMock.opportunity.updateMany.mockResolvedValue({ count: 1 });
     dbMock.contact.updateMany.mockResolvedValue({ count: 1 });
 
     const result = await processMeetingMemory({

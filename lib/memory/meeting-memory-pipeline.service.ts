@@ -13,6 +13,8 @@ import { createCommitment } from "@/lib/memory/commitment.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { olderMeetingInteraction, olderMeetingProgress } from "@/lib/memory/meeting-activity-dates";
+import { selectMeetingDistillationSubjects, type MeetingDistillationSourceFact } from "@/lib/memory/meeting-distillation-subjects";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
 import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
@@ -20,15 +22,9 @@ import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeti
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
 
-const DISTILLATION_SYNC_OBJECT_LIMIT = 8;
 const DISTILLATION_SYNC_BOUNDARY_NOTE =
   "Memory distillation candidate sync only writes review-required candidate records; " +
   "it does not write canonical facts, does not auto-promote memory, and does not change recommendation ranking.";
-
-type MemoryFactObjectRef = {
-  objectType: ObjectType;
-  objectId: string | null;
-};
 
 type MeetingMemoryDistillationCandidateSyncSummary = {
   objectCount: number;
@@ -46,27 +42,11 @@ type MeetingMemoryDistillationCandidateSyncSummary = {
   boundaryNote: string;
 };
 
-function uniqueFactObjectRefs(facts: MemoryFactObjectRef[]) {
-  const seen = new Set<string>();
-  const refs: Array<{ objectType: ObjectType; objectId: string }> = [];
-
-  for (const fact of facts) {
-    if (!fact.objectId) continue;
-    const key = `${fact.objectType}:${fact.objectId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    refs.push({ objectType: fact.objectType, objectId: fact.objectId });
-    if (refs.length >= DISTILLATION_SYNC_OBJECT_LIMIT) break;
-  }
-
-  return refs;
-}
-
 async function syncDistillationCandidatesForMeetingFacts(
   input: MemoryActorContext,
-  facts: MemoryFactObjectRef[],
+  facts: readonly MeetingDistillationSourceFact[],
 ): Promise<MeetingMemoryDistillationCandidateSyncSummary> {
-  const objectRefs = uniqueFactObjectRefs(facts);
+  const objectRefs = selectMeetingDistillationSubjects(facts);
   const summary: MeetingMemoryDistillationCandidateSyncSummary = {
     objectCount: objectRefs.length,
     candidateCount: 0,
@@ -353,8 +333,8 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
 
   if (meeting.companyId) {
     await db.company
-      .update({
-        where: { id: meeting.companyId },
+      .updateMany({
+        where: { workspaceId: input.workspaceId, id: meeting.companyId, ...olderMeetingInteraction(meeting.startsAt) },
         data: {
           lastInteractionAt: meeting.startsAt,
         },
@@ -363,20 +343,25 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
   }
 
   if (meeting.opportunityId) {
-    await db.opportunity
-      .update({
-        where: { id: meeting.opportunityId },
-        data: {
-          lastProgressAt: meeting.startsAt,
-          nextStepSummary: createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined,
-        },
-      })
-      .catch(() => null);
+    const target = { workspaceId: input.workspaceId, id: meeting.opportunityId };
+    const advance = db.opportunity.updateMany({
+      where: { ...target, ...olderMeetingProgress(meeting.startsAt) },
+      data: { lastProgressAt: meeting.startsAt },
+    });
+    const nextStepSummary = createdCommitments[0]?.commitmentText ?? meeting.opportunity?.nextAction ?? undefined;
+    // The ordinary summary is due even when a newer meeting already set the activity date.
+    const update = nextStepSummary === undefined ? advance : db.$transaction([
+      advance,
+      db.opportunity.update({ where: target, data: { nextStepSummary } }),
+    ]);
+    await update.catch(() => null);
   }
 
   if (meeting.contacts.length) {
     await db.contact.updateMany({
       where: {
+        workspaceId: input.workspaceId,
+        ...olderMeetingInteraction(meeting.startsAt),
         id: {
           in: meeting.contacts.map((contact) => contact.id),
         },
