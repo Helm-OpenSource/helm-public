@@ -24,6 +24,7 @@ import {
   grantMemberApprover,
   listApprovableMemberAgentConnections,
   listMemberApproverGrants,
+  listMyCapabilityCatalog,
   listMyMemberAgentConnections,
   requestMemberAgentConnection,
   revokeMemberAgentConnection,
@@ -69,12 +70,16 @@ function runtimeOff() {
 
 export async function GET() {
   if (runtimeOff()) return jsonError("RUNTIME_DISABLED", 404);
-  const { actor, workspace } = await currentActor();
+  const { actor, membership, workspace } = await currentActor();
   const now = new Date();
   const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
   const sharedPolicies = readSharedBusinessDestinationPolicies(workspace.featureFlagsJson);
+  const sharedApprovedClients = flags.enabled ? flags.approvedClients.filter((client) => sharedPolicies[client]) : [];
+  const sharedDestinations = Object.fromEntries(sharedApprovedClients.map((client) => [client, sharedPolicies[client]]));
+  // The operator terminal is offered only while its channel and the workspace policy are on.
+  const businessPolicy = readBusinessActionConfig() ? readBusinessActionPolicy(workspace.featureFlagsJson) : null;
   const manager = actor.membershipActive && canManageMemberApproverGrants(actor.role);
-  const [mine, approvable, grants, groupTags, members, needsHuman] = await Promise.all([
+  const [mine, approvable, grants, groupTags, members, needsHuman, capabilityCatalog] = await Promise.all([
     listMyMemberAgentConnections(workspace.id, actor.userId, now),
     listApprovableMemberAgentConnections(workspace.id, actor, now),
     manager ? listMemberApproverGrants(workspace.id) : Promise.resolve(null),
@@ -82,9 +87,10 @@ export async function GET() {
     manager ? listActiveMembers(workspace.id) : Promise.resolve(null),
     // Owners and admins only: protected-response reasons are shown here.
     manager ? listMemberResponsesNeedingHuman(workspace.id) : Promise.resolve(null),
+    actor.membershipActive
+      ? listMyCapabilityCatalog(membership, businessPolicy?.capabilities ?? [], sharedDestinations, now)
+      : Promise.resolve({ business: [], shared: [] }),
   ]);
-  // The operator terminal is offered only while its channel and the workspace policy are on.
-  const businessPolicy = readBusinessActionConfig() ? readBusinessActionPolicy(workspace.featureFlagsJson) : null;
   const businessIds = businessPolicy
     ? [...mine, ...approvable.connections]
       .filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved").map((row) => row.id)
@@ -93,7 +99,8 @@ export async function GET() {
     {
       runtimeEnabled: flags.enabled,
       approvedClients: flags.approvedClients,
-      sharedApprovedClients: flags.enabled ? flags.approvedClients.filter((client) => sharedPolicies[client]) : [],
+      sharedApprovedClients,
+      capabilityCatalog,
       sharedDevicePairingAvailable: flags.enabled && readAiDeviceConfig() !== null,
       endpointPath: MEMBER_MCP_ENDPOINT_PATH,
       viewerUserId: actor.userId,
