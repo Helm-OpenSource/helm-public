@@ -2,8 +2,13 @@
 // Workspace policy still determines which entries an applicant sees.
 export const BUSINESS_CAPABILITY_LABELS: Readonly<Record<string, string>> = Object.freeze({
   "platform.ai-access.list": "查看本人接入",
+  "platform.blocker.change-status": "更改阻碍状态",
   "platform.blocker.list": "查看阻碍",
+  "platform.blocker.resolve": "解决阻碍",
+  "platform.blocker.status-read": "查询阻碍状态",
+  "platform.commitment.change-status": "更改承诺状态",
   "platform.commitment.list": "查看承诺",
+  "platform.commitment.status-read": "查询承诺状态",
   "platform.contact-csv.preview": "预览联系人导入",
   "platform.contact-csv.result": "查看联系人导入结果",
   "platform.contact-csv.run": "导入联系人",
