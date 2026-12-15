@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { dbMock, serviceGovernanceMock, sharedMock } = vi.hoisted(() => ({
   dbMock: {
+    $executeRaw: vi.fn(),
     memoryFact: {
       findMany: vi.fn(),
       create: vi.fn(),
@@ -130,6 +131,7 @@ describe("distillation candidate store", () => {
     dbMock.memoryDistillationCandidate.findMany.mockResolvedValue([]);
     dbMock.memoryDistillationCandidate.create.mockResolvedValue(makeExistingCandidate());
     dbMock.memoryDistillationCandidate.update.mockResolvedValue(makeExistingCandidate());
+    dbMock.$executeRaw.mockResolvedValue(1);
     dbMock.memoryDistillationCandidate.findFirst.mockResolvedValue(makeExistingCandidate());
   });
 
@@ -162,7 +164,7 @@ describe("distillation candidate store", () => {
         repeatCount: 2,
       }),
     });
-    expect(dbMock.memoryDistillationCandidate.update).not.toHaveBeenCalled();
+    expect(dbMock.$executeRaw).not.toHaveBeenCalled();
     expect(dbMock.memoryFact.create).not.toHaveBeenCalled();
     expect(summary).toMatchObject({
       candidateCount: 1,
@@ -188,16 +190,27 @@ describe("distillation candidate store", () => {
     const summary = await syncMemoryDistillationCandidatesForObject(syncInput());
 
     expect(dbMock.memoryDistillationCandidate.create).not.toHaveBeenCalled();
-    expect(dbMock.memoryDistillationCandidate.update).toHaveBeenCalledWith({
-      where: { id: "candidate-pending" },
-      data: expect.objectContaining({
-        sourceFactIds: JSON.stringify(["fact-1", "fact-2"], null, 2),
-        sourceRefs: JSON.stringify(["MEETING_NOTE:meeting-1", "MEETING_NOTE:meeting-2"], null, 2),
-        repeatCount: 2,
-        confidence: 70,
-      }),
-    });
+    const [sql, ...parameters] = dbMock.$executeRaw.mock.calls[0];
+    expect(sql.join("?")).toContain("WHERE id = ? AND workspaceId = ? AND status = ?");
+    expect(parameters.slice(-3)).toEqual(["candidate-pending", "workspace-1", MemoryDistillationCandidateStatus.PENDING_REVIEW]);
+    expect(parameters).toEqual(expect.arrayContaining([
+      JSON.stringify(["fact-1", "fact-2"], null, 2),
+      JSON.stringify(["MEETING_NOTE:meeting-1", "MEETING_NOTE:meeting-2"], null, 2),
+      2, 70,
+    ]));
     expect(summary).toMatchObject({ createdCount: 0, updatedCount: 1, skippedReviewedCount: 0 });
+  });
+
+  it.each([true, false])("counts a concurrent review only when it is found after an unchanged update (%s)", async reviewed => {
+    dbMock.memoryDistillationCandidate.findMany.mockResolvedValue([makeExistingCandidate()]);
+    dbMock.$executeRaw.mockResolvedValue(0);
+    dbMock.memoryDistillationCandidate.findFirst.mockResolvedValue(reviewed ? { id: "candidate-1" } : null);
+    const summary = await syncMemoryDistillationCandidatesForObject(syncInput());
+    expect(dbMock.memoryDistillationCandidate.findFirst).toHaveBeenCalledWith({
+      where: { id: "candidate-1", workspaceId: "workspace-1", status: { not: MemoryDistillationCandidateStatus.PENDING_REVIEW } },
+      select: { id: true },
+    });
+    expect(summary).toMatchObject({ updatedCount: 0, skippedReviewedCount: reviewed ? 1 : 0 });
   });
 
   it("degrades gracefully when distillation candidate table is missing", async () => {
@@ -223,7 +236,7 @@ describe("distillation candidate store", () => {
       }),
     );
     expect(dbMock.memoryDistillationCandidate.create).not.toHaveBeenCalled();
-    expect(dbMock.memoryDistillationCandidate.update).not.toHaveBeenCalled();
+    expect(dbMock.$executeRaw).not.toHaveBeenCalled();
   });
 
   it("omits a rejected reviewed candidate and does not regenerate it", async () => {
@@ -238,7 +251,7 @@ describe("distillation candidate store", () => {
     const summary = await syncMemoryDistillationCandidatesForObject(syncInput());
 
     expect(dbMock.memoryDistillationCandidate.create).not.toHaveBeenCalled();
-    expect(dbMock.memoryDistillationCandidate.update).not.toHaveBeenCalled();
+    expect(dbMock.$executeRaw).not.toHaveBeenCalled();
     expect(summary).toMatchObject({
       candidateCount: 0,
       omittedCount: 1,
@@ -258,7 +271,7 @@ describe("distillation candidate store", () => {
     const summary = await syncMemoryDistillationCandidatesForObject(syncInput());
 
     expect(dbMock.memoryDistillationCandidate.create).not.toHaveBeenCalled();
-    expect(dbMock.memoryDistillationCandidate.update).not.toHaveBeenCalled();
+    expect(dbMock.$executeRaw).not.toHaveBeenCalled();
     expect(summary).toMatchObject({
       candidateCount: 0,
       omittedCount: 1,
@@ -278,7 +291,7 @@ describe("distillation candidate store", () => {
     const summary = await syncMemoryDistillationCandidatesForObject(syncInput());
 
     expect(dbMock.memoryDistillationCandidate.create).not.toHaveBeenCalled();
-    expect(dbMock.memoryDistillationCandidate.update).not.toHaveBeenCalled();
+    expect(dbMock.$executeRaw).not.toHaveBeenCalled();
     expect(summary).toMatchObject({
       candidateCount: 1,
       skippedReviewedCount: 1,
