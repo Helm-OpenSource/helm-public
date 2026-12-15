@@ -8,6 +8,7 @@ import {
   MemoryType,
   OpportunityStage,
   OpportunityType,
+  type Prisma,
   RiskLevel,
 } from "@prisma/client";
 import { addHours, parseISO } from "date-fns";
@@ -183,7 +184,7 @@ function parseCsvLine(line: string) {
   return values;
 }
 
-export function parseCsv(text: string) {
+export function parseCsv(text: string, { requireClosedQuotes = false } = {}) {
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines: string[] = [];
   let current = "";
@@ -219,6 +220,7 @@ export function parseCsv(text: string) {
   if (current.trim().length > 0) {
     lines.push(current);
   }
+  if (requireClosedQuotes && inQuotes) throw new Error("invalid_csv_unclosed_quote");
 
   if (!lines.length) {
     return {
@@ -236,7 +238,7 @@ export function parseCsv(text: string) {
   };
 }
 
-function buildSuggestedMapping(type: ImportType, headers: string[]) {
+export function buildSuggestedMapping(type: ImportType, headers: string[]) {
   const lookup = Object.fromEntries(
     headers.map((header) => [header.toLowerCase(), header]),
   );
@@ -247,13 +249,14 @@ function buildSuggestedMapping(type: ImportType, headers: string[]) {
       field.key.toLowerCase(),
       field.label.replace(/\s+/g, "").toLowerCase(),
     ];
+    if (type === "meetings" && field.key === "actionItems") matches.push("行动项");
     const matchedHeader = matches.find((item) => lookup[item]);
     acc[field.key] = matchedHeader ? lookup[matchedHeader] : "__ignore__";
     return acc;
   }, {});
 }
 
-function mapRows(headers: string[], rows: string[][], mapping: ImportMapping) {
+export function mapRows(headers: string[], rows: string[][], mapping: ImportMapping) {
   return rows.map((row, index) => {
     const rowObject = Object.fromEntries(
       headers.map((header, cellIndex) => [header, row[cellIndex] ?? ""]),
@@ -279,7 +282,7 @@ function splitMultiValue(value?: string) {
     .filter(Boolean);
 }
 
-function parseOpportunityType(value: string) {
+export function parseOpportunityType(value: string) {
   const normalized = value.trim();
   const map: Record<string, OpportunityType> = {
     CLIENT: OpportunityType.CLIENT,
@@ -292,10 +295,10 @@ function parseOpportunityType(value: string) {
     内部事项: OpportunityType.INTERNAL,
   };
 
-  return map[normalized] ?? null;
+  return Object.hasOwn(map, normalized) ? map[normalized] : null;
 }
 
-function parseOpportunityStage(value: string) {
+export function parseOpportunityStage(value: string) {
   const normalized = value.trim();
   const map: Record<string, OpportunityStage> = {
     NEW: OpportunityStage.NEW,
@@ -314,10 +317,10 @@ function parseOpportunityStage(value: string) {
     已失效: OpportunityStage.LOST,
   };
 
-  return map[normalized] ?? null;
+  return Object.hasOwn(map, normalized) ? map[normalized] : null;
 }
 
-function parsePriorityScore(value: string) {
+export function parsePriorityScore(value: string) {
   const normalized = value.trim();
   if (!normalized) return 60;
   if (/^\d+$/.test(normalized)) return Number(normalized);
@@ -326,7 +329,7 @@ function parsePriorityScore(value: string) {
   return 60;
 }
 
-function parseDateValue(value: string) {
+export function parseDateValue(value: string) {
   if (!value.trim()) return null;
 
   const normalized = value.includes("T")
@@ -368,10 +371,14 @@ async function resolveCompany(workspaceId: string, companyName?: string) {
     return existing;
   }
 
-  return db.company.create({
+  return createCsvCompany(db, workspaceId, companyName.trim());
+}
+
+export function createCsvCompany(client: Pick<Prisma.TransactionClient, "company">, workspaceId: string, companyName: string) {
+  return client.company.create({
     data: {
       workspaceId,
-      name: companyName.trim(),
+      name: companyName,
       description: "由 CSV 导入创建",
       cooperationMaturity: "导入待整理",
       recommendedPath: "补齐联系人、机会和最近互动信息。",
@@ -489,7 +496,7 @@ export function previewCsvImport(input: {
   };
 }
 
-function generateMeetingActionTexts(
+export function generateMeetingActionTexts(
   notes: string,
   explicitActionItems?: string,
 ) {

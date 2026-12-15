@@ -7,10 +7,13 @@ import {
   RuntimeEventStatus,
   type ArtifactBundle,
   type MemoryItem,
+  Prisma,
+  type ProblemSpaceStatus,
 } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
+import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import type {
   HelmV21BenchmarkExecutionAcknowledgement,
   HelmV21BenchmarkExecutionFollowThrough,
@@ -120,6 +123,7 @@ import {
   mapCoordinationOutcomeToProblemSpaceStatus,
   mapProblemSpaceStatusToCoordinationOutcome,
 } from "@/lib/helm-v2/runtime-upgrade-problem-space";
+import { buildProblemSpaceBriefProjection, isProblemSpaceBriefWriteConflict, nextProblemSpaceBriefTime, readProblemSpaceBriefProjection } from "@/lib/helm-v2/problem-space-brief-projection";
 import {
   buildMetricDate,
   buildRuntimeHandoffPacketContract,
@@ -2420,6 +2424,59 @@ async function upsertRuntimeHandoffPacket(input: {
   };
 }
 
+async function writeAutomaticProblemSpaceBrief(input: {
+  workspaceId: string;
+  problemSpaceId: string;
+  audience: HelmV21EdgeBriefAudience;
+  source: "problem_space_creation" | "meeting_review" | "dri_assignment";
+  previousReview?: { status: ProblemSpaceStatus; updatedAt: Date; outcome: HelmV21CoordinationOutcome };
+  assignedUserName?: string | null;
+  assignedByName: string;
+  assignmentNote?: string | null;
+  preserveCurrent?: boolean;
+}, client?: Prisma.TransactionClient) {
+  const { workspaceId, problemSpaceId, audience, source, previousReview } = input;
+  const briefKey = `${workspaceId}:edge-brief:${problemSpaceId}:${audience}`;
+  // Rebuild from the current problem and advance the row version in the same transaction.
+  const write = async (tx: Prisma.TransactionClient) => {
+    // Avoid holding problem locks while waiting for another writer of the same brief.
+    const [prior] = await tx.$queryRaw<Array<{ id: string; createdAt: Date; updatedAt: Date; projectionJson: string | null }>>`
+      SELECT id, createdAt, updatedAt, projectionJson FROM EdgeBrief WHERE briefKey = ${briefKey} FOR UPDATE NOWAIT
+    `;
+    const problem = await tx.problemSpace.findFirstOrThrow({
+      where: { id: problemSpaceId, workspaceId, runtimeSession: { workspaceId } },
+    });
+    const assignment = await tx.driAssignment.findUnique({ where: { assignmentKey: `${workspaceId}:dri:${problemSpaceId}` } });
+    const coordinationOutcome = previousReview?.status === problem.status && +previousReview.updatedAt === +problem.updatedAt
+      ? previousReview.outcome : mapProblemSpaceStatusToCoordinationOutcome(problem.status);
+    if (prior && input.preserveCurrent) {
+      const projection = readProblemSpaceBriefProjection(prior.projectionJson, prior.updatedAt);
+      if (projection?.sourceProblemUpdatedAt === problem.updatedAt.toISOString() && projection.problemStatusAtGeneration === problem.status) {
+        return { brief: prior, coordinationOutcome };
+      }
+    }
+    const generatedAt = nextProblemSpaceBriefTime(new Date(), prior ?? null);
+    const projectionJson = JSON.stringify(buildProblemSpaceBriefProjection(problem, coordinationOutcome, source, generatedAt));
+    const content = buildProblemSpaceBriefContent({
+      audience, problemSpace: problem, evidenceRefs: parseRuntimeStringList(problem.evidenceRefs), coordinationOutcome,
+      assignedUserName: assignment?.assignedUserName ?? input.assignedUserName ?? problem.ownerHint,
+      assignedByName: assignment?.assignedByName ?? input.assignedByName,
+      assignmentNote: assignment?.note ?? input.assignmentNote,
+    });
+    const data = { ...content, audience, title: `${problem.title} (${audience})`, projectionJson, updatedAt: generatedAt };
+    const brief = await tx.edgeBrief.upsert({
+      where: { briefKey },
+      update: data,
+      create: { ...data, workspaceId, runtimeSessionId: problem.runtimeSessionId, problemSpaceId, briefKey, createdAt: generatedAt },
+    });
+    return { brief, coordinationOutcome };
+  };
+  if (client) return write(client);
+  return runWithWriteConflictRetry(() => db.$transaction(write, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), {
+    isConflict: isProblemSpaceBriefWriteConflict,
+  });
+}
+
 async function syncProblemSpaceRuntimeObjects(input: {
   workspaceId: string;
   runtimeSessionId: string;
@@ -2429,6 +2486,8 @@ async function syncProblemSpaceRuntimeObjects(input: {
     summary: string;
     nextStep: string;
     ownerHint?: string | null;
+    status: ProblemSpaceStatus;
+    updatedAt: Date;
   };
   meetingId?: string | null;
   assignedUserId?: string | null;
@@ -2438,6 +2497,7 @@ async function syncProblemSpaceRuntimeObjects(input: {
   assignmentNote?: string | null;
   evidenceRefs: string[];
   coordinationOutcome: HelmV21CoordinationOutcome;
+  briefSource: "problem_space_creation" | "meeting_review";
 }) {
   const assignmentKey = `${input.workspaceId}:dri:${input.problemSpace.id}`;
   const assignment = await db.driAssignment.upsert({
@@ -2479,34 +2539,10 @@ async function syncProblemSpaceRuntimeObjects(input: {
   });
 
   for (const audience of ["IC", "DRI", "PLAYER_COACH"] as const) {
-    const briefKey = `${input.workspaceId}:edge-brief:${input.problemSpace.id}:${audience}`;
-    const briefContent = buildProblemSpaceBriefContent({
-      audience,
-      problemSpace: input.problemSpace,
-      evidenceRefs: input.evidenceRefs,
-      coordinationOutcome: input.coordinationOutcome,
-      assignedUserName: assignment.assignedUserName ?? input.assignedUserName ?? input.problemSpace.ownerHint,
-      assignedByName: assignment.assignedByName ?? input.assignedByName,
-      assignmentNote: assignment.note ?? input.assignmentNote,
-    });
-    const brief = await db.edgeBrief.upsert({
-      where: { briefKey },
-      update: {
-        audience,
-        title: `${input.problemSpace.title} (${audience})`,
-        summary: briefContent.summary,
-        markdown: briefContent.markdown,
-      },
-      create: {
-        workspaceId: input.workspaceId,
-        runtimeSessionId: input.runtimeSessionId,
-        problemSpaceId: input.problemSpace.id,
-        briefKey,
-        audience,
-        title: `${input.problemSpace.title} (${audience})`,
-        summary: briefContent.summary,
-        markdown: briefContent.markdown,
-      },
+    const { brief, coordinationOutcome } = await writeAutomaticProblemSpaceBrief({
+      workspaceId: input.workspaceId, problemSpaceId: input.problemSpace.id, audience, source: input.briefSource,
+      previousReview: { status: input.problemSpace.status, updatedAt: input.problemSpace.updatedAt, outcome: input.coordinationOutcome },
+      assignedUserName: input.assignedUserName, assignedByName: input.assignedByName, assignmentNote: input.assignmentNote,
     });
     await createRuntimeUpgradeEvent({
       workspaceId: input.workspaceId,
@@ -2517,7 +2553,7 @@ async function syncProblemSpaceRuntimeObjects(input: {
       payload: {
         audience,
         problemSpaceId: input.problemSpace.id,
-        coordinationOutcome: input.coordinationOutcome,
+        coordinationOutcome,
       },
       trustedContext: {
         runtimeSessionId: input.runtimeSessionId,
@@ -2605,8 +2641,7 @@ async function syncProblemSpaceRuntimeObjects(input: {
   });
 }
 
-async function refreshRuntimeCoordinationMetrics(workspaceId: string) {
-  const metricDate = buildMetricDate();
+export async function readRuntimeCoordinationMetrics(workspaceId: string, client: Prisma.TransactionClient = db) {
   const [
     activeSessions,
     reviewReports,
@@ -2618,7 +2653,7 @@ async function refreshRuntimeCoordinationMetrics(workspaceId: string) {
     capabilityGapInitiatives,
     openProblemSpaces,
   ] = await Promise.all([
-    db.runtimeSession.count({
+    client.runtimeSession.count({
       where: {
         workspaceId,
         status: {
@@ -2634,49 +2669,49 @@ async function refreshRuntimeCoordinationMetrics(workspaceId: string) {
         },
       },
     }),
-    db.verificationReport.count({
+    client.verificationReport.count({
       where: {
         workspaceId,
         status: { not: "PASSED" },
       },
     }),
-    db.problemSpace.count({
+    client.problemSpace.count({
       where: {
         workspaceId,
         status: "WATCHING",
       },
     }),
-    db.truthConflict.count({
+    client.truthConflict.count({
       where: {
         workspaceId,
         status: "OPEN",
       },
     }),
-    db.initiativeRun.count({
+    client.initiativeRun.count({
       where: {
         workspaceId,
         status: "ACTIVE",
       },
     }),
-    db.initiativeRun.count({
+    client.initiativeRun.count({
       where: {
         workspaceId,
         status: "WAITING_ON_SIGNAL",
       },
     }),
-    db.initiativeRun.count({
+    client.initiativeRun.count({
       where: {
         workspaceId,
         status: "WAITING_ON_AUTHORITY",
       },
     }),
-    db.initiativeRun.count({
+    client.initiativeRun.count({
       where: {
         workspaceId,
         status: "CAPABILITY_GAP",
       },
     }),
-    db.problemSpace.count({
+    client.problemSpace.count({
       where: {
         workspaceId,
         status: {
@@ -2686,33 +2721,24 @@ async function refreshRuntimeCoordinationMetrics(workspaceId: string) {
     }),
   ]);
 
-  return db.coordinationMetricsDaily.upsert({
-    where: {
-      workspaceId_metricDate: {
-        workspaceId,
-        metricDate,
-      },
-    },
-    update: {
-      activeSessions,
-      actionReadyCount: activeInitiatives,
-      reviewNeededCount: reviewReports + watchingProblemSpaces,
-      waitingOnSignalCount: waitingOnSignalInitiatives + truthConflicts,
-      waitingOnAuthorityCount: waitingOnAuthorityInitiatives,
-      capabilityGapCount: capabilityGapInitiatives,
-      openProblemSpaces,
-    },
-    create: {
-      workspaceId,
-      metricDate,
-      activeSessions,
-      actionReadyCount: activeInitiatives,
-      reviewNeededCount: reviewReports + watchingProblemSpaces,
-      waitingOnSignalCount: waitingOnSignalInitiatives + truthConflicts,
-      waitingOnAuthorityCount: waitingOnAuthorityInitiatives,
-      capabilityGapCount: capabilityGapInitiatives,
-      openProblemSpaces,
-    },
+  return {
+    activeSessions,
+    actionReadyCount: activeInitiatives,
+    reviewNeededCount: reviewReports + watchingProblemSpaces,
+    waitingOnSignalCount: waitingOnSignalInitiatives + truthConflicts,
+    waitingOnAuthorityCount: waitingOnAuthorityInitiatives,
+    capabilityGapCount: capabilityGapInitiatives,
+    openProblemSpaces,
+  };
+}
+
+async function refreshRuntimeCoordinationMetrics(workspaceId: string, client: Prisma.TransactionClient = db) {
+  const metricDate = buildMetricDate();
+  const data = await readRuntimeCoordinationMetrics(workspaceId, client);
+  return client.coordinationMetricsDaily.upsert({
+    where: { workspaceId_metricDate: { workspaceId, metricDate } },
+    update: data,
+    create: { workspaceId, metricDate, ...data },
   });
 }
 
@@ -8302,9 +8328,9 @@ async function createRuntimeUpgradeEvent(input: {
   untrustedContext?: Record<string, unknown>;
   sourceProvenance?: Array<Record<string, unknown>>;
   triggeredBy: string;
-}) {
+}, client: Prisma.TransactionClient = db) {
   const now = new Date();
-  const event = await db.runtimeEvent.create({
+  const event = await client.runtimeEvent.create({
     data: {
       workspaceId: input.workspaceId,
       meetingId: input.meetingId ?? undefined,
@@ -9600,6 +9626,7 @@ export async function syncMeetingRuntimeUpgradeReview(input: {
       workspaceId: input.workspaceId,
       runtimeSessionId: session.id,
       problemSpace: problem,
+      briefSource: "meeting_review",
       meetingId: input.meeting.id,
       assignedUserId: input.meeting.ownerId ?? input.meeting.opportunity?.ownerId ?? null,
       assignedUserName: input.reviewerName,
@@ -13461,93 +13488,19 @@ export async function ingestRuntimeSignals(input: {
   return created;
 }
 
-export async function promoteRuntimeMemory(input: {
-  workspaceId: string;
-  meetingId: string;
-}) {
-  const session = await db.runtimeSession.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      meetingId: input.meetingId,
-    },
-    orderBy: { createdAt: "desc" },
-  });
-  if (!session) {
-    throw new Error("No runtime session found.");
-  }
-
-  const candidates = await db.memoryCandidate.findMany({
-    where: {
-      workspaceId: input.workspaceId,
-      runtimeSessionId: session.id,
-    },
-  });
-
-  let createdPromotions = 0;
-  for (const candidate of candidates) {
-    const promotionKey = `${input.workspaceId}:memory-promotion:${candidate.memoryItemId ?? candidate.id}`;
-    const decisionStatus =
-      candidate.status === "PROMOTED"
-        ? "PROMOTED"
-        : candidate.status === "REJECTED"
-          ? "REJECTED"
-          : "DEFERRED";
-    const rationale =
-      candidate.reviewerNote ??
-      (decisionStatus === "PROMOTED"
-        ? "Candidate was already promoted during human confirm and is now reflected in the explicit promotion ledger."
-        : decisionStatus === "REJECTED"
-          ? "Candidate was rejected during review and remains out of promoted memory."
-          : "Candidate stays deferred because the current meeting loop still lacks enough source-grounded confidence for quiet promotion.");
-
-    const existing = await db.memoryPromotion.findUnique({ where: { promotionKey } });
-    const promotion = existing
-      ? await db.memoryPromotion.update({
-          where: { id: existing.id },
-          data: {
-            memoryCandidateId: candidate.id,
-            memoryItemId: candidate.memoryItemId ?? undefined,
-            status: decisionStatus,
-            rationale,
-          },
-        })
-      : await db.memoryPromotion.create({
-          data: {
-            workspaceId: input.workspaceId,
-            runtimeSessionId: session.id,
-            memoryCandidateId: candidate.id,
-            memoryItemId: candidate.memoryItemId ?? undefined,
-            promotionKey,
-            status: decisionStatus,
-            rationale,
-          },
-        });
-    createdPromotions += existing ? 0 : 1;
-    if (decisionStatus === "PROMOTED") {
-      await createRuntimeUpgradeEvent({
-        workspaceId: input.workspaceId,
-        meetingId: input.meetingId,
-        relatedObjectType: "MemoryPromotion",
-        relatedObjectId: promotion.id,
-        eventType: "memory-promotion.approved",
-        payload: {
-          memoryCandidateId: candidate.id,
-          memoryItemId: candidate.memoryItemId ?? null,
-        },
-        trustedContext: {
-          runtimeSessionId: session.id,
-        },
-        triggeredBy: "verification-agent",
-      });
-    }
-  }
-
-  await refreshRuntimeCoordinationMetrics(input.workspaceId);
-
-  return {
-    createdPromotions,
-    totalCandidates: candidates.length,
-  };
+export function recordExplicitRuntimeMemoryPromotion(input: {
+  workspaceId: string; meetingId: string; runtimeSessionId: string; promotionId: string; candidateId: string; memoryItemId: string | null;
+}, client: Prisma.TransactionClient) {
+  return createRuntimeUpgradeEvent({
+    workspaceId: input.workspaceId,
+    meetingId: input.meetingId,
+    relatedObjectType: "MemoryPromotion",
+    relatedObjectId: input.promotionId,
+    eventType: "memory-promotion.approved",
+    payload: { memoryCandidateId: input.candidateId, memoryItemId: input.memoryItemId },
+    trustedContext: { runtimeSessionId: input.runtimeSessionId },
+    triggeredBy: "verification-agent",
+  }, client);
 }
 
 export async function getRuntimeSessionTrace(workspaceId: string, sessionId: string) {
@@ -14384,6 +14337,7 @@ export async function createRuntimeProblemSpace(input: {
     workspaceId: input.workspaceId,
     runtimeSessionId: runtimeSession.id,
     problemSpace,
+    briefSource: "problem_space_creation",
     meetingId: runtimeSession.meetingId,
     assignedUserId: input.assignedUserId ?? null,
     assignedUserName: input.assignedUserName ?? input.ownerHint ?? null,
@@ -14669,6 +14623,36 @@ export async function listProblemSpacesForWorkspace(input: {
   });
 }
 
+const TERMINAL_PROBLEM_SPACE_PAGE_SIZE = 20;
+
+export async function listTerminalProblemSpaces(input: {
+  workspaceId: string;
+  meetingId?: string;
+  cursor?: string;
+}) {
+  const { workspaceId, meetingId, cursor } = input;
+  const rows = await db.problemSpace.findMany({
+    where: {
+      workspaceId,
+      runtimeSession: { workspaceId },
+      meetingId,
+      id: cursor === undefined ? undefined : { gt: cursor },
+    },
+    orderBy: { id: "asc" },
+    select: { id: true, status: true, updatedAt: true },
+    take: TERMINAL_PROBLEM_SPACE_PAGE_SIZE + 1,
+  });
+  const page = rows.slice(0, TERMINAL_PROBLEM_SPACE_PAGE_SIZE);
+  return {
+    problemSpaces: page.map(({ id, status, updatedAt }) => ({
+      problemRef: id,
+      status,
+      updatedAt: updatedAt.toISOString(),
+    })),
+    nextCursor: rows.length > TERMINAL_PROBLEM_SPACE_PAGE_SIZE ? rows[TERMINAL_PROBLEM_SPACE_PAGE_SIZE - 1].id : null,
+  };
+}
+
 export async function assignProblemSpaceDri(input: {
   workspaceId: string;
   problemSpaceId: string;
@@ -14678,195 +14662,195 @@ export async function assignProblemSpaceDri(input: {
   assignedByName: string;
   note?: string | null;
 }) {
-  const problemSpace = await db.problemSpace.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      id: input.problemSpaceId,
-    },
-  });
-  if (!problemSpace) {
-    throw new Error("Problem space not found.");
-  }
-
-  const assignmentKey = `${input.workspaceId}:dri:${problemSpace.id}`;
-  const assignment = await db.driAssignment.upsert({
-    where: { assignmentKey },
-    update: {
-      assignedUserId: input.assignedUserId ?? undefined,
-      assignedUserName: input.assignedUserName ?? undefined,
-      assignedByUserId: input.assignedByUserId ?? undefined,
-      assignedByName: input.assignedByName,
-      note:
-        input.note ??
-        (input.assignedUserId || input.assignedUserName
-          ? "Explicit DRI assignment refreshed from the runtime operator surface."
-          : "DRI assignment cleared from the runtime operator surface."),
-    },
-    create: {
-      workspaceId: input.workspaceId,
-      problemSpaceId: problemSpace.id,
-      assignmentKey,
-      assignedUserId: input.assignedUserId ?? undefined,
-      assignedUserName: input.assignedUserName ?? undefined,
-      assignedByUserId: input.assignedByUserId ?? undefined,
-      assignedByName: input.assignedByName,
-      note:
-        input.note ??
-        (input.assignedUserId || input.assignedUserName
-          ? "Explicit DRI assignment refreshed from the runtime operator surface."
-          : "DRI assignment cleared from the runtime operator surface."),
-    },
-  });
-
-  await db.problemSpace.update({
-    where: { id: problemSpace.id },
-    data: {
-      status: input.assignedUserId || input.assignedUserName ? "ACTIVE" : problemSpace.status,
-      ownerHint: input.assignedUserName ?? problemSpace.ownerHint,
-    },
-  });
-
-  await db.initiativeRun.updateMany({
-    where: {
-      workspaceId: input.workspaceId,
-      problemSpaceId: problemSpace.id,
-    },
-    data: {
-      status: input.assignedUserId || input.assignedUserName ? "ACTIVE" : "DETECTED",
-    },
-  });
-  await createRuntimeUpgradeEvent({
-    workspaceId: input.workspaceId,
-    meetingId: problemSpace.meetingId ?? null,
-    opportunityId: problemSpace.opportunityId ?? null,
-    companyId: problemSpace.companyId ?? null,
-    relatedObjectType: "DriAssignment",
-    relatedObjectId: assignment.id,
-    eventType: "dri.assigned",
-    payload: {
-      problemSpaceId: problemSpace.id,
-      assignedUserName: input.assignedUserName ?? null,
-      assignedByName: input.assignedByName,
-      note: assignment.note ?? null,
-    },
-    trustedContext: {
-      runtimeSessionId: problemSpace.runtimeSessionId,
-    },
-    triggeredBy: "handoff-manager",
-  });
-
-  const evidenceRefs = parseRuntimeStringList(problemSpace.evidenceRefs);
-  const coordinationOutcome = mapProblemSpaceStatusToCoordinationOutcome(problemSpace.status);
-  for (const audience of ["IC", "DRI", "PLAYER_COACH"] as const) {
-    const briefKey = `${input.workspaceId}:edge-brief:${problemSpace.id}:${audience}`;
-    const briefContent = buildProblemSpaceBriefContent({
-      audience,
-      problemSpace,
-      evidenceRefs,
-      coordinationOutcome,
-      assignedUserName: assignment.assignedUserName ?? problemSpace.ownerHint,
-      assignedByName: assignment.assignedByName ?? input.assignedByName,
-      assignmentNote: assignment.note,
-    });
-    await db.edgeBrief.upsert({
-      where: { briefKey },
-      update: {
-        audience,
-        title: `${problemSpace.title} (${audience})`,
-        summary: briefContent.summary,
-        markdown: briefContent.markdown,
-      },
-      create: {
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const problemSpace = await tx.problemSpace.findFirst({
+      where: {
         workspaceId: input.workspaceId,
-        runtimeSessionId: problemSpace.runtimeSessionId,
-        problemSpaceId: problemSpace.id,
-        briefKey,
-        audience,
-        title: `${problemSpace.title} (${audience})`,
-        summary: briefContent.summary,
-        markdown: briefContent.markdown,
+        id: input.problemSpaceId,
       },
     });
-  }
+    if (!problemSpace) {
+      throw new Error("Problem space not found.");
+    }
 
-  await refreshRuntimeCoordinationMetrics(input.workspaceId);
+    const assignmentKey = `${input.workspaceId}:dri:${problemSpace.id}`;
+    const existing = await tx.driAssignment.findUnique({ where: { assignmentKey } });
+    const note = input.note ?? (input.assignedUserId || input.assignedUserName
+      ? "Explicit DRI assignment refreshed from the runtime operator surface."
+      : "DRI assignment cleared from the runtime operator surface.");
+    const data = {
+      assignedUserId: input.assignedUserId ?? existing?.assignedUserId ?? null,
+      assignedUserName: input.assignedUserName ?? existing?.assignedUserName ?? null,
+      assignedByUserId: input.assignedByUserId ?? existing?.assignedByUserId ?? null,
+      assignedByName: input.assignedByName,
+      note,
+    };
+    const eventPayload = { problemSpaceId: problemSpace.id, assignedUserName: input.assignedUserName ?? null, assignedByName: input.assignedByName, note };
+    const event = existing && await tx.runtimeEvent.findFirst({
+      where: { workspaceId: input.workspaceId, relatedObjectType: "DriAssignment", relatedObjectId: existing.id, eventType: "dri.assigned" },
+      orderBy: [{ startedAt: "desc" }, { id: "desc" }],
+      select: { payload: true },
+    });
+    const repeated = existing && Object.entries(data).every(([key, value]) => existing[key as keyof typeof data] === value)
+      && event?.payload === jsonStringify(eventPayload);
+    const assignment = repeated ? existing : await tx.driAssignment.upsert({
+      where: { assignmentKey },
+      update: data,
+      create: { ...data, workspaceId: input.workspaceId, problemSpaceId: problemSpace.id, assignmentKey },
+    });
 
-  return assignment;
+    const status = input.assignedUserId || input.assignedUserName ? "ACTIVE" : problemSpace.status;
+    const ownerHint = input.assignedUserName ?? problemSpace.ownerHint;
+    if (status !== problemSpace.status || ownerHint !== problemSpace.ownerHint) {
+      await tx.problemSpace.update({ where: { id: problemSpace.id }, data: { status, ownerHint } });
+    }
+
+    await tx.initiativeRun.updateMany({
+      where: {
+        workspaceId: input.workspaceId,
+        problemSpaceId: problemSpace.id,
+      },
+      data: {
+        status: input.assignedUserId || input.assignedUserName ? "ACTIVE" : "DETECTED",
+      },
+    });
+    if (!repeated) await createRuntimeUpgradeEvent({
+      workspaceId: input.workspaceId,
+      meetingId: problemSpace.meetingId ?? null,
+      opportunityId: problemSpace.opportunityId ?? null,
+      companyId: problemSpace.companyId ?? null,
+      relatedObjectType: "DriAssignment",
+      relatedObjectId: assignment.id,
+      eventType: "dri.assigned",
+      payload: eventPayload,
+      trustedContext: {
+        runtimeSessionId: problemSpace.runtimeSessionId,
+      },
+      triggeredBy: "handoff-manager",
+    }, tx);
+
+    for (const audience of ["IC", "DRI", "PLAYER_COACH"] as const) {
+      await writeAutomaticProblemSpaceBrief({
+        workspaceId: input.workspaceId, problemSpaceId: problemSpace.id, audience,
+        source: "dri_assignment", assignedByName: input.assignedByName, preserveCurrent: Boolean(repeated),
+      }, tx);
+    }
+
+    await refreshRuntimeCoordinationMetrics(input.workspaceId, tx);
+
+    return assignment;
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), { isConflict: isProblemSpaceBriefWriteConflict });
 }
 
-export async function getProblemSpaceEdgeBrief(input: {
+export async function readProblemSpaceEdgeBrief(input: {
   workspaceId: string;
   problemSpaceId: string;
   audience: HelmV21EdgeBriefAudience;
-}) {
-  const problemSpace = await db.problemSpace.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      id: input.problemSpaceId,
-    },
+}, client: Prisma.TransactionClient = db) {
+  const { workspaceId, problemSpaceId, audience } = input;
+  const problemSpace = await client.problemSpace.findFirst({
+    where: { workspaceId, id: problemSpaceId, runtimeSession: { workspaceId } },
+    select: { runtimeSessionId: true, status: true, updatedAt: true },
   });
-  if (!problemSpace) {
-    throw new Error("Problem space not found.");
-  }
+  if (!problemSpace) return null;
 
-  const briefKey = `${input.workspaceId}:edge-brief:${problemSpace.id}:${input.audience}`;
-  const assignment = await db.driAssignment.findFirst({
-    where: {
-      workspaceId: input.workspaceId,
-      problemSpaceId: problemSpace.id,
-    },
-    orderBy: { createdAt: "desc" },
+  const brief = await client.edgeBrief.findFirst({
+    where: { workspaceId, problemSpaceId, runtimeSessionId: problemSpace.runtimeSessionId, audience },
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
   });
-  const briefContent = buildProblemSpaceBriefContent({
-    audience: input.audience,
-    problemSpace,
-    evidenceRefs: parseRuntimeStringList(problemSpace.evidenceRefs),
-    coordinationOutcome: mapProblemSpaceStatusToCoordinationOutcome(problemSpace.status),
-    assignedUserName: assignment?.assignedUserName ?? problemSpace.ownerHint,
-    assignedByName: assignment?.assignedByName ?? null,
-    assignmentNote: assignment?.note ?? null,
+  return { problemStatus: problemSpace.status, problemUpdatedAt: problemSpace.updatedAt, brief };
+}
+
+function storedPlayerCoachBriefScope(workspaceId: string): Prisma.EdgeBriefWhereInput {
+  return {
+    workspaceId,
+    audience: "PLAYER_COACH",
+    runtimeSession: { is: { workspaceId } },
+    OR: [{ problemSpaceId: null }, { problemSpace: { is: { workspaceId } } }],
+  };
+}
+
+export async function getPlayerCoachQueueReferences(client: Prisma.TransactionClient, workspaceId: string) {
+  const briefs = await client.edgeBrief.findMany({
+    where: storedPlayerCoachBriefScope(workspaceId),
+    select: { id: true, updatedAt: true },
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+    take: 12,
   });
-  return db.edgeBrief.upsert({
-    where: { briefKey },
-    update: {
-      audience: input.audience,
-      title: `${problemSpace.title} (${input.audience})`,
-      summary: briefContent.summary,
-      markdown: briefContent.markdown,
-    },
-    create: {
-      workspaceId: input.workspaceId,
-      runtimeSessionId: problemSpace.runtimeSessionId,
-      problemSpaceId: problemSpace.id,
-      briefKey,
-      audience: input.audience,
-      title: `${problemSpace.title} (${input.audience})`,
-      summary: briefContent.summary,
-      markdown: briefContent.markdown,
-    },
+  return briefs.map(({ id, updatedAt }) => ({ briefRef: id, updatedAt }));
+}
+
+function readStoredPlayerCoachBriefs(workspaceId: string, take: number) {
+  return db.edgeBrief.findMany({
+    where: storedPlayerCoachBriefScope(workspaceId),
+    select: { id: true, title: true, summary: true, updatedAt: true, problemSpaceId: true, runtimeSessionId: true },
+    orderBy: { updatedAt: "desc" },
+    take,
   });
 }
 
 export async function getPlayerCoachQueue(workspaceId: string) {
-  const briefs = await db.edgeBrief.findMany({
-    where: {
-      workspaceId,
-      audience: "PLAYER_COACH",
-    },
-    include: {
-      problemSpace: true,
-    },
-    orderBy: { updatedAt: "desc" },
-    take: 12,
+  const briefs = await readStoredPlayerCoachBriefs(workspaceId, 12);
+  const problems = await db.problemSpace.findMany({
+    where: { workspaceId, id: { in: briefs.flatMap((brief) => brief.problemSpaceId ?? []) } },
+    select: { id: true, title: true },
   });
+  const problemsById = new Map(problems.map((problem) => [problem.id, problem]));
+  return briefs.map((brief) => {
+    const problem = brief.problemSpaceId === null ? undefined : problemsById.get(brief.problemSpaceId);
+    return {
+      id: brief.id,
+      title: brief.title,
+      summary: brief.summary,
+      problemSpaceId: problem?.id ?? null,
+      problemSpaceTitle: problem?.title ?? null,
+    };
+  });
+}
 
-  return briefs.map((brief) => ({
-    id: brief.id,
-    title: brief.title,
-    summary: brief.summary,
-    problemSpaceId: brief.problemSpaceId,
-    problemSpaceTitle: brief.problemSpace?.title ?? null,
-  }));
+async function readPlayerCoachOverviewBriefs(workspaceId: string) {
+  const briefs = await readStoredPlayerCoachBriefs(workspaceId, 6);
+  if (briefs.length === 0) return [];
+
+  // Queue links follow the same workspace boundary as their stored briefs.
+  const [problems, sessions] = await Promise.all([
+    db.problemSpace.findMany({
+      where: { workspaceId, id: { in: briefs.flatMap((brief) => brief.problemSpaceId ?? []) } },
+      select: {
+        id: true, title: true, meetingId: true, status: true, ownerHint: true, evidenceRefs: true,
+        driAssignments: {
+          where: { workspaceId },
+          orderBy: { updatedAt: "desc" },
+          take: 1,
+          select: { assignedUserName: true, assignedByName: true, note: true },
+        },
+      },
+    }),
+    db.runtimeSession.findMany({
+      where: { workspaceId, id: { in: briefs.map((brief) => brief.runtimeSessionId) } },
+      select: { id: true, meetingId: true },
+    }),
+  ]);
+  const meetings = await db.meeting.findMany({
+    where: { workspaceId, id: { in: [...problems, ...sessions].flatMap((record) => record.meetingId ?? []) } },
+    select: { id: true },
+  });
+  const problemsById = new Map(problems.map((problem) => [problem.id, problem]));
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+  const meetingIds = new Set(meetings.map((meeting) => meeting.id));
+  return briefs.map((brief) => {
+    const problem = brief.problemSpaceId === null ? undefined : problemsById.get(brief.problemSpaceId);
+    const session = sessionsById.get(brief.runtimeSessionId);
+    return {
+      id: brief.id,
+      title: brief.title,
+      summary: brief.summary,
+      updatedAt: brief.updatedAt,
+      problemSpaceId: problem?.id ?? null,
+      problemSpace: problem ? { ...problem, meetingId: problem.meetingId && meetingIds.has(problem.meetingId) ? problem.meetingId : null } : null,
+      runtimeSession: { meetingId: session?.meetingId && meetingIds.has(session.meetingId) ? session.meetingId : null },
+    };
+  });
 }
 
 export async function getRuntimeCacheHealth(workspaceId: string) {
@@ -15130,40 +15114,7 @@ export async function getWorkspaceRuntimeOperatorOverview(
       orderBy: { updatedAt: "desc" },
       take: 6,
     }),
-    db.edgeBrief.findMany({
-      where: {
-        workspaceId,
-        audience: "PLAYER_COACH",
-      },
-      include: {
-        runtimeSession: {
-          select: {
-            meetingId: true,
-          },
-        },
-        problemSpace: {
-          select: {
-            id: true,
-            title: true,
-            meetingId: true,
-            status: true,
-            ownerHint: true,
-            evidenceRefs: true,
-            driAssignments: {
-              orderBy: { updatedAt: "desc" },
-              take: 1,
-              select: {
-                assignedUserName: true,
-                assignedByName: true,
-                note: true,
-              },
-            },
-          },
-        },
-      },
-      orderBy: { updatedAt: "desc" },
-      take: 6,
-    }),
+    readPlayerCoachOverviewBriefs(workspaceId),
     db.compositionFailure.findMany({
       where: {
         workspaceId,
@@ -16351,22 +16302,25 @@ export async function updateConsolidationJobStatus(input: {
   return updated;
 }
 
-async function listRuntimeJobsForWorkspace(
-  workspaceId: string,
-  kind: "reflection" | "consolidation",
-) {
-  const jobs = await db.consolidationJob.findMany({
+type RuntimeJobKind = "reflection" | "consolidation";
+
+function workspaceRuntimeJobList(workspaceId: string, kind: RuntimeJobKind) {
+  return {
     where: {
       workspaceId,
       jobType:
         kind === "reflection"
-          ? {
-              in: [...REFLECTION_JOB_TYPES],
-            }
-          : {
-              notIn: [...REFLECTION_JOB_TYPES],
-            },
+          ? { in: [...REFLECTION_JOB_TYPES] }
+          : { notIn: [...REFLECTION_JOB_TYPES] },
     },
+    orderBy: { createdAt: "desc" as const },
+    take: 12,
+  };
+}
+
+async function listRuntimeJobsForWorkspace(workspaceId: string, kind: RuntimeJobKind) {
+  const jobs = await db.consolidationJob.findMany({
+    ...workspaceRuntimeJobList(workspaceId, kind),
     include: {
       runtimeSession: {
         select: {
@@ -16376,8 +16330,6 @@ async function listRuntimeJobsForWorkspace(
         },
       },
     },
-    orderBy: { createdAt: "desc" },
-    take: 12,
   });
 
   return jobs.map((job) => ({
@@ -16393,6 +16345,20 @@ export async function listConsolidationJobsForWorkspace(workspaceId: string) {
 
 export async function listReflectionJobsForWorkspace(workspaceId: string) {
   return listRuntimeJobsForWorkspace(workspaceId, "reflection");
+}
+
+export async function listTerminalRuntimeJobsForWorkspace(workspaceId: string, kind: RuntimeJobKind) {
+  const jobs = await db.consolidationJob.findMany({
+    ...workspaceRuntimeJobList(workspaceId, kind),
+    select: { id: true, status: true, createdAt: true, pausedAt: true, completedAt: true },
+  });
+  return jobs.map(({ id, status, createdAt, pausedAt, completedAt }) => ({
+    jobRef: id,
+    status,
+    createdAt,
+    pausedAt,
+    completedAt,
+  }));
 }
 
 export async function getMeetingRuntimeUpgradeSummary(

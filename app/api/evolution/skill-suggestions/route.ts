@@ -1,10 +1,12 @@
-import { refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { auditedBusinessActionRead, refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import {
   canManageWorkspaceInsights,
   getInsightGovernanceDeniedMessage,
 } from "@/lib/auth/insight-governance";
 import { listSkillSuggestions } from "@/lib/evolution/skill-suggestion.service";
+import { invalidTerminalEvolutionQuery } from "@/lib/evolution/terminal-evolution-read";
+import { readTerminalSuggestions } from "@/lib/evolution/terminal-suggestion-read";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
 
@@ -24,6 +26,10 @@ export async function GET(request: Request) {
   }
 
   const { searchParams } = new URL(request.url);
+  if (caller.kind === "business_action") {
+    if (searchParams.size !== 0) return invalidTerminalEvolutionQuery();
+    return auditedBusinessActionRead(caller, () => readTerminalSuggestions(workspace.id, "skill"));
+  }
   const status = searchParams.get("status") ?? undefined;
 
   const suggestions = await listSkillSuggestions(workspace.id, status);

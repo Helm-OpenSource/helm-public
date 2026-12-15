@@ -1,0 +1,67 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261213021500_commitment_status_write_receipt",
+  "summary": {
+    "zh": "新增承诺状态写入回执表，以工作区、操作者和操作摘要为唯一键，并独立记录演进认领与完成时间。迁移不回填已有承诺记录。",
+    "en": "Adds commitment status write receipts keyed by workspace, actor, and operation digest, with separate evolution claim and completion timestamps. Existing commitments are not backfilled."
+  },
+  "ddl": [
+    {
+      "table": "CommitmentStatusWriteReceipt",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先停用依赖回执的写入口和演进进程，再回退应用。保留回执、唯一键及处理时间用于重放和核对。",
+      "en": "Disable receipt-dependent writes and the evolution process before rolling back the application. Retain receipts, unique keys, and processing timestamps for replay and reconciliation."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_MEMORY_STATUS_DATABASE_URL",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "应用迁移后，才为隔离的状态写入进程配置对 CommitmentStatusWriteReceipt 的所需权限。",
+          "en": "Apply the migration before granting the isolated status-write process its required access to CommitmentStatusWriteReceipt."
+        }
+      ]
+    },
+    {
+      "key": "HELM_MEMORY_STATUS_WEBSITE_DB_USER",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "登记网页运行时的 MySQL 用户，并确认此用户与隔离的状态写入用户不同。",
+          "en": "Identify the website runtime MySQL user and verify that it differs from the isolated status-write user."
+        }
+      ]
+    },
+    {
+      "key": "HELM_MEMORY_EVOLUTION_DATABASE_URL",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "仅在独立派生进程中配置。先应用回执迁移并核实派生账号与网站和状态办理账号均不同。刷新结果未明时保留待核，勿重放原业务。",
+          "en": "Configure only in the separate evolution worker. Apply the receipt migrations first and verify that its database identity differs from the website and status service identities. Keep uncertain refreshes pending for reconciliation without replaying the original action."
+        }
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "先在同版本 MySQL 的隔离库演练，核对工作区外键、三列操作键唯一索引以及可空的演进认领和完成时间。",
+      "en": "Rehearse on an isolated database running the same MySQL version, then verify the workspace foreign key, three-column unique operation key, and nullable evolution claim and completion timestamps."
+    },
+    {
+      "zh": "验证重放返回原回执，回执写入失败会回滚状态变更，且只有持久化完成时间后才报告演进完成。",
+      "en": "Verify that replay returns the original receipt, that a receipt write failure rolls back the status change, and that evolution completion is reported only after the completion timestamp is durable."
+    }
+  ]
+}

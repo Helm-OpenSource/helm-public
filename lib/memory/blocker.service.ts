@@ -1,4 +1,4 @@
-import { ActorType, BlockerStatus, MemoryFactType, ObjectType, SourceType } from "@prisma/client";
+import { ActorType, BlockerStatus, MemoryFactType, ObjectType, SourceType, type Blocker, type Prisma } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import {
   assertWorkspaceBlockerOwnership,
@@ -28,6 +28,73 @@ export type CreateBlockerInput = MemoryActorContext & {
   relatedMeetingId?: string | null;
 };
 
+export function blockerData(input: CreateBlockerInput): Prisma.BlockerUncheckedCreateInput {
+  return {
+    workspaceId: input.workspaceId,
+    title: input.title,
+    blockerType: input.blockerType,
+    blockerText: input.blockerText,
+    severity: input.severity ?? 70,
+    sourceType: input.sourceType,
+    sourceId: input.sourceId,
+    relatedContactId: input.relatedContactId ?? undefined,
+    relatedCompanyId: input.relatedCompanyId ?? undefined,
+    relatedOpportunityId: input.relatedOpportunityId ?? undefined,
+    relatedMeetingId: input.relatedMeetingId ?? undefined,
+  };
+}
+
+export function blockerMemoryFactInput(
+  actor: MemoryActorContext,
+  blocker: Pick<Blocker, "id" | "title" | "blockerText" | "severity" | "sourceType" | "relatedOpportunityId">,
+) {
+  if (!blocker.relatedOpportunityId) return null;
+  return {
+    workspaceId: actor.workspaceId,
+    actorName: actor.actorName,
+    actorUserId: actor.actorUserId,
+    actorType: actor.actorType ?? ActorType.SYSTEM,
+    sourcePage: actor.sourcePage,
+    objectType: ObjectType.OPPORTUNITY,
+    objectId: blocker.relatedOpportunityId,
+    factType: MemoryFactType.BLOCKER,
+    title: blocker.title,
+    content: blocker.blockerText,
+    sourceType: blocker.sourceType,
+    sourceId: blocker.id,
+    confidence: 78,
+    importance: Math.max(blocker.severity, 70),
+    freshnessScore: Math.max(blocker.severity, 70),
+  };
+}
+
+const blockerOrder = [{ severity: "desc" }, { updatedAt: "desc" }] satisfies Prisma.BlockerOrderByWithRelationInput[];
+
+export async function readBlockerReferences(client: Prisma.TransactionClient, workspaceId: string, cursor: string | null, pageSize: number) {
+  const select = { id: true, severity: true, status: true, updatedAt: true } as const;
+  const anchor = cursor ? await client.blocker.findFirst({ where: { id: cursor, workspaceId }, select }) : null;
+  if (cursor && !anchor) return null;
+
+  const rows = await client.blocker.findMany({
+    where: {
+      workspaceId,
+      ...(anchor && { OR: [
+        { severity: { lt: anchor.severity } },
+        { severity: anchor.severity, updatedAt: { lt: anchor.updatedAt } },
+        { severity: anchor.severity, updatedAt: anchor.updatedAt, id: { lt: anchor.id } },
+      ] }),
+    },
+    select,
+    orderBy: [...blockerOrder, { id: "desc" }],
+    take: pageSize + 1,
+  });
+  const page = rows.slice(0, pageSize);
+  return {
+    rows: page.map(row => ({ blockerRef: row.id, status: row.status, updatedAt: row.updatedAt.toISOString() })),
+    nextCursor: rows.length > pageSize ? page.at(-1)!.id : null,
+  };
+}
+
 export async function getBlockers(input: {
   workspaceId: string;
   relatedContactId?: string;
@@ -37,8 +104,8 @@ export async function getBlockers(input: {
   query?: string;
   status?: BlockerStatus;
   onlyActive?: boolean;
-}) {
-  return db.blocker.findMany({
+}, client: Pick<Prisma.TransactionClient, "blocker"> = db) {
+  return client.blocker.findMany({
     where: {
       workspaceId: input.workspaceId,
       ...(input.relatedContactId ? { relatedContactId: input.relatedContactId } : {}),
@@ -59,7 +126,7 @@ export async function getBlockers(input: {
           }
         : {}),
     },
-    orderBy: [{ severity: "desc" }, { updatedAt: "desc" }],
+    orderBy: blockerOrder,
   });
 }
 
@@ -79,21 +146,7 @@ export async function createBlocker(input: CreateBlockerInput) {
     meetingId: input.relatedMeetingId,
   });
 
-  const created = await db.blocker.create({
-    data: {
-      workspaceId: input.workspaceId,
-      title: input.title,
-      blockerType: input.blockerType,
-      blockerText: input.blockerText,
-      severity: input.severity ?? 70,
-      sourceType: input.sourceType,
-      sourceId: input.sourceId,
-      relatedContactId: input.relatedContactId ?? undefined,
-      relatedCompanyId: input.relatedCompanyId ?? undefined,
-      relatedOpportunityId: input.relatedOpportunityId ?? undefined,
-      relatedMeetingId: input.relatedMeetingId ?? undefined,
-    },
-  });
+  const created = await db.blocker.create({ data: blockerData(input) });
 
   await writeMemoryAuditAndEvent({
     workspaceId: input.workspaceId,
@@ -115,25 +168,8 @@ export async function createBlocker(input: CreateBlockerInput) {
     },
   });
 
-  if (created.relatedOpportunityId) {
-    await createMemoryFact({
-      workspaceId: input.workspaceId,
-      actorName: input.actorName,
-      actorUserId: input.actorUserId,
-      actorType: input.actorType ?? ActorType.SYSTEM,
-      sourcePage: input.sourcePage,
-      objectType: ObjectType.OPPORTUNITY,
-      objectId: created.relatedOpportunityId,
-      factType: MemoryFactType.BLOCKER,
-      title: created.title,
-      content: created.blockerText,
-      sourceType: created.sourceType,
-      sourceId: created.id,
-      confidence: 78,
-      importance: Math.max(created.severity, 70),
-      freshnessScore: Math.max(created.severity, 70),
-    }).catch(() => null);
-  }
+  const fact = blockerMemoryFactInput(input, created);
+  if (fact) await createMemoryFact(fact).catch(() => null);
 
   try {
     await recordBlockerDelta({
@@ -197,21 +233,9 @@ export async function updateBlockerStatus(input: MemoryActorContext & {
     throw new Error("未找到对应阻塞");
   }
 
-  const updated = await db.blocker.update({
-    where: { id: existing.id },
-    data: {
-      status: input.status,
-      resolutionNote: input.resolutionNote ?? existing.resolutionNote,
-      resolvedAt: input.status === BlockerStatus.RESOLVED ? new Date() : null,
-    },
-  });
+  const updated = await persistBlockerStatus(db, existing, input.status, input.resolutionNote);
 
-  const eventName =
-    input.status === BlockerStatus.RESOLVED
-      ? "blocker_resolved"
-      : existing.status === BlockerStatus.RESOLVED && input.status === BlockerStatus.OPEN
-        ? "blocker_reopened"
-        : "blocker_status_updated";
+  const eventName = blockerStatusEvent(existing.status, updated.status);
 
   const summary =
     input.status === BlockerStatus.RESOLVED
@@ -241,22 +265,7 @@ export async function updateBlockerStatus(input: MemoryActorContext & {
   });
 
   try {
-    await recordBlockerDelta({
-      workspaceId: input.workspaceId,
-      actorId: input.actorUserId,
-      actorType: input.actorType ?? ActorType.USER,
-      sourcePage: input.sourcePage,
-      blockerId: updated.id,
-      relatedOpportunityId: updated.relatedOpportunityId,
-      eventType:
-        input.status === BlockerStatus.RESOLVED
-          ? "blocker_resolved"
-          : "blocker_status_updated",
-      blockerType: updated.blockerType,
-      title: updated.title,
-      severity: updated.severity,
-      resolutionNote: input.resolutionNote ?? updated.resolutionNote ?? null,
-    });
+    await recordBlockerStatusDelta(updated, input);
 
     if (!input.suppressEvolutionRefresh) {
       await refreshEvolutionState({
@@ -272,6 +281,43 @@ export async function updateBlockerStatus(input: MemoryActorContext & {
   }
 
   return updated;
+}
+
+export function persistBlockerStatus(
+  client: Pick<Prisma.TransactionClient, "blocker">, existing: Blocker, status: BlockerStatus,
+  resolutionNote?: string | null, now = new Date(),
+) {
+  return client.blocker.update({
+    where: { id: existing.id, workspaceId: existing.workspaceId },
+    data: blockerStatusData(existing, status, resolutionNote, now),
+  });
+}
+
+export function blockerStatusData(existing: Pick<Blocker, "resolutionNote" | "updatedAt">, status: BlockerStatus,
+  resolutionNote: string | null | undefined, now: Date) {
+  return { status, resolutionNote: resolutionNote ?? existing.resolutionNote,
+    resolvedAt: status === BlockerStatus.RESOLVED ? now : null,
+    updatedAt: new Date(Math.max(now.getTime(), existing.updatedAt.getTime() + 1)) };
+}
+
+export function blockerStatusEvent(previous: BlockerStatus, next: BlockerStatus) {
+  if (next === BlockerStatus.RESOLVED) return "blocker_resolved";
+  if (previous === BlockerStatus.RESOLVED && next === BlockerStatus.OPEN) return "blocker_reopened";
+  return "blocker_status_updated";
+}
+
+export function recordBlockerStatusDelta(
+  updated: Pick<Blocker, "id" | "relatedOpportunityId" | "status" | "blockerType" | "title" | "severity" | "resolutionNote">,
+  actor: Pick<MemoryActorContext, "workspaceId" | "actorUserId" | "actorType" | "sourcePage">,
+  client?: Prisma.TransactionClient,
+) {
+  return recordBlockerDelta({
+    workspaceId: actor.workspaceId, actorId: actor.actorUserId, actorType: actor.actorType ?? ActorType.USER,
+    sourcePage: actor.sourcePage, blockerId: updated.id, relatedOpportunityId: updated.relatedOpportunityId,
+    eventType: updated.status === BlockerStatus.RESOLVED ? "blocker_resolved" : "blocker_status_updated",
+    blockerType: updated.blockerType, title: updated.title, severity: updated.severity,
+    resolutionNote: updated.resolutionNote ?? null,
+  }, client, Boolean(client));
 }
 
 export function buildMeetingBlockerDrafts(input: MemoryActorContext & MeetingBlockerExtractionInput) {

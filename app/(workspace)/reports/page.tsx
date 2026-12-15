@@ -139,6 +139,11 @@ export default async function ReportsPage({ searchParams }: ReportsPageProps) {
         extensionTabs={reportsExtensions.tabs}
         english={english}
       />
+      {canManageWorkspaceInsights(membership.role) && (
+        <div>
+          <Link href="/reports/evolution" className="underline">{english ? "Evolution events" : "演进事件"}</Link>
+        </div>
+      )}
       <ReportsClient
         reports={reports.map((report) => ({
           ...report,

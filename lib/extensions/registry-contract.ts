@@ -1,5 +1,8 @@
 import "server-only";
 
+import type { Membership, Workspace } from "@prisma/client";
+import { z } from "zod";
+
 /**
  * lib/extensions/registry-contract.ts
  *
@@ -23,7 +26,10 @@ import type {
 } from "@/lib/bi-report-skill/types";
 import type { IndustryDemoPack } from "@/lib/demo/industry-fixtures/types";
 import type { SignalCollectionJob } from "@/lib/signal-collection/types";
+import { isCapabilityId, offeredBusinessActionCapabilitiesSchema } from "@/lib/ai-device/business-action-contract";
 import { PUBLIC_PAGE_PREFIXES, WORKSPACE_PAGE_PREFIXES } from "@/lib/auth/workspace-route-guard";
+import { isExternalMemberScopeKey } from "@/lib/auth/external-member-scope-key";
+import { BUSINESS_CAPABILITY_LABELS } from "@/lib/member-mcp/capability-catalog";
 import type { SeatDeviceAudienceOptionsContribution } from "@/lib/seat-device/contract";
 import type { LoginWorkspaceLabels } from "@/lib/auth/workspace-choices";
 import type { CustomerIntakeSource } from "@/features/opportunities/customer-intake";
@@ -197,6 +203,8 @@ export type PackContributions = {
    * surfaces fall back to the raw code when no label exists.
    */
   auditDisplayLabels?: AuditDisplayLabelContribution;
+  /** Display labels for business capabilities already offered to internal members by the workspace policy. */
+  businessCapabilityLabels?: ReadonlyArray<BusinessCapabilityLabelContribution>;
   /**
    * External member surfaces (lib/auth/external-member-scope.ts, **first wins** per scope). Core's session resolvers
    * refuse a membership whose `accessScope` is set everywhere; the registered surface gets the session only by naming
@@ -219,7 +227,37 @@ export type ExternalMemberSurfaceContribution = {
   scope: string;
   landingPath: string;
   pathPrefixes: ReadonlyArray<string>;
+  /** A closed list for the business-action credential family. Omission closes operator terminal access. */
+  businessActionCapabilities?: ReadonlyArray<string>;
 };
+
+export type BusinessCapabilityLabelMember = Readonly<
+  Pick<Membership, "id" | "workspaceId" | "userId" | "role" | "status" | "accessScope">
+>;
+
+export type BusinessCapabilityLabelContribution = {
+  /** Exact workspace IDs from trusted server composition. */
+  workspaceIds: ReadonlyArray<string>;
+  labels: ReadonlyArray<{ id: string; label: string }>;
+  /** Optional per-member display check. It never grants access to a business action. */
+  getAccess?: (member: BusinessCapabilityLabelMember, capabilityId: string) => boolean | Promise<boolean>;
+};
+
+type RegisteredBusinessCapabilityLabel = {
+  label: string;
+  getAccess?: BusinessCapabilityLabelContribution["getAccess"];
+};
+
+const businessCapabilityLabelSchema = z.strictObject({
+  workspaceIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/u)).min(1),
+  labels: z.array(z.strictObject({
+    id: z.string().refine(isCapabilityId),
+    label: z.string().min(1).max(80).refine((value) => value === value.trim() && !/\p{C}/u.test(value)),
+  })).min(1),
+  getAccess: z.custom<NonNullable<BusinessCapabilityLabelContribution["getAccess"]>>(
+    (value) => typeof value === "function",
+  ).optional(),
+});
 
 // ---------------------------------------------------------------------------
 // Process-singleton store.
@@ -252,6 +290,7 @@ type MutableStore = {
     sourcePages: Map<string, AuditDisplayLabel>;
   };
   externalMemberSurfaces: Map<string, ExternalMemberSurfaceContribution>;
+  businessCapabilityLabels: Map<string, Map<string, RegisteredBusinessCapabilityLabel>>;
   seatDeviceAudienceOptions: { packId: string; contribution: SeatDeviceAudienceOptionsContribution } | null;
   registeredPackIds: Set<string>;
 };
@@ -283,6 +322,7 @@ function emptyStore(): MutableStore {
       sourcePages: new Map(),
     },
     externalMemberSurfaces: new Map(),
+    businessCapabilityLabels: new Map(),
     seatDeviceAudienceOptions: null,
     registeredPackIds: new Set(),
   };
@@ -292,8 +332,10 @@ function emptyStore(): MutableStore {
 const STORE_KEY = "__helm_pack_registry_store__";
 function store(): MutableStore {
   const g = globalThis as unknown as Record<string, MutableStore | undefined>;
-  if (!g[STORE_KEY]) g[STORE_KEY] = emptyStore();
-  return g[STORE_KEY]!;
+  const current = (g[STORE_KEY] ??= emptyStore());
+  // A retained store may predate the label registry. Preserve its other contributions.
+  current.businessCapabilityLabels ??= new Map();
+  return current;
 }
 
 /**
@@ -306,6 +348,8 @@ export function registerPackContributions(
 ): void {
   const s = store();
   if (s.registeredPackIds.has(packId)) return;
+  const businessLabels = contributions.businessCapabilityLabels === undefined ? null
+    : resolveBusinessCapabilityLabelRegistration(contributions.businessCapabilityLabels, s.businessCapabilityLabels);
   // A second registration of audience options is refused before this pack stores anything. The first is stored
   // right away, before any other contribution can throw (an API route, say): a pack that declares audience options
   // must never end up registered without them, which approval would read as "no extension".
@@ -367,9 +411,52 @@ export function registerPackContributions(
       // First registration wins; a malformed surface is ignored, so its scope stays refused everywhere.
       if (usable && !s.externalMemberSurfaces.has(usable.scope)) s.externalMemberSurfaces.set(usable.scope, usable);
     }
+  if (businessLabels) s.businessCapabilityLabels = businessLabels;
 }
 
-const EXTERNAL_SCOPE = /^[a-z][a-z0-9-]{1,62}$/;
+function resolveBusinessCapabilityLabelRegistration(
+  contribution: unknown,
+  current: MutableStore["businessCapabilityLabels"],
+) {
+  const parsed = z.array(businessCapabilityLabelSchema).safeParse(contribution);
+  if (!parsed.success) throw new Error("Invalid business capability label contribution");
+  const registered = new Map(current);
+  for (const { workspaceIds, labels, getAccess } of parsed.data) {
+    for (const workspaceId of workspaceIds) {
+      const workspaceLabels = new Map(registered.get(workspaceId));
+      for (const { id, label } of labels) {
+        if (Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id) || workspaceLabels.has(id)) {
+          throw new Error("Conflicting business capability label contribution");
+        }
+        workspaceLabels.set(id, { label, getAccess });
+      }
+      registered.set(workspaceId, workspaceLabels);
+    }
+  }
+  return registered;
+}
+
+/** Read only for a capability already offered in this member's authenticated workspace. */
+export async function readRegisteredBusinessCapabilityLabel(
+  member: BusinessCapabilityLabelMember,
+  workspace: Readonly<Pick<Workspace, "id" | "status">>,
+  capabilityId: string,
+) {
+  if (member.status !== "ACTIVE" || (member.accessScope !== null && member.accessScope !== "")
+    || workspace.status !== "ACTIVE" || workspace.id !== member.workspaceId) return undefined;
+  const entry = store().businessCapabilityLabels.get(workspace.id)?.get(capabilityId);
+  if (!entry) return undefined;
+  const { id, workspaceId, userId, role, status, accessScope } = member;
+  try {
+    if (entry.getAccess && await entry.getAccess({ id, workspaceId, userId, role, status, accessScope }, capabilityId) !== true) {
+      return undefined;
+    }
+    return entry.label;
+  } catch {
+    return undefined;
+  }
+}
+
 const SURFACE_PATH = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/;
 /**
  * First path segments an extension surface may not claim: Core's own sign-in, setup and shell pages (an external
@@ -396,14 +483,19 @@ function isSurfacePath(path: unknown): path is string {
 function normalizeExternalMemberSurface(value: unknown): ExternalMemberSurfaceContribution | null {
   if (!value || typeof value !== "object") return null;
   const v = value as Record<string, unknown>;
-  if (typeof v.scope !== "string" || !EXTERNAL_SCOPE.test(v.scope)) return null;
+  if (!isExternalMemberScopeKey(v.scope)) return null;
   if (!Array.isArray(v.pathPrefixes) || v.pathPrefixes.length < 1 || v.pathPrefixes.length > 16) return null;
   if (!v.pathPrefixes.every(isSurfacePath)) return null;
   const prefixes = v.pathPrefixes as string[];
   if (!isSurfacePath(v.landingPath) || v.landingPath.split("/")[1] === "api") return null;
   const landing = v.landingPath;
   if (!prefixes.some((p) => landing === p || landing.startsWith(p + "/"))) return null;
-  return Object.freeze({ scope: v.scope, landingPath: landing, pathPrefixes: Object.freeze([...prefixes]) });
+  const capabilities = offeredBusinessActionCapabilitiesSchema.safeParse(v.businessActionCapabilities);
+  return Object.freeze({
+    scope: v.scope, landingPath: landing, pathPrefixes: Object.freeze([...prefixes]),
+    // A malformed opt-in closes this credential family without changing the browser surface.
+    ...(capabilities.success ? { businessActionCapabilities: Object.freeze(capabilities.data) } : {}),
+  });
 }
 
 const AUDIT_DISPLAY_LABEL_KINDS = [

@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getAuditWriteFailureSummary,
+  insertAuditLog,
   recordAuditWriteFailure,
   redactAuditWriteFailureMessage,
   resetAuditWriteFailureSummaryForTesting,
+  writeAuditLog,
 } from "@/lib/audit";
-import { ActorType } from "@prisma/client";
+import { ActorType, type Prisma } from "@prisma/client";
+import { runWithAuditTraceContext } from "@/lib/audit/trace-context";
 
 vi.mock("@/lib/db", () => ({
   db: {
@@ -15,9 +18,104 @@ vi.mock("@/lib/db", () => ({
   },
 }));
 
-vi.mock("@/lib/audit/trace-context", () => ({
-  getCurrentAuditTraceContext: vi.fn(() => null),
-}));
+const auditInput = {
+  workspaceId: "workspace-1",
+  actor: "Fixture actor",
+  actorType: ActorType.USER,
+  actionType: "FIXTURE_ACTION",
+  targetType: "Fixture",
+  targetId: "fixture-1",
+  summary: "Applied fixture action",
+};
+
+function auditClient() {
+  const row = { id: "audit-1" };
+  const create = vi.fn().mockResolvedValue(row);
+  const createMany = vi.fn().mockResolvedValue({ count: 1 });
+  const client = { auditLog: { create, createMany } } as unknown as Prisma.TransactionClient;
+  return { client, row, create, createMany };
+}
+
+describe("audit insertion", () => {
+  it("inserts one row without reading it and gives the legacy create the same payload and trace", async () => {
+    const { client, row, create, createMany } = auditClient();
+    const input = {
+      ...auditInput,
+      userId: "user-1",
+      sourcePage: "/fixture",
+      relatedObjectType: "FixtureParent",
+      relatedObjectId: "parent-1",
+      payload: { outcome: "applied", steps: [1, null] },
+      trace: { traceId: "explicit-trace" },
+    };
+
+    await runWithAuditTraceContext({
+      traceId: "ambient-trace",
+      requestId: "ambient-request",
+      parentEventId: "ambient-parent",
+    }, async () => {
+      await expect(insertAuditLog(input, { client })).resolves.toBeUndefined();
+      expect(create).not.toHaveBeenCalled();
+      expect(createMany).toHaveBeenCalledExactlyOnceWith({ data: [{
+        ...auditInput,
+        userId: "user-1",
+        sourcePage: "/fixture",
+        relatedObjectType: "FixtureParent",
+        relatedObjectId: "parent-1",
+        payload: '{\n  "outcome": "applied",\n  "steps": [\n    1,\n    null\n  ]\n}',
+        traceId: "explicit-trace",
+        requestId: "ambient-request",
+        parentEventId: "ambient-parent",
+      }] });
+
+      await expect(writeAuditLog(input, { client })).resolves.toBe(row);
+      expect(create).toHaveBeenCalledOnce();
+      expect(create.mock.calls[0]?.[0]).toStrictEqual({ data: createMany.mock.calls[0]?.[0].data[0] });
+      expect(createMany).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("preserves the legacy omission of nullable fields without a request trace", async () => {
+    const { client, create, createMany } = auditClient();
+    const input = { ...auditInput, userId: null, payload: null, sourcePage: null,
+      relatedObjectType: null, relatedObjectId: null, trace: null };
+
+    await insertAuditLog(input, { client });
+    await writeAuditLog(input, { client });
+
+    expect(createMany.mock.calls).toStrictEqual([[{ data: [{
+      ...auditInput,
+      userId: undefined,
+      payload: undefined,
+      sourcePage: undefined,
+      relatedObjectType: undefined,
+      relatedObjectId: undefined,
+      traceId: undefined,
+      requestId: undefined,
+      parentEventId: undefined,
+    }] }]]);
+    expect(create.mock.calls).toStrictEqual([[{ data: createMany.mock.calls[0]?.[0].data[0] }]]);
+  });
+
+  it.each([0, 2])("rejects an insert reporting %i rows without reading or retrying", async (count) => {
+    const { client, create, createMany } = auditClient();
+    createMany.mockResolvedValueOnce({ count });
+
+    await expect(insertAuditLog(auditInput, { client })).rejects.toThrow("audit_insert_count_invalid");
+    expect(createMany).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("propagates the original insert error without a fallback write", async () => {
+    const { client, create, createMany } = auditClient();
+    const failure = new Error("Fixture insert failed");
+    createMany.mockRejectedValueOnce(failure);
+
+    await expect(insertAuditLog(auditInput, { client })).rejects.toBe(failure);
+    expect(createMany).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+  });
+});
 
 describe("audit write failure observability", () => {
   afterEach(() => {

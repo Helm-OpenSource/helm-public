@@ -1,5 +1,5 @@
 import { SourceType, type ActorType } from "@prisma/client";
-import { splitIntoSentences } from "@/lib/memory/shared";
+import { meetingMemoryDraftTitle, splitIntoSentences } from "@/lib/memory/shared";
 
 export type MeetingBlockerExtractionInput = {
   workspaceId: string;
@@ -64,7 +64,7 @@ export function extractMeetingBlockerDrafts(input: MeetingBlockerExtractionInput
       actorUserId: input.actorUserId,
       actorType: input.actorType,
       sourcePage: input.sourcePage,
-      title: line.length > 18 ? `${line.slice(0, 18)}...` : line,
+      title: meetingMemoryDraftTitle(line),
       blockerType,
       blockerText: line,
       severity,

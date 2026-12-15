@@ -306,7 +306,7 @@ mysql("business action device pairing and claim", () => {
     const audits = await db.auditLog.count({ where: { workspaceId } });
     const live = {
       ok: true, userId: member.userId, membershipId, workspaceId, connectionId: connection.id, grantId: grant.id,
-      accessDigest: digestAiDeviceSecret(session.accessToken), scopes: offered.slice(0, 2), expiresAt: at(900),
+      accessDigest: digestAiDeviceSecret(session.accessToken), externalScope: null, scopes: offered.slice(0, 2), expiresAt: at(900),
     };
     expect(await classify(session.accessToken, at(10))).toEqual(live);
     expect(await db.$transaction((tx) => classifyBusinessActionAccessToken(session.accessToken, { client: tx, now: at(10) }))).toEqual(live);
@@ -551,8 +551,11 @@ mysql("business action device pairing and claim", () => {
     await claimed(live, at(100));
     await claimed(gone, at(100));
     await revokeMemberAgentConnection({ workspaceId, connectionId: gone.id, actor: member, now: at(110) });
-    // Revoking leaves the grant row; the credential dies because every use re-reads the connection.
-    expect(Object.keys(await readLiveBusinessSessions([live.id, gone.id], at(120))).sort()).toEqual([live.id, gone.id].sort());
+    // The settings list can still have a connection ID looked up before revocation.
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: gone.id } })).toMatchObject({ revokedAt: null });
+    expect(await readLiveBusinessSessions([live.id, gone.id], at(120))).toEqual({
+      [live.id]: at(100 + 12 * 3600).toISOString(),
+    });
 
     for (const actor of [member, approver]) {
       await signedIn(actor);
@@ -570,16 +573,20 @@ mysql("business action device pairing and claim", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: live.id, actor: member, now: at(300) });
   });
 
-  it("ends a live session through the settings route while the business channel is off, keeping the approval", async () => {
+  it("keeps the legacy settings action management-only even while the channel is off", async () => {
     const connection = await approved();
     const session = await claimed(connection, at(400));
-    await signedIn(member);
     vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
     try {
-      const response = await atClock(at(410), () => settingsRoute.POST(new Request(`${issuer}/api/settings/member-agent-connections`, {
+      const endSession = () => atClock(at(410), () => settingsRoute.POST(new Request(`${issuer}/api/settings/member-agent-connections`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ action: "end_session", connectionId: connection.id }),
       })));
+      await signedIn(member);
+      expect((await endSession()).status).toBe(409);
+      expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toBeNull();
+      await signedIn(approver);
+      const response = await endSession();
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ id: connection.id, status: "approved" });
     } finally {
@@ -588,7 +595,7 @@ mysql("business action device pairing and claim", () => {
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(at(410));
     expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
     const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_REVOKED" } });
-    expect(audit.userId).toBe(member.userId);
+    expect(audit.userId).toBe(approver.userId);
     expect(JSON.parse(audit.payload ?? "{}")).toEqual({ reason: "session_ended", approvalRevoked: false });
     expect(await classify(session.accessToken, at(420))).toEqual({ ok: false, code: "credential_revoked" });
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now: at(430) });

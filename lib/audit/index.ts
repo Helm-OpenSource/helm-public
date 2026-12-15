@@ -28,36 +28,44 @@ type AuditInput = {
   trace?: Partial<AuditTraceContext> | null;
 };
 
-export async function writeAuditLog(
-  input: AuditInput,
-  options?: { client?: Prisma.TransactionClient },
-) {
-  const client = options?.client ?? (await import("@/lib/db")).db;
+function auditLogData(input: AuditInput): Prisma.AuditLogCreateManyInput {
   const ambient = getCurrentAuditTraceContext();
   const trace = {
     traceId: input.trace?.traceId ?? ambient?.traceId ?? null,
     requestId: input.trace?.requestId ?? ambient?.requestId ?? null,
     parentEventId: input.trace?.parentEventId ?? ambient?.parentEventId ?? null,
   };
-  return client.auditLog.create({
-    data: {
-      workspaceId: input.workspaceId,
-      userId: input.userId ?? undefined,
-      actor: input.actor,
-      actorType: input.actorType,
-      actionType: input.actionType,
-      targetType: input.targetType,
-      targetId: input.targetId,
-      summary: input.summary,
-      payload: input.payload ? jsonStringify(input.payload) : undefined,
-      sourcePage: input.sourcePage ?? undefined,
-      relatedObjectType: input.relatedObjectType ?? undefined,
-      relatedObjectId: input.relatedObjectId ?? undefined,
-      traceId: trace.traceId ?? undefined,
-      requestId: trace.requestId ?? undefined,
-      parentEventId: trace.parentEventId ?? undefined,
-    },
-  });
+  return {
+    workspaceId: input.workspaceId,
+    userId: input.userId ?? undefined,
+    actor: input.actor,
+    actorType: input.actorType,
+    actionType: input.actionType,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    summary: input.summary,
+    payload: input.payload ? jsonStringify(input.payload) : undefined,
+    sourcePage: input.sourcePage ?? undefined,
+    relatedObjectType: input.relatedObjectType ?? undefined,
+    relatedObjectId: input.relatedObjectId ?? undefined,
+    traceId: trace.traceId ?? undefined,
+    requestId: trace.requestId ?? undefined,
+    parentEventId: trace.parentEventId ?? undefined,
+  };
+}
+
+export async function writeAuditLog(
+  input: AuditInput,
+  options?: { client?: Prisma.TransactionClient },
+) {
+  const client = options?.client ?? (await import("@/lib/db")).db;
+  return client.auditLog.create({ data: auditLogData(input) });
+}
+
+/** Write-only path for narrowly scoped database identities, with the same audit payload and trace rules. */
+export async function insertAuditLog(input: AuditInput, { client }: { client: Prisma.TransactionClient }) {
+  const inserted = await client.auditLog.createMany({ data: [auditLogData(input)] });
+  if (inserted.count !== 1) throw new Error("audit_insert_count_invalid");
 }
 
 // ---------------------------------------------------------------------------

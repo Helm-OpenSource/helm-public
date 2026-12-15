@@ -28,9 +28,12 @@ function overview(businessOn: boolean) {
   };
 }
 
-async function render(businessOn: boolean) {
+async function render(businessOn: boolean, data: ReturnType<typeof overview> & {
+  ownBusinessSessionRefs?: Record<string, string>;
+  ownBusinessSessionReceipts?: Array<{ receiptRef: string; endedAt: string }>;
+} = overview(businessOn)) {
   const fetch = vi.fn(async (_url: string, init?: RequestInit) => new Response(
-    JSON.stringify(init?.method === "POST" ? {} : overview(businessOn)), { status: 200 },
+    JSON.stringify(init?.method === "POST" ? {} : data), { status: 200 },
   ));
   vi.stubGlobal("fetch", fetch);
   const container = document.createElement("div");
@@ -55,6 +58,18 @@ function setValue(element: HTMLInputElement | HTMLSelectElement, value: string) 
 const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
 
 describe("member connection settings", () => {
+  it("shows the bound external scope and requested capabilities on the approval row", async () => {
+    const data = overview(true);
+    const external = { ...row("external-terminal", "external", "business_action", "requested"), externalMemberScope: "fixture-surface" };
+    data.approvable.connections.push(external);
+    const view = await render(true, data);
+    const approval = [...view.approvals.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("external-terminal"));
+    expect(approval?.cells[0]?.querySelector("div")?.textContent).toBe("外部成员 · fixture-surface");
+    expect(approval?.textContent).toContain("fixture.record.read");
+    expect(view.names("external-terminal")).toEqual(["批准", "驳回"]);
+    await view.done();
+  });
+
   it("never offers a member a decision on their own business request, and leaves other decisions as they were", async () => {
     const view = await render(true);
     expect(view.names("own-terminal")).toEqual([]);
@@ -99,15 +114,106 @@ describe("member connection settings", () => {
     await off.done();
   });
 
-  it("names every shared read scope in Chinese on the request form", async () => {
+  it("names all ten shared read scopes on the request form", async () => {
     const view = await render(false);
-    const form = view.container.querySelector("form")!;
-    const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
-    await act(async () => setValue(purpose, "shared_business_read"));
-    const labels = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent ?? "");
-    expect(labels).toHaveLength(10);
-    for (const label of labels) expect(label).toMatch(/^[\u4e00-\u9fff、]+$/);
-    await view.done();
+    try {
+      const form = view.container.querySelector("form")!;
+      await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
+      const labels = Array.from(form.querySelectorAll("fieldset label"));
+      expect(labels.map((label) => label.textContent)).toEqual([
+        "查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查看线路外呼计数",
+        "查看本人分派案件数", "查看计费钱包余额", "查看本人商机", "查看坐席拨号状态", "查看经营漏斗汇总",
+      ]);
+      expect(labels.filter((label) => label.querySelector<HTMLInputElement>("input")!.checked)
+        .map((label) => label.textContent)).toEqual(["查看接入身份"]);
+    } finally {
+      await view.done();
+    }
+  });
+
+  it("drops stale permissions when switching request purpose", async () => {
+    const view = await render(true);
+    try {
+      const form = view.container.querySelector("form")!;
+      const purpose = form.querySelector("select")!;
+      const scope = (label: string) => [...form.querySelectorAll("label")]
+        .find((element) => element.textContent?.startsWith(label))!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const switchPurpose = (value: string) => act(async () => setValue(purpose, value));
+
+      await act(async () => {
+        scope("同时申请写入").click();
+        scope("同时申请任务").click();
+      });
+      expect(scope("同时申请写入").checked).toBe(true);
+      expect(scope("同时申请任务").checked).toBe(true);
+
+      await switchPurpose("shared_business_read");
+      await act(async () => {
+        scope("查看管理报告").click();
+        scope("查看本人商机").click();
+      });
+      expect(scope("查看管理报告").checked).toBe(true);
+      expect(scope("查看本人商机").checked).toBe(true);
+
+      await switchPurpose("business_action");
+      await act(async () => scope("fixture.record.read").click());
+      expect(scope("fixture.record.read").checked).toBe(true);
+
+      await switchPurpose("shared_business_read");
+      expect(scope("查看管理报告").checked).toBe(false);
+      expect(scope("查看本人商机").checked).toBe(false);
+      expect(scope("查看接入身份").checked).toBe(true);
+
+      await switchPurpose("business_action");
+      expect(scope("fixture.record.read").checked).toBe(false);
+
+      await switchPurpose("member_collaboration");
+      expect(scope("同时申请写入").checked).toBe(false);
+      expect(scope("同时申请任务").checked).toBe(false);
+      expect(view.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    } finally {
+      await view.done();
+    }
+  });
+
+  it("preserves a failed shared request and restores its default after success", async () => {
+    const view = await render(true);
+    try {
+      const form = view.container.querySelector("form")!;
+      const [purpose, client] = [...form.querySelectorAll("select")];
+      const device = form.querySelector<HTMLInputElement>('input[placeholder="例如：办公室 MacBook"]')!;
+      const scope = (label: string) => [...form.querySelectorAll("fieldset label")]
+        .find((element) => element.textContent === label)!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+
+      await act(async () => setValue(purpose, "shared_business_read"));
+      await act(async () => setValue(client, "codex"));
+      await act(async () => setValue(device, "Fixture laptop"));
+      await act(async () => {
+        scope("查看接入身份").click();
+        scope("查看管理报告").click();
+      });
+      view.fetch.mockResolvedValueOnce(Response.json({ error: "TOO_MANY_OPEN" }, { status: 409 }));
+      await act(async () => form.requestSubmit());
+      await settle();
+      expect(scope("查看管理报告").checked).toBe(true);
+      expect(scope("查看接入身份").checked).toBe(false);
+      expect(device.value).toBe("Fixture laptop");
+
+      await act(async () => form.requestSubmit());
+      await settle();
+      expect(view.fetch.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => JSON.parse(String(init?.body))))
+        .toEqual(Array.from({ length: 2 }, () => ({
+          action: "request", clientType: "codex", deviceLabel: "Fixture laptop",
+          resourceType: "shared_business_read", scopeIds: ["management.report.read"],
+        })));
+      expect(scope("查看管理报告").checked).toBe(false);
+      expect(scope("查看接入身份").checked).toBe(true);
+      expect(device.value).toBe("");
+    } finally {
+      await view.done();
+    }
   });
 
   it("clears the requested capabilities once a terminal request is submitted", async () => {
@@ -131,4 +237,75 @@ describe("member connection settings", () => {
     expect(box().checked).toBe(false);
     await view.done();
   });
+});
+
+it.each([true, false])("requires personal selection and confirmation with the business channel open=%s", async (businessOn) => {
+  const selectedRef = "a".repeat(64);
+  const view = await render(businessOn, {
+    ...overview(businessOn),
+    mine: [
+      { ...row("own-other-terminal", "owner", "business_action", "approved"), deviceLabel: "Same terminal" },
+      { ...row("own-live-terminal", "owner", "business_action", "approved"), deviceLabel: "Same terminal" },
+    ],
+    ownBusinessSessionRefs: { "own-other-terminal": "b".repeat(64), "own-live-terminal": selectedRef },
+    ownBusinessSessionReceipts: [{ receiptRef: "synthetic-ended-session", endedAt: "2026-12-13T07:00:00.000Z" }],
+  });
+  const own = [...view.container.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("own-live-terminal"))!;
+  expect(Boolean(own.querySelector('a[href="/operator-device"]'))).toBe(businessOn);
+  const start = [...own.querySelectorAll("button")].find((button) => button.textContent === "结束会话")!;
+  const dialog = () => document.body.querySelector('[aria-label="确认结束本人终端会话"]');
+  const select = async () => act(async () => start.click());
+  const postCalls = () => view.fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+  await select();
+  expect(own.textContent).toContain("Same terminal");
+  expect(dialog()?.textContent).toContain("Same terminal");
+  expect(dialog()?.textContent).toContain("own-live-terminal");
+  expect(dialog()?.textContent).not.toContain("own-other-terminal");
+  expect(dialog()?.textContent).toContain("原批准会保留");
+  if (!businessOn) expect(dialog()?.textContent).toContain("通道开启后可使用本人密码重新配对");
+  expect(postCalls()).toHaveLength(0);
+  const cancel = [...dialog()!.querySelectorAll("button")].find((btn) => btn.textContent === "取消")!;
+  await act(async () => cancel.click());
+  expect(dialog()).toBeNull();
+  expect(postCalls()).toHaveLength(0);
+  await select();
+  const confirm = [...dialog()!.querySelectorAll("button")].find((btn) => btn.textContent === "确认结束")!;
+  await act(async () => confirm.click());
+  await settle();
+  expect(postCalls()).toHaveLength(1);
+  expect(JSON.parse(String(postCalls()[0][1]?.body))).toEqual({
+    action: "end_own_session", connectionId: "own-live-terminal", sessionRef: selectedRef,
+  });
+  expect(view.container.textContent).toContain("synthetic-ended-session");
+  await view.done();
+});
+
+it.each([true, false])("discards a rejected selection and shows the modal error even when reload succeeds=%s", async (reloadSucceeds) => {
+  const selection = { connectionId: "stale-terminal", sessionRef: "a".repeat(64) };
+  const data = {
+    ...overview(false),
+    mine: [row(selection.connectionId, "owner", "business_action", "approved"), row("other-terminal", "owner", "business_action", "approved")],
+    ownBusinessSessionRefs: { [selection.connectionId]: selection.sessionRef, "other-terminal": "b".repeat(64) },
+  };
+  const view = await render(false, data);
+  view.fetch.mockResolvedValueOnce(Response.json({ error: "STATE_CONFLICT" }, { status: 409 }));
+  if (reloadSucceeds) {
+    view.fetch.mockResolvedValueOnce(Response.json({ ...data, ownBusinessSessionRefs: { "other-terminal": "b".repeat(64) } }));
+  } else {
+    view.fetch.mockRejectedValueOnce(new Error("Fixture overview unavailable"));
+  }
+  const myTable = view.container.querySelector("table")!;
+  const endButton = (ref: string) => [...[...myTable.querySelectorAll("tr")]
+    .find((tr) => tr.textContent?.includes(ref))!.querySelectorAll("button")].find((button) => button.textContent === "结束会话");
+  const dialog = () => document.body.querySelector('[aria-label="确认结束本人终端会话"]')!;
+  await act(async () => endButton(selection.connectionId)!.click());
+  const confirm = [...dialog().querySelectorAll("button")].find((button) => button.textContent === "确认结束")!;
+  await act(async () => confirm.click());
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("状态已变化");
+  expect(confirm.disabled).toBe(true);
+  expect(endButton(selection.connectionId)).toBeUndefined();
+  expect(endButton("other-terminal")).toBeDefined();
+  await act(async () => confirm.click());
+  expect(view.fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "POST", "GET"]);
+  await view.done();
 });

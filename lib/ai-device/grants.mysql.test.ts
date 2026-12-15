@@ -45,7 +45,7 @@ mysql("shared AI grant persistence", () => {
     } });
     actor = { userId: user.id, name: user.name, role: WorkspaceRole.OWNER, membershipActive: true };
     const membership = await db.membership.create({
-      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: actor.role },
+      data: { workspaceId, userId: user.id, status: MembershipStatus.ACTIVE, role: actor.role, joinedAt: now },
     });
     membershipId = membership.id;
   });
@@ -278,6 +278,57 @@ mysql("shared AI grant persistence", () => {
     } finally {
       await revokeAiDevice(grant.refreshToken, now);
       await revokeMemberAgentConnection({ workspaceId, connectionId: pending.connection.id, actor, now });
+      await db.membership.update({ where: { id: membershipId }, data: { joinedAt: membership.joinedAt } });
+    }
+  });
+
+  it("refuses a new pairing with a previous membership approval but accepts a fresh approval", async () => {
+    const apply = async (time: Date) => {
+      const request = await requestMemberAgentConnection({
+        workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Membership fixture",
+        resourceType: "shared_business_read", scopeIds: ["identity.read"], now: time,
+      });
+      return decideMemberAgentConnection({ workspaceId, connectionId: request.id, actor, decision: "approve", now: time });
+    };
+    const stale = await apply(now);
+    const returnedAt = new Date(now.getTime() + 60_000);
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.ACTIVE, joinedAt: returnedAt } });
+    const connectionIds = [stale.id];
+    try {
+      const current = await apply(returnedAt);
+      connectionIds.push(current.id);
+      const source = "203.0.113.41";
+      const pair = await requestAiDevicePairing({ clientType: "codex", source, deviceLabel: "Rejoined fixture", now: returnedAt });
+      const session = await db.authSession.create({ data: {
+        userId: actor.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+        sessionKeyHash: digestAiDeviceSecret(`rejoined-${suffix}`), expiresAt: new Date(returnedAt.getTime() + 3_600_000),
+      } });
+      const input = {
+        authSessionId: session.id, userId: actor.userId, workspaceId, connectionId: current.id,
+        userCode: pair.userCode, source, now: returnedAt,
+      };
+      expect(await db.memberAgentConnection.findUniqueOrThrow({ where: { id: stale.id } }))
+        .toMatchObject({ status: "shared_approved", decidedAt: now });
+      await expect(lookupAiDevicePairing({ ...input, connectionId: stale.id })).rejects.toMatchObject({ code: "forbidden" });
+      const lookup = await lookupAiDevicePairing(input);
+      await expect(bindAiDevicePairing({
+        ...input, connectionId: stale.id, pairingId: lookup.pairingId, password: fixturePassword,
+      })).rejects.toMatchObject({ code: "forbidden" });
+      expect(await db.aiDeviceGrant.count({ where: { connectionId: stale.id } })).toBe(0);
+      expect(await db.$transaction(async tx => {
+        const identity = { subjectId: actor.userId, workspaceId, resource: audience, clientType: "codex" as const };
+        const member = await readApprovalMembership(tx, identity);
+        if (!member) throw new Error("Fixture member was not admitted");
+        return readApprovalProjection(tx, identity, member, returnedAt);
+      })).toMatchObject({ state: "approved", scopeIds: ["identity.read"] });
+      expect(await bindAiDevicePairing({ ...input, pairingId: lookup.pairingId, password: fixturePassword })).toEqual({ status: "bound" });
+      const answer = await claimAiDevice(pair.pollSecret, returnedAt);
+      expect(answer).toMatchObject({ status: "claimed", identity: { connectionId: current.id } });
+    } finally {
+      for (const connectionId of connectionIds)
+        await revokeMemberAgentConnection({ workspaceId, connectionId, actor, now: returnedAt });
+      await db.membership.update({ where: { id: membershipId }, data: { joinedAt: now } });
     }
   });
 

@@ -1,0 +1,26 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261213013000_memory_correction_payloads",
+  "summary": {
+    "zh": "扩大记忆纠正表的前值、后值及理由三列，使现有事实内容和理由可以完整保存。保留现有记录和空值。",
+    "en": "Widen the before, after, and reason columns of the memory correction table so the service can store complete fact snapshots and reasons. Preserve existing records and null values."
+  },
+  "ddl": [
+    { "table": "MemoryCorrection", "existingTable": true, "algorithm": "COPY", "lock": "SHARED", "rebuild": true }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "可以回退应用并保留扩宽的列。列中可能已经保存较长的历史，收窄会丢失数据。",
+      "en": "Roll back the application with the widened columns in place. Narrowing the columns could discard longer entries recorded after the migration."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "在同版本的合成库演练表复制并核对旧值逐字保留。复制期间允许读取，写入等待迁移完成。核对三列类型，再验证长内容与明细写入失败后的事实回滚。",
+      "en": "Rehearse the table copy on the matching MySQL version and compare existing values byte for byte. Reads remain available during the copy and writes wait for the migration. Verify the widened columns, long content, and fact rollback when the correction record fails."
+    }
+  ]
+}

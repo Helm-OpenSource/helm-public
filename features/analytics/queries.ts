@@ -3,7 +3,7 @@ import { db } from "@/lib/db";
 import { getMemoryExtractionQualityOverview } from "@/lib/evals/memory-evals";
 import { getRecommendationQualityOverview } from "@/lib/evals/recommendation-evals";
 import type { WorkspaceRole } from "@prisma/client";
-import { canReadWorkspaceActivityRecords } from "@/lib/auth/settings-governance";
+import { canReadWorkspaceActivityRecords, canReadWorkspaceAdminAudit } from "@/lib/auth/settings-governance";
 import { getLLMOverview } from "@/lib/observability/llm-metrics.service";
 import { safeParseJson } from "@/lib/utils";
 
@@ -20,8 +20,8 @@ function sumEditedApprovals(eventLogs: Array<{ eventName: string; metadata: stri
 }
 
 export async function getAnalyticsOverview(workspaceId: string, viewerRole: WorkspaceRole) {
-  // Member emails and the individual model calls are for admins.
-  const adminView = canReadWorkspaceActivityRecords(viewerRole);
+  const showMemberEmails = canReadWorkspaceAdminAudit(viewerRole);
+  const showRecentModelCalls = canReadWorkspaceActivityRecords(viewerRole);
   const today = startOfDay(new Date());
   const windowStart = startOfDay(subDays(today, 6));
   const windowEnd = endOfDay(new Date());
@@ -36,7 +36,7 @@ export async function getAnalyticsOverview(workspaceId: string, viewerRole: Work
         },
       },
       include: {
-        user: { select: { id: true, name: true, email: adminView } },
+        user: { select: { id: true, name: true, email: showMemberEmails } },
       },
       orderBy: [{ date: "asc" }],
     }),
@@ -51,7 +51,7 @@ export async function getAnalyticsOverview(workspaceId: string, viewerRole: Work
       orderBy: [{ createdAt: "desc" }],
       take: 200,
     }),
-    getLLMOverview(workspaceId, windowStart, { recentLogs: adminView }),
+    getLLMOverview(workspaceId, windowStart, { recentLogs: showRecentModelCalls }),
     getRecommendationQualityOverview(workspaceId, windowStart),
     getMemoryExtractionQualityOverview(workspaceId, windowStart),
   ]);
