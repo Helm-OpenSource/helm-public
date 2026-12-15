@@ -861,6 +861,16 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-ai-access-list.mysql.test.ts
 
+      - name: Verify own terminal session end receipts against MySQL
+        env:
+          HELM_SESSION_RECEIPT_MYSQL_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-session-receipt.mysql.test.ts
+
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 

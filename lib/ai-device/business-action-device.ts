@@ -19,6 +19,7 @@ import {
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionApproval,
+  type BusinessActionPolicy,
 } from "./business-action-contract";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
@@ -46,35 +47,55 @@ export type BusinessActionIdentity = {
   scopes: readonly string[];
 };
 
-// What a business-action credential needs from its connection at this moment:
-// an approval still in force, the same active membership and approved member
-// scope, and the live intersection of the granted capabilities. Pairing does
-// not consume an approval, so one decided before the member's current joining
-// no longer counts. Only the credential lifecycle omits the expected surface:
-// it checks the scope in the persisted approval without choosing a business surface.
-async function readBusinessActionCredentialStanding(
-  tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date, expectedScope?: string | null,
+// Pairing does not consume an approval. A decision made before the member
+// rejoined is no longer current, including when ending a session on the website.
+export async function resolveBusinessActionApprovalStanding(
+  row: StandingConnection, now: Date,
+  readMember: (scope: string | null) => ReturnType<typeof readDeviceMemberStanding> | Awaited<ReturnType<typeof readDeviceMemberStanding>>,
+  expectedScope?: string | null,
 ) {
   if (row.resourceType !== BUSINESS_ACTION_RESOURCE || row.clientType !== OPERATOR_CLI_CLIENT_TYPE
     || row.status !== ACTION_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
   const approval = readStoredBusinessActionApproval(row.scopesJson);
   if (!approval || (expectedScope !== undefined && approval.externalScope !== expectedScope)) return null;
-  const member = await readDeviceMemberStanding(tx, row, approval.externalScope);
+  const member = await readMember(approval.externalScope);
   if (!member || !row.decidedAt || row.decidedAt < member.generations.membershipJoinedAt) return null;
+  return { member, approval, notAfter: row.claimDeadlineAt.getTime() };
+}
+
+export function readBusinessActionApprovalStanding(
+  tx: Prisma.TransactionClient, row: StandingConnection, now: Date, expectedScope?: string | null,
+) {
+  return resolveBusinessActionApprovalStanding(row, now, (scope) => readDeviceMemberStanding(tx, row, scope), expectedScope);
+}
+
+export function readLiveBusinessActionApprovalScopes(
+  { approval, member }: NonNullable<Awaited<ReturnType<typeof resolveBusinessActionApprovalStanding>>>,
+  policy: BusinessActionPolicy,
+) {
+  const scopes = grantedBusinessCapabilities(approval.capabilities, policy);
+  if (member.externalScope === null) return scopes;
+  const offered = getRegisteredExternalMemberSurface(member.externalScope)?.businessActionCapabilities;
+  return offered ? scopes.filter((id) => offered.includes(id)) : [];
+}
+
+// Credentials also require a live intersection of the granted capabilities.
+// The credential lifecycle reads the persisted scope without choosing a business surface.
+async function readBusinessActionCredentialStanding(
+  tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date, expectedScope?: string | null,
+) {
+  const standing = await readBusinessActionApprovalStanding(tx, row, now, expectedScope);
+  if (!standing) return null;
+  const { member, notAfter } = standing;
   const policy = readBusinessActionPolicy(member.featureFlagsJson);
   if (!policy) return null;
-  let scopes = grantedBusinessCapabilities(approval.capabilities, policy);
-  if (member.externalScope !== null) {
-    const offered = getRegisteredExternalMemberSurface(member.externalScope)?.businessActionCapabilities;
-    if (!offered) return null;
-    scopes = scopes.filter((id) => offered.includes(id));
-  }
+  const scopes = readLiveBusinessActionApprovalScopes(standing, policy);
   if (scopes.length === 0) return null;
   const identity: BusinessActionIdentity = {
     subjectId: row.userId, membershipId: row.membershipId, workspaceId: row.workspaceId,
     connectionId: row.id, audience, scopes,
   };
-  return { identity, externalScope: member.externalScope, notAfter: row.claimDeadlineAt.getTime(), generations: member.generations };
+  return { identity, externalScope: member.externalScope, notAfter, generations: member.generations };
 }
 
 // The public service boundary still defaults to internal standing. Only an
@@ -205,7 +226,7 @@ const APPROVAL_REVOKING: ReadonlySet<BusinessRevokeReason> = new Set(["refresh_r
 export async function endBusinessActionInTx(
   tx: Prisma.TransactionClient,
   row: ConnectionRow,
-  input: { now: Date; reason: BusinessRevokeReason; by: { userId: string; name: string }; grant?: Grant },
+  input: { now: Date; reason: BusinessRevokeReason; by: { userId: string; name: string }; grant?: Grant; selfSessionRef?: string },
 ) {
   const { now, reason, by, grant } = input;
   if (grant) {
@@ -221,10 +242,10 @@ export async function endBusinessActionInTx(
       data: { status: "revoked", revokedAt: now, revokedByUserId: by.userId, version: { increment: 1 } },
     });
   }
-  await writeAuditLog({
+  return writeAuditLog({
     workspaceId: row.workspaceId, userId: by.userId, actor: by.name, actorType: "USER",
     actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection", targetId: row.id,
-    summary: "撤销业务操作终端凭据", payload: { reason, approvalRevoked },
+    summary: "撤销业务操作终端凭据", payload: { reason, approvalRevoked, ...(input.selfSessionRef && { selfSessionRef: input.selfSessionRef }) },
   }, { client: tx });
 }
 

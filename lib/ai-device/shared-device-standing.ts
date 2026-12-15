@@ -29,6 +29,16 @@ export async function readDeviceMemberStanding(
     }),
     tx.user.findUnique({ where: { id: row.userId }, select: { passwordSetAt: true } }),
   ]);
+  return projectDeviceMemberStanding(row, approvedExternalScope, workspace, membership, user);
+}
+
+export function projectDeviceMemberStanding(
+  row: Pick<StandingConnection, "workspaceId" | "userId">,
+  approvedExternalScope: string | null,
+  workspace: { status: string; slug: string; systemKey: string | null; featureFlagsJson: string | null } | null,
+  membership: { userId: string; workspaceId: string; status: string; accessScope: string | null; joinedAt: Date } | null,
+  user: { passwordSetAt: Date | null } | null,
+) {
   const externalScope = externalScopeOf(membership);
   if (!user || workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(workspace) || membership?.status !== MembershipStatus.ACTIVE
     || membership.userId !== row.userId || membership.workspaceId !== row.workspaceId || externalScope === "unknown" || externalScope !== approvedExternalScope) return null;

@@ -14,6 +14,7 @@ import {
 import { readLiveBusinessSessions } from "@/lib/ai-device/business-action-device";
 import { readAiDeviceConfig } from "@/lib/ai-device/device-contract";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
+import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { db } from "@/lib/db";
 import { listMemberResponsesNeedingHuman } from "@/lib/member-mcp/needs-human";
 import {
@@ -21,11 +22,14 @@ import {
   claimMemberAgentConnection,
   decideMemberAgentConnection,
   endBusinessActionSession,
+  endOwnBusinessActionSession,
   grantMemberApprover,
   listApprovableMemberAgentConnections,
   listMemberApproverGrants,
   listMyCapabilityCatalog,
   listMyMemberAgentConnections,
+  listOwnBusinessSessionRefs,
+  listOwnBusinessSessionReceipts,
   requestMemberAgentConnection,
   revokeMemberAgentConnection,
   revokeMemberApproverGrant,
@@ -45,6 +49,7 @@ const actionSchema = z.union([aiAccessRequestSchema, businessActionRequestSchema
   z.object({ action: z.literal("claim"), connectionId: id }).strict(),
   z.object({ action: z.literal("revoke"), connectionId: id }).strict(),
   z.object({ action: z.literal("end_session"), connectionId: id }).strict(),
+  z.object({ action: z.literal("end_own_session"), connectionId: id, sessionRef: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(),
   z.object({ action: z.literal("grant_approver"), approverUserId: id, groupTag: z.string().min(1).max(60) }).strict(),
   z.object({ action: z.literal("revoke_approver"), grantId: id }).strict(),
 ])]);
@@ -52,14 +57,14 @@ const actionSchema = z.union([aiAccessRequestSchema, businessActionRequestSchema
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
 
 async function currentActor() {
-  const { user, membership, workspace } = await getCurrentWorkspaceSession();
+  const { authSessionId, user, membership, workspace } = await getCurrentWorkspaceSession();
   const actor: MemberMcpActor = {
     userId: user.id,
     name: user.name,
     role: membership.role,
     membershipActive: membership.status === MembershipStatus.ACTIVE,
   };
-  return { actor, membership, workspace };
+  return { authSessionId, actor, membership, user, workspace };
 }
 
 // The whole management API is absent while the deployment switch is off, the
@@ -70,7 +75,7 @@ function runtimeOff() {
 
 export async function GET() {
   if (runtimeOff()) return jsonError("RUNTIME_DISABLED", 404);
-  const { actor, membership, workspace } = await currentActor();
+  const { actor, membership, user, workspace } = await currentActor();
   const now = new Date();
   const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
   const sharedPolicies = readSharedBusinessDestinationPolicies(workspace.featureFlagsJson);
@@ -95,6 +100,12 @@ export async function GET() {
     ? [...mine, ...approvable.connections]
       .filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved").map((row) => row.id)
     : [];
+  const [businessSessions, ownBusinessSessionRefs, ownBusinessSessionReceipts] = await Promise.all([
+    readLiveBusinessSessions(businessIds, now),
+    actor.membershipActive && ownSessionWebsiteOrigin()
+      ? listOwnBusinessSessionRefs(workspace, membership, user, now) : Promise.resolve({}),
+    actor.membershipActive ? listOwnBusinessSessionReceipts(workspace.id, actor.userId) : Promise.resolve([]),
+  ]);
   return Response.json(
     {
       runtimeEnabled: flags.enabled,
@@ -105,7 +116,9 @@ export async function GET() {
       endpointPath: MEMBER_MCP_ENDPOINT_PATH,
       viewerUserId: actor.userId,
       businessAction: businessPolicy && { capabilities: businessPolicy.capabilities },
-      businessSessions: await readLiveBusinessSessions(businessIds, now),
+      businessSessions,
+      ownBusinessSessionRefs,
+      ownBusinessSessionReceipts,
       mine,
       approvable,
       canManageApprovers: manager,
@@ -141,7 +154,7 @@ async function listGroupTags(workspaceId: string) {
 
 export async function POST(request: Request) {
   if (runtimeOff()) return jsonError("RUNTIME_DISABLED", 404);
-  const { actor, membership, workspace } = await currentActor();
+  const { authSessionId, actor, membership, workspace } = await currentActor();
   const parsed = actionSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return jsonError("INVALID_INPUT", 400);
   const body = parsed.data;
@@ -175,7 +188,13 @@ export async function POST(request: Request) {
       case "revoke":
         return ok(await revokeMemberAgentConnection({ workspaceId: workspace.id, connectionId: body.connectionId, actor }));
       case "end_session":
-        return ok(await endBusinessActionSession({ workspaceId: workspace.id, connectionId: body.connectionId, actor }));
+        return ok(await endBusinessActionSession({ workspaceId: workspace.id, connectionId: body.connectionId, actor, managementOnly: true }));
+      case "end_own_session": {
+        if (!isOwnSessionEndFromWebsite(request)) return jsonError("FORBIDDEN", 403);
+        return ok(await endOwnBusinessActionSession({
+          workspaceId: workspace.id, connectionId: body.connectionId, sessionRef: body.sessionRef, authSessionId, actor,
+        }));
+      }
       case "grant_approver":
         return ok(await grantMemberApprover({
           workspaceId: workspace.id,
@@ -197,6 +216,20 @@ export async function POST(request: Request) {
       return jsonError(error.code, status);
     }
     throw error;
+  }
+}
+
+function isOwnSessionEndFromWebsite(request: Request) {
+  if (request.headers.has("authorization") || request.headers.get("sec-fetch-site") !== "same-origin") return false;
+  const origin = ownSessionWebsiteOrigin();
+  return origin !== null && request.headers.get("origin") === origin;
+}
+
+function ownSessionWebsiteOrigin() {
+  try {
+    return resolveTrustedPublicOrigin(process.env);
+  } catch {
+    return null;
   }
 }
 
