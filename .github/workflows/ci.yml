@@ -773,6 +773,7 @@ jobs:
           root_password="$(openssl rand -hex 24)"
           echo "::add-mask::${app_password}"
           echo "::add-mask::${root_password}"
+          (umask 077; printf '%s\n' "${root_password}" >"${RUNNER_TEMP}/helm-delta-events-root")
           bootstrap_sql="$(mktemp)"
           chmod 600 "${bootstrap_sql}"
           {
@@ -789,7 +790,7 @@ jobs:
             # application user stays scoped to its own database.
             #
             # This is safe HERE and nowhere else: the container is ephemeral,
-            # loopback-only, and has exactly one non-root user. Do not copy this
+            # loopback-only, and uses isolated fixture users. Do not copy this
             # line to a server that outlives a job or serves anyone else.
             printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"
             printf "ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n" \
@@ -826,8 +827,24 @@ jobs:
       - name: Replay migrations on an empty database
         run: npx tsx prisma/setup-db.ts prepare
 
+      - name: Verify stored player-coach queues against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/helm-v2/player-coach-queue.mysql.test.ts
+
       - name: Verify the CAIO access token store against MySQL
         run: npm run test:caio-access-gateway:mysql
+
+      - name: Verify business-action device sessions against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-device.mysql.test.ts
 
       # Shares this job's MySQL 8.4 service and its already-migrated isolated
       # database rather than provisioning a second one. The suite inherits the
@@ -836,8 +853,51 @@ jobs:
       - name: Verify one-time auth code claims against MySQL
         run: npm run test:auth-verification-code:mysql
 
+      - name: Verify own business-action connection listings against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-ai-access-list.mysql.test.ts
+
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
+
+      - name: Verify operator terminal action confirmation against MySQL
+        env:
+          MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
+          HELM_CONFIRMATION_MYSQL_TEST: '1'
+        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts --config vitest.public.config.ts
+
+      - name: Verify terminal workspace reads against MySQL
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?Isolated MySQL database URL is required}"
+          IFS= read -r root_password <"${RUNNER_TEMP}/helm-delta-events-root"
+          reader_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${reader_password}"
+          {
+            printf "CREATE USER 'helm_delta_reader'@'%%' IDENTIFIED BY '%s';\n" "${reader_password}"
+            printf "GRANT SELECT (workspaceId, eventType, objectType, createdAt) ON \`%s\`.DeltaEvent TO 'helm_delta_reader'@'%%';\n" \
+              "${HELM_CI_MYSQL_DATABASE}"
+          } | MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          rm -f "${RUNNER_TEMP}/helm-delta-events-root"
+          reader_credential="helm_delta_reader:${reader_password}"
+          export DELTA_EVENT_READER_DATABASE_URL="mysql://${reader_credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          unset root_password reader_password reader_credential
+          export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"
+          npx --no-install vitest run --config vitest.public.config.ts \
+            lib/ai-device/business-action-workspace-read-routes.mysql.test.ts \
+            lib/ai-device/business-action-delta-events.mysql.test.ts
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-support-pack-reads.mysql.test.ts
+
+      - name: Remove isolated delta event bootstrap credential
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/helm-delta-events-root"
 
       - name: Verify durable CSV imports against MySQL
         env:
@@ -1783,8 +1843,9 @@ jobs:
   # starts the production bundle and drives the object-first wave-1 path
   # (contacts -> opportunity -> approval) and the mobile surface.
   browser-regression:
+    # Maintainers can request the full browser suite by rerunning CI on a labelled internal PR.
     if: >-
-      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'ci/core-jenkins-receipts' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && (github.head_ref == 'ci/core-jenkins-receipts' || github.run_attempt > 1) && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'ci:required-checks'))
     name: Browser Regression
     # Playwright 1.59.1 does not support Ubuntu 26.04 yet; keep the browser
     # runner on a supported image until the Playwright toolchain is upgraded.
@@ -1954,7 +2015,15 @@ jobs:
           PASSWORD_MANAGEMENT_DATABASE_URL: ${{ env.DATABASE_URL }}
         run: npx vitest run lib/db.test.ts lib/auth/session-read.mysql.test.ts lib/auth/password-management.mysql.test.ts lib/auth/session.test.ts features/auth/actions.test.ts lib/seat-device/password-write-gate.test.ts lib/seat-device/revocation-observer.test.ts lib/auth/external-member-scope.test.ts lib/auth/workspace-route-guard.test.ts --config vitest.public.config.ts --fileParallelism=false
       - run: npx playwright install --with-deps chromium
-      - name: Password management browser regression
+      - name: Password management browser regression (features enabled)
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
+          HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
+        run: npx playwright test tests/e2e/password-management.spec.ts
+      - name: Password management browser regression (default configuration)
+        env:
+          PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'false'
+          HELM_SEAT_DEVICE_AUTH_ENABLED: 'false'
         run: npx playwright test tests/e2e/password-management.spec.ts

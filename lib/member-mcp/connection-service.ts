@@ -97,13 +97,7 @@ function connectionScopes(row: ConnectionRow) {
 
 function resourceStatus(row: Pick<ConnectionRow, "resourceType" | "status" | "claimDeadlineAt" | "expiresAt">, now: Date) {
   if (row.resourceType === MEMBER_COLLABORATION_RESOURCE) return effectiveMemberConnectionStatus(row, now);
-  if (row.resourceType === BUSINESS_ACTION_RESOURCE) {
-    // An approval is not consumed by a device: it stays approved until its
-    // deadline so the member can pair again; sessions live on the grant row.
-    if (row.status === ACTION_REQUESTED) return "requested";
-    if (row.status === ACTION_APPROVED) return effectiveMemberConnectionStatus({ ...row, status: "approved" }, now);
-    return row.status === "revoked" || row.status === "rejected" ? row.status : null;
-  }
+  if (row.resourceType === BUSINESS_ACTION_RESOURCE) return businessActionApprovalState(row, now);
   if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE) return null;
   switch (row.status) {
     case SHARED_REQUESTED: return "requested";
@@ -113,6 +107,16 @@ function resourceStatus(row: Pick<ConnectionRow, "resourceType" | "status" | "cl
     case "rejected": return row.status;
     default: return null;
   }
+}
+
+export function businessActionApprovalState(
+  row: Pick<ConnectionRow, "status" | "claimDeadlineAt">,
+  now: Date,
+) {
+  if (row.status === ACTION_REQUESTED) return "requested";
+  // A device claim does not consume its approval. The grant has its own lifetime.
+  if (row.status === ACTION_APPROVED) return row.claimDeadlineAt && row.claimDeadlineAt > now ? "approved" : "claim_expired";
+  return row.status === "revoked" || row.status === "rejected" ? row.status : null;
 }
 
 export function serializeMemberAgentConnection(row: ConnectionRow, now: Date) {

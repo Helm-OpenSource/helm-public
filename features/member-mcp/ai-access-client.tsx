@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useState, useTransition } from "react";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
 import {
   BUSINESS_ACTION_RESOURCE, MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES,
