@@ -33,6 +33,8 @@ import {
 } from "@/lib/bi-report-skill/handoff-receipt";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { MeetingSuggestionAlreadyRegisteredError } from "@/lib/memory/meeting-suggestions";
+import { lockWorkspaceMeeting } from "@/lib/memory/meeting-write-lock";
 import { resolvePolicyDecision } from "@/lib/policies";
 import { getRejectionReasonLabel } from "@/lib/policies/rejection-reason";
 import {
@@ -90,6 +92,11 @@ type CreateGovernedActionOptions = {
    * post-commit side effects must never run inside a caller-owned transaction.
    */
   client?: Prisma.TransactionClient;
+  skipExistingMeetingSuggestion?: false;
+} | {
+  client?: never;
+  /** Meeting-page generation already skips existing titles. Recheck after taking the meeting lock. */
+  skipExistingMeetingSuggestion: true;
 };
 
 export class TransactionalGovernedActionMustRequireReviewError extends Error {
@@ -168,6 +175,10 @@ export async function createGovernedAction(
     actorType: input.actorType,
     english: input.english ?? false,
   });
+  const meetingId = input.meetingId;
+  if (options?.skipExistingMeetingSuggestion && (!meetingId || input.actionType !== ActionType.CREATE_TASK || options.client)) {
+    throw new Error("Meeting suggestion deduplication requires a standalone meeting task");
+  }
 
   const client = options?.client ?? db;
   const policy = await client.policyRule.findFirst({
@@ -197,7 +208,7 @@ export async function createGovernedAction(
     reason: decision.reason,
   };
 
-  const created = await client.actionItem.create({
+  const registerActionItem = (writer: Prisma.TransactionClient) => writer.actionItem.create({
     data: {
       workspaceId: input.workspaceId,
       meetingId: input.meetingId,
@@ -239,6 +250,17 @@ export async function createGovernedAction(
             : "approved",
     },
   });
+  const created = options?.skipExistingMeetingSuggestion && meetingId
+    ? await runWithWriteConflictRetry(() => db.$transaction(async tx => {
+        // Only the initial insert is locked. Approval and execution keep their ordinary workflow.
+        if (!await lockWorkspaceMeeting(tx, input.workspaceId, meetingId)) throw new Error("Meeting is no longer available");
+        const existing = await tx.actionItem.findMany({
+          where: { workspaceId: input.workspaceId, meetingId }, select: { title: true },
+        });
+        if (existing.some(action => action.title === input.title)) throw new MeetingSuggestionAlreadyRegisteredError();
+        return registerActionItem(tx);
+      }, { isolationLevel: "Serializable" }))
+    : await registerActionItem(client);
 
   await writeAuditLog(
     {

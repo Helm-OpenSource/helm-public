@@ -7,6 +7,8 @@ import {
   canRetainMeetingCsvOwner, meetingCsvCommitmentKey, meetingCsvFollowupPlaceholder, type MeetingCsvCommitmentReceipt,
 } from "@/lib/imports/meeting-csv-commitments";
 import { readMeetingCsvFactSource } from "@/lib/imports/meeting-csv-facts";
+import { meetingCsvSuggestionKey, type MeetingCsvSuggestionReceipt } from "@/lib/imports/meeting-csv-suggestions";
+import { meetingCsvSummaryKey, type MeetingCsvSummaryReceipt } from "@/lib/imports/meeting-csv-summary";
 
 export const meetingCsvErrors = [
   "missing_title", "invalid_date", "missing_notes", "value_too_long", "owner_unavailable", "contact_unavailable",
@@ -43,7 +45,7 @@ export async function createMeetingCsvRow(
   const row = readMeetingCsvRow(mapped, startsAt);
   const opportunities = row.opportunityTitle ? await tx.opportunity.findMany({
     where: { workspaceId, title: row.opportunityTitle }, take: 2,
-    select: { id: true, companyId: true, ownerId: true, riskLevel: true },
+    select: { id: true, companyId: true, ownerId: true, riskLevel: true, type: true },
   }) : [];
   if (row.opportunityTitle && opportunities.length !== 1) throw new InvalidMeetingCsvRow("opportunity_unavailable");
   const opportunity = opportunities[0];
@@ -82,7 +84,7 @@ export async function createMeetingCsvRow(
       startsAt: row.startsAt, endsAt: addHours(row.startsAt, 1), status: "COMPLETED",
       contacts: { connect: contacts.map(({ id }) => ({ id })) },
     },
-    select: { id: true },
+    select: { id: true, updatedAt: true },
   });
   await tx.meetingNote.create({
     data: {
@@ -115,6 +117,28 @@ export async function createMeetingCsvRow(
     data: {
       ...meetingCsvCommitmentKey(importRow.jobId, importRow.rowNumber), workspaceId,
       matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(ownership),
+    },
+  });
+  const suggestions: MeetingCsvSuggestionReceipt = {
+    origin: {
+      originalActions: row.actionTexts.length, opportunityType: opportunity?.type ?? null,
+      riskLevel: opportunity?.riskLevel ?? "MEDIUM", primaryContactId: participants[0]?.id ?? null,
+    },
+    phase: { stage: "pending" },
+  };
+  await tx.importItem.create({
+    data: {
+      ...meetingCsvSuggestionKey(importRow.jobId, importRow.rowNumber), workspaceId,
+      matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(suggestions),
+    },
+  });
+  const summary: MeetingCsvSummaryReceipt = {
+    initialMeetingUpdatedAt: meeting.updatedAt.toISOString(), phase: { stage: "pending" },
+  };
+  await tx.importItem.create({
+    data: {
+      ...meetingCsvSummaryKey(importRow.jobId, importRow.rowNumber), workspaceId,
+      matchStatus: ImportMatchStatus.SKIPPED, normalizedPayload: JSON.stringify(summary),
     },
   });
   return {
