@@ -29,6 +29,7 @@ import {
 } from "@/features/settings/formatters/governance-formatters";
 import type { SettingsClientProps } from "@/features/settings/types/settings-client-props";
 import { RECENT_AUDIT_LOOKBACK_DAYS } from "@/lib/audit/capped-count";
+import { OrgAdminSupportPackDownload } from "./org-admin-support-pack-download";
 import { Info } from "./settings-display";
 
 type SettingsOrganizationAudit = SettingsClientProps["data"]["organizationAudit"];
@@ -63,6 +64,7 @@ type RecentOrgAdminAuditProps = {
 };
 
 type OrgAdminGovernanceSupportPackProps = {
+  workspaceId: string;
   capabilities: OrgAdminGovernanceCapabilities;
   currentAuthSessionId: string | null;
   english: boolean;
@@ -161,6 +163,7 @@ export function OrgAdminGovernanceSupportPack({
   revokeAuthSession,
   revokeAuthSessionsByScope,
   rotateCurrentAuthSession,
+  workspaceId,
 }: OrgAdminGovernanceSupportPackProps) {
   return (
     <div className="space-y-3 border-t border-[color:var(--border)] pt-4">
@@ -176,9 +179,7 @@ export function OrgAdminGovernanceSupportPack({
           </p>
         </div>
         {capabilities.canReadOrganizationAudit && capabilities.canExportOrganizationSupportPack ? (
-          <Button variant="secondary" size="sm" href="/api/settings/org-admin/support-pack" data-testid="organization-support-pack-download">
-              {english ? "Download support pack" : "下载支持包"}
-            </Button>
+          <OrgAdminSupportPackDownload english={english} workspaceId={workspaceId} />
         ) : null}
       </div>
       {capabilities.canReadOrganizationAudit && organizationGovernance ? (
