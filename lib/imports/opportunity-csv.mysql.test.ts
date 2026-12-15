@@ -43,8 +43,8 @@ const endpoint = "https://site.example.test/api/imports/csv/";
 const body = (where: string, bearer: string, input: object) => new Request(endpoint + where, {
   method: "POST", headers: { Authorization: "Bearer " + bearer, "Content-Type": "application/json" }, body: JSON.stringify(input),
 });
-const lookup = (type: string, bearer: string, key: string) => new Request(endpoint + type + "?operationKey=" + encodeURIComponent(key), {
-  headers: { Authorization: "Bearer " + bearer },
+const lookup = (type: string, bearer: string, key: string, expectedHash?: string) => new Request(endpoint + type + "?operationKey=" + encodeURIComponent(key), {
+  headers: { Authorization: "Bearer " + bearer, ...(expectedHash !== undefined && { "X-Import-Expected-Hash": expectedHash }) },
 });
 
 (databaseUrl ? describe.sequential : describe.skip)("opportunity CSV import on MySQL", () => {
@@ -220,4 +220,46 @@ const lookup = (type: string, bearer: string, key: string) => new Request(endpoi
     expect(await previewCsvImportAction(input)).toMatchObject({ ok: false });
     expect(await workspaceCsvBrowserStateAction("opportunities", operationKey)).toEqual({ ok: false });
   });
+  it.each([
+    { type: "contacts", csvText: "name,companyName\nRecovery contact,Fixture company\n,Failure", preview: contactPreview, apply: contactImport, get: contactResult },
+    { type: "opportunities", csvText: "title,type,stage\nRecovery opportunity,CLIENT,NEW\n,CLIENT,NEW",
+      preview: previewRoute, apply: importRoute, get: resultRoute },
+  ])("proves the digest only on the authorized original $type receipt", async ({ type, csvText, preview, apply, get }) => {
+    const operationKey = randomUUID();
+    const plan = await preview(body(type + "/preview", adminToken, { csvText }));
+    expect(plan.status).toBe(200);
+    const { contentHash } = await plan.json();
+    const committed = await apply(body(type, adminToken, { csvText, expectedHash: contentHash, operationKey }));
+    expect(committed.status).toBe(200);
+    const receipt = await committed.json();
+    expect(receipt).toMatchObject({ state: "partial", totalRows: 2, created: 1, failed: 1 });
+    const initially = await counts();
+    const ordinary = await get(lookup(type, adminToken, operationKey));
+    expect(ordinary.headers.get("X-Import-Hash-Verified")).toBeNull();
+    expect(await ordinary.json()).toEqual(receipt);
+
+    const proof = await get(lookup(type, adminToken, operationKey, contentHash));
+    expect(proof.status).toBe(200);
+    expect(proof.headers.get("Cache-Control")).toBe("no-store");
+    expect(proof.headers.get("X-Import-Hash-Verified")).toBe("1");
+    expect(await proof.json()).toEqual(receipt);
+
+    const otherCsv = csvText.replace("Recovery", "Different");
+    const { contentHash: otherHash, totalRows } = await (await preview(body(type + "/preview", adminToken, { csvText: otherCsv }))).json();
+    expect(totalRows).toBe(receipt.totalRows);
+    const mismatch = await get(lookup(type, adminToken, operationKey, otherHash));
+    expect(mismatch.status).toBe(409);
+    expect(mismatch.headers.get("X-Import-Hash-Verified")).toBeNull();
+    expect(await mismatch.json()).toEqual({ error: { code: "operation_conflict" } });
+
+    expect((await get(lookup(type, adminToken, operationKey, "invalid"))).status).toBe(400);
+    expect((await get(lookup(type, adminToken, randomUUID(), contentHash))).status).toBe(404);
+    expect((await get(lookup(type, ownerToken, operationKey, contentHash))).status).toBe(404);
+    expect((await get(lookup(type, operatorToken, operationKey, contentHash))).status).toBe(403);
+    const wrongType = type === "contacts" ? "opportunities" : "contacts";
+    const wrongRoute = type === "contacts" ? resultRoute : contactResult;
+    expect((await wrongRoute(lookup(wrongType, adminToken, operationKey, contentHash))).status).toBe(404);
+    expect(await counts()).toEqual(initially);
+  });
+
 });
