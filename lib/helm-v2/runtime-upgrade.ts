@@ -14586,6 +14586,36 @@ export async function listProblemSpacesForWorkspace(input: {
   });
 }
 
+const TERMINAL_PROBLEM_SPACE_PAGE_SIZE = 20;
+
+export async function listTerminalProblemSpaces(input: {
+  workspaceId: string;
+  meetingId?: string;
+  cursor?: string;
+}) {
+  const { workspaceId, meetingId, cursor } = input;
+  const rows = await db.problemSpace.findMany({
+    where: {
+      workspaceId,
+      runtimeSession: { workspaceId },
+      meetingId,
+      id: cursor === undefined ? undefined : { gt: cursor },
+    },
+    orderBy: { id: "asc" },
+    select: { id: true, status: true, updatedAt: true },
+    take: TERMINAL_PROBLEM_SPACE_PAGE_SIZE + 1,
+  });
+  const page = rows.slice(0, TERMINAL_PROBLEM_SPACE_PAGE_SIZE);
+  return {
+    problemSpaces: page.map(({ id, status, updatedAt }) => ({
+      problemRef: id,
+      status,
+      updatedAt: updatedAt.toISOString(),
+    })),
+    nextCursor: rows.length > TERMINAL_PROBLEM_SPACE_PAGE_SIZE ? rows[TERMINAL_PROBLEM_SPACE_PAGE_SIZE - 1].id : null,
+  };
+}
+
 export async function assignProblemSpaceDri(input: {
   workspaceId: string;
   problemSpaceId: string;
