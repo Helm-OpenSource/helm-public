@@ -14,16 +14,19 @@ import { createBlocker } from "@/lib/memory/blocker.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
 import { correctMemoryFact, deleteMemoryFact, invalidateMemoryFact } from "@/lib/memory/correction.service";
+import { reviewMemoryDistillationCandidate } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { meetingFactLinkVersion, registerOrdinaryMeetingFactLink } from "@/lib/memory/meeting-fact-links";
 import { processMeetingMemory } from "@/lib/memory/meeting-memory-pipeline.service";
 import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
+import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-distillation";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
-  runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
+  runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
+  runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
 
@@ -52,7 +55,7 @@ it("runs the meeting suite after migration and does not register a public meetin
 });
 
 async function inTimezone<T>(
-  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers" | "commitments" | "timeline",
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers" | "commitments" | "timeline" | "activity",
   actor: WorkspaceCsvActor, input: object, referenceTime?: string,
 ) {
   const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
@@ -64,7 +67,7 @@ async function inTimezone<T>(
     const service = await import(${JSON.stringify(service)});
     const database = await import(${JSON.stringify(dbPath)});
     const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage, runMeetingCsvBlockerStage,
-      runMeetingCsvCommitmentStage, runMeetingCsvTimelineStage } = service.default ?? service;
+      runMeetingCsvCommitmentStage, runMeetingCsvTimelineStage, runMeetingCsvActivityStage } = service.default ?? service;
     const { db } = database.default ?? database;
     try {
       const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
@@ -84,6 +87,8 @@ async function inTimezone<T>(
         result = await runMeetingCsvCommitmentStage(actor, input.operationKey);
       } else if (operation === "timeline") {
         result = await runMeetingCsvTimelineStage(actor, input.operationKey);
+      } else if (operation === "activity") {
+        result = await runMeetingCsvActivityStage(actor, input.operationKey);
       } else {
         result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
       }
@@ -1542,5 +1547,346 @@ async function inTimezone<T>(
       }
       await checkLinks();
     }
+  }, 60_000);
+
+  it("advances the original related activity dates and preserves later dates under replay and concurrent meetings", async () => {
+    const start = new Date(date);
+    const later = new Date("2026-12-02T09:00:00Z");
+    const next = new Date("2026-12-04T09:00:00Z");
+    const company = await db.company.create({ data: { workspaceId, name: "Activity company fixture" } });
+    const opportunity = await db.opportunity.create({ data: { workspaceId, companyId: company.id, title: "Activity opportunity fixture",
+      type: "CLIENT", stage: "NEW", lastProgressAt: later, nextStepSummary: "Existing maintained next step",
+    } });
+    const contacts = await Promise.all([null, start, later].map((lastInteractionAt, index) => db.contact.create({
+      data: { workspaceId, name: `Activity person ${index}`, email: email(`activity-${index}`), companyId: company.id, lastInteractionAt },
+    })));
+    const line = (title: string, startsAt: string) =>
+      `${title},${startsAt},Internal fixture observation,"${contacts.map(contact => contact.email).join(",")}",${company.name},${opportunity.title}`;
+    const input = await command(meet(line("Initial activity", "2026-12-01T17:00:00+08:00")));
+    const imported = await importMeetingCsvRows(admin, input);
+    expect(await runMeetingCsvActivityStage(admin, input.operationKey)).toEqual(imported);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const initial = await inTimezone("Asia/Shanghai", "activity", admin, { operationKey: input.operationKey });
+    expect(initial).toMatchObject({ rows: [{ activity: {
+      stage: "ready", company: "advanced", contacts: { advanced: 1, preserved: 2 }, opportunity: "preserved",
+    } }] });
+    const timestamps = async () => [
+      (await db.company.findUniqueOrThrow({ where: { id: company.id } })).lastInteractionAt,
+      ...await Promise.all(contacts.map(async contact =>
+        (await db.contact.findUniqueOrThrow({ where: { id: contact.id } })).lastInteractionAt)),
+      (await db.opportunity.findUniqueOrThrow({ where: { id: opportunity.id } })).lastProgressAt,
+    ];
+    expect(await timestamps()).toEqual([start, start, start, later, later]);
+    const concurrent = [];
+    for (const [index, instant] of [next, later].entries()) {
+      const operation = await command(meet(line(`Concurrent activity ${index}`, instant.toISOString())));
+      await importMeetingCsvRows(admin, operation);
+      await runMeetingCsvFactStage(admin, operation.operationKey);
+      concurrent.push(operation.operationKey);
+    }
+    const results = await Promise.all(concurrent.map(key => runMeetingCsvActivityStage(admin, key)));
+    expect(results.every(result => result.rows[0].status === "created" && result.rows[0].activity?.stage === "ready")).toBe(true);
+    expect(await timestamps()).toEqual([next, next, next, next, next]);
+    expect(await db.opportunity.findUniqueOrThrow({ where: { id: opportunity.id } })).toMatchObject({
+      nextStepSummary: opportunity.nextStepSummary,
+    });
+    expect(await inTimezone("UTC", "activity", admin, { operationKey: input.operationKey })).toEqual(initial);
+    expect(await timestamps()).toEqual([next, next, next, next, next]);
+  }, 60_000);
+
+  it("rolls back all linked dates on a failed row and recovers it under the same authorized number", async () => {
+    const company = await db.company.create({ data: { workspaceId, name: "Retry activity company" } });
+    const opportunity = await db.opportunity.create({ data: { workspaceId, companyId: company.id, title: "Retry activity opportunity",
+      type: "CLIENT", stage: "NEW",
+    } });
+    const [contact, archived] = await Promise.all(["retry-activity", "archived-activity"].map(label => db.contact.create({
+      data: { workspaceId, companyId: company.id, name: label, email: email(label) },
+    })));
+    const input = await command(meet(
+      `Unlinked activity,${date},Internal fixture text`,
+      `Reversible activity,${date},Internal fixture text,${contact.email},${company.name},${opportunity.title}`,
+      `Archived participant,${date},Internal fixture text,${archived.email},${company.name}`,
+      `Changed meeting date,${date},Internal fixture text,,${company.name}`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [, failedId, , changedId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    await db.contact.update({ where: { id: archived.id }, data: { archivedAt: new Date() } });
+    await db.meeting.update({ where: { id: changedId }, data: { startsAt: new Date("2026-12-02T09:00:00Z") } });
+    const item = await db.importItem.findFirstOrThrow({ where: { workspaceId, externalType: "meeting", mappedObjectId: failedId } });
+    const writeback = async () => [
+      (await db.company.findUniqueOrThrow({ where: { id: company.id } })).lastInteractionAt,
+      (await db.contact.findUniqueOrThrow({ where: { id: contact.id } })).lastInteractionAt,
+      (await db.opportunity.findUniqueOrThrow({ where: { id: opportunity.id } })).lastProgressAt,
+    ];
+    const audit = { workspaceId, actionType: "MEETING_CSV_ACTIVITY_STAGED" };
+    const event = { workspaceId, eventName: "meeting_csv_activity_staged" };
+    const beforeLogs = await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })]);
+    await expect(runMeetingCsvActivityStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvActivityStage(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvActivityStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_activity_event_test\`
+      CHECK (eventName <> 'meeting_csv_activity_staged' OR targetId <> '${item.id}')`);
+    try {
+      const partial = await runMeetingCsvActivityStage(admin, input.operationKey);
+      expect(partial.rows).toMatchObject([
+        { activity: { stage: "ready", company: "unlinked", contacts: { advanced: 0, preserved: 0 }, opportunity: "unlinked" } },
+        { activity: { stage: "failed" } },
+        { activity: { stage: "source_changed" } },
+        { activity: { stage: "source_changed" } },
+      ]);
+      expect(await writeback()).toEqual([null, null, null]);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })])).toEqual(beforeLogs.map(count => count + 1));
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_activity_event_test`");
+    }
+
+    const membership = await db.membership.findFirstOrThrow({ where: { workspaceId, userId: admin.userId } });
+    await db.membership.update({ where: { id: membership.id }, data: { role: "MEMBER" } });
+    try {
+      await expect(runMeetingCsvActivityStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await writeback()).toEqual([null, null, null]);
+    } finally {
+      await db.membership.update({ where: { id: membership.id }, data: { role: membership.role } });
+    }
+    const resumed = await runMeetingCsvActivityStage(admin, input.operationKey);
+    expect(resumed.rows[1]).toMatchObject({ activity: {
+      stage: "ready", company: "advanced", contacts: { advanced: 1, preserved: 0 }, opportunity: "advanced",
+    } });
+    expect(await writeback()).toEqual(Array(3).fill(new Date(date)));
+    expect(await db.contact.findUniqueOrThrow({ where: { id: archived.id } })).toMatchObject({ lastInteractionAt: null });
+    expect(await runMeetingCsvActivityStage(admin, input.operationKey)).toEqual(resumed);
+    expect(await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })])).toEqual(beforeLogs.map(count => count + 2));
+    const recorded = await db.auditLog.findFirstOrThrow({ where: { ...audit, targetId: item.id } });
+    const telemetry = await db.eventLog.findFirstOrThrow({ where: { ...event, targetId: item.id } });
+    const outcome = { company: "advanced", contacts: { advanced: 1, preserved: 0 }, opportunity: "advanced" };
+    expect(JSON.parse(recorded.payload ?? "")).toEqual(outcome);
+    expect(JSON.parse(telemetry.metadata ?? "")).toEqual(outcome);
+    expect(JSON.stringify(resumed)).not.toContain(company.name);
+  }, 60_000);
+
+  it("keeps the latest activity dates when ordinary meeting processing and CSV touch the same records", async () => {
+    const earlier = new Date("2026-12-01T09:00:00Z");
+    const later = new Date("2026-12-03T09:00:00Z");
+    for (const order of ["csv-first", "ordinary-first", "concurrent"] as const) {
+      const company = await db.company.create({ data: { workspaceId, name: `Shared activity company ${order}` } });
+      const contact = await db.contact.create({
+        data: { workspaceId, companyId: company.id, name: `Shared activity participant ${order}`, email: email(`shared-${order}`) },
+      });
+      const nextAction = "Call to discuss the current requirements";
+      const previousSummary = "Existing maintained next step";
+      const opportunity = await db.opportunity.create({ data: {
+        workspaceId, companyId: company.id, title: `Shared activity opportunity ${order}`, type: "CLIENT", stage: "NEW",
+        nextAction, nextStepSummary: previousSummary,
+      } });
+      const meeting = await db.meeting.create({ data: {
+        workspaceId, companyId: company.id, opportunityId: opportunity.id, ownerId: admin.userId,
+        status: "COMPLETED", title: `Older ordinary meeting ${order}`, startsAt: earlier, endsAt: new Date(earlier.getTime() + 1_800_000),
+        contacts: { connect: { id: contact.id } },
+        note: { create: { workspaceId, summary: "市场情况", keyDecisions: "会议结束" } },
+      } });
+      const input = await command(meet(
+        `Newer CSV meeting,${later.toISOString()},市场情况,${contact.email},${company.name},${opportunity.title}`,
+      ));
+      await importMeetingCsvRows(admin, input);
+      await runMeetingCsvFactStage(admin, input.operationKey);
+      const asOrdinary = async () => {
+        const result = await processMeetingMemory({
+          workspaceId, meetingId: meeting.id, actorUserId: admin.userId, actorType: "USER",
+          actorName: "Synthetic meeting owner", sourcePage: "/meetings", suppressEvolutionRefresh: true,
+        });
+        expect(result.commitments).toEqual([]);
+      };
+      const asCsv = async () => {
+        const result = await runMeetingCsvActivityStage(admin, input.operationKey);
+        expect(result.rows).toMatchObject([{ activity: { stage: "ready" } }]);
+      };
+      const check = async (startsAt: Date, summary: string) => {
+        expect(await db.company.findUniqueOrThrow({ where: { id: company.id } })).toMatchObject({ lastInteractionAt: startsAt });
+        expect(await db.contact.findUniqueOrThrow({ where: { id: contact.id } })).toMatchObject({ lastInteractionAt: startsAt });
+        expect(await db.opportunity.findUniqueOrThrow({ where: { id: opportunity.id } })).toMatchObject({
+          lastProgressAt: startsAt, nextStepSummary: summary,
+        });
+      };
+      if (order === "csv-first") {
+        await asCsv();
+        await check(later, previousSummary);
+        await asOrdinary();
+      } else if (order === "ordinary-first") {
+        await asOrdinary();
+        await check(earlier, nextAction);
+        await asCsv();
+      } else {
+        await Promise.all([asOrdinary(), asCsv()]);
+      }
+      await check(later, nextAction);
+      expect(await db.auditLog.count({ where: { workspaceId, targetId: meeting.id, actionType: "MEETING_MEMORY_PROCESSED" } })).toBe(1);
+      expect(await db.eventLog.count({ where: { workspaceId, targetId: meeting.id, eventName: "meeting_memory_processed" } })).toBe(1);
+    }
+  }, 60_000);
+
+  it("resumes only the failed distillation object, retaining human decisions and the original object scope", async () => {
+    const company = await db.company.create({ data: { workspaceId, name: "Review candidate company" } });
+    const otherCompany = await db.company.create({ data: { workspaceId, name: "Unrelated initialized company" } });
+    const scope = { workspaceId, objectType: "COMPANY", objectId: company.id } as const;
+    const note = "公司内部资源安排已经确认。";
+    const loadFacts = async (title: string) => {
+      const input = await command(meet(`${title},${date},${note},,${company.name}`));
+      const imported = await importMeetingCsvRows(admin, input);
+      const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+      await runMeetingCsvFactStage(admin, input.operationKey);
+      return { operationKey: input.operationKey, meetingId };
+    };
+    const first = await loadFacts("First original candidate source");
+    const second = await loadFacts("Second original candidate source");
+    const selected = await db.importItem.findFirstOrThrow({
+      where: { workspaceId, externalType: "meeting", mappedObjectId: second.meetingId },
+    });
+    expect(await db.memoryFact.count({ where: { ...scope, sourceId: { in: [first.meetingId, second.meetingId] } } })).toBe(2);
+    await db.memoryFact.create({ data: {
+      workspaceId, objectType: "COMPANY", objectId: otherCompany.id, factType: "SUMMARY", sourceType: "MEETING_NOTE",
+      sourceId: second.meetingId, title: "Later unrelated fixture fact", content: "Later unrelated fixture fact",
+    } });
+    const audit = { workspaceId, actionType: "MEETING_CSV_DISTILLATION_STAGED", targetId: selected.id };
+    const event = { workspaceId, eventName: "meeting_csv_distillation_staged", targetId: selected.id };
+    await expect(runMeetingCsvDistillationStage(other, second.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvDistillationStage(external, second.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvDistillationStage(viewer, second.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_distill_event_test\`
+      CHECK (eventName <> 'meeting_csv_distillation_staged' OR targetId <> '${selected.id}' OR metadata NOT LIKE '%"COMPANY"%')`);
+    try {
+      const partial = await runMeetingCsvDistillationStage(admin, second.operationKey);
+      expect(partial.rows).toMatchObject([{ distillation: {
+        stage: "failed", objects: 2, processed: 1, failed: 1, candidates: 0, created: 0,
+      } }]);
+      expect(await readMeetingCsvProgress(admin, second.operationKey)).toEqual(partial);
+      expect(await db.memoryDistillationCandidate.count({ where: scope })).toBe(0);
+      expect(await db.auditLog.count({ where: audit })).toBe(1);
+      expect(await db.eventLog.count({ where: event })).toBe(1);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_distill_event_test`");
+    }
+
+    const memberWhere = { workspaceId_userId: { workspaceId, userId: admin.userId } };
+    await db.membership.update({ where: memberWhere, data: { role: "MEMBER" } });
+    try {
+      await expect(runMeetingCsvDistillationStage(admin, second.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await db.memoryDistillationCandidate.count({ where: scope })).toBe(0);
+    } finally {
+      await db.membership.update({ where: memberWhere, data: { role: "ADMIN" } });
+    }
+    const [resumed, otherWorker] = await Promise.all(Array.from({ length: 2 }, () => runMeetingCsvDistillationStage(admin, second.operationKey)));
+    expect(otherWorker).toEqual(resumed);
+    expect(resumed.rows).toMatchObject([{ distillation: {
+      stage: "ready", objects: 2, processed: 2, failed: 0, candidates: 1, created: 1, updated: 0, omitted: 0, reviewed: 0,
+    } }]);
+    expect(await db.auditLog.count({ where: audit })).toBe(2);
+    expect(await db.eventLog.count({ where: event })).toBe(2);
+    const candidate = await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope });
+    expect(candidate).toMatchObject({ status: "PENDING_REVIEW", repeatCount: 2 });
+    expect(JSON.parse(candidate.sourceRefs)).toEqual([`MEETING_NOTE:${first.meetingId}`, `MEETING_NOTE:${second.meetingId}`].sort());
+    expect(await runMeetingCsvDistillationStage(admin, second.operationKey)).toEqual(resumed);
+    expect(await db.memoryDistillationCandidate.findMany({ where: scope })).toEqual([candidate]);
+
+    const third = await loadFacts("Another authorized source");
+    const refreshed = await runMeetingCsvDistillationStage(admin, first.operationKey);
+    expect(refreshed.rows).toMatchObject([{ distillation: { stage: "ready", updated: 1, created: 0 } }]);
+    expect(await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope })).toMatchObject({
+      id: candidate.id, status: "PENDING_REVIEW", repeatCount: 3,
+    });
+    const reason = "Synthetic reviewer judgment";
+    await Promise.all([
+      reviewMemoryDistillationCandidate({
+        workspaceId, candidateId: candidate.id, actorUserId: other.userId, actorType: "USER",
+        actorName: "Synthetic authorized reviewer", sourcePage: "/memory", decision: "reject", reason,
+      }),
+      runMeetingCsvDistillationStage(admin, third.operationKey),
+    ]);
+    const reviewed = await db.memoryDistillationCandidate.findFirstOrThrow({ where: scope });
+    expect(reviewed).toMatchObject({ id: candidate.id, status: "REJECTED", decisionReason: reason, decidedByUserId: other.userId });
+    expect(JSON.parse(reviewed.auditPayload ?? "")).toMatchObject({ decision: "reject", reason });
+    const fourth = await loadFacts("An authorized follow-up");
+    const factCount = await db.memoryFact.count({ where: scope });
+    const subsequent = await runMeetingCsvDistillationStage(admin, fourth.operationKey);
+    expect(subsequent.rows).toMatchObject([{ distillation: { stage: "ready", created: 0, updated: 0, omitted: 1, reviewed: 1 } }]);
+    expect(await db.memoryFact.count({ where: scope })).toBe(factCount);
+    expect(await db.memoryDistillationCandidate.findMany({ where: scope })).toEqual([reviewed]);
+    expect(JSON.stringify({ resumed, subsequent })).not.toContain(candidate.id);
+    expect(JSON.stringify({ resumed, subsequent })).not.toContain(note);
+  }, 60_000);
+
+  it("recovers a provable legacy distillation selection and closes changed or unproven sources", async () => {
+    const input = await command(meet(
+      `Proven old meeting,${date},市场情况`,
+      `Unproven old meeting,${date},市场情况`,
+      `Source changed afterward,${date},市场情况`,
+      `Legacy source reached the proof limit,${date},已经确认第一项备案。已经确认第二项说明。已经确认第三项资料。已经确认第四项检查。已经确认第五项范围。已经确认第六项交付。已经确认第七项安排。`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(imported);
+    const [, , changed] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const phaseRows = { workspaceId, importJobId: job.id };
+    const boundedProof = await db.importItem.findFirstOrThrow({ where: { ...phaseRows, externalType: "meeting_fact_links", externalId: "5" } });
+    expect(readMeetingCsvFactLinksReceipt(boundedProof.normalizedPayload)?.sourceFacts).toHaveLength(6);
+    expect(await db.importItem.deleteMany({ where: { ...phaseRows, externalType: "meeting_distillation", externalId: { in: ["2", "3", "5"] } } }))
+      .toMatchObject({ count: 3 });
+    expect(await db.importItem.deleteMany({ where: { ...phaseRows, externalType: "meeting_fact_links", externalId: "3" } }))
+      .toMatchObject({ count: 1 });
+    await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "An edited meeting note." } });
+    const result = await runMeetingCsvDistillationStage(admin, input.operationKey);
+    expect(result.rows).toMatchObject([
+      { distillation: { stage: "ready", processed: 1, candidates: 0 } },
+      { distillation: { stage: "scope_unproven", nextAction: "review_meeting_distillation_scope", processed: 0, candidates: 0 } },
+      { distillation: { stage: "source_changed", processed: 0, candidates: 0 } },
+      { distillation: { stage: "scope_unproven", nextAction: "review_meeting_distillation_scope", processed: 0, candidates: 0 } },
+    ]);
+    expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(result);
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(result);
+  }, 60_000);
+
+  it("selects the same eight related objects from the ordinary and CSV meeting entries", async () => {
+    const contacts = [];
+    for (let rank = 1; rank <= 9; rank++) {
+      contacts.push(await db.contact.create({ data: {
+        workspaceId, name: `Related fact attendee ${rank}`, email: email(`p${rank}`),
+      } }));
+    }
+    const input = await command(meet(
+      `Meeting with nine linked attendees,${date},市场情况,"${contacts.map(contact => contact.email).join(";")}"`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    for (const rank of [5, 2, 9, 1, 8, 4, 6, 3, 7]) {
+      const day = rank === 8 ? 7 : rank;
+      await db.memoryFact.create({ data: {
+        id: `z-related-fact-${10 - rank}-${suffix}`, workspaceId, objectType: "CONTACT", objectId: contacts[rank - 1].id,
+        factType: "NEXT_STEP", title: "Recorded note evidence", content: `Recorded observation for attendee ${rank}`,
+        sourceType: "MEETING_NOTE", sourceId: meetingId, status: "ACTIVE", createdAt: new Date(`2026-01-0${day}T09:00:00Z`),
+      } });
+    }
+    await runMeetingCsvFactStage(admin, input.operationKey);
+    const csv = await runMeetingCsvDistillationStage(admin, input.operationKey);
+    expect(csv.rows).toMatchObject([{ distillation: { stage: "ready", objects: 8, processed: 8 } }]);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const receipt = await db.importItem.findFirstOrThrow({
+      where: { workspaceId, importJobId: job.id, externalType: "meeting_distillation", externalId: "2" },
+    });
+    const expected = [1, 2, 3, 4, 5, 6, 8, 7].map(rank => ({ objectType: "CONTACT", objectId: contacts[rank - 1].id }));
+    expect(readMeetingCsvDistillationReceipt(receipt.normalizedPayload)?.subjects.map(({ objectType, objectId }) => ({ objectType, objectId })))
+      .toEqual(expected);
+    const ordinaryWhere = { workspaceId, actionType: "MEMORY_DISTILLATION_CANDIDATES_SYNCED", sourcePage: "/meetings" };
+    const prior = new Set((await db.auditLog.findMany({ where: ordinaryWhere, select: { id: true } })).map(event => event.id));
+    await processMeetingMemory({
+      workspaceId, meetingId, actorType: "USER", actorName: "Synthetic meeting owner", actorUserId: admin.userId,
+      sourcePage: "/meetings", suppressEvolutionRefresh: true,
+    });
+    const ordinary = (await db.auditLog.findMany({ where: ordinaryWhere, select: { id: true, targetId: true } }))
+      .filter(event => !prior.has(event.id)).map(event => event.targetId).sort();
+    expect(ordinary).toEqual(expected.map(subject => `${subject.objectType}:${subject.objectId}`).sort());
+    expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(csv);
+    expect(await db.importItem.findUniqueOrThrow({ where: { id: receipt.id } })).toEqual(receipt);
   }, 60_000);
 });
