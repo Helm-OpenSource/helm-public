@@ -26,6 +26,8 @@ const policy = {
   businessActionCapabilities: [
     "platform.blocker.list", "platform.commitment.list", "platform.llm-log.list",
     "platform.conversation-capture.get", "fixture.internal.catalog",
+    "platform.blocker.status-read", "platform.blocker.change-status",
+    "platform.commitment.status-read", "platform.commitment.change-status",
   ],
 };
 
@@ -69,7 +71,7 @@ test("members see their own workspace capabilities and explicitly request unappr
   const otherMine = await member(otherWorkspaceId, userId);
   const other = await member(workspaceId, otherUserId, "ADMIN");
   const connection = async (
-    m: typeof mine, capability: string, status: string,
+    m: typeof mine, capability: string | string[], status: string,
     overrides: { decidedAt?: Date; claimDeadlineAt?: Date; destinationPolicyRef?: string; deviceLabel?: string } = {},
   ) => {
     const isShared = status.startsWith("shared_");
@@ -79,12 +81,17 @@ test("members see their own workspace capabilities and explicitly request unappr
       deviceLabel: m.id === mine.id ? "Previous synthetic device" : "Other private device",
       deviceRef: `fixture:${randomUUID()}`,
       resourceType: isShared ? "shared_business_read" : "business_action",
-      scopesJson: JSON.stringify([capability]), status, requestedAt: now, decidedAt: now, claimDeadlineAt: future,
+      scopesJson: JSON.stringify(Array.isArray(capability) ? capability : [capability]), status, requestedAt: now, decidedAt: now, claimDeadlineAt: future,
       ...(isShared && { destinationPolicyRef: "synthetic-destination" }),
       ...overrides,
     } });
   };
-  await connection(mine, "platform.blocker.list", "action_approved");
+  // One approved device can hold multiple scopes. Keep room for the new application.
+  await connection(mine, [
+    "platform.blocker.list", "platform.blocker.status-read", "platform.blocker.resolve",
+  ], "action_approved");
+  await connection(mine, "platform.blocker.change-status", "action_requested");
+  await connection(otherMine, "platform.commitment.change-status", "action_approved");
   await connection(mine, "platform.conversation-capture.get", "action_approved", { claimDeadlineAt: yesterday });
   await connection(mine, "platform.commitment.list", "action_approved", { decidedAt: yesterday });
   await connection(otherMine, "platform.commitment.list", "action_approved");
@@ -130,6 +137,12 @@ test("members see their own workspace capabilities and explicitly request unappr
 
   const catalog = page.getByRole("region", { name: "本工作区可申请能力" });
   const row = (label: string) => catalog.getByRole("listitem").filter({ hasText: label });
+  await expect(row("查询阻碍状态")).toContainText("已批准");
+  await expect(row("更改阻碍状态")).toContainText("审批中");
+  await expect(row("查询承诺状态")).toContainText("未授权");
+  await expect(row("更改承诺状态")).toContainText("未授权");
+  await expect(row("解决阻碍")).toHaveCount(0);
+  await expect(catalog).not.toContainText(/platform\.(blocker|commitment)\.(status-read|change-status|resolve)/);
   await expect(row("查看阻碍")).toContainText("已批准");
   await expect(row("查看承诺")).toContainText("未授权");
   await expect(row("查看会话采集")).toContainText("未授权");
@@ -197,6 +210,12 @@ test("members see their own workspace capabilities and explicitly request unappr
   await catalog.getByRole("button", { name: "申请查看模型调用日志" }).click();
   await expect(page.getByLabel("接入用途")).toHaveValue("business_action");
   await expect(page.getByRole("checkbox", { name: "查看模型调用日志" })).toBeChecked();
+  for (const label of ["查询阻碍状态", "更改阻碍状态", "查询承诺状态", "更改承诺状态"]) {
+    const capability = page.getByRole("checkbox", { name: label, exact: true });
+    await expect(capability).toBeVisible();
+    await expect(capability).not.toBeChecked();
+  }
+  await expect(page.getByRole("checkbox", { name: "解决阻碍", exact: true })).toHaveCount(0);
   await expect(page.getByPlaceholder("例如：办公室 MacBook")).toBeFocused();
   expect(requests).toEqual([]);
   await expect(row("查看模型调用日志")).toContainText("未授权");
@@ -212,6 +231,12 @@ test("members see their own workspace capabilities and explicitly request unappr
   await page.setViewportSize({ width: 1280, height: 850 });
   await page.reload();
   await expect(row("查看模型调用日志")).toContainText("审批中");
+  await expect(row("查询阻碍状态")).toContainText("已批准");
+  await expect(row("更改阻碍状态")).toContainText("审批中");
+  await expect(row("查询承诺状态")).toContainText("未授权");
+  await expect(row("更改承诺状态")).toContainText("未授权");
+  await expect(row("解决阻碍")).toHaveCount(0);
+  await expect(catalog).not.toContainText(/platform\.(blocker|commitment)\.(status-read|change-status|resolve)/);
   await expect(row("查看阻碍")).toContainText("已批准");
   await expectNoPageOverflow();
   const recordsTable = records.getByRole("table");
