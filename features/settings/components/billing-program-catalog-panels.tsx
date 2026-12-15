@@ -1,10 +1,9 @@
 "use client";
 
-import Link from "next/link";
 import type { ReactNode } from "react";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   partnerProgramStatusLabels,
@@ -64,9 +63,7 @@ export function BillingProgramCatalogPanels({
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-3">
               <p className="text-sm font-semibold text-[color:var(--foreground)]">{english ? "Published programs" : "当前开放的合作项目"}</p>
-              <Button asChild variant="ghost" size="sm">
-                <Link href="/programs">{english ? "Open public catalog" : "打开公开目录"}</Link>
-              </Button>
+              <Button variant="ghost" size="sm" href="/programs">{english ? "Open public catalog" : "打开公开目录"}</Button>
             </div>
             {data.partnerPrograms.length ? (
               data.partnerPrograms.map((program) => (

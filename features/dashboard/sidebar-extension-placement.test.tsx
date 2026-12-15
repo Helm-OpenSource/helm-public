@@ -4,10 +4,11 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { DemoMode } from "@/lib/demo/demo-modes";
 import type { WorkspaceNavExtensionCluster } from "@/lib/extensions/registry";
 import type { MemberRoleHomeWorkstation } from "@/lib/shell/member-role-home";
 
-const uiState = vi.hoisted(() => ({ controlTowerHome: false }));
+const uiState = vi.hoisted(() => ({ controlTowerHome: false, pilotMode: false, demoMode: null as DemoMode | null }));
 
 vi.mock("next/navigation", () => ({
   usePathname: () => "/dashboard",
@@ -20,12 +21,12 @@ vi.mock("@/components/providers/workspace-ui-provider", async () => {
     useWorkspaceUi: () => ({
       locale: "zh-CN",
       messages: getUiMessages("zh-CN"),
-      pilotMode: false,
+      pilotMode: uiState.pilotMode,
       featureFlags: {
         ...defaultWorkspaceFeatureFlags,
         controlTowerHome: uiState.controlTowerHome,
       },
-      demoMode: null,
+      demoMode: uiState.demoMode,
       canAccessTenantHealth: false,
       isHelmReserved: false,
     }),
@@ -110,13 +111,16 @@ function renderSidebar(input: {
   clusters: ReadonlyArray<WorkspaceNavExtensionCluster>;
   workstation?: MemberRoleHomeWorkstation | null;
   canReviewGovernedActions?: boolean;
+  pendingApprovals?: number;
+  hasUnreadReminders?: boolean;
   memberMailEnabled?: boolean;
 }) {
   uiState.controlTowerHome = input.controlTowerHome;
   return render(
     <Sidebar
       workspaceName="Sample workspace"
-      pendingApprovals={0}
+      pendingApprovals={input.pendingApprovals ?? 0}
+      hasUnreadReminders={input.hasUnreadReminders ?? false}
       navExtensionClusters={input.clusters}
       showCaioPrimaryNavigation={false}
       canReviewGovernedActions={input.canReviewGovernedActions ?? false}
@@ -146,6 +150,42 @@ function extensionHrefs(cluster: WorkspaceNavExtensionCluster) {
 afterEach(() => {
   cleanup();
   uiState.controlTowerHome = false;
+  uiState.pilotMode = false;
+  uiState.demoMode = null;
+});
+
+describe("sidebar attention cards", () => {
+  it.each([
+    { pilot: true, demo: false, unread: false },
+    { pilot: false, demo: true, unread: false },
+    { pilot: true, demo: true, unread: true },
+    { pilot: false, demo: false, unread: true },
+  ])("shows workspace modes independently of reminders (%o)", ({ pilot, demo, unread }) => {
+    uiState.pilotMode = pilot;
+    uiState.demoMode = demo ? "sales" : null;
+    renderSidebar({ controlTowerHome: false, clusters: [], hasUnreadReminders: unread });
+    expect(Boolean(screen.queryByText("试点模式"))).toBe(pilot);
+    expect(Boolean(screen.queryByText("商务转化演示"))).toBe(demo);
+    expect(Boolean(screen.queryByText("客户推进样例"))).toBe(demo && unread);
+  });
+
+  it.each([
+    { hasUnreadReminders: false, pendingApprovals: 0, canReviewGovernedActions: true, showReview: false },
+    { hasUnreadReminders: true, pendingApprovals: 0, canReviewGovernedActions: true, showReview: false },
+    { hasUnreadReminders: false, pendingApprovals: 2, canReviewGovernedActions: true, showReview: true },
+    { hasUnreadReminders: true, pendingApprovals: 2, canReviewGovernedActions: true, showReview: true },
+    { hasUnreadReminders: false, pendingApprovals: 2, canReviewGovernedActions: false, showReview: false },
+  ])("uses unread reminders and authorized pending reviews independently (%o)", ({
+    hasUnreadReminders, pendingApprovals, canReviewGovernedActions, showReview,
+  }) => {
+    renderSidebar({
+      controlTowerHome: false, clusters: [], hasUnreadReminders, pendingApprovals, canReviewGovernedActions,
+    });
+
+    expect(Boolean(screen.queryByText("经营控制层"))).toBe(hasUnreadReminders);
+    expect(Boolean(screen.queryByText("待你点的复核"))).toBe(showReview);
+    expect(Boolean(screen.queryByRole("link", { name: "去复核" }))).toBe(showReview);
+  });
 });
 
 describe("getSidebarExtensionPlacement", () => {

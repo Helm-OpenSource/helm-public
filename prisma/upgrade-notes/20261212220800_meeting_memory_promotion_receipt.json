@@ -1,0 +1,34 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261212220800_meeting_memory_promotion_receipt",
+  "summary": {
+    "zh": "新增会议运行时记忆提升的操作及逐项回执。历史业务表保持原样，无回填。",
+    "en": "Adds operation and item receipts for meeting runtime memory promotion. Existing business tables are untouched and no receipt is inferred for historical data."
+  },
+  "ddl": [
+    { "table": "RuntimeMemoryPromotionOperation", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false },
+    { "table": "RuntimeMemoryPromotionItem", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "关闭该具名入口并回退代码，保留回执作审计及前向恢复。",
+      "en": "Close the named entry and revert the application while preserving receipts for audit and forward recovery."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [{
+    "key": "HELM_BUSINESS_ACTION_ROUTES",
+    "codeDefault": "",
+    "enablePrerequisites": [{
+      "zh": "迁移完成并配置受管连接的具名权限后再添加对应的终端路由。",
+      "en": "Add the corresponding terminal route entries after migration and review of the named scopes for managed connections."
+    }]
+  }],
+  "verification": [
+    {
+      "zh": "隔离验证同号重试仍按原会话、候选和 UTC 日恢复，指标结算失败不会回滚已出具的逐项回执。",
+      "en": "Verify that retry retains the session, candidates, and UTC date, and that an interruption in metric settlement does not roll back item receipts."
+    }
+  ]
+}

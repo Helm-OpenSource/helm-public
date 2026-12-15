@@ -1,14 +1,14 @@
 "use client";
 
-import type { Dispatch, SetStateAction } from "react";
-import { EmptyState } from "@/components/shared/empty-state";
+import { Collapse } from "antd";
+import { Button as AntButton, Card as AntCard, Descriptions, Modal } from "antd";
+import { useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { formatShellAlertText } from "@/components/layout/alert-display-copy";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { TabsContent } from "@/components/ui/tabs";
+import { Button } from "@/components/ui/antd-action-button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "antd";
+import { Select } from "antd";
 import { accessStateLabels } from "@/features/settings/formatters/labels";
 import type { SettingsClientProps } from "@/features/settings/types/settings-client-props";
 import {
@@ -45,6 +45,8 @@ type OrganizationDraft = {
 };
 
 type AccountSettingsTabProps = {
+  securityControls?: ReactNode;
+  mailboxControls?: ReactNode;
   createOrganization: () => void;
   crmSources: SettingsClientProps["data"]["importSources"];
   data: AccountTabData;
@@ -63,6 +65,8 @@ type AccountSettingsTabProps = {
 };
 
 export function AccountSettingsTab({
+  securityControls,
+  mailboxControls,
   createOrganization,
   crmSources,
   data,
@@ -79,6 +83,7 @@ export function AccountSettingsTab({
   setSelectedWorkspaceId,
   switchOrganization,
 }: AccountSettingsTabProps) {
+  const [switchOpen, setSwitchOpen] = useState(false);
   const canManageWorkspaceSetup = data.organizationSummary.canManageWorkspaceSetup;
   const settingsAdminView = data.organizationSummary.settingsAdminView ?? true;
   const auditEvents7dLabel = formatCappedAuditCount(
@@ -107,110 +112,17 @@ export function AccountSettingsTab({
   );
 
   return (
-    <TabsContent value="account">
-      <Card>
-        <CardHeader>
-          <CardTitle>{english ? "Recent notifications" : "最近通知"}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {data.notifications.length ? (
-            data.notifications.map((notification) => (
-              <div key={notification.id} className="theme-surface-panel rounded-2xl px-4 py-4">
-                <p className="font-medium text-[color:var(--foreground)]">
-                  {formatShellAlertText(notification.title, english)}
-                </p>
-                <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
-                  {formatShellAlertText(notification.body, english)}
-                </p>
-                <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
-                  {formatAccountDateLabel(notification.createdAt, english)}
-                </p>
-              </div>
-            ))
-          ) : (
-            <EmptyState
-              title={english ? "No notifications yet" : "还没有通知"}
-              description={
-                english
-                  ? "Approval reminders, high-risk opportunities and meeting prompts will accumulate here."
-                  : "审批提醒、高风险机会和会议提醒会在这里沉淀。"
-              }
-            />
-          )}
-        </CardContent>
-      </Card>
+    <div className="flex min-w-0 flex-col gap-4">
+      <AntCard size="small" classNames={{ body: "flex min-w-0 flex-col gap-3" }} title={english ? "Workspace and account" : "工作区与账号"}>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[color:var(--border)] py-2">
+          <strong className="text-sm font-semibold">{english ? "Switch organization" : "切换组织"}</strong>
+          <AntButton onClick={() => setSwitchOpen(true)}>{english ? "Switch" : "切换"}</AntButton>
+        </div>
+        {securityControls}
+        <Collapse size="small" items={[{ key: "details", label: <>{english ? "Organization and services" : "组织与服务设置"}</>, children: <>
 
-      <div className="grid gap-6 lg:grid-cols-[1fr_0.9fr]">
-        <Card>
-          <CardHeader>
-            <CardTitle>{english ? "Organization switching" : "组织切换"}</CardTitle>
-            <CardDescription>
-              {english
-                ? "Switch which organization you're working in."
-                : "切换当前在哪个组织里工作。"}
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <Select value={selectedWorkspaceId} onValueChange={setSelectedWorkspaceId}>
-              <SelectTrigger
-                aria-label={english ? "Active organization" : "当前组织"}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {data.organizations.map((organization) => (
-                  <SelectItem key={organization.workspaceId} value={organization.workspaceId}>
-                    {organization.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <div className="grid gap-3 md:grid-cols-2">
-              {data.organizations.map((organization) => (
-                <div
-                  key={organization.workspaceId}
-                  className={`theme-surface-panel rounded-2xl px-4 py-4 ${
-                    organization.workspaceId === data.organizationSummary.activeWorkspaceId
-                      ? "ring-1 ring-[color:var(--border-strong)]"
-                      : ""
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="text-sm font-semibold text-[color:var(--foreground)]">{organization.name}</p>
-                    <Badge
-                      variant={
-                        organization.workspaceId === data.organizationSummary.activeWorkspaceId
-                          ? "approval"
-                          : "neutral"
-                      }
-                    >
-                      {organization.workspaceId === data.organizationSummary.activeWorkspaceId
-                        ? english
-                          ? "Active"
-                          : "当前组织"
-                        : english
-                          ? "Available"
-                          : "可切换"}
-                    </Badge>
-                  </div>
-                  <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
-                    {roleLabelsByLocale[organization.role]} ·{" "}
-                    {accessStateLabels[organization.accessState][english ? "en" : "zh"]} ·{" "}
-                    {english ? `${organization.memberCount} members` : `${organization.memberCount} 位成员`}
-                  </p>
-                </div>
-              ))}
-            </div>
-            <Button
-              onClick={switchOrganization}
-              disabled={pending || selectedWorkspaceId === data.organizationSummary.activeWorkspaceId}
-            >
-              {english ? "Switch active organization" : "切换当前组织"}
-            </Button>
-          </CardContent>
-        </Card>
-
-        <Card>
+          <div className="flex min-w-0 flex-col gap-3">
+            <Card>
           <CardHeader>
             <CardTitle>{english ? "Create another organization" : "创建新组织"}</CardTitle>
           </CardHeader>
@@ -233,9 +145,7 @@ export function AccountSettingsTab({
             </Button>
           </CardContent>
         </Card>
-      </div>
-
-      {settingsAdminView ? (
+            {settingsAdminView ? (
         <Card>
           <CardHeader>
             <CardTitle>{english ? "Governance and compliance boundary" : "治理与合规边界"}</CardTitle>
@@ -303,17 +213,8 @@ export function AccountSettingsTab({
           </CardContent>
         </Card>
       ) : null}
+            {settingsAdminView ? (
 
-      {settingsAdminView ? (
-      <details className="rounded-[28px] border border-[color:var(--border)] bg-[color:var(--surface)] px-4 py-4">
-        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold text-[color:var(--foreground)] marker:content-none [&::-webkit-details-marker]:hidden">
-          <span>
-            {english ? "Advanced: judgement service settings" : "高级：判断服务设置"}
-          </span>
-          <span className="rounded-full border border-[color:var(--border)] px-2.5 py-1 text-xs font-medium text-[color:var(--muted-foreground)]">
-            {english ? "Open when configuring" : "配置时展开"}
-          </span>
-        </summary>
       <Card className="mt-4">
         <CardHeader>
           <CardTitle>{english ? "Judgement service status" : "判断服务状态"}</CardTitle>
@@ -394,100 +295,36 @@ export function AccountSettingsTab({
             <div className="mt-3 grid gap-3 md:grid-cols-2">
               <div className="space-y-2">
                 <p className="text-xs text-[color:var(--muted-foreground)]">{english ? "Service source" : "服务来源"}</p>
-                <Select
-                  value={llmDraft.provider}
-                  disabled={!canManageWorkspaceSetup}
-                  onValueChange={(value) =>
+                <Select virtual={false} value={llmDraft.provider} disabled={!canManageWorkspaceSetup} onChange={(value) =>
                     setLlmDraft((previous) => ({
                       ...previous,
                       provider: value === "qwen" ? "qwen" : "openai",
                     }))
-                  }
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="openai">OpenAI Compatible (Local / OpenAI)</SelectItem>
-                    <SelectItem value="qwen">Qwen (DashScope)</SelectItem>
-                  </SelectContent>
-                </Select>
+                  } options={[{ value: "openai", label: "OpenAI Compatible (Local / OpenAI)" }, { value: "qwen", label: "Qwen (DashScope)" }]} />
               </div>
               <div className="space-y-2">
                 <p className="text-xs text-[color:var(--muted-foreground)]">{english ? "Default service" : "默认服务"}</p>
-                <Select
-                  value={llmDraft.defaultModel}
-                  disabled={!canManageWorkspaceSetup}
-                  onValueChange={(value) => setLlmDraft((previous) => ({ ...previous, defaultModel: value }))}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {mergedModelOptions.map((option) => (
-                      <SelectItem key={`default-${option.value}`} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Select virtual={false} value={llmDraft.defaultModel} disabled={!canManageWorkspaceSetup} onChange={(value) => setLlmDraft((previous) => ({ ...previous, defaultModel: value }))} options={[...((mergedModelOptions.map((option) => (
+                      ({ value: option.value, label: option.label })
+                    ))) ?? [])]} />
               </div>
               <div className="space-y-2">
                 <p className="text-xs text-[color:var(--muted-foreground)]">{english ? "Meeting-fact service" : "会议事实服务"}</p>
-                <Select
-                  value={llmDraft.extractionModel}
-                  disabled={!canManageWorkspaceSetup}
-                  onValueChange={(value) => setLlmDraft((previous) => ({ ...previous, extractionModel: value }))}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {mergedModelOptions.map((option) => (
-                      <SelectItem key={`extraction-${option.value}`} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Select virtual={false} value={llmDraft.extractionModel} disabled={!canManageWorkspaceSetup} onChange={(value) => setLlmDraft((previous) => ({ ...previous, extractionModel: value }))} options={[...((mergedModelOptions.map((option) => (
+                      ({ value: option.value, label: option.label })
+                    ))) ?? [])]} />
               </div>
               <div className="space-y-2">
                 <p className="text-xs text-[color:var(--muted-foreground)]">{english ? "Briefing service" : "简报服务"}</p>
-                <Select
-                  value={llmDraft.briefingModel}
-                  disabled={!canManageWorkspaceSetup}
-                  onValueChange={(value) => setLlmDraft((previous) => ({ ...previous, briefingModel: value }))}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {mergedModelOptions.map((option) => (
-                      <SelectItem key={`briefing-${option.value}`} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Select virtual={false} value={llmDraft.briefingModel} disabled={!canManageWorkspaceSetup} onChange={(value) => setLlmDraft((previous) => ({ ...previous, briefingModel: value }))} options={[...((mergedModelOptions.map((option) => (
+                      ({ value: option.value, label: option.label })
+                    ))) ?? [])]} />
               </div>
               <div className="space-y-2">
                 <p className="text-xs text-[color:var(--muted-foreground)]">{english ? "Reasoning service" : "判断服务"}</p>
-                <Select
-                  value={llmDraft.reasoningModel}
-                  disabled={!canManageWorkspaceSetup}
-                  onValueChange={(value) => setLlmDraft((previous) => ({ ...previous, reasoningModel: value }))}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {mergedModelOptions.map((option) => (
-                      <SelectItem key={`reasoning-${option.value}`} value={option.value}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <Select virtual={false} value={llmDraft.reasoningModel} disabled={!canManageWorkspaceSetup} onChange={(value) => setLlmDraft((previous) => ({ ...previous, reasoningModel: value }))} options={[...((mergedModelOptions.map((option) => (
+                      ({ value: option.value, label: option.label })
+                    ))) ?? [])]} />
               </div>
             </div>
             {!canManageWorkspaceSetup ? (
@@ -636,9 +473,85 @@ export function AccountSettingsTab({
           </div>
         </CardContent>
       </Card>
-      </details>
+
       ) : null}
-    </TabsContent>
+          </div>
+        </> }]} />
+        {mailboxControls && <Collapse size="small" items={[{ key: "details", label: <>{english ? "Mailbox" : "邮箱"}</>, children: <>
+
+          <div className="mt-3">{mailboxControls}</div>
+        </> }]} />}
+      </AntCard>
+      <Modal open={switchOpen} footer={null} onCancel={() => setSwitchOpen(false)} destroyOnHidden
+        title={english ? "Switch organization" : "切换组织"}>
+        <div className="space-y-4">
+<Select virtual={false} value={selectedWorkspaceId} onChange={setSelectedWorkspaceId} aria-label={english ? "Active organization" : "当前组织"} options={[...((data.organizations.map((organization) => (
+                  ({ value: organization.workspaceId, label: organization.name })
+                ))) ?? [])]} />
+<div className="grid gap-3 md:grid-cols-2">
+              {data.organizations.map((organization) => (
+                <div
+                  key={organization.workspaceId}
+                  className={`theme-surface-panel rounded-2xl px-4 py-4 ${
+                    organization.workspaceId === data.organizationSummary.activeWorkspaceId
+                      ? "ring-1 ring-[color:var(--border-strong)]"
+                      : ""
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-[color:var(--foreground)]">{organization.name}</p>
+                    <Badge
+                      variant={
+                        organization.workspaceId === data.organizationSummary.activeWorkspaceId
+                          ? "approval"
+                          : "neutral"
+                      }
+                    >
+                      {organization.workspaceId === data.organizationSummary.activeWorkspaceId
+                        ? english
+                          ? "Active"
+                          : "当前组织"
+                        : english
+                          ? "Available"
+                          : "可切换"}
+                    </Badge>
+                  </div>
+                  <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
+                    {roleLabelsByLocale[organization.role]} ·{" "}
+                    {accessStateLabels[organization.accessState][english ? "en" : "zh"]} ·{" "}
+                    {english ? `${organization.memberCount} members` : `${organization.memberCount} 位成员`}
+                  </p>
+                </div>
+              ))}
+            </div>
+<Button
+              onClick={switchOrganization}
+              disabled={pending || selectedWorkspaceId === data.organizationSummary.activeWorkspaceId}
+            >
+              {english ? "Switch active organization" : "切换当前组织"}
+            </Button>
+        </div>
+      </Modal>
+      <AntCard size="small" title={english ? "Recent notifications" : "最近通知"}>
+        <div className="space-y-3">{data.notifications.length ? (
+            data.notifications.map((notification) => (
+              <div key={notification.id} className="theme-surface-panel rounded-2xl px-4 py-4">
+                <p className="font-medium text-[color:var(--foreground)]">
+                  {formatShellAlertText(notification.title, english)}
+                </p>
+                <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">
+                  {formatShellAlertText(notification.body, english)}
+                </p>
+                <p className="mt-2 text-xs text-[color:var(--muted-foreground)]">
+                  {formatAccountDateLabel(notification.createdAt, english)}
+                </p>
+              </div>
+            ))
+          ) : (
+            <p className="text-[color:var(--muted-foreground)]">{english ? "No notifications yet" : "还没有通知"}</p>
+          )}</div>
+      </AntCard>
+    </div>
   );
 }
 
@@ -673,39 +586,26 @@ export function SettingsOrganizationCard({
   const notSet = english ? "Not set" : "未设置";
 
   return (
-    <Card data-settings-organization-facts="true">
-      <CardHeader>
-        <CardTitle>{english ? "Organization info" : "组织信息"}</CardTitle>
-      </CardHeader>
-      <CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <Info
-          label={english ? "Workspace name" : "工作区名称"}
-          value={workspace?.name ?? notSet}
-        />
-        <Info label={english ? "Current state" : "当前状态"} value={currentAccessStateLabel} />
-        {viewer ? (
-          <div data-settings-viewer-identity="true" className="contents">
-            <Info
-              label={english ? "You" : "你"}
-              value={viewer.title ? `${viewer.name} · ${viewer.title}` : viewer.name}
-            />
-            <Info label={english ? "Email" : "邮箱"} value={viewer.email} />
-            <Info
-              label={english ? "Your role" : "你的角色"}
-              value={roleLabelsByLocale[viewer.role] ?? viewer.role}
-            />
-          </div>
-        ) : null}
-        <Info
-          label={english ? "Default persona" : "默认身份"}
-          value={workspace?.profileType ?? notSet}
-        />
-        <Info label={english ? "Focus areas" : "关注目标"} value={focusAreasSummary} />
-        <Info
-          label={english ? "Default strategies" : "默认策略"}
-          value={defaultStrategiesSummary}
-        />
-      </CardContent>
-    </Card>
+    <AntCard size="small" classNames={{ body: "flex min-w-0 flex-col gap-3" }} title={english ? "Organization info" : "组织信息"} data-settings-organization-facts="true">
+      <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} items={[
+        { key: "workspace", label: english ? "Workspace name" : "工作区名称", children: workspace?.name ?? notSet },
+        { key: "state", label: english ? "Current state" : "当前状态", children: currentAccessStateLabel },
+        ...(viewer ? [{ key: "role", label: english ? "Your role" : "你的角色", children: roleLabelsByLocale[viewer.role] ?? viewer.role }] : []),
+      ]} />
+      <Collapse size="small" items={[{ key: "details", label: <>{english ? "More organization information" : "更多组织信息"}</>, children: <>
+
+        <div className="mt-3" data-settings-viewer-identity="true">
+          <Descriptions size="small" column={{ xs: 1, sm: 2, lg: 3 }} items={[
+            ...(viewer ? [
+              { key: "viewer", label: english ? "You" : "你", children: viewer.name + (viewer.title ? " · " + viewer.title : "") },
+              { key: "email", label: english ? "Email" : "邮箱", children: viewer.email },
+            ] : []),
+            { key: "identity", label: english ? "Default persona" : "默认身份", children: workspace?.profileType ?? notSet },
+            { key: "focus", label: english ? "Focus areas" : "关注目标", children: focusAreasSummary },
+            { key: "strategies", label: english ? "Default strategies" : "默认策略", children: defaultStrategiesSummary },
+          ]} />
+        </div>
+      </> }]} />
+    </AntCard>
   );
 }

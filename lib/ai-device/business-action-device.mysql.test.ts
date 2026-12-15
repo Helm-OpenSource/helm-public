@@ -551,8 +551,11 @@ mysql("business action device pairing and claim", () => {
     await claimed(live, at(100));
     await claimed(gone, at(100));
     await revokeMemberAgentConnection({ workspaceId, connectionId: gone.id, actor: member, now: at(110) });
-    // Revoking leaves the grant row; the credential dies because every use re-reads the connection.
-    expect(Object.keys(await readLiveBusinessSessions([live.id, gone.id], at(120))).sort()).toEqual([live.id, gone.id].sort());
+    // The settings list can still have a connection ID looked up before revocation.
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: gone.id } })).toMatchObject({ revokedAt: null });
+    expect(await readLiveBusinessSessions([live.id, gone.id], at(120))).toEqual({
+      [live.id]: at(100 + 12 * 3600).toISOString(),
+    });
 
     for (const actor of [member, approver]) {
       await signedIn(actor);
