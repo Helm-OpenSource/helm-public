@@ -29,6 +29,7 @@ type Connection = {
   lastFailureCode: string | null;
   memberName?: string | null;
   memberEmail?: string | null;
+  externalMemberScope?: string | null;
 };
 
 type Overview = {
@@ -423,6 +424,7 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
       </thead>
       <tbody>{rows.map(row => <tr key={row.id} className="border-t border-[color:var(--border)] align-top">
         {showMember && <td className={CONNECTION_CELL}>{row.memberName ?? row.memberEmail ?? "—"}
+          {row.externalMemberScope && <div className="text-xs text-muted-foreground">外部成员 · {row.externalMemberScope}</div>}
         </td>}
         <td className={CONNECTION_CELL}>{clientLabel(row.clientType)}</td>
         <td className={CONNECTION_CELL}>{row.deviceLabel}{row.tokenPrefix && <div className="font-mono text-xs text-muted-foreground">{row.tokenPrefix}…</div>}
