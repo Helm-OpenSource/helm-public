@@ -5,6 +5,7 @@ import { ActorType, SourceType, type Prisma } from "@prisma/client";
 import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
 import { memoryFactData } from "@/lib/memory/memory-fact.service";
 import { type DueDateHint } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
@@ -34,7 +35,8 @@ export async function readMeetingCsvFactSource(tx: Prisma.TransactionClient, wor
     where: { id: meetingId, workspaceId },
     select: {
       id: true, title: true, startsAt: true, companyId: true, opportunityId: true, ownerId: true,
-      company: { select: { workspaceId: true, name: true } }, opportunity: { select: { workspaceId: true, title: true } },
+      company: { select: { workspaceId: true, name: true } },
+      opportunity: { select: { workspaceId: true, title: true, type: true, stage: true, riskLevel: true, nextAction: true } },
       contacts: { orderBy: { id: "asc" }, select: { id: true, name: true, workspaceId: true, archivedAt: true, mergedIntoId: true } },
       note: {
         select: {
@@ -75,11 +77,17 @@ export async function stageMeetingCsvFacts(
     where: { workspaceId, sourceType: SourceType.MEETING_NOTE, sourceId: source.meeting.id },
     select: {
       id: true, workspaceId: true, objectType: true, objectId: true, factType: true, title: true, content: true,
-      normalizedValue: true, sourceType: true, sourceId: true,
+      normalizedValue: true, sourceType: true, sourceId: true, status: true, createdAt: true, updatedAt: true,
     },
   });
   const { createDrafts, duplicateSuppressions, conflictCandidates } = buildMemoryFactWritePlan({ drafts, existingFacts: originalFacts });
-  for (const draft of createDrafts) await tx.memoryFact.create({ data: memoryFactData(draft) });
+  const createdFacts = [];
+  for (const draft of createDrafts) {
+    createdFacts.push(await tx.memoryFact.create({
+      data: memoryFactData(draft), select: { id: true, status: true, createdAt: true, updatedAt: true },
+    }));
+  }
+  const sourceFacts = selectMeetingFactLinkVersions([...originalFacts, ...createdFacts]);
 
   const counts = { created: createDrafts.length, duplicates: duplicateSuppressions.length, conflicts: conflictCandidates.length };
   await writeAuditLog({
@@ -90,5 +98,5 @@ export async function stageMeetingCsvFacts(
     data: { workspaceId, userId, eventName: "meeting_csv_facts_staged", eventCategory: "memory", targetType: "ImportItem",
       targetId: importItemId, sourcePage: "/imports", metadata: JSON.stringify(counts) },
   });
-  return counts;
+  return { counts, sourceFacts };
 }

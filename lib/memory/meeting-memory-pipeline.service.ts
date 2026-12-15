@@ -1,5 +1,5 @@
 import { ordinaryPaidWriterClient } from "@/lib/llm/ordinary-paid-composition.service";
-import { ActionExecutionMode, ActionStatus, ActionType, ActorType, MemoryRelationType, type ObjectType, RiskLevel, SourceType } from "@prisma/client";
+import { ActorType, type ObjectType, SourceType } from "@prisma/client";
 import { assertWorkspaceMemoryServiceAccess } from "@/lib/auth/service-governance";
 import { generatePostMeetingActionSuggestions } from "@/lib/ai";
 import { db } from "@/lib/db";
@@ -14,6 +14,8 @@ import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extracti
 import { syncMemoryDistillationCandidatesForObject } from "@/lib/memory/distillation-candidate-store";
 import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
 import { createMemoryFactsWithWriteResult } from "@/lib/memory/memory-fact.service";
+import { registerOrdinaryMeetingFactLink, selectMeetingFactLinkVersions } from "@/lib/memory/meeting-fact-links";
+import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingMemorySummary, meetingTimelineEntries } from "@/lib/memory/meeting-timeline";
 import { type MemoryActorContext, writeMemoryAuditAndEvent } from "@/lib/memory/shared";
 import { buildMemoryFactWritePlan } from "@/lib/memory/write-dedupe";
@@ -323,55 +325,22 @@ export async function processMeetingMemory(input: MemoryActorContext & { meeting
 
   const actionSuggestions = meeting.actionItems.length === 0 ? llmExtraction.output.candidateActions : [];
 
-  const createdActionItems = [];
-  for (const suggestion of actionSuggestions.slice(0, 3)) {
-    createdActionItems.push(
-      await db.actionItem.create({
-        data: {
-          workspaceId: input.workspaceId,
-          meetingId: meeting.id,
-          opportunityId: meeting.opportunityId ?? undefined,
-          contactId: meeting.contacts[0]?.id ?? undefined,
-          ownerId: meeting.ownerId ?? input.actorUserId ?? undefined,
-          actionType: ActionType.CREATE_TASK,
-          title: suggestion.length > 26 ? `${suggestion.slice(0, 26)}...` : suggestion,
-          description: suggestion,
-          aiReason: "会议记忆链路已识别出明确下一步动作，建议先作为任务进入工作流。",
-          sourceType: SourceType.SYSTEM_INFERENCE,
-          sourceId: meeting.id,
-          riskLevel: meeting.opportunity?.riskLevel ?? RiskLevel.MEDIUM,
-          executionMode: ActionExecutionMode.SUGGEST_ONLY,
-          requiresApproval: false,
-          status: ActionStatus.SUGGESTED,
-          executionStatus: "suggested",
-          policyName: "会议记忆建议",
-          policySnapshot: JSON.stringify({
-            source: "meeting_memory_pipeline",
-          }),
-          statusReason: "由会议记忆处理链生成，等待人工确认。",
-        },
-      }),
-    );
-  }
+  const createdActionItems = await registerAutomaticMeetingSuggestions({
+    workspaceId: input.workspaceId, meetingId: meeting.id, opportunityId: meeting.opportunityId, contactId: meeting.contacts[0]?.id,
+    ownerId: meeting.ownerId ?? input.actorUserId, riskLevel: meeting.opportunity?.riskLevel,
+  }, actionSuggestions);
 
   const summary = meetingMemorySummary(llmExtraction.output.summary);
   await Promise.all(meetingTimelineEntries(input.workspaceId, meeting, summary).map(data => db.memoryEntry.create({ data })));
 
   const allFacts = [...existingFacts, ...createdFacts];
   const distillationCandidateSync = await syncDistillationCandidatesForMeetingFacts(input, allFacts);
-  if (allFacts[0]) {
-    for (const fact of allFacts.slice(1, 6)) {
-      await db.memoryLink
-        .create({
-          data: {
-            workspaceId: input.workspaceId,
-            fromFactId: fact.id,
-            toFactId: allFacts[0].id,
-            relationType: MemoryRelationType.DERIVED_FROM,
-            weight: 60,
-          },
-        })
-        .catch(() => null);
+  if (allFacts.length > 1) {
+    const [toFact, ...fromFacts] = selectMeetingFactLinkVersions(allFacts);
+    for (const fromFact of fromFacts) {
+      await registerOrdinaryMeetingFactLink({
+        workspaceId: input.workspaceId, meetingId: meeting.id, fromFact, toFact,
+      }).catch(() => null);
     }
   }
 
