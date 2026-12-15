@@ -61,6 +61,10 @@ describe("maintainer-selected protected PR workflows", () => {
     expect(run).toBeGreaterThan(prepare);
     expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="${DATABASE_URL}"');
     expect(job.steps[run].run).toContain("lib/ai-device/business-action-delta-events.mysql.test.ts");
+    expect(job.steps[run]).not.toHaveProperty("if");
+    expect(job.steps[run].run?.trim().split("\n")).toContain(
+      "npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-support-pack-reads.mysql.test.ts",
+    );
     expect(job.steps[run].run).toContain("GRANT SELECT (workspaceId, eventType, objectType, createdAt)");
     expect(job.steps[run].run).toContain("export DELTA_EVENT_READER_DATABASE_URL=");
     expect(job.steps[run].run).toMatch(/--user=root --batch\s+rm -f "\$\{RUNNER_TEMP\}\/helm-delta-events-root"/);

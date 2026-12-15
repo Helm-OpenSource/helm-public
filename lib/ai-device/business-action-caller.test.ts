@@ -86,6 +86,8 @@ describe("business action route entry: configuration", () => {
       "memory/timeline:GET": "platform.memory.timeline",
       "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+      "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+      "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
     });
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);

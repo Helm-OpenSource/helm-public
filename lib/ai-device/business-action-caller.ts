@@ -34,6 +34,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
   "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+  "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+  "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
