@@ -1726,6 +1726,7 @@ jobs:
             mysql --host=127.0.0.1 --protocol=tcp --user=root --batch \
             <"${bootstrap_sql}"
           rm -f "${bootstrap_sql}"
+          (umask 077; printf '%s\n' "${root_password}" > "${RUNNER_TEMP}/helm-member-fixture-root")
           credential="${HELM_CI_MYSQL_USER}:${app_password}"
           url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
           [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
@@ -1758,7 +1759,21 @@ jobs:
         run: npm run test:member-gateway:mysql
 
       - name: Verify the member MCP access chain against MySQL
-        run: npm run test:member-mcp:mysql
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          IFS= read -r fixture_root < "${RUNNER_TEMP}/helm-member-fixture-root"
+          rm -f "${RUNNER_TEMP}/helm-member-fixture-root"
+          fixture_credential="$(openssl rand -hex 24)"
+          echo "::add-mask::${fixture_credential}"
+          printf '%s\n' "${fixture_credential}" |
+            bash scripts/core-memory-status-fixture-grants.sh "${HELM_CI_MYSQL_DATABASE}" % with-commitment |
+            MYSQL_PWD="${fixture_root}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          fixture_identity="helm_memory_status_fixture:${fixture_credential}"
+          HELM_MEMORY_STATUS_DATABASE_URL="mysql://${fixture_identity}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4" \
+            npm run test:member-mcp:mysql
 
       - name: Roll back, re-apply and replay the seat device migration
         env:

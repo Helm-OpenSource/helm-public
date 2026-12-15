@@ -15,6 +15,7 @@ type RefreshInput = {
   actorType?: ActorType | string | null;
   sourcePage?: string | null;
   trigger?: string | null;
+  strictCompletion?: boolean;
 };
 
 type PatternDraft = {
@@ -419,7 +420,7 @@ export async function refreshEvolutionState(input: RefreshInput) {
       patternCount: records.length,
     },
     sourcePage: input.sourcePage ?? undefined,
-  });
+  }, { strict: input.strictCompletion });
 
   return records;
 }

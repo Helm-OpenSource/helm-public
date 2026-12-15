@@ -82,7 +82,12 @@ describe("business action route entry: configuration", () => {
       "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
       "blockers:GET": "platform.blocker.list",
       "commitments:GET": "platform.commitment.list",
+      "blockers/[id]/terminal-status:GET": "platform.blocker.status-read",
+      "blockers/[id]/terminal-status:POST": "platform.blocker.change-status",
+      "blockers/[id]/terminal-resolve:POST": "platform.blocker.resolve",
       "blockers/references:GET": "platform.blocker.references",
+      "commitments/[id]/terminal-status:GET": "platform.commitment.status-read",
+      "commitments/[id]/terminal-status:POST": "platform.commitment.change-status",
       "commitments/references:GET": "platform.commitment.references",
       "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
       "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
@@ -109,10 +114,23 @@ describe("business action route entry: configuration", () => {
       "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
       "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
     });
+    const blockerDelegates: Record<string, string> = {
+      "commitments/[id]/terminal-status:GET": "commitmentStatusRead",
+      "commitments/[id]/terminal-status:POST": "commitmentStatusWrite",
+      "blockers/[id]/terminal-status:GET": "blockerStatusRead",
+      "blockers/[id]/terminal-status:POST": 'blockerStatusWrite("status")',
+      "blockers/[id]/terminal-resolve:POST": 'blockerStatusWrite("resolve")',
+    };
+    const blockerHandler = readFileSync(path.join(root, "lib/memory/terminal-blocker-status.ts"), "utf8");
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
+      if (Object.hasOwn(blockerDelegates, key)) {
+        expect(source).toContain(`export const ${method} = ${blockerDelegates[key]};`);
+        expect(blockerHandler).toContain(`"${key}"`);
+        continue;
+      }
       if (key === "blockers/references:GET" || key === "commitments/references:GET") {
         expect(source, key).toContain('export const GET = workspaceMemoryReferences("' + key + '",');
         const shared = readFileSync(path.join(root, "lib/memory/terminal-references.ts"), "utf8");
@@ -125,7 +143,7 @@ describe("business action route entry: configuration", () => {
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
       [...readFileSync(file, "utf8").matchAll(/(?:resolveBusinessActionCaller\(request, |workspaceMemoryReferences\()"([^"]+)"(?:,|\))/g)].map((match) => match[1]));
-    expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
+    expect([...called, ...Object.keys(blockerDelegates)].sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "" }, table)).toEqual([]);

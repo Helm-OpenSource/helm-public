@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { vi } from "vitest";
 import { db } from "@/lib/db";
@@ -6,7 +7,9 @@ import {
   requestMemberAgentConnection,
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
-import { claimBusinessActionDevice, requestBusinessActionPairing } from "./business-action-device";
+import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
+import { decideBusinessActionConfirmation } from "./business-action-confirmation";
+import { claimBusinessActionDevice, classifyBusinessActionAccessToken, requestBusinessActionPairing } from "./business-action-device";
 import { digestAiDeviceSecret } from "./device-contract";
 
 // Fixtures for real-database tests of business-action callers. Route handlers
@@ -46,8 +49,6 @@ export async function addBusinessMember(workspaceId: string, email: string, role
   return { actor: { userId: user.id, name: user.name, role, membershipActive: true }, membershipId: membership.id, workspaceId };
 }
 
-let network = 0;
-
 // Requested by the member, approved by someone else, then paired and claimed
 // through the device flow (the website binding step is replaced by its result).
 export async function claimBusinessAccessToken(member: FixtureMember, approver: FixtureMember, scopeIds: string[], now: Date) {
@@ -57,8 +58,10 @@ export async function claimBusinessAccessToken(member: FixtureMember, approver: 
   });
   await decideMemberAgentConnection({ workspaceId: member.workspaceId, connectionId: requested.id, actor: approver.actor, decision: "approve", now });
   const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
-  // A separate source network per pairing keeps the per-source pairing limit out of the way.
-  const pair = await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source: `198.51.${++network}.7`, now });
+  // Test files share pairing rows even when their modules are isolated. Derive
+  // the documentation IPv6 /48 from the connection instead of a file-local counter.
+  const source = `2001:db8:${digestAiDeviceSecret(connection.id).slice(0, 4)}::7`;
+  const pair = await requestBusinessActionPairing({ deviceLabel: "Fixture laptop", source, now });
   await db.aiDevicePairing.update({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) }, data: {
     status: "bound", boundConnectionId: connection.id, boundVersion: connection.version, codeDigest: null,
     passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: member.actor.userId } })).passwordSetAt,
@@ -71,4 +74,16 @@ export async function claimBusinessAccessToken(member: FixtureMember, approver: 
 
 export function businessRequest(url: string, token: string | null, headers: Record<string, string> = {}) {
   return new Request(url, { headers: { ...(token === null ? {} : { authorization: `Bearer ${token}` }), ...headers } });
+}
+
+export async function decideFixtureBusinessConfirmation(token: string, confirmationRef: string, kind: "confirm" | "reject" = "confirm") {
+  const standing = await classifyBusinessActionAccessToken(token);
+  if (!standing.ok) throw new Error("Fixture token did not classify.");
+  const { userId, workspaceId } = standing;
+  const now = await databaseNow();
+  const session = await db.authSession.create({ data: {
+    userId, activeWorkspaceId: workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+    sessionKeyHash: randomUUID(), expiresAt: new Date(now.getTime() + 3_600_000),
+  } });
+  return decideBusinessActionConfirmation({ authSessionId: session.id, userId, workspaceId }, confirmationRef, { kind });
 }
