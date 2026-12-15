@@ -880,6 +880,30 @@ jobs:
           HELM_CONFIRMATION_MYSQL_TEST: '1'
         run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts lib/ai-device/business-action-confirmation-website.mysql.test.ts --config vitest.public.config.ts
 
+      - name: Verify confirmed blocker and commitment status changes against MySQL
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          LLM_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          IFS= read -r root_password <"${RUNNER_TEMP}/helm-delta-events-root"
+          fixture_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${fixture_password}"
+          printf '%s\n' "${fixture_password}" |
+            bash scripts/core-memory-status-fixture-grants.sh "${HELM_CI_MYSQL_DATABASE}" % with-commitment |
+            MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          fixture_identity="helm_memory_status_fixture:${fixture_password}"
+          export HELM_MEMORY_STATUS_DATABASE_URL="mysql://${fixture_identity}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          unset root_password fixture_password fixture_identity
+          export MEMBER_MCP_DATABASE_URL="$DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false \
+            lib/ai-device/business-action-blocker-status.mysql.test.ts \
+            lib/ai-device/business-action-blocker-evolution.mysql.test.ts \
+            lib/ai-device/business-action-commitment-status.mysql.test.ts
+
       - name: Verify terminal workspace reads against MySQL
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
