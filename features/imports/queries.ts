@@ -2,6 +2,8 @@ import { ImportSourceType, IdentityMatchStatus } from "@prisma/client";
 import { db } from "@/lib/db";
 import { safeParseJson } from "@/lib/utils";
 
+const connectorJobScope = { NOT: { operationKey: { not: null }, source: { sourceType: ImportSourceType.CSV } } };
+
 export async function getCrmImportData(workspaceId: string) {
   const [sources, jobs, openConflicts, recentItems] = await Promise.all([
     db.importSource.findMany({
@@ -14,7 +16,7 @@ export async function getCrmImportData(workspaceId: string) {
       orderBy: [{ sourceType: "asc" }, { createdAt: "desc" }],
     }),
     db.importJob.findMany({
-      where: { workspaceId },
+      where: { workspaceId, ...connectorJobScope },
       include: {
         source: true,
       },
@@ -28,7 +30,7 @@ export async function getCrmImportData(workspaceId: string) {
       },
     }),
     db.importItem.findMany({
-      where: { workspaceId },
+      where: { workspaceId, importJob: connectorJobScope },
       orderBy: { createdAt: "desc" },
       take: 12,
     }),
@@ -69,6 +71,7 @@ export async function getImportJobDetail(workspaceId: string, jobId: string) {
     where: {
       id: jobId,
       workspaceId,
+      ...connectorJobScope,
     },
     include: {
       source: true,

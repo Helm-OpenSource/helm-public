@@ -5764,6 +5764,8 @@ model ImportJob {
   workspaceId     String
   sourceId        String
   createdByUserId String?
+  operationKey    String?         @db.VarChar(128)
+  contentHash     String?         @db.Char(64)
   jobType         ImportJobType
   status          ImportJobStatus @default(PENDING)
   totalRecords    Int             @default(0)
@@ -5781,6 +5783,7 @@ model ImportJob {
   createdByUser   User?           @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
   items           ImportItem[]
 
+  @@unique([workspaceId, createdByUserId, operationKey])
   @@index([workspaceId, status, startedAt])
   @@index([sourceId, jobType, startedAt])
 }

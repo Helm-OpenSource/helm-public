@@ -898,6 +898,13 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/helm-delta-events-root"
 
+      - name: Verify contact CSV imports against MySQL
+        env:
+          CONTACT_CSV_MYSQL_REQUIRED: '1'
+        run: |
+          export MEMBER_MCP_DATABASE_URL="${DATABASE_URL:?}"
+          npx vitest run lib/imports/contact-csv.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL

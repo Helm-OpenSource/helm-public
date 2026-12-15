@@ -14,8 +14,22 @@ import { classifyBusinessActionAccessToken, type BusinessActionCaller } from "./
 //
 // Route key ("<path under app/api>:<METHOD>") -> the capability ID its caller
 // needs among the connection's scopes. Each key is admitted by its own review.
+export const CONTACT_CSV_CAPABILITIES = {
+  preview: "platform.contact-csv.preview",
+  import: "platform.contact-csv.run",
+  result: "platform.contact-csv.result",
+} as const;
+export const CONTACT_CSV_ROUTES = {
+  preview: "imports/csv/contacts/preview:POST",
+  import: "imports/csv/contacts:POST",
+  result: "imports/csv/contacts:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   "evolution/delta-events:GET": "platform.evolution-delta-events.list",
+  [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
+  [CONTACT_CSV_ROUTES.import]: CONTACT_CSV_CAPABILITIES.import,
+  [CONTACT_CSV_ROUTES.result]: CONTACT_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
