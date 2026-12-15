@@ -1325,6 +1325,8 @@ model MemberAgentConnection {
   clientType             String    @db.VarChar(32)
   deviceLabel            String    @db.VarChar(80)
   deviceRef              String    @db.VarChar(191)
+  resourceType           String    @default("member_collaboration") @db.VarChar(32)
+  destinationPolicyRef   String?   @db.VarChar(80)
   scopesJson             String    @db.Text
   status                 String    @db.VarChar(16)
   version                Int       @default(0)
@@ -1369,6 +1371,83 @@ model MemberAgentApproverGrant {
 
   @@index([workspaceId, approverUserId, revokedAt], map: "MAApproverGrant_ws_approver_revoked_idx")
   @@index([workspaceId, groupTag, revokedAt], map: "MAApproverGrant_ws_group_revoked_idx")
+}
+
+/// Short-lived shared AI device request. Poll credentials and human codes are
+/// stored as digests; it does not become a device grant until a separate claim.
+model AiDevicePairing {
+  id                String    @id @default(cuid())
+  pollDigest        String    @unique @db.Char(64)
+  codeDigest        String?   @unique @db.Char(64)
+  clientType        String    @db.VarChar(32)
+  deviceLabel       String    @db.VarChar(80)
+  sourceDigest      String    @db.Char(64)
+  audience          String    @db.VarChar(191)
+  status            String    @db.VarChar(16)
+  boundConnectionId String?
+  boundVersion      Int?
+  passwordSetAt     DateTime?
+  membershipJoinedAt DateTime?
+  lastPollAt        DateTime?
+  version           Int       @default(0)
+  createdAt         DateTime
+  expiresAt         DateTime
+
+  @@index([expiresAt])
+  @@index([sourceDigest, expiresAt])
+}
+
+/// One operation awaiting the terminal operator's website confirmation.
+model BusinessActionConfirmation {
+  id                  String    @id @default(cuid())
+  userId              String
+  workspaceId         String
+  connectionId        String
+  grantId             String
+  capability          String    @db.VarChar(191)
+  route               String    @db.VarChar(191)
+  operationKeyDigest  String    @db.Char(64)
+  inputDigest         String    @db.Char(64)
+  summary             String    @db.VarChar(300)
+  reauth              Boolean
+  status              String    @db.VarChar(16)
+  createdAt           DateTime
+  expiresAt           DateTime
+  confirmedAt         DateTime?
+  confirmedSessionId  String?
+  method              String?   @db.VarChar(16)
+  passwordVerifiedAt  DateTime?
+  passwordSetAt       DateTime?
+
+  @@unique([workspaceId, userId, operationKeyDigest], map: "BusinessActionConfirmation_operation_key")
+  @@index([connectionId, status, expiresAt], map: "BusinessActionConfirmation_pending_idx")
+}
+
+/// One grant per approved shared AI connection, separate from seat and member credentials.
+model AiDeviceGrant {
+  id                String    @id @default(cuid())
+  connectionId      String    @unique
+  connectionVersion Int
+  passwordSetAt     DateTime?
+  membershipJoinedAt DateTime?
+  audience          String    @db.VarChar(191)
+  accessDigest      String    @unique @db.Char(64)
+  refreshDigest     String    @unique @db.Char(64)
+  issuedAt          DateTime
+  accessExpiresAt   DateTime
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  lastRefreshAt     DateTime?
+  version           Int       @default(0)
+  retiredRefreshes  AiDeviceRetiredRefresh[]
+}
+
+model AiDeviceRetiredRefresh {
+  digest  String        @id @db.Char(64)
+  grantId String
+  grant   AiDeviceGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId])
 }
 
 /// Seat desktop device authorization (D1): a device-initiated request that a
@@ -1674,6 +1753,7 @@ model Workspace {
   memoryDistillationCandidates             MemoryDistillationCandidate[]
   commitments                              Commitment[]
   blockers                                 Blocker[]
+  meetingMemoryWriteReceipts                MeetingMemoryWriteReceipt[]
   briefingSnapshots                        BriefingSnapshot[]
   recommendationLogs                       RecommendationLog[]
   recommendationFeedbacks                  RecommendationFeedback[]
@@ -1739,6 +1819,7 @@ model Workspace {
   sessionCheckpoints                       SessionCheckpoint[]
   memoryCandidates                         MemoryCandidate[]
   memoryPromotions                         MemoryPromotion[]
+  memoryPromotionOperations               RuntimeMemoryPromotionOperation[]
   verificationReports                      VerificationReport[]
   signalEvents                             SignalEvent[]
   truthConflicts                           TruthConflict[]
@@ -3416,6 +3497,52 @@ model MemoryPromotion {
   runtimeSession    RuntimeSession               @relation(fields: [runtimeSessionId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, runtimeSessionId, createdAt])
+}
+
+enum RuntimePromotionItemState {
+  PENDING
+  RECORDED
+  CANDIDATE_CHANGED
+  SCOPE_CONFLICT
+}
+
+enum RuntimePromotionMetricsState {
+  PENDING
+  RECORDED
+  NEWER_SNAPSHOT_KEPT
+}
+
+model RuntimeMemoryPromotionOperation {
+  id               String                        @id @default(cuid())
+  workspaceId      String
+  actorUserId      String
+  operationDigest  String                        @db.Char(64)
+  meetingId        String
+  runtimeSessionId String
+  capturedAt       DateTime
+  metricDate       DateTime
+  metricSnapshot   String                        @db.Text
+  metricsState     RuntimePromotionMetricsState  @default(PENDING)
+  workspace        Workspace                     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "RuntimePromotionOperation_workspace_fkey")
+  items            RuntimeMemoryPromotionItem[]
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "RuntimePromotionOperation_actor_op_key")
+  @@index([workspaceId, meetingId, capturedAt], map: "RuntimePromotionOperation_meeting_time_idx")
+}
+
+model RuntimeMemoryPromotionItem {
+  operationId       String
+  candidateId       String
+  candidateVersion  DateTime
+  candidateStatus   RuntimeMemoryCandidateStatus
+  state             RuntimePromotionItemState     @default(PENDING)
+  promotionId       String?
+  disposition       RuntimeMemoryPromotionStatus?
+  createdPromotion  Boolean                       @default(false)
+  operation         RuntimeMemoryPromotionOperation @relation(fields: [operationId], references: [id], onDelete: Cascade, map: "RuntimePromotionItem_operation_fkey")
+
+  @@id([operationId, candidateId])
+  @@index([operationId, state, candidateId], map: "RuntimePromotionItem_op_state_idx")
 }
 
 model VerificationReport {
@@ -5685,6 +5812,8 @@ model ImportJob {
   workspaceId     String
   sourceId        String
   createdByUserId String?
+  operationKey    String?         @db.VarChar(128)
+  contentHash     String?         @db.Char(64)
   jobType         ImportJobType
   status          ImportJobStatus @default(PENDING)
   totalRecords    Int             @default(0)
@@ -5702,6 +5831,7 @@ model ImportJob {
   createdByUser   User?           @relation(fields: [createdByUserId], references: [id], onDelete: SetNull)
   items           ImportItem[]
 
+  @@unique([workspaceId, createdByUserId, operationKey])
   @@index([workspaceId, status, startedAt])
   @@index([sourceId, jobType, startedAt])
 }
@@ -6316,6 +6446,37 @@ model Blocker {
   @@index([workspaceId, relatedMeetingId, createdAt, id], map: "Blocker_workspace_meeting_created_idx")
   @@index([workspaceId, relatedOpportunityId])
   @@index([workspaceId, severity])
+}
+
+enum MeetingMemoryRecordKind {
+  BLOCKER
+  COMMITMENT
+}
+
+enum MeetingMemoryRecordInitialStatus {
+  OPEN
+  OVERDUE
+}
+
+model MeetingMemoryWriteReceipt {
+  id                   String                           @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  operationDigest      String                           @db.Char(64)
+  payloadDigest        String                           @db.Char(64)
+  meetingId            String
+  kind                 MeetingMemoryRecordKind
+  recordId             String
+  initialStatus        MeetingMemoryRecordInitialStatus
+  deltaEventId         String
+  createdAt            DateTime                         @default(now())
+  evolutionAttemptId   String?                          @db.Char(36)
+  evolutionLeaseUntil  DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace                        @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "MeetingMemoryWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "MeetingMemoryWrite_workspace_actor_op_key")
+  @@index([workspaceId, meetingId, createdAt], map: "MeetingMemoryWrite_workspace_meeting_time_idx")
 }
 
 model BriefingSnapshot {
@@ -8515,3 +8676,109 @@ model CaioGoalLedgerHead {
   updatedAt       DateTime @default(now()) @updatedAt
 }
 
+// Member mail (read-only company mailbox sync). Closed sets are VarChar plus CHECK constraints in
+// prisma/migrations/20261203100000_member_mail_tables; no relations (relationMode = "prisma").
+// The six mail tables are read and written only by SQL through lib/mail/tables, in the database named by
+// HELM_MEMBER_MAIL_DATABASE, never through these models' delegates. Their migrations are twinned byte for byte in
+// prisma/member-mail/migrations (see docs/product/HELM_MEMBER_MAIL.md).
+model Mailbox {
+  id                    String    @id @default(cuid())
+  workspaceId           String
+  kind                  String    @db.VarChar(16) // PERSONAL | SHARED
+  address               String    @db.VarChar(191) // lower-case
+  ownerUserId           String?
+  status                String    @db.VarChar(24) // PENDING_VERIFY | ACTIVE | AUTH_FAILED | DISCONNECTING
+  credentialRef         String?   @db.Text
+  retiredCredentialRef  String?   @db.Text
+  consentVersion        String    @db.VarChar(32)
+  consentAt             DateTime
+  consentByUserId       String
+  authFailureCount      Int       @default(0)
+  lastSyncAttemptAt     DateTime?
+  lastSyncAt            DateTime?
+  lastSyncErrorCode     String?   @db.VarChar(64)
+  disconnectRequestedAt DateTime?
+  leaseOwner            String?   @db.VarChar(64) // observation only; writes check leaseToken
+  leaseExpiresAt        DateTime?
+  leaseToken            String?   @db.VarChar(36) // fresh per sync pass
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@unique([workspaceId, address])
+  @@unique([workspaceId, ownerUserId])
+  @@index([status, lastSyncAttemptAt])
+}
+
+model MailboxAccess {
+  id              String   @id @default(cuid())
+  mailboxId       String
+  userId          String
+  canRead         Boolean  @default(true)
+  canSend         Boolean  @default(false)
+  grantedByUserId String
+  createdAt       DateTime @default(now())
+
+  @@unique([mailboxId, userId])
+  @@index([userId])
+}
+
+model MailboxFolderState {
+  id                String   @id @default(cuid())
+  mailboxId         String
+  folderRole        String   @db.VarChar(8) // INBOX | SENT
+  folderPath        String   @db.VarChar(255)
+  uidValidity       BigInt
+  lastUid           BigInt   @default(0)
+  backfillCursorUid BigInt?
+  backfillDone      Boolean  @default(false)
+  updatedAt         DateTime @updatedAt
+
+  @@unique([mailboxId, folderRole])
+}
+
+model MailMessage {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  mailboxId        String
+  folderRole       String    @db.VarChar(8)
+  uidValidity      BigInt
+  uid              BigInt
+  rfcMessageIdHash String?   @db.Char(64)
+  threadKey        String    @db.Char(64)
+  subject          String    @db.Text
+  fromName         String?   @db.VarChar(255)
+  fromAddress      String?   @db.VarChar(320)
+  toJson           String    @db.LongText
+  ccJson           String    @db.LongText
+  sentAt           DateTime?
+  receivedAt       DateTime
+  direction        String    @db.VarChar(8) // INBOUND | OUTBOUND
+  hasAttachments   Boolean   @default(false)
+  sizeBytes        Int
+  bodyState        String    @db.VarChar(16) // STORED | PARSE_FAILED | PURGED
+  createdAt        DateTime  @default(now())
+
+  @@unique([mailboxId, folderRole, uidValidity, uid])
+  @@unique([mailboxId, folderRole, rfcMessageIdHash])
+  @@index([mailboxId, threadKey, receivedAt])
+  @@index([mailboxId, receivedAt])
+  @@index([bodyState, receivedAt])
+  @@index([receivedAt])
+}
+
+model MailMessageBody {
+  messageId String  @id
+  textBody  String  @db.LongText
+  truncated Boolean @default(false)
+  bytes     Int
+}
+
+model MailAttachment {
+  id          String @id @default(cuid())
+  messageId   String
+  filename    String @db.VarChar(255)
+  contentType String @db.VarChar(127)
+  sizeBytes   Int
+
+  @@index([messageId])
+}

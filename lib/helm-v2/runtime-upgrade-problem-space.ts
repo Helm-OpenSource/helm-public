@@ -5,6 +5,14 @@ import type {
   HelmV21VerificationDecision,
 } from "@/lib/helm-v2/contracts";
 import { trimText } from "@/lib/utils";
+import { z } from "zod";
+
+export const DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE = "PLAYER_COACH";
+export const problemSpaceBriefAudienceSchema = z.enum(["PLAYER_COACH", "IC", "DRI"]);
+
+export function problemSpaceBriefPath(problemSpaceId: string, audience: HelmV21EdgeBriefAudience = DEFAULT_PROBLEM_SPACE_BRIEF_AUDIENCE) {
+  return `/runtime/problem-spaces/${encodeURIComponent(problemSpaceId)}/brief?audience=${audience}`;
+}
 
 export function buildProblemSpaceDrafts(input: {
   meetingId: string;

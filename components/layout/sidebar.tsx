@@ -12,6 +12,7 @@ import {
   CheckSquare,
   Compass,
   Inbox,
+  Mail,
   MemoryStick,
   Mic,
   Orbit,
@@ -61,6 +62,7 @@ const CATALOG_ICON_BY_PREFIX: Array<[string, React.ReactNode]> = [
   ["/customer-success", <Activity key="i" className="h-4 w-4" />],
   ["/meetings", <CalendarDays key="i" className="h-4 w-4" />],
   ["/inbox", <Inbox key="i" className="h-4 w-4" />],
+  ["/mail", <Mail key="i" className="h-4 w-4" />],
   ["/memory", <MemoryStick key="i" className="h-4 w-4" />],
   ["/reports", <ReceiptText key="i" className="h-4 w-4" />],
   ["/companies", <BriefcaseBusiness key="i" className="h-4 w-4" />],
@@ -188,17 +190,20 @@ export function Sidebar({
   workspaceName,
   brandLabel = null,
   pendingApprovals,
+  hasUnreadReminders,
   navExtensionClusters = [],
   basePresetKey = null,
   showCaioPrimaryNavigation,
   showCaioAttentionNavigation = false,
   canReviewGovernedActions,
   workstationHomeEntry = null,
+  memberMailEnabled = false,
 }: {
   workspaceName: string;
   /** 租户品牌行覆盖;null → messages.shell.brand。 */
   brandLabel?: string | null;
   pendingApprovals: number;
+  hasUnreadReminders: boolean;
   navExtensionClusters?: ReadonlyArray<WorkspaceNavExtensionCluster>;
   basePresetKey?: string | null;
   showCaioPrimaryNavigation: boolean;
@@ -206,6 +211,8 @@ export function Sidebar({
   showCaioAttentionNavigation?: boolean;
   canReviewGovernedActions: boolean;
   workstationHomeEntry?: MemberRoleHomeWorkstation | null;
+  /** Company mail entry: the member mail switch is on for this member; the /mail page checks it again. */
+  memberMailEnabled?: boolean;
 }) {
   const {
     locale,
@@ -353,6 +360,15 @@ export function Sidebar({
           icon: <Inbox className="h-4 w-4" />,
           label: messages.shell.nav.inbox,
         },
+        ...(memberMailEnabled
+          ? [
+              {
+                href: "/mail",
+                icon: <Mail className="h-4 w-4" />,
+                label: messages.shell.nav.mail,
+              },
+            ]
+          : []),
         ...(canAccessTenantHealth
           ? [
               {
@@ -480,9 +496,9 @@ export function Sidebar({
   ].filter((section) => section.items.length > 0);
 
   return (
-    <aside className="sticky top-0 hidden h-screen w-[288px] shrink-0 px-4 py-4 lg:flex">
-      <div className="workspace-shell-panel flex h-full w-full flex-col rounded-[32px] border px-4 py-5">
-        <Link href="/dashboard" className="mb-7 flex items-center gap-3 px-1">
+    <aside className="hidden w-[288px] shrink-0 lg:block">
+      <div className="workspace-shell-panel fixed inset-y-4 left-4 flex w-[256px] flex-col overflow-y-auto overscroll-y-contain rounded-[32px] border px-4 py-5">
+        <Link href="/dashboard" className="mb-7 flex shrink-0 items-center gap-3 px-1">
           <div className="flex h-11 w-11 items-center justify-center rounded-[20px] bg-[color:var(--accent)] text-[color:var(--accent-foreground)] shadow-[0_20px_40px_-28px_rgba(25,70,80,0.72)]">
             <Compass className="h-5 w-5" />
           </div>
@@ -491,56 +507,52 @@ export function Sidebar({
               {brandLabel ?? messages.shell.brand}
             </p>
             <p className="text-xs demo-mode-soft-text">{workspaceName}</p>
+            {pilotMode || demoProfile ? (
+              <div className="mt-1 flex flex-wrap gap-1">
+                {pilotMode ? <Badge variant="neutral" className="demo-mode-badge">{messages.shell.pilotBadge}</Badge> : null}
+                {demoProfile ? <Badge variant="neutral" className="demo-mode-badge">{demoProfile.badge}</Badge> : null}
+              </div>
+            ) : null}
           </div>
         </Link>
 
-        <div
-          className={cn(
-            "mb-4 rounded-[22px] border p-3 shadow-[var(--mode-card-shadow)]",
-            demoProfile ? "demo-shell-panel text-white" : "workspace-panel",
-          )}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <p
-              className={cn(
-                "text-xs font-medium",
-                demoProfile
-                  ? "text-white/85"
-                  : "text-[color:var(--muted-foreground)]",
-              )}
-            >
-              {demoProfile
-                ? english
-                  ? "Customer scenario"
-                  : "客户推进样例"
-                : english
-                  ? "Operating layer"
-                  : "经营控制层"}
-            </p>
-            {pilotMode ? (
-              <Badge
-                variant="neutral"
-                className={cn(
-                  demoProfile
-                    ? "bg-white/22 text-white ring-1 ring-white/40"
-                    : "demo-mode-badge",
-                )}
-              >
-                {messages.shell.pilotBadge}
-              </Badge>
-            ) : null}
-          </div>
-          <p
+        {hasUnreadReminders ? (
+          <div
             className={cn(
-              "mt-2 text-base font-semibold tracking-tight",
-              demoProfile ? "text-white" : "text-[color:var(--foreground)]",
+              "mb-4 shrink-0 rounded-[22px] border p-3 shadow-[var(--mode-card-shadow)]",
+              demoProfile ? "demo-shell-panel text-white" : "workspace-panel",
             )}
           >
-            {demoShellCopy ?? messages.shell.shellHeadline}
-          </p>
-        </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <p
+                className={cn(
+                  "text-xs font-medium",
+                  demoProfile
+                    ? "text-white/85"
+                    : "text-[color:var(--muted-foreground)]",
+                )}
+              >
+                {demoProfile
+                  ? english
+                    ? "Customer scenario"
+                    : "客户推进样例"
+                  : english
+                    ? "Operating layer"
+                    : "经营控制层"}
+              </p>
+            </div>
+            <p
+              className={cn(
+                "mt-2 text-base font-semibold tracking-tight",
+                demoProfile ? "text-white" : "text-[color:var(--foreground)]",
+              )}
+            >
+              {demoShellCopy ?? messages.shell.shellHeadline}
+            </p>
+          </div>
+        ) : null}
 
-        <nav className="flex flex-1 flex-col gap-4 overflow-y-auto pr-1">
+        <nav className="flex min-h-16 flex-1 flex-col gap-4 overflow-y-auto overscroll-y-contain pr-1">
           {renderedSections.map((section) => (
             <div
               key={section.key}
@@ -631,9 +643,9 @@ export function Sidebar({
           ) : null}
         </nav>
 
-        {reviewPresentation.showPendingApprovals &&
+        {pendingApprovals > 0 && reviewPresentation.showPendingApprovals &&
         workstationPresentation.showUtilityPanel ? (
-          <div className="workspace-panel mt-6 rounded-[26px] p-4">
+          <div className="workspace-panel mt-6 shrink-0 rounded-[26px] p-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <p className="text-sm font-semibold text-[color:var(--foreground)]">

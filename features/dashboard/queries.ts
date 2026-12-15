@@ -34,8 +34,6 @@ async function loadPipelineDashboardBatch(workspaceId: string) {
       where: activeOpportunityWhere,
       include: {
         company: true,
-        contacts: true,
-        owner: true,
         blockers: {
           orderBy: [{ severity: "desc" }, { updatedAt: "desc" }],
           take: 1,
@@ -53,8 +51,6 @@ async function loadPipelineDashboardBatch(workspaceId: string) {
       },
       include: {
         company: true,
-        contacts: true,
-        owner: true,
         blockers: {
           orderBy: [{ severity: "desc" }, { updatedAt: "desc" }],
           take: 1,
@@ -68,11 +64,7 @@ async function loadPipelineDashboardBatch(workspaceId: string) {
         workspaceId,
         archivedAt: null,
       },
-      include: {
-        company: true,
-        opportunities: true,
-        meetings: true,
-      },
+      select: { id: true, name: true, lastInteractionAt: true, company: { select: { name: true } } },
       orderBy: [{ lastInteractionAt: "asc" }],
       take: 5,
     }),
@@ -85,8 +77,6 @@ async function loadPipelineDashboardBatch(workspaceId: string) {
       },
       include: {
         company: true,
-        contacts: true,
-        owner: true,
       },
       orderBy: { dueDate: "asc" },
       take: 6,
@@ -140,9 +130,7 @@ async function loadMeetingDashboardBatch(
       include: {
         company: true,
         opportunity: true,
-        contacts: true,
         note: true,
-        owner: true,
       },
       orderBy: { startsAt: "asc" },
     }),
@@ -156,9 +144,7 @@ async function loadMeetingDashboardBatch(
       include: {
         company: true,
         opportunity: true,
-        contacts: true,
         note: true,
-        owner: true,
       },
       orderBy: { startsAt: "asc" },
       take: 4,
@@ -173,9 +159,7 @@ async function loadMeetingDashboardBatch(
       include: {
         company: true,
         opportunity: true,
-        contacts: true,
         note: true,
-        owner: true,
       },
       orderBy: { startsAt: "desc" },
       take: 4,
@@ -193,7 +177,7 @@ async function loadMeetingDashboardBatch(
       include: {
         meeting: true,
         opportunity: true,
-        contact: true,
+        contact: { select: namedContactSelect },
       },
       orderBy: [{ dueDate: "asc" }],
       take: 5,
@@ -241,7 +225,7 @@ async function loadMeetingDashboardBatch(
       },
       include: {
         opportunity: true,
-        contact: true,
+        contact: { select: namedContactSelect },
         meeting: true,
       },
       orderBy: { updatedAt: "desc" },
@@ -329,7 +313,7 @@ async function loadGovernanceDashboardBatch(workspaceId: string) {
         actionItem: {
           include: {
             opportunity: true,
-            contact: true,
+            contact: { select: namedContactSelect },
             meeting: true,
           },
         },
@@ -442,6 +426,9 @@ async function loadGovernanceDashboardBatch(workspaceId: string) {
     recentAuditLogs,
   };
 }
+
+// The dashboard names the people behind each item and links to them; nothing more.
+const namedContactSelect = { id: true, name: true } as const;
 
 export async function getDashboardData(workspaceId: string, currentUserId: string) {
   const dayStart = startOfDay(new Date());

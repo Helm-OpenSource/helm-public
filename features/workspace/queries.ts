@@ -4,11 +4,17 @@ import { db } from "@/lib/db";
 export async function getWorkspaceLayoutData(workspaceId: string, userId: string) {
   const dayStart = startOfDay(new Date());
   const dayEnd = endOfDay(new Date());
+  const unreadNotificationScope = {
+    workspaceId,
+    OR: [{ userId }, { userId: null }],
+    readAt: null,
+  };
 
   const [
     membership,
     pendingApprovals,
     notifications,
+    unreadReminder,
     pendingTasks,
     todayMeetings,
     highRiskOpportunities,
@@ -28,13 +34,13 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
       },
     }),
     db.notification.findMany({
-      where: {
-        workspaceId,
-        OR: [{ userId }, { userId: null }],
-        readAt: null,
-      },
+      where: unreadNotificationScope,
       orderBy: { createdAt: "desc" },
       take: 6,
+    }),
+    db.notification.findFirst({
+      where: { ...unreadNotificationScope, type: "REMINDER" },
+      select: { id: true },
     }),
     db.approvalTask.findMany({
       where: {
@@ -71,12 +77,15 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
       orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
       take: 4,
     }),
+    // Quick-create pickers in the shell (a client component) list names and titles only.
     db.company.findMany({
       where: { workspaceId },
+      select: { id: true, name: true },
       orderBy: { name: "asc" },
     }),
     db.contact.findMany({
       where: { workspaceId, archivedAt: null },
+      select: { id: true, name: true },
       orderBy: { name: "asc" },
       take: 100,
     }),
@@ -87,6 +96,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
           notIn: ["DONE", "LOST"],
         },
       },
+      select: { id: true, title: true },
       orderBy: { updatedAt: "desc" },
       take: 100,
     }),
@@ -114,6 +124,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
   const membershipUserIds = Array.from(
     new Set(memberships.map((membershipItem) => membershipItem.userId)),
   );
+  // The shell's quick-create owner picker (a client component) shows names only.
   const membershipUsers = membershipUserIds.length
     ? await db.user.findMany({
         where: {
@@ -121,6 +132,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
             in: membershipUserIds,
           },
         },
+        select: { id: true, name: true },
       })
     : [];
   const membershipUserMap = new Map(
@@ -167,6 +179,7 @@ export async function getWorkspaceLayoutData(workspaceId: string, userId: string
   return {
     membership,
     pendingApprovals,
+    hasUnreadReminders: unreadReminder !== null,
     notificationCount: alerts.length,
     alerts,
     quickCreateData: {

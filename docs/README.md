@@ -116,7 +116,7 @@ connector 授权、写回、外发或审批证明。
 - [Stage 1 一把手经营闭环方法 / Stage 1 owner operating loop method](product/HELM_STAGE1_OWNER_LOOP_METHOD.md) — owner-authorized、read-only 到 review-first 的公共参考切片；不是生产连接器或自治授权
 - [Helm CAIO Pro 产品与实施需求 / Helm CAIO Pro product and implementation requirements](product/HELM_CAIO_PRO_IMPLEMENTATION_REQUIREMENTS.md) — 全资产目录、逐源只读授权、G0、10 题/选 0-3 题、模型出域和员工同意边界
 - [默认经营工作区重构蓝图 / Default operating workspace refactor blueprint](product/HELM_DEFAULT_OPERATING_WORKSPACE_REFACTOR_BLUEPRINT.md) — design-only 设计蓝图；不是实现、API freeze、路由删除批准或执行授权
-- [Solution extension 协议 / Solution extension protocol](product/HELM_SOLUTION_EXTENSION_PROTOCOL_V1.md) — 含外部成员登录落地优先级与服务端页面边界。
+- [Solution extension 协议 / Solution extension protocol](product/HELM_SOLUTION_EXTENSION_PROTOCOL_V1.md) — 含登录组织列表的展示名称扩展、外部成员登录落地优先级与服务端页面边界。
 - [扩展目录与命名协议 / Extension directory and naming protocol](product/HELM_MULTI_TENANT_EXTENSION_DIRECTORY_AND_NAMING_PROTOCOL_V1.md)
 - [经营信号首公里方法 / Signal First Mile method](product/HELM_SIGNAL_FIRST_MILE_METHOD.md)
 - [经营信号首公里 quickstart / Signal First Mile quickstart](product/HELM_SIGNAL_FIRST_MILE_QUICKSTART.md)
@@ -173,10 +173,13 @@ not in `helm-public`.
 - [CAIO governed read extension](product/CAIO_GOVERNED_READ_EXTENSION.md) — explicit, default-off read composition; deployment identity and source ports required.
 - [CAIO 运营关注事项页面 / attention pages](product/HELM_CAIO_ATTENTION_PAGES.md) — 默认关闭；页面只经授权 loader 读取，确认、处置、复核由真人完成。Default-off; reads only through the authorized loader.
 - [CAIO 目标台账 / goal ledger](product/HELM_CAIO_GOAL_LEDGER.md) / [English](product/HELM_CAIO_GOAL_LEDGER.en.md) — 已成形但仍需下一层：Core 已合入每工作区只追加的哈希链目标记录，OWNER 受控命令写入、读出全链重验；尚无控制台页面和下游调用方，未在任何工作区启用；不派发、不存达标线取值、无个人排名。Formed but needs the next layer: the Core code is merged, with no console page or downstream caller yet and no workspace enabled; no dispatch, no threshold values, no per-person ranking.
+- [成员个人邮箱同步 / member mail sync](product/HELM_MEMBER_MAIL.md) / [English](product/HELM_MEMBER_MAIL.en.md) — 默认关闭的 1 期：成员用专用密码接入本人邮箱，工作进程只读同步收件箱和已发送；任何人看不到别人的个人邮箱；断开后 24 小时内删光；不发信、不调模型。Default-off phase 1: members connect their own mailbox with an app password and a worker syncs the inbox and sent folder read-only; nobody sees another member's mail; erased within 24 hours of disconnect; no sending, no model calls.
 
 LLM 预算交付请核对 [签名金额元数据注册与原子预约边界](operations/LLM_SPEND_RESERVATION_CONTRACT.md)：默认无发行记录且收费权威未启用；本地合成验证不证明真实定价、用量或生产限额。
 
 - [可信公共入口 / Trusted public origin](security/TRUSTED_PUBLIC_ORIGIN.md) — 邀请与 demo 链接的 canonical `APP_URL` 配置及失败关闭行为 / Canonical origin configuration and fail-closed invitation/demo links.
+
+- 组织治理支持包 / Organization governance support pack. Open Settings → Permissions → Governance support pack and sessions. The authorized download displays a copyable audit reference from the same response. The reference confirms server registration. File saving is handled by the browser. Refresh the settings tab if the active workspace changed in another tab. The separately enabled operator-terminal GET routes `guide` and `receipt` under `/api/settings/org-admin/support-pack/` require the `platform.support-pack.export-guide` and `platform.support-pack.export-receipt` scopes, respectively. They give the settings path and verify the caller’s own audit reference. / 打开设置 → 权限 → 组织治理支持包与认证会话。有导出权的成员点击后可复制同一响应返回的审计引用。引用确认服务端已登记导出，文件由浏览器保存。若已在另一标签页切换工作区，请刷新设置页。操作终端可单独启用引导和本人审计回执查验。
 
 通用资源预留的纯协议见 [Core SDK 合同](contracts/helm-core-sdk.contract.json) 中 `resource-reservation-contract`；仅规范化与存储端口义务，不提供数据库原子性、身份认证或生产准入。
 

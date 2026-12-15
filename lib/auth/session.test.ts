@@ -1795,6 +1795,30 @@ describe("external member prefix lock", () => {
       }),
     );
   }
+  it("reads the session id once with only the existing policy inputs", async () => {
+    seatOn(null);
+    await expect(getSessionId()).resolves.toBe("auth-session-1");
+    expect(dbMock.authSession.findUnique).toHaveBeenCalledTimes(1);
+    expect(dbMock.authSession.findUnique).toHaveBeenCalledWith({
+      where: { sessionKeyHash: expect.any(String) },
+      select: {
+        id: true, activeWorkspaceId: true, providerType: true, expiresAt: true, revokedAt: true,
+        user: { select: { memberships: {
+          orderBy: { createdAt: "asc" },
+          select: { workspaceId: true, status: true, accessScope: true,
+            workspace: { select: { slug: true, systemKey: true } } },
+        } } },
+      },
+    });
+  });
+
+  it("propagates a temporary read failure without revoking the session", async () => {
+    const failure = Object.assign(new Error("synthetic"), { code: "P2023" });
+    dbMock.authSession.findUnique.mockRejectedValueOnce(failure);
+    await expect(getSessionId()).rejects.toBe(failure);
+    expect(dbMock.authSession.updateMany).not.toHaveBeenCalled();
+  });
+
   function liveRow(accessScope: string | null) {
     return {
       workspaceId: "workspace-1",

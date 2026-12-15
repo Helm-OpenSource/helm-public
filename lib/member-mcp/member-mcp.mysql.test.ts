@@ -410,4 +410,83 @@ describeMysql("member MCP P0 with an isolated MySQL database", () => {
     for (let index = 0; index < 60; index += 1) await authenticateMemberMcpToken(claimed.token, now);
     await expectCode(authenticateMemberMcpToken(claimed.token, now), "RATE_LIMITED");
   });
+
+  it("keeps legacy connections on the collaboration resource", async () => {
+    const row = await request("seatB");
+    try {
+      expect(row.resourceType).toBe("member_collaboration");
+      expect(row.scopes).toEqual(["member:brief:read", "member:prompt:read"]);
+    } finally {
+      await revokeMemberAgentConnection({ workspaceId, connectionId: row.id, actor: actors.seatB });
+    }
+  });
+
+  it("gates shared requests and never issues a collaboration token for an approved shared connection", async () => {
+    const shared = {
+      workspaceId,
+      membershipId: actors.seatA.membershipId,
+      actor: actors.seatA,
+      clientType: "codex" as const,
+      deviceLabel: "Fixture shared client",
+      resourceType: "shared_business_read" as const,
+      scopeIds: ["identity.read", "principal.read"] as const,
+    };
+    await expectCode(requestMemberAgentConnection(shared), "RUNTIME_DISABLED");
+    const sharedFlags = {
+      ...FLAGS,
+      sharedBusinessAiAccess: true,
+      sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" },
+    };
+    await setFlags(sharedFlags);
+    let connectionId: string | undefined;
+    try {
+      await expectCode(requestMemberAgentConnection({ ...shared, includeWrite: true }), "INVALID_INPUT");
+      const row = await requestMemberAgentConnection(shared);
+      connectionId = row.id;
+      expect(row).toMatchObject({
+        resourceType: "shared_business_read",
+        destinationPolicyRef: "fixture.managed.v1",
+        scopes: ["identity.read", "principal.read"],
+        status: "requested",
+        tokenPrefix: null,
+      });
+      const decide = (actor: MemberMcpActor, targetWorkspace = workspaceId) =>
+        decideMemberAgentConnection({ workspaceId: targetWorkspace, connectionId: row.id, actor, decision: "approve" });
+      await expectCode(decide(actors.seatA), "FORBIDDEN");
+      await expectCode(decide(actors.owner, "another-fixture-workspace"), "NOT_FOUND");
+      await setFlags({ ...sharedFlags, sharedBusinessAiDestinationPolicies: { codex: "fixture.changed.v2" } });
+      await expectCode(decide(actors.owner), "FORBIDDEN");
+      await setFlags(sharedFlags);
+      expect(await decide(actors.owner)).toMatchObject({ status: "approved", tokenPrefix: null });
+      await expectCode(claimMemberAgentConnection({ workspaceId, connectionId: row.id, actor: actors.seatA }), "NOT_FOUND");
+      // A binary predating resourceType cannot claim or approve this stored phase.
+      const persisted = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: row.id } });
+      expect(persisted).toMatchObject({ status: "shared_approved", tokenHash: null, issuedAt: null });
+    } finally {
+      await setFlags(FLAGS);
+      if (connectionId) {
+        expect(await revokeMemberAgentConnection({
+          workspaceId, connectionId, actor: actors.seatA,
+        })).toMatchObject({ status: "revoked", tokenPrefix: null });
+      }
+    }
+  });
+
+  it("does not approve a shared application with a superseded approver role", async () => {
+    await setFlags({ ...FLAGS, sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.v1" } });
+    const applicant = await requestMemberAgentConnection({
+      workspaceId, membershipId: actors.seatB.membershipId, actor: actors.seatB,
+      clientType: "codex", deviceLabel: "Role change fixture", resourceType: "shared_business_read", scopeIds: ["identity.read"],
+    });
+    const decide = () => decideMemberAgentConnection({ workspaceId, connectionId: applicant.id, actor: actors.owner, decision: "approve" });
+    await db.membership.update({ where: { id: actors.owner.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
+    try {
+      await expectCode(decide(), "FORBIDDEN");
+    } finally {
+      await db.membership.update({ where: { id: actors.owner.membershipId }, data: { role: WorkspaceRole.OWNER } });
+    }
+    expect((await decide()).status).toBe("approved");
+    await revokeMemberAgentConnection({ workspaceId, connectionId: applicant.id, actor: actors.seatB });
+    await setFlags(FLAGS);
+  });
 });

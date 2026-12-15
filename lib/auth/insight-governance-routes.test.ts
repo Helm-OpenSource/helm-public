@@ -122,6 +122,10 @@ import { POST as returnSkillFormalReviewRoute } from "@/app/api/evolution/skill-
 import { POST as acceptStrategySuggestionRoute } from "@/app/api/evolution/strategy-suggestions/[id]/accept/route";
 import { POST as dismissStrategySuggestionRoute } from "@/app/api/evolution/strategy-suggestions/[id]/dismiss/route";
 
+// Formal skill review is reserved for the Helm internal operating workspace;
+// tests that reach a formal review route past the policy check sit there.
+const helmReservedWorkspace = { workspaceClass: "HELM_RESERVED", systemKey: "helm_reserved_primary", status: "ACTIVE" } as const;
+
 describe("insight governance write paths", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -317,6 +321,40 @@ describe("insight governance write paths", () => {
     expect(strategySuggestionMock.dismissStrategySuggestion).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["queue-formal-review", () => queueSkillFormalReviewRoute, () => skillSuggestionMock.queueSkillFormalReview],
+    ["approve-formal-review", () => approveSkillFormalReviewRoute, () => skillSuggestionMock.approveSkillFormalReview],
+    ["defer-formal-review", () => deferSkillFormalReviewRoute, () => skillSuggestionMock.deferSkillFormalReview],
+    ["reject-formal-review", () => rejectSkillFormalReviewRoute, () => skillSuggestionMock.rejectSkillFormalReview],
+    ["return-hardening", () => returnSkillFormalReviewRoute, () => skillSuggestionMock.returnSkillFormalReviewForHardening],
+  ] as const)("refuses %s outside the Helm reserved workspace, as the settings actions do", async (path, route, service) => {
+    sessionMock.getCurrentWorkspaceSession.mockResolvedValue({
+      user: { id: "user-1", name: "Owner" },
+      membership: { role: "OWNER" },
+      workspace: { id: "workspace-1", defaultLocale: "en-US", workspaceClass: "CUSTOMER", systemKey: null, status: "ACTIVE" },
+    });
+    settingsGovernanceMock.canManageWorkspacePolicies.mockReturnValue(true);
+    service().mockResolvedValue({ id: "skill-1" });
+
+    const response = await route()(
+      new Request(`http://localhost/api/evolution/skill-suggestions/skill-1/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ id: "skill-1" }) },
+    );
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toMatchObject({
+      success: false,
+      errorCode: "HELM_RESERVED_WORKSPACE_REQUIRED",
+      message: "Formal skill review stays reserved for the Helm internal operating workspace.",
+    });
+    expect(service()).not.toHaveBeenCalled();
+    expect(ownershipMock.assertWorkspaceSkillSuggestionOwnership).not.toHaveBeenCalled();
+  });
+
   it("returns 404 when recommendation feedback targets another workspace", async () => {
     insightGovernanceMock.canManageWorkspaceInsights.mockReturnValue(true);
     ownershipMock.assertWorkspaceRecommendationOwnership.mockRejectedValue(
@@ -384,6 +422,11 @@ describe("insight governance write paths", () => {
   });
 
   it("allows strategy suggestion writes once workspace policy capability is present", async () => {
+    sessionMock.getCurrentWorkspaceSession.mockResolvedValue({
+      user: { id: "user-1", name: "Owner" },
+      membership: { role: "MEMBER" },
+      workspace: { id: "workspace-1", defaultLocale: "en-US", ...helmReservedWorkspace },
+    });
     settingsGovernanceMock.canManageWorkspacePolicies.mockReturnValue(true);
     skillSuggestionMock.acceptSkillSuggestion.mockResolvedValue({ id: "skill-1" });
     skillSuggestionMock.approveSkillFormalReview.mockResolvedValue({ id: "skill-1" });
@@ -602,7 +645,7 @@ describe("insight governance write paths", () => {
     sessionMock.getCurrentWorkspaceSession.mockResolvedValue({
       user: { id: "user-1", name: "Owner" },
       membership: { role: "MEMBER" },
-      workspace: { id: "workspace-1", defaultLocale: "zh-CN" },
+      workspace: { id: "workspace-1", defaultLocale: "zh-CN", ...helmReservedWorkspace },
     });
     settingsGovernanceMock.canManageWorkspacePolicies.mockReturnValue(true);
     skillSuggestionMock.acceptSkillSuggestion.mockResolvedValue({ id: "skill-1" });
@@ -721,6 +764,11 @@ describe("insight governance write paths", () => {
   });
 
   it("uses workspace default locale for evolution suggestion fallback errors", async () => {
+    sessionMock.getCurrentWorkspaceSession.mockResolvedValue({
+      user: { id: "user-1", name: "Owner" },
+      membership: { role: "MEMBER" },
+      workspace: { id: "workspace-1", defaultLocale: "en-US", ...helmReservedWorkspace },
+    });
     settingsGovernanceMock.canManageWorkspacePolicies.mockReturnValue(true);
     skillSuggestionMock.acceptSkillSuggestion.mockRejectedValue(null);
     skillSuggestionMock.queueSkillFormalReview.mockRejectedValue(null);

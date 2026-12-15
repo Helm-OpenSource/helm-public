@@ -4,7 +4,7 @@ import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { buildGettingStartedEntryContract } from "@/lib/auth/public-entry";
-import { getCurrentUser } from "@/lib/auth/session";
+import { getCurrentUser, userHasPassword } from "@/lib/auth/session";
 import { withLoginCallback } from "@/lib/auth/login-callback";
 import { FIRST_LOGIN_IDENTITY_SETUP_COOKIE } from "@/lib/auth/session-cookies";
 import { normalizeEmailAddress, normalizePhoneNumber } from "@/lib/auth/formal-auth";
@@ -47,7 +47,7 @@ export default async function GettingStartedPage({
   if (identityCompletionMode) {
     const requiresEmail = !normalizeEmailAddress(user.email ?? "");
     const requiresPhone = !normalizePhoneNumber(user.phone ?? "");
-    const requiresPasswordSetup = !user.passwordHash;
+    const requiresPasswordSetup = !(await userHasPassword(user.id));
 
     return (
       <div className="surface-grid min-h-screen bg-[color:var(--background)] text-[color:var(--foreground)]">

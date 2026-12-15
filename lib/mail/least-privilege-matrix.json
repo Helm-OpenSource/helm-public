@@ -1,0 +1,13 @@
+{
+  "identities": ["mail_web", "mail_worker"],
+  "tables": {
+    "Mailbox":            { "mail_web": ["SELECT", "INSERT", "UPDATE"], "mail_worker": ["SELECT", "UPDATE", "DELETE"] },
+    "MailboxAccess":      { "mail_web": ["SELECT", "INSERT"], "mail_worker": ["SELECT", "DELETE"] },
+    "MailboxFolderState": { "mail_worker": ["SELECT", "INSERT", "UPDATE", "DELETE"] },
+    "MailMessage":        { "mail_web": ["SELECT"], "mail_worker": ["SELECT", "INSERT", "UPDATE", "DELETE"] },
+    "MailMessageBody":    { "mail_web": ["SELECT"], "mail_worker": ["SELECT", "INSERT", "DELETE"] },
+    "MailAttachment":     { "mail_web": ["SELECT"], "mail_worker": ["SELECT", "INSERT", "DELETE"] },
+    "Membership":         { "mail_worker": ["SELECT"] },
+    "AuditLog":           { "mail_web": ["SELECT", "INSERT"], "mail_worker": ["SELECT", "INSERT"] }
+  }
+}

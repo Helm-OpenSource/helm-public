@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { ObjectType } from "@prisma/client";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { logEvent } from "@/lib/analytics";
@@ -20,8 +21,10 @@ import {
 import { errorResponse, successResponse, type TimelineEvent } from "@/lib/memory/shared";
 
 export async function GET(request: Request) {
-  const user = await requireCurrentUser();
-  const workspace = await getCurrentWorkspace();
+  const caller = await resolveBusinessActionCaller(request, "memory/timeline:GET");
+  if (caller.kind === "refused") return caller.response;
+  const user = caller.kind === "business_action" ? caller.user : await requireCurrentUser();
+  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { searchParams } = new URL(request.url);
   const objectType = searchParams.get("objectType") as ObjectType | null;

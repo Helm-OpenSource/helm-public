@@ -134,7 +134,7 @@ type AnalyticsClientProps = {
     };
     topEvents: Array<{ eventName: string; count: number }>;
     userUsage: Array<{
-      user: { id: string; name: string; email: string };
+      user: { id: string; name: string; email: string | null };
       loginCount: number;
       dashboardViewCount: number;
       meetingViewCount: number;
@@ -185,8 +185,8 @@ type AnalyticsClientProps = {
         fallbackReason: string | null;
         errorMessage: string | null;
         createdAt: Date;
-        user: { id: string; name: string; email: string } | null;
-      }>;
+        user: { id: string; name: string } | null;
+      }> | null;
     };
   };
 };
@@ -1226,9 +1226,11 @@ export function AnalyticsClient({ data }: AnalyticsClientProps) {
                       <p className="font-medium text-[color:var(--foreground)]">
                         {item.user.name}
                       </p>
-                      <p className="text-sm text-[color:var(--muted-foreground)]">
-                        {item.user.email}
-                      </p>
+                      {item.user.email ? (
+                        <p className="text-sm text-[color:var(--muted-foreground)]">
+                          {item.user.email}
+                        </p>
+                      ) : null}
                     </div>
                     <Badge variant="info">
                       {english
@@ -1418,6 +1420,8 @@ export function AnalyticsClient({ data }: AnalyticsClientProps) {
           </CardContent>
         </Card>
 
+        {/* Only admins get the individual calls. */}
+        {data.llmOverview.recentLogs ? (
         <Card>
           <CardHeader>
             <CardTitle>
@@ -1516,6 +1520,7 @@ export function AnalyticsClient({ data }: AnalyticsClientProps) {
             )}
           </CardContent>
         </Card>
+        ) : null}
       </div>
       </LazyDisclosure>
 

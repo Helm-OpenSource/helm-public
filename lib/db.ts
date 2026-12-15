@@ -15,20 +15,30 @@ if (databaseUrl) {
   process.env.DATABASE_URL = databaseUrl;
 }
 
-export const db =
-  global.__prisma ??
-  new PrismaClient({
-    ...(databaseUrl
-      ? {
-          datasources: {
-            db: {
-              url: databaseUrl,
-            },
-          },
-        }
-      : {}),
-    log: process.env.NODE_ENV === "development" ? ["warn", "error"] : ["error"],
+function createClient(): PrismaClient {
+  const options = { datasources: databaseUrl ? { db: { url: databaseUrl } } : undefined };
+  if (process.env.NODE_ENV !== "production") {
+    return new PrismaClient({
+      ...options,
+      log: process.env.NODE_ENV === "development" ? ["warn", "error"] : ["error"],
+    });
+  }
+
+  // Prisma logs before callers can handle a rejection. Its message can contain row values.
+  const client = new PrismaClient({ ...options, log: [{ emit: "event", level: "error" }] });
+  client.$on("error", ({ message }) => {
+    const category = message.includes("Inconsistent column data") ? "column_data"
+      : message.includes("Server has closed the connection") ? "connection_closed"
+      : message.includes("Timed out fetching a new connection") ? "pool_wait"
+      : message.includes("Transaction API error") ? "transaction"
+      : message.includes("Unique constraint failed") ? "unique_constraint"
+      : "other";
+    console.error(JSON.stringify({ event: "database_client_error", category }));
   });
+  return client;
+}
+
+export const db = global.__prisma ?? createClient();
 
 if (process.env.NODE_ENV !== "production") {
   global.__prisma = db;

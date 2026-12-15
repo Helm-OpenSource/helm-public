@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspace, getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { assertWorkspaceRelatedObjectOwnership, isWorkspaceOwnershipError } from "@/lib/auth/tenant-ownership";
 import { resolveBlockerApiMessage } from "@/lib/i18n/api-blocker-messages";
@@ -8,7 +9,9 @@ import { createBlockerSchema } from "@/lib/memory/schemas";
 import { canManageWorkspaceMemory, getMemoryManagementDeniedMessage } from "@/lib/memory/permissions";
 
 export async function GET(request: Request) {
-  const workspace = await getCurrentWorkspace();
+  const caller = await resolveBusinessActionCaller(request, "blockers:GET");
+  if (caller.kind === "refused") return caller.response;
+  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const { searchParams } = new URL(request.url);
 
   const data = await getBlockers({

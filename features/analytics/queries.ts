@@ -2,6 +2,8 @@ import { eachDayOfInterval, endOfDay, format, startOfDay, subDays } from "date-f
 import { db } from "@/lib/db";
 import { getMemoryExtractionQualityOverview } from "@/lib/evals/memory-evals";
 import { getRecommendationQualityOverview } from "@/lib/evals/recommendation-evals";
+import type { WorkspaceRole } from "@prisma/client";
+import { canReadWorkspaceActivityRecords } from "@/lib/auth/settings-governance";
 import { getLLMOverview } from "@/lib/observability/llm-metrics.service";
 import { safeParseJson } from "@/lib/utils";
 
@@ -17,7 +19,9 @@ function sumEditedApprovals(eventLogs: Array<{ eventName: string; metadata: stri
   }).length;
 }
 
-export async function getAnalyticsOverview(workspaceId: string) {
+export async function getAnalyticsOverview(workspaceId: string, viewerRole: WorkspaceRole) {
+  // Member emails and the individual model calls are for admins.
+  const adminView = canReadWorkspaceActivityRecords(viewerRole);
   const today = startOfDay(new Date());
   const windowStart = startOfDay(subDays(today, 6));
   const windowEnd = endOfDay(new Date());
@@ -32,7 +36,7 @@ export async function getAnalyticsOverview(workspaceId: string) {
         },
       },
       include: {
-        user: true,
+        user: { select: { id: true, name: true, email: adminView } },
       },
       orderBy: [{ date: "asc" }],
     }),
@@ -47,7 +51,7 @@ export async function getAnalyticsOverview(workspaceId: string) {
       orderBy: [{ createdAt: "desc" }],
       take: 200,
     }),
-    getLLMOverview(workspaceId, windowStart),
+    getLLMOverview(workspaceId, windowStart, { recentLogs: adminView }),
     getRecommendationQualityOverview(workspaceId, windowStart),
     getMemoryExtractionQualityOverview(workspaceId, windowStart),
   ]);
@@ -87,7 +91,7 @@ export async function getAnalyticsOverview(workspaceId: string) {
     snapshots.reduce(
       (acc, snapshot) => {
         const bucket = acc.get(snapshot.userId) ?? {
-          user: snapshot.user,
+          user: { id: snapshot.user.id, name: snapshot.user.name, email: snapshot.user.email ?? null },
           loginCount: 0,
           dashboardViewCount: 0,
           meetingViewCount: 0,

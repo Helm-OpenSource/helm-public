@@ -1,3 +1,4 @@
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { z } from "zod";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import {
@@ -39,8 +40,10 @@ const createProblemSpaceSchema = z
   });
 
 export async function GET(request: Request) {
-  await requireCurrentUser();
-  const workspace = await getCurrentWorkspace();
+  const caller = await resolveBusinessActionCaller(request, "helm-v2/runtime/problem-spaces:GET");
+  if (caller.kind === "refused") return caller.response;
+  if (caller.kind === "browser") await requireCurrentUser();
+  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
   const url = new URL(request.url);
   const meetingId = url.searchParams.get("meetingId") ?? undefined;
   const data = await listProblemSpacesForWorkspace({

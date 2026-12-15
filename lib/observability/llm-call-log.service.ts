@@ -97,7 +97,7 @@ export async function getRecentLLMCallLogs(workspaceId: string, limit = 20) {
   return db.lLMCallLog.findMany({
     where: { workspaceId },
     include: {
-      user: true,
+      user: { select: { id: true, name: true } },
     },
     orderBy: { createdAt: "desc" },
     take: limit,

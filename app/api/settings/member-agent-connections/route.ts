@@ -1,5 +1,18 @@
 import { MembershipStatus } from "@prisma/client";
 import { z } from "zod";
+import {
+  SHARED_BUSINESS_READ_RESOURCE,
+  aiAccessRequestSchema,
+  readSharedBusinessDestinationPolicies,
+} from "@/lib/ai-device/access-contract";
+import {
+  BUSINESS_ACTION_RESOURCE,
+  businessActionRequestSchema,
+  readBusinessActionConfig,
+  readBusinessActionPolicy,
+} from "@/lib/ai-device/business-action-contract";
+import { readLiveBusinessSessions } from "@/lib/ai-device/business-action-device";
+import { readAiDeviceConfig } from "@/lib/ai-device/device-contract";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { listMemberResponsesNeedingHuman } from "@/lib/member-mcp/needs-human";
@@ -7,6 +20,7 @@ import {
   MemberAgentConnectionError,
   claimMemberAgentConnection,
   decideMemberAgentConnection,
+  endBusinessActionSession,
   grantMemberApprover,
   listApprovableMemberAgentConnections,
   listMemberApproverGrants,
@@ -17,7 +31,6 @@ import {
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import {
-  MEMBER_MCP_CLIENT_TYPES,
   MEMBER_MCP_ENDPOINT_PATH,
   canManageMemberApproverGrants,
   readMemberMcpWorkspaceFlags,
@@ -25,21 +38,15 @@ import {
 
 const id = z.string().min(3).max(191);
 
-const actionSchema = z.discriminatedUnion("action", [
-  z.object({
-    action: z.literal("request"),
-    clientType: z.enum(MEMBER_MCP_CLIENT_TYPES),
-    deviceLabel: z.string().min(2).max(80),
-    includeWrite: z.boolean().optional(),
-    includeTasks: z.boolean().optional(),
-  }).strict(),
+const actionSchema = z.union([aiAccessRequestSchema, businessActionRequestSchema, z.discriminatedUnion("action", [
   z.object({ action: z.literal("approve"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("reject"), connectionId: id, reason: z.string().max(200).optional() }).strict(),
   z.object({ action: z.literal("claim"), connectionId: id }).strict(),
   z.object({ action: z.literal("revoke"), connectionId: id }).strict(),
+  z.object({ action: z.literal("end_session"), connectionId: id }).strict(),
   z.object({ action: z.literal("grant_approver"), approverUserId: id, groupTag: z.string().min(1).max(60) }).strict(),
   z.object({ action: z.literal("revoke_approver"), grantId: id }).strict(),
-]);
+])]);
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" } as const;
 
@@ -65,6 +72,7 @@ export async function GET() {
   const { actor, workspace } = await currentActor();
   const now = new Date();
   const flags = readMemberMcpWorkspaceFlags(workspace.featureFlagsJson);
+  const sharedPolicies = readSharedBusinessDestinationPolicies(workspace.featureFlagsJson);
   const manager = actor.membershipActive && canManageMemberApproverGrants(actor.role);
   const [mine, approvable, grants, groupTags, members, needsHuman] = await Promise.all([
     listMyMemberAgentConnections(workspace.id, actor.userId, now),
@@ -75,11 +83,22 @@ export async function GET() {
     // Owners and admins only: protected-response reasons are shown here.
     manager ? listMemberResponsesNeedingHuman(workspace.id) : Promise.resolve(null),
   ]);
+  // The operator terminal is offered only while its channel and the workspace policy are on.
+  const businessPolicy = readBusinessActionConfig() ? readBusinessActionPolicy(workspace.featureFlagsJson) : null;
+  const businessIds = businessPolicy
+    ? [...mine, ...approvable.connections]
+      .filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved").map((row) => row.id)
+    : [];
   return Response.json(
     {
       runtimeEnabled: flags.enabled,
       approvedClients: flags.approvedClients,
+      sharedApprovedClients: flags.enabled ? flags.approvedClients.filter((client) => sharedPolicies[client]) : [],
+      sharedDevicePairingAvailable: flags.enabled && readAiDeviceConfig() !== null,
       endpointPath: MEMBER_MCP_ENDPOINT_PATH,
+      viewerUserId: actor.userId,
+      businessAction: businessPolicy && { capabilities: businessPolicy.capabilities },
+      businessSessions: await readLiveBusinessSessions(businessIds, now),
       mine,
       approvable,
       canManageApprovers: manager,
@@ -128,8 +147,10 @@ export async function POST(request: Request) {
           actor,
           clientType: body.clientType,
           deviceLabel: body.deviceLabel,
-          includeWrite: body.includeWrite === true,
-          includeTasks: body.includeTasks === true,
+          resourceType: body.resourceType,
+          ...(body.resourceType === SHARED_BUSINESS_READ_RESOURCE || body.resourceType === BUSINESS_ACTION_RESOURCE
+            ? { scopeIds: body.scopeIds }
+            : { includeWrite: body.includeWrite, includeTasks: body.includeTasks }),
         }), 201);
       case "approve":
       case "reject":
@@ -146,6 +167,8 @@ export async function POST(request: Request) {
       }
       case "revoke":
         return ok(await revokeMemberAgentConnection({ workspaceId: workspace.id, connectionId: body.connectionId, actor }));
+      case "end_session":
+        return ok(await endBusinessActionSession({ workspaceId: workspace.id, connectionId: body.connectionId, actor }));
       case "grant_approver":
         return ok(await grantMemberApprover({
           workspaceId: workspace.id,

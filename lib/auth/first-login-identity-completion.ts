@@ -5,7 +5,7 @@ import { normalizeWorkspaceUiConfig } from "@/lib/workspace-ops";
 type UserIdentitySnapshot = {
   email: string;
   phone: string | null;
-  passwordHash: string | null;
+  hasPassword: boolean;
   lastLoginAt: Date | null;
 };
 
@@ -37,7 +37,7 @@ export function shouldRequireFirstLoginIdentityCompletion(user: UserIdentitySnap
   if (!firstLogin) {
     return false;
   }
-  return !user.passwordHash || hasMissingIdentityFields(user);
+  return !user.hasPassword || hasMissingIdentityFields(user);
 }
 
 export function resolvePostLoginRedirectPath(membership: MembershipSnapshot) {

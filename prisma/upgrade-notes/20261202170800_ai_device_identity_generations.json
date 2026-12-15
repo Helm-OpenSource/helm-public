@@ -1,0 +1,24 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261202170800_ai_device_identity_generations",
+  "summary": {
+    "zh": "持久化共享 AI 授权的密码及成员身份代际，恢复密码或重新加入不会使旧配对或凭据重新有效。不回填先前缺少代际的记录。",
+    "en": "Persists shared AI password and membership generations. Account recovery or membership reactivation cannot revive an old pairing or grant; no inferred generation backfill."
+  },
+  "ddl": [
+    { "table": "AiDevicePairing", "existingTable": true, "algorithm": "INSTANT", "lock": "NONE", "rebuild": false },
+    { "table": "AiDeviceGrant", "existingTable": true, "algorithm": "INSTANT", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先关闭共享设备签发与接受，保留代际和撤销记录。不得启用不校验代际的旧代码。",
+      "en": "Disable shared credential issuance and acceptance first. Retain generations and revocations; never enable a previous version that ignores them."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    { "zh": "隔离验证改密、成员重启用和部署范围变化后，旧凭据不能领取、内省或轮换。", "en": "Verify old claim, introspection and refresh refuse after password change, reactivation or deployment workspace restriction." }
+  ]
+}

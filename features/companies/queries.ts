@@ -4,6 +4,12 @@ import { safeUserSelect } from "@/lib/auth/safe-user-select";
 import { generateCompanyBriefingSnapshot } from "@/lib/memory/briefing.service";
 import { buildInboxThreadWhere } from "@/features/inbox/queries";
 
+// The company page lists its contacts with how to reach them; elsewhere it only names contacts.
+const companyContactSelect = {
+  id: true, name: true, title: true, email: true, phone: true, relationshipWarmth: true, lastInteractionAt: true,
+} as const;
+const namedContactSelect = { id: true, name: true } as const;
+
 export async function getCompanyDetailData(workspaceId: string, companyId: string) {
   const company = await db.company.findFirst({
     where: {
@@ -11,14 +17,9 @@ export async function getCompanyDetailData(workspaceId: string, companyId: strin
       id: companyId,
     },
     include: {
-      contacts: {
-        include: {
-          opportunities: true,
-        },
-      },
+      contacts: { select: companyContactSelect },
       opportunities: {
         include: {
-          contacts: true,
           owner: { select: safeUserSelect },
         },
         orderBy: { updatedAt: "desc" },
@@ -56,7 +57,7 @@ export async function getCompanyDetailData(workspaceId: string, companyId: strin
         relatedCompanyId: companyId,
       },
       include: {
-        relatedContact: true,
+        relatedContact: { select: namedContactSelect },
         relatedOpportunity: true,
         relatedMeeting: true,
         ownerUser: { select: safeUserSelect },
@@ -69,7 +70,7 @@ export async function getCompanyDetailData(workspaceId: string, companyId: strin
         relatedCompanyId: companyId,
       },
       include: {
-        relatedContact: true,
+        relatedContact: { select: namedContactSelect },
         relatedOpportunity: true,
         relatedMeeting: true,
       },

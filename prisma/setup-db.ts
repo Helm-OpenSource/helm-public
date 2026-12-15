@@ -8,7 +8,9 @@ import {
   getDatabaseNameFromUrl,
   isMysqlDatabaseUrl,
   parseDatabaseUrl,
+  withDatabaseName,
 } from "../lib/db-url";
+import { readMailDatabaseName } from "../lib/mail/config";
 import { readEnvVarFromRootFiles } from "../lib/root-env";
 import {
   isIgnorableExtensionSetupSqlError,
@@ -20,12 +22,39 @@ import {
 const projectRoot = process.cwd();
 const mode = process.argv[2];
 
-function runPrisma(args: string[]) {
+function runPrisma(args: string[], env: NodeJS.ProcessEnv = process.env) {
   execFileSync("prisma", args, {
     cwd: projectRoot,
     stdio: "inherit",
-    env: process.env,
+    env,
   });
+}
+
+const MAIL_SCHEMA = "prisma/member-mail/schema.prisma";
+
+/**
+ * The member mail database when HELM_MEMBER_MAIL_DATABASE names one other than the main database, or null: unset (the
+ * feature is not deployed) or the main database itself, whose own migrations already carry the mail tables.
+ */
+function resolveMailDatabaseUrl(mainDatabaseUrl: string): string | null {
+  const mailDatabase = readMailDatabaseName({
+    HELM_MEMBER_MAIL_DATABASE:
+      process.env.HELM_MEMBER_MAIL_DATABASE ??
+      readEnvVarFromRootFiles("HELM_MEMBER_MAIL_DATABASE", { projectRoot, fileNames: [".env.local", ".env"] }),
+  });
+  if (mailDatabase === null || mailDatabase === getDatabaseNameFromUrl(mainDatabaseUrl)) return null;
+  return withDatabaseName(mainDatabaseUrl, mailDatabase);
+}
+
+/**
+ * The mail tables' own migrations (prisma/member-mail/migrations, twins of the mail migrations in prisma/migrations),
+ * applied to the mail database after the main one: never at the same time, since both runs take Prisma's migration
+ * lock on the same server. The database is created first when this identity may.
+ */
+async function migrateMailDatabase(mailDatabaseUrl: string | null) {
+  if (mailDatabaseUrl === null) return;
+  await ensureMysqlDatabaseExists(mailDatabaseUrl);
+  runPrisma(["migrate", "deploy", "--schema", MAIL_SCHEMA], { ...process.env, DATABASE_URL: mailDatabaseUrl });
 }
 
 function runNpm(args: string[]) {
@@ -225,11 +254,13 @@ async function main() {
   }
 
   process.env.DATABASE_URL = resolvedDatabaseUrl;
+  const mailDatabaseUrl = resolveMailDatabaseUrl(resolvedDatabaseUrl);
 
   switch (mode) {
     case "migrate": {
       await ensureMysqlDatabaseExists(resolvedDatabaseUrl);
       runPrisma(["migrate", "deploy", "--schema", "prisma/schema.prisma"]);
+      await migrateMailDatabase(mailDatabaseUrl);
       await runExtensionSqlFiles(resolvedDatabaseUrl);
       await runProjectManualSqlFiles(resolvedDatabaseUrl);
       return;
@@ -237,27 +268,32 @@ async function main() {
     case "prepare": {
       await ensureMysqlDatabaseExists(resolvedDatabaseUrl);
       runPrisma(["migrate", "deploy", "--schema", "prisma/schema.prisma"]);
+      await migrateMailDatabase(mailDatabaseUrl);
       await runExtensionSqlFiles(resolvedDatabaseUrl);
       await runProjectManualSqlFiles(resolvedDatabaseUrl);
       runNpm(["run", "db:seed"]);
       return;
     }
     case "reset": {
-      const decision = classifyResetTarget({
-        databaseUrl: resolvedDatabaseUrl,
-        ci: process.env.CI === "true",
-        allowlistedDatabases: parseAllowlist(process.env.DB_RESET_ALLOWLIST),
-      });
+      // Both databases must be resettable before either is touched.
+      for (const [key, databaseUrl] of [["DATABASE_URL", resolvedDatabaseUrl], ["HELM_MEMBER_MAIL_DATABASE", mailDatabaseUrl]] as const) {
+        if (databaseUrl === null) continue;
+        const decision = classifyResetTarget({
+          databaseUrl,
+          ci: process.env.CI === "true",
+          allowlistedDatabases: parseAllowlist(process.env.DB_RESET_ALLOWLIST),
+        });
 
-      if (!decision.canReset) {
-        const databaseName = decision.databaseName ?? "(unknown)";
-        throw new Error(
-          [
-            `Refusing db:reset for DATABASE_URL target "${databaseName}".`,
-            "Allowed targets are CI temporary databases or DB_RESET_ALLOWLIST entries.",
-            `Blocked shared databases include helm2026 / helm2026_main. Current allowlist: ${process.env.DB_RESET_ALLOWLIST ?? "(empty)"}`,
-          ].join(" "),
-        );
+        if (!decision.canReset) {
+          const databaseName = decision.databaseName ?? "(unknown)";
+          throw new Error(
+            [
+              `Refusing db:reset for ${key} target "${databaseName}".`,
+              "Allowed targets are CI temporary databases or DB_RESET_ALLOWLIST entries.",
+              `Blocked shared databases include helm2026 / helm2026_main. Current allowlist: ${process.env.DB_RESET_ALLOWLIST ?? "(empty)"}`,
+            ].join(" "),
+          );
+        }
       }
 
       await ensureMysqlDatabaseExists(resolvedDatabaseUrl);
@@ -270,6 +306,13 @@ async function main() {
         "--schema",
         "prisma/schema.prisma",
       ]);
+      if (mailDatabaseUrl !== null) {
+        await ensureMysqlDatabaseExists(mailDatabaseUrl);
+        runPrisma(["migrate", "reset", "--force", "--skip-generate", "--skip-seed", "--schema", MAIL_SCHEMA], {
+          ...process.env,
+          DATABASE_URL: mailDatabaseUrl,
+        });
+      }
       await runExtensionSqlFiles(resolvedDatabaseUrl);
       await runProjectManualSqlFiles(resolvedDatabaseUrl);
       runNpm(["run", "db:seed:force"]);

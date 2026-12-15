@@ -28,6 +28,7 @@ type AppShellProps = {
   canAccessTenantHealth: boolean;
   isHelmReserved: boolean;
   pendingApprovals: number;
+  hasUnreadReminders: boolean;
   notificationCount: number;
   alerts: Array<{
     id: string;
@@ -55,6 +56,7 @@ type AppShellProps = {
   showCaioAttentionNavigation?: boolean;
   canReviewGovernedActions: boolean;
   workstationHomeEntry: MemberRoleHomeWorkstation | null;
+  memberMailEnabled: boolean;
   children: React.ReactNode;
 };
 
@@ -74,6 +76,7 @@ export function AppShell({
   canAccessTenantHealth,
   isHelmReserved,
   pendingApprovals,
+  hasUnreadReminders,
   notificationCount,
   alerts,
   quickCreateData,
@@ -84,6 +87,7 @@ export function AppShell({
   showCaioAttentionNavigation = false,
   canReviewGovernedActions,
   workstationHomeEntry,
+  memberMailEnabled,
   children,
 }: AppShellProps) {
   const resolvedDemoMode = demoMode ?? "default";
@@ -110,12 +114,14 @@ export function AppShell({
             workspaceName={workspaceName}
             brandLabel={brandLabel}
             pendingApprovals={pendingApprovals}
+            hasUnreadReminders={hasUnreadReminders}
             navExtensionClusters={navExtensionClusters}
             basePresetKey={basePresetKey}
             showCaioPrimaryNavigation={showCaioPrimaryNavigation}
             showCaioAttentionNavigation={showCaioAttentionNavigation}
             canReviewGovernedActions={canReviewGovernedActions}
             workstationHomeEntry={workstationHomeEntry}
+            memberMailEnabled={memberMailEnabled}
           />
         ) : (
           <ShellChromeGate profiles={shellChromeProfiles}>
@@ -123,12 +129,14 @@ export function AppShell({
               workspaceName={workspaceName}
               brandLabel={brandLabel}
               pendingApprovals={pendingApprovals}
+              hasUnreadReminders={hasUnreadReminders}
               navExtensionClusters={navExtensionClusters}
               basePresetKey={basePresetKey}
               showCaioPrimaryNavigation={showCaioPrimaryNavigation}
               showCaioAttentionNavigation={showCaioAttentionNavigation}
               canReviewGovernedActions={canReviewGovernedActions}
               workstationHomeEntry={workstationHomeEntry}
+              memberMailEnabled={memberMailEnabled}
             />
           </ShellChromeGate>
         )}

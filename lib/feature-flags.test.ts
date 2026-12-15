@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   isBusinessAdvancementRuntimeEnabledForWorkspace,
+  isMemberMailEnabled,
+  isMemberMailEnabledForUser,
   isOperatingSignalFlowRuntimeShadowEnabledForWorkspace,
   readBusinessAdvancementRuntimeFlagSnapshot,
   readOperatingSignalFlowRuntimeShadowFlagSnapshot,
@@ -96,5 +98,51 @@ describe("feature-flags / operating signal flow runtime shadow", () => {
     expect(isOperatingSignalFlowRuntimeShadowEnabledForWorkspace("ws-1")).toBe(true);
     expect(isOperatingSignalFlowRuntimeShadowEnabledForWorkspace("ws-2")).toBe(true);
     expect(isOperatingSignalFlowRuntimeShadowEnabledForWorkspace("ws-other")).toBe(false);
+  });
+});
+
+describe("feature-flags / member mail", () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    delete process.env.HELM_MEMBER_MAIL_ENABLED;
+    delete process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS;
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+  });
+
+  it("member mail is disabled by default", () => {
+    expect(isMemberMailEnabled()).toBe(false);
+    expect(isMemberMailEnabledForUser("user-1")).toBe(false);
+
+    // An allow-list alone does not open the feature.
+    process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS = "user-1, *";
+    expect(isMemberMailEnabled()).toBe(false);
+    expect(isMemberMailEnabledForUser("user-1")).toBe(false);
+  });
+
+  it("member mail stays closed to everyone when the allow-list is empty", () => {
+    process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    expect(isMemberMailEnabled()).toBe(true);
+    expect(isMemberMailEnabledForUser("user-1")).toBe(false);
+
+    process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS = " , ";
+    expect(isMemberMailEnabledForUser("user-1")).toBe(false);
+  });
+
+  it('member mail opens only to listed users, or to all with "*"', () => {
+    process.env.HELM_MEMBER_MAIL_ENABLED = "true";
+    process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS = "user-1, user-2";
+    expect(isMemberMailEnabledForUser("user-1")).toBe(true);
+    expect(isMemberMailEnabledForUser("user-2")).toBe(true);
+    expect(isMemberMailEnabledForUser("user-3")).toBe(false);
+    expect(isMemberMailEnabledForUser("")).toBe(false);
+
+    process.env.HELM_MEMBER_MAIL_ALLOWED_USER_IDS = "*";
+    expect(isMemberMailEnabledForUser("user-3")).toBe(true);
+
+    process.env.HELM_MEMBER_MAIL_ENABLED = "false";
+    expect(isMemberMailEnabledForUser("user-3")).toBe(false);
   });
 });

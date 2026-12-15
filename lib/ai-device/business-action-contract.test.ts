@@ -1,0 +1,190 @@
+import { describe, expect, it } from "vitest";
+import { MEMBER_MCP_CLIENT_TYPES, OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
+import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
+import { aiAccessRequestSchema } from "./access-contract";
+import {
+  BUSINESS_ACTION_RESOURCE,
+  businessActionDeviceSchemas,
+  businessActionRequestSchema,
+  grantedBusinessCapabilities,
+  isCapabilityId,
+  mintBusinessActionSecret,
+  readBusinessActionConfig,
+  readBusinessActionPolicy,
+  readStoredBusinessActionScopes,
+} from "./business-action-contract";
+import { aiDeviceSchemas, digestAiDeviceSecret, mintAiDeviceSecret, readAiDeviceConfig } from "./device-contract";
+
+const request = {
+  action: "request", resourceType: "business_action", clientType: "operator_cli",
+  deviceLabel: "Fixture terminal", scopeIds: ["fixture.record.read", "fixture.record-change.submit"],
+};
+const policy = {
+  businessActionAccess: true,
+  businessActionCapabilities: ["fixture.record.read", "fixture.record-change.submit", "fixture.record.approve"],
+};
+
+describe("business action capability IDs", () => {
+  it("accepts dotted lowercase words joined by single hyphens", () => {
+    for (const id of ["principal.read", "fixture.record-change.submit", "a.b.c.d"]) expect(isCapabilityId(id)).toBe(true);
+  });
+
+  it("refuses wildcards, expansion words and anything outside the format", () => {
+    for (const id of [
+      "single", "fixture.*", "*.read", "fixture.record.*", "fixture.all", "all.read", "fixture.any.submit",
+      "Fixture.read", "fixture..read", "fixture.read.", ".fixture.read", "fixture.-read", "fixture.read-",
+      "fixture.re--ad", "fixture_record.read", "fixture.record2.read", "fixture.record read", "fixture:record.read",
+      `fixture.${"a".repeat(80)}`,
+    ]) expect(isCapabilityId(id), id).toBe(false);
+  });
+});
+
+describe("business action request contract", () => {
+  it("accepts only the operator terminal, the business resource and well-formed unique capabilities", () => {
+    expect(businessActionRequestSchema.parse(request)).toEqual(request);
+    for (const body of [
+      { ...request, clientType: "codex" },
+      { ...request, resourceType: "shared_business_read" },
+      { ...request, scopeIds: [] },
+      { ...request, scopeIds: ["fixture.record.read", "fixture.record.read"] },
+      { ...request, scopeIds: ["fixture.*"] },
+      { ...request, includeWrite: true },
+      { ...request, destinationPolicyRef: "user-supplied" },
+    ]) expect(businessActionRequestSchema.safeParse(body).success).toBe(false);
+  });
+
+  it("keeps the operator terminal and the AI-client resources apart in both directions", () => {
+    expect(MEMBER_MCP_CLIENT_TYPES).not.toContain(OPERATOR_CLI_CLIENT_TYPE);
+    expect(aiAccessRequestSchema.safeParse(request).success).toBe(false);
+    expect(aiAccessRequestSchema.safeParse({ ...request, resourceType: "shared_business_read", scopeIds: ["identity.read"] }).success).toBe(false);
+    expect(aiAccessRequestSchema.safeParse({ action: "request", clientType: "operator_cli", deviceLabel: "Fixture terminal" }).success).toBe(false);
+    expect(aiDeviceSchemas.pair.safeParse({ clientType: "operator_cli", deviceLabel: "Fixture terminal" }).success).toBe(false);
+    expect(BUSINESS_ACTION_RESOURCE.length).toBeLessThanOrEqual(32);
+  });
+});
+
+describe("business action workspace policy", () => {
+  it("is the closed set of capabilities and needs the explicit opt-in", () => {
+    expect(readBusinessActionPolicy(JSON.stringify(policy))).toEqual({ capabilities: policy.businessActionCapabilities });
+    for (const raw of [
+      JSON.stringify({ ...policy, businessActionAccess: "true" }),
+      JSON.stringify({ businessActionAccess: true }),
+      JSON.stringify({ ...policy, businessActionCapabilities: [] }),
+      JSON.stringify({ ...policy, businessActionCapabilities: ["fixture.record.read", "fixture.*"] }),
+      JSON.stringify({ sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.v1" } }),
+      "invalid json", null,
+    ]) expect(readBusinessActionPolicy(raw)).toBeNull();
+  });
+
+  it("grants only what was approved and is still offered, by exact match", () => {
+    const offered = readBusinessActionPolicy(JSON.stringify(policy));
+    if (!offered) throw new Error("fixture policy did not parse");
+    const stored = readStoredBusinessActionScopes(JSON.stringify(["fixture.record.read", "fixture.record.submit", "fixture.record"]));
+    expect(stored).toEqual(["fixture.record.read", "fixture.record.submit", "fixture.record"]);
+    expect(grantedBusinessCapabilities(stored, offered)).toEqual(["fixture.record.read"]);
+    expect(readStoredBusinessActionScopes(JSON.stringify(["fixture.*"]))).toEqual([]);
+    expect(readStoredBusinessActionScopes("not json")).toEqual([]);
+  });
+});
+
+// Capability IDs take no digits, so the index is spelled in letters; every ID is
+// padded to the 80-character ceiling.
+function capabilityIds(count: number) {
+  const letters = (n: number) => {
+    let word = "";
+    do { word = String.fromCharCode(97 + (n % 26)) + word; n = Math.floor(n / 26); } while (n > 0);
+    return word;
+  };
+  return Array.from({ length: count }, (_, index) => {
+    const tail = `.${letters(index)}`;
+    return `fixture.${"x".repeat(80 - "fixture.".length - tail.length)}${tail}`;
+  });
+}
+
+describe("business action capacity", () => {
+  it("takes up to 512 requested capabilities and refuses 513", () => {
+    const ids = capabilityIds(513);
+    expect(ids.every(isCapabilityId) && new Set(ids).size === 513 && ids.every((id) => id.length === 80)).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids.slice(0, 512) }).success).toBe(true);
+    expect(businessActionRequestSchema.safeParse({ ...request, scopeIds: ids }).success).toBe(false);
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids.slice(0, 512)))).toEqual(ids.slice(0, 512));
+    expect(readStoredBusinessActionScopes(JSON.stringify(ids))).toEqual([]);
+  });
+
+  it("takes up to 1024 offered capabilities and refuses 1025", () => {
+    const ids = capabilityIds(1025);
+    const raw = (capabilities: string[]) => JSON.stringify({ ...policy, businessActionCapabilities: capabilities });
+    expect(readBusinessActionPolicy(raw(ids.slice(0, 1024)))).toEqual({ capabilities: ids.slice(0, 1024) });
+    expect(readBusinessActionPolicy(raw(ids))).toBeNull();
+  });
+});
+
+describe("business action deployment switch", () => {
+  const env = {
+    HELM_MEMBER_MCP_ENABLED: "true",
+    HELM_BUSINESS_ACTION_ENABLED: "true",
+    APP_URL: "https://issuer.example.test",
+    HELM_BUSINESS_ACTION_RESOURCE: "https://site.example.test/business-actions",
+  };
+
+  it("is off by default and needs both switches and one canonical HTTPS audience", () => {
+    expect(readBusinessActionConfig({})).toBeNull();
+    expect(readBusinessActionConfig(env)).toEqual({
+      issuer: "https://issuer.example.test",
+      audience: "https://site.example.test/business-actions",
+      verificationUri: "https://issuer.example.test/operator-device",
+    });
+    expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_ENABLED: undefined })).toBeNull();
+    expect(readBusinessActionConfig({ ...env, HELM_MEMBER_MCP_ENABLED: "false" })).toBeNull();
+    expect(readBusinessActionConfig({ ...env, APP_URL: "http://issuer.example.test" })).toBeNull();
+    for (const resource of [
+      "http://site.example.test/business-actions", "https://user@site.example.test/business-actions",
+      "https://site.example.test/business-actions?x=1", "https://site.example.test/business-actions/",
+      "https://site.example.test/", "https://site.example.test/mcp", "https://site.example.test:443/business-actions",
+    ]) expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_RESOURCE: resource }), resource).toBeNull();
+  });
+
+  it("cannot share the read-only resource's audience", () => {
+    const shared = "https://site.example.test/mcp";
+    const both = { ...env, HELM_SHARED_AI_DEVICE_ENABLED: "true", HELM_SHARED_AI_DEVICE_RESOURCE: shared };
+    expect(readAiDeviceConfig(both)?.audience).toBe(shared);
+    expect(readBusinessActionConfig({ ...both, HELM_BUSINESS_ACTION_RESOURCE: shared })).toBeNull();
+    expect(readBusinessActionConfig(both)?.audience).not.toBe(readAiDeviceConfig(both)?.audience);
+  });
+});
+
+describe("business action credential family", () => {
+  it("parses only its own purpose-specific secrets and none of the other families'", () => {
+    const poll = mintBusinessActionSecret("poll");
+    const access = mintBusinessActionSecret("access");
+    const refresh = mintBusinessActionSecret("refresh");
+    expect(poll.digest).toBe(digestAiDeviceSecret(poll.value));
+    expect(businessActionDeviceSchemas.claim.safeParse({ pollSecret: poll.value }).success).toBe(true);
+    expect(businessActionDeviceSchemas.refresh.safeParse({ refreshToken: refresh.value }).success).toBe(true);
+    expect(businessActionDeviceSchemas.accessToken.safeParse(access.value).success).toBe(true);
+    const others = [
+      mintAiDeviceSecret("poll").value, mintAiDeviceSecret("access").value, mintAiDeviceSecret("refresh").value,
+      mintSeatDeviceToken("access").token, mintSeatDeviceToken("refresh").token, `${MEMBER_MCP_TOKEN_PREFIX}${"A".repeat(43)}`,
+    ];
+    for (const value of [...others, refresh.value, poll.value]) {
+      expect(businessActionDeviceSchemas.accessToken.safeParse(value).success, value.slice(0, 5)).toBe(false);
+    }
+    for (const value of [...others, access.value]) {
+      expect(businessActionDeviceSchemas.refresh.safeParse({ refreshToken: value }).success, value.slice(0, 5)).toBe(false);
+      expect(businessActionDeviceSchemas.claim.safeParse({ pollSecret: value }).success, value.slice(0, 5)).toBe(false);
+    }
+    expect(aiDeviceSchemas.introspect.safeParse({ token: access.value }).success).toBe(false);
+    expect(aiDeviceSchemas.refresh.safeParse({ refreshToken: refresh.value }).success).toBe(false);
+    expect(aiDeviceSchemas.claim.safeParse({ pollSecret: poll.value }).success).toBe(false);
+  });
+
+  it("pairs only the operator terminal and refuses client-supplied scope or audience", () => {
+    const base = { clientType: "operator_cli", deviceLabel: "Fixture terminal" };
+    expect(businessActionDeviceSchemas.pair.safeParse(base).success).toBe(true);
+    for (const body of [
+      { ...base, clientType: "codex" }, { ...base, scopeIds: ["fixture.record.read"] },
+      { ...base, audience: "https://site.example.test/business-actions" }, { ...base, connectionId: "other" },
+    ]) expect(businessActionDeviceSchemas.pair.safeParse(body).success).toBe(false);
+  });
+});

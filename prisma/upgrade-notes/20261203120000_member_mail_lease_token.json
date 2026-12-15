@@ -1,0 +1,36 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261203120000_member_mail_lease_token",
+  "summary": {
+    "zh": "邮箱表新增可空列 leaseToken：同步每趟取得租约时写入随机令牌，之后的写入都要求同一令牌。已有行保持 NULL，迁移本身不写数据。",
+    "en": "Adds the nullable leaseToken column to the mailbox table: each sync pass writes a random token when it takes the lease, and its later writes require the same token. Existing rows stay NULL and the migration writes no data."
+  },
+  "ddl": [
+    {
+      "table": "Mailbox",
+      "existingTable": true,
+      "algorithm": "INSTANT",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "只追加一个可空列，之前的代码不读不写它；回滚是回代码、保留列，删列不是回滚。",
+      "en": "Only a nullable column is appended and earlier code neither reads nor writes it: roll back the code and keep the column; dropping it is not a rollback."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "在 information_schema.COLUMNS 中确认邮箱表有 leaseToken 列，类型 varchar(36)，可空。",
+      "en": "Confirm in information_schema.COLUMNS that the mailbox table has the leaseToken column, varchar(36), nullable."
+    },
+    {
+      "zh": "上表的 INSTANT 算法是 MySQL 8.0 / 8.4 在表尾追加可空列的预期行为，未实测。升级前先在同版本 MySQL 上演练迁移。",
+      "en": "The INSTANT algorithm above is the expected MySQL 8.0 / 8.4 behaviour for appending a nullable column, not measured. Rehearse the migration on the same MySQL version before upgrading."
+    }
+  ]
+}

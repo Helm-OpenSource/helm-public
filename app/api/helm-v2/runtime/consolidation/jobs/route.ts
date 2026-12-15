@@ -1,3 +1,4 @@
+import { auditedBusinessActionRead, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { z } from "zod";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import {
@@ -9,7 +10,7 @@ import {
   getRuntimeManagementDeniedMessage,
 } from "@/lib/auth/capture-runtime-governance";
 import { assertWorkspaceMeetingOwnership, isWorkspaceOwnershipError } from "@/lib/auth/tenant-ownership";
-import { listConsolidationJobsForWorkspace, queueConsolidationJob } from "@/lib/helm-v2/runtime-upgrade";
+import { listConsolidationJobsForWorkspace, listTerminalRuntimeJobsForWorkspace, queueConsolidationJob } from "@/lib/helm-v2/runtime-upgrade";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 const queueSchema = z.object({
@@ -17,7 +18,12 @@ const queueSchema = z.object({
   sourcePage: z.string().min(1).optional(),
 });
 
-export async function GET() {
+export async function GET(request: Request) {
+  const caller = await resolveBusinessActionCaller(request, "helm-v2/runtime/consolidation/jobs:GET");
+  if (caller.kind === "refused") return caller.response;
+  if (caller.kind === "business_action") {
+    return auditedBusinessActionRead(caller, () => listTerminalRuntimeJobsForWorkspace(caller.workspace.id, "consolidation"));
+  }
   await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
   const data = await listConsolidationJobsForWorkspace(workspace.id);

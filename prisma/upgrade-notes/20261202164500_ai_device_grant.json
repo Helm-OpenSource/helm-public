@@ -1,0 +1,32 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261202164500_ai_device_grant",
+  "summary": {
+    "zh": "为共享 AI 设备新增独立凭据表，一份连接最多一条记录，仅存访问和刷新凭据摘要；不读取或迁移既有凭据。",
+    "en": "Adds the separate shared AI device credential table, with one record per connection and access/refresh digests only. Existing credentials are neither read nor migrated."
+  },
+  "ddl": [
+    { "table": "AiDeviceGrant", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false },
+    { "table": "AiDeviceRetiredRefresh", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "停止接受和签发新凭据后可回退应用，保留凭据和撤销证据；旧应用不认可 shared_active，也不会领取该连接的成员令牌。",
+      "en": "Roll back application code only after stopping issuance and acceptance of the new credential family; retain grants and revocation evidence. The previous app does not recognize shared_active or issue member credentials for those rows."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_SHARED_AI_INTROSPECTION_SECRET", "codeDefault": "",
+      "enablePrerequisites": [{
+        "zh": "专用网关服务身份，生成 32 字节随机值并按无填充 base64url 编码；只进独立密钥域，经受控 TLS 路径访问，禁止复用业务 Token。",
+        "en": "Dedicated gateway service identity: 32 random bytes encoded as unpadded base64url. Store only in the service secret domain, use a controlled TLS path, and never reuse a business token."
+      }]
+    }
+  ],
+  "verification": [
+    { "zh": "在隔离库验证并行领取只新增一条凭据，及时撤销与用途隔离。", "en": "Verify one grant under concurrent claim, immediate revocation and purpose isolation against an isolated database." }
+  ]
+}
