@@ -4,7 +4,9 @@ const mocks = vi.hoisted(() => ({
   snapshot: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() }, transaction: vi.fn(),
 }));
 vi.mock("@/lib/db", () => ({ db: { briefingSnapshot: mocks.snapshot, $transaction: mocks.transaction,
-  contact: { findFirst: async () => ({ id: "contact-1", name: "Synthetic", opportunities: [], meetings: [], emailThreads: [] }) } } }));
+  contact: { findFirst: async () => ({ id: "contact-1", name: "Synthetic", opportunities: [], meetings: [], emailThreads: [] }) },
+  meeting: { findFirst: async () => ({ id: "meeting-1", title: "Synthetic", contacts: [] }) },
+} }));
 vi.mock("@/lib/auth/service-governance", () => ({ assertWorkspaceMemoryServiceAccess: async () => {} }));
 vi.mock("@/lib/llm/ordinary-paid-composition.service", () => ({ ordinaryPaidWriterClient: () => ({}) }));
 vi.mock("@/lib/llm/ordinary-paid-operation.service", () => ({ prepareOrdinaryPaidOperationOrFallback: mocks.prepare }));
@@ -23,7 +25,7 @@ vi.mock("@/lib/llm/qwen-adapter", () => ({ qwenAdapter: { provider: "qwen", isCo
 vi.mock("@/lib/llm/ordinary-paid-adapter-bridge.service", async original => ({
   ...await original<typeof import("@/lib/llm/ordinary-paid-adapter-bridge.service")>(), runOrdinaryPaidAdapter: mocks.bridge,
 }));
-import { generateContactBriefingSnapshot } from "./briefing.service";
+import { generateContactBriefingSnapshot, generateMeetingBriefingSnapshot } from "./briefing.service";
 import { LlmOutputParseError } from "@/lib/llm/output-parse-error";
 import { attachUsageObservation } from "@/lib/llm/usage-observation";
 const input = { workspaceId: "workspace-1", actorUserId: "actor-1", actorName: "Synthetic", contactId: "contact-1" };
@@ -48,6 +50,22 @@ describe("briefing logical observation consumption", () => {
     expect(result.usageReceipt).toEqual(receipt); expect(mocks.transaction).toHaveBeenCalledOnce();
     expect(mocks.persist).toHaveBeenCalledWith({ transactionOnly: true }, expect.objectContaining({ operationId: "operation-1", actorUserId: "actor-1" }));
     expect(mocks.snapshot.create).not.toHaveBeenCalled();
+  });
+  it("keeps accepted paid output when the CSV stage writes during ordinary meeting preparation", async () => {
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{ id: "meeting-1" }]),
+      briefingSnapshot: { findFirst: vi.fn().mockResolvedValue({ id: "csv-snapshot", version: 1, expiresAt: null }) },
+      meeting: { update: vi.fn() },
+    };
+    mocks.transaction.mockImplementation(async callback => callback(tx));
+    const result = await generateMeetingBriefingSnapshot({ ...input, meetingId: "meeting-1" });
+    expect(result).toMatchObject({ snapshot, usageReceipt: receipt });
+    expect(mocks.persist).toHaveBeenCalledWith(tx, expect.objectContaining({
+      operationId: "operation-1", data: expect.objectContaining({ objectId: "meeting-1" }),
+    }));
+    expect(tx.meeting.update).toHaveBeenCalledWith({
+      where: { workspaceId: "workspace-1", id: "meeting-1" }, data: { briefingSnapshotId: snapshot.id },
+    });
   });
   it.each([false, true])("reuses persisted binding before provider dispatch, force=%s", async force => {
     if (force) mocks.cached.mockResolvedValue({ snapshot, usageReceipt: receipt });

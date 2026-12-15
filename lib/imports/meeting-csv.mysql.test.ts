@@ -11,6 +11,7 @@ import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
 import { db } from "@/lib/db";
 import { EXECUTION_SECTION_MARKER, mergeManagedSummarySection, OFFICIAL_WRITE_SECTION_MARKER } from "@/lib/helm-v2/managed-summary-section";
 import { createBlocker } from "@/lib/memory/blocker.service";
+import { generateMeetingBriefingSnapshot } from "@/lib/memory/briefing.service";
 import { extractMeetingCommitmentDrafts } from "@/lib/memory/commitment-extraction.service";
 import { createCommitment } from "@/lib/memory/commitment.service";
 import { correctMemoryFact, deleteMemoryFact, invalidateMemoryFact } from "@/lib/memory/correction.service";
@@ -25,7 +26,7 @@ import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-dis
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
   importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
-  runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
+  runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvBriefingStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
   runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, type WorkspaceCsvActor,
 } from "@/lib/imports/workspace-csv.service";
@@ -55,7 +56,7 @@ it("runs the meeting suite after migration and does not register a public meetin
 });
 
 async function inTimezone<T>(
-  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers" | "commitments" | "timeline" | "activity",
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts" | "blockers" | "commitments" | "timeline" | "activity" | "briefing",
   actor: WorkspaceCsvActor, input: object, referenceTime?: string,
 ) {
   const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
@@ -67,7 +68,7 @@ async function inTimezone<T>(
     const service = await import(${JSON.stringify(service)});
     const database = await import(${JSON.stringify(dbPath)});
     const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage, runMeetingCsvBlockerStage,
-      runMeetingCsvCommitmentStage, runMeetingCsvTimelineStage, runMeetingCsvActivityStage } = service.default ?? service;
+      runMeetingCsvCommitmentStage, runMeetingCsvTimelineStage, runMeetingCsvActivityStage, runMeetingCsvBriefingStage } = service.default ?? service;
     const { db } = database.default ?? database;
     try {
       const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
@@ -89,6 +90,8 @@ async function inTimezone<T>(
         result = await runMeetingCsvTimelineStage(actor, input.operationKey);
       } else if (operation === "activity") {
         result = await runMeetingCsvActivityStage(actor, input.operationKey);
+      } else if (operation === "briefing") {
+        result = await runMeetingCsvBriefingStage(actor, input.operationKey);
       } else {
         result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
       }
@@ -1888,5 +1891,130 @@ async function inTimezone<T>(
     expect(ordinary).toEqual(expected.map(subject => `${subject.objectType}:${subject.objectId}`).sort());
     expect(await runMeetingCsvDistillationStage(admin, input.operationKey)).toEqual(csv);
     expect(await db.importItem.findUniqueOrThrow({ where: { id: receipt.id } })).toEqual(receipt);
+  }, 60_000);
+
+  it("repairs a failed rule briefing with the original clock and preserves an existing summary", async () => {
+    const input = await command(meet(
+      `Existing ordinary snapshot,${date},市场情况`,
+      `Failed snapshot commit,${date},已经核对资料📆。`,
+      `Original note changed,${date},市场情况`,
+      `Snapshot link belongs to another meeting,${date},市场情况`,
+    ));
+    const imported = await importMeetingCsvRows(admin, input);
+    const refs = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    const [existing, failed, changed, wrongLink] = refs;
+    expect(await runMeetingCsvBriefingStage(admin, input.operationKey)).toEqual(imported);
+    await prepareSuggestionStage(input.operationKey);
+    await runMeetingCsvSummaryStage(admin, input.operationKey);
+    const actor = { workspaceId, actorUserId: admin.userId, actorName: "Synthetic meeting owner", actorType: "USER", sourcePage: "/meetings" } as const;
+    const original = await generateMeetingBriefingSnapshot({ ...actor, meetingId: existing });
+    const previousSnapshot = await db.briefingSnapshot.findUniqueOrThrow({ where: { id: original.snapshot.id } });
+    expect(original.payload.generationMode).toBe("fallback");
+    const dueDate = new Date(Date.now() + 48 * 60 * 60_000);
+    const commitment = await createCommitment({
+      ...actor, suppressEvolutionRefresh: true, sourceType: "MEETING_NOTE", sourceId: failed,
+      relatedMeetingId: failed, title: "Scheduled follow-up on the original calendar", commitmentText: "Confirm the scheduled follow-up",
+      dueDate,
+    });
+    await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "Source was deliberately changed." } });
+    await db.meeting.update({ where: { id: wrongLink }, data: { briefingSnapshotId: original.snapshot.id } });
+    const item = await db.importItem.findFirstOrThrow({ where: { workspaceId, externalType: "meeting", mappedObjectId: failed } });
+    const snapshotScope = { workspaceId, objectType: "MEETING", objectId: { in: refs } } as const;
+    const audit = { workspaceId, actionType: "MEETING_CSV_BRIEFING_STAGED" };
+    const event = { workspaceId, eventName: "meeting_csv_briefing_staged" };
+    const beforeLogs = await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })]);
+    await expect(runMeetingCsvBriefingStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvBriefingStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_briefing_event_test\`
+      CHECK (eventName <> 'meeting_csv_briefing_staged' OR targetId <> '${item.id}')`);
+    try {
+      const partial = await runMeetingCsvBriefingStage(admin, input.operationKey);
+      expect(partial.rows).toMatchObject([
+        { briefing: { stage: "ready", disposition: "preserved", briefingRef: original.snapshot.id } },
+        { briefing: { stage: "failed" } },
+        { briefing: { stage: "source_changed" } },
+        { briefing: { stage: "link_unproven", nextAction: "review_meeting_briefing" } },
+      ]);
+      expect(await db.briefingSnapshot.findMany({ where: snapshotScope })).toEqual([previousSnapshot]);
+      expect(await db.meeting.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ briefingSnapshotId: null });
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })])).toEqual(beforeLogs.map(count => count + 1));
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_briefing_event_test`");
+    }
+    const memberWhere = { workspaceId_userId: { workspaceId, userId: admin.userId } };
+    await db.membership.update({ where: memberWhere, data: { role: "MEMBER" } });
+    try {
+      await expect(runMeetingCsvBriefingStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await db.briefingSnapshot.count({ where: snapshotScope })).toBe(1);
+    } finally {
+      await db.membership.update({ where: memberWhere, data: { role: "ADMIN" } });
+    }
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+    const clockWhere = { workspaceId, importJobId: job.id, externalType: "meeting_briefing", externalId: "clock" };
+    const clock = await db.importItem.findFirstOrThrow({ where: clockWhere });
+    expect(Date.parse(clock.normalizedPayload ?? "")).toBeLessThan(dueDate.getTime());
+    const future = new Date(dueDate.getTime() + 24 * 60 * 60_000).toISOString();
+    const resumed = await inTimezone("Asia/Shanghai", "briefing", admin, { operationKey: input.operationKey }, future);
+    const snapshot = await db.briefingSnapshot.findFirstOrThrow({ where: { ...snapshotScope, objectId: failed } });
+    expect(resumed).toMatchObject({ rows: [
+      { briefing: { stage: "ready", disposition: "preserved", briefingRef: original.snapshot.id } },
+      { briefing: { stage: "ready", disposition: "created", briefingRef: snapshot.id } },
+      { briefing: { stage: "source_changed" } },
+      { briefing: { stage: "link_unproven" } },
+    ] });
+    expect(JSON.parse(snapshot.content)).toMatchObject({
+      generationMode: "fallback", openCommitments: expect.arrayContaining([expect.objectContaining({ id: commitment.id, status: "OPEN" })]),
+    });
+    expect(JSON.parse(snapshot.sourceCommitmentIds ?? "")).toContain(commitment.id);
+    expect(await db.meeting.findUniqueOrThrow({ where: { id: failed } })).toMatchObject({ briefingSnapshotId: snapshot.id });
+    expect(await db.importItem.findFirstOrThrow({ where: clockWhere })).toEqual(clock);
+    expect(await Promise.all([
+      db.usageLedger.count({ where: { workspaceId, usageType: "BRIEFING_GENERATION" } }),
+      db.lLMWorkflowOperation.count({ where: { workspaceId, kind: "briefing" } }),
+      db.lLMSpendLedgerEntry.count({ where: { workspaceId } }),
+      db.modelEgressReceipt.count({ where: { workspaceId } }),
+    ])).toEqual([0, 0, 0, 0]);
+    expect(await inTimezone("UTC", "briefing", admin, { operationKey: input.operationKey }, future)).toEqual(resumed);
+    expect(await generateMeetingBriefingSnapshot({ ...actor, meetingId: failed })).toMatchObject({ snapshot: { id: snapshot.id }, usageReceipt: null });
+    expect(await db.briefingSnapshot.count({ where: snapshotScope })).toBe(2);
+    expect(await Promise.all([db.auditLog.count({ where: audit }), db.eventLog.count({ where: event })])).toEqual(beforeLogs.map(count => count + 2));
+  }, 60_000);
+
+  it("reuses one active snapshot when the ordinary meeting opens during CSV briefing", async () => {
+    const actor = { workspaceId, actorUserId: admin.userId, actorName: "Synthetic meeting owner", actorType: "USER", sourcePage: "/meetings" } as const;
+    const input = await command(meet(`Concurrent briefing, ${date},市场情况`));
+    const imported = await importMeetingCsvRows(admin, input);
+    const [meetingId] = imported.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    await prepareSuggestionStage(input.operationKey);
+    await runMeetingCsvSummaryStage(admin, input.operationKey);
+    const [csv, ordinary] = await Promise.all([
+      runMeetingCsvBriefingStage(admin, input.operationKey),
+      generateMeetingBriefingSnapshot({ ...actor, meetingId }),
+    ]);
+    const open = await db.briefingSnapshot.findMany({ where: {
+      workspaceId, objectType: "MEETING", objectId: meetingId, snapshotType: "pre_meeting_brief", expiresAt: null,
+    } });
+    expect(open).toHaveLength(1);
+    expect(open[0].id).toBe(ordinary.snapshot.id);
+    expect(csv.rows).toMatchObject([{ briefing: { stage: "ready", briefingRef: ordinary.snapshot.id } }]);
+    expect(await db.meeting.findUniqueOrThrow({ where: { id: meetingId } })).toMatchObject({ briefingSnapshotId: ordinary.snapshot.id });
+    const refreshed = await generateMeetingBriefingSnapshot({ ...actor, meetingId, force: true });
+    expect(refreshed.snapshot).toMatchObject({
+      version: open[0].version + 1,
+      sourceFactIds: open[0].sourceFactIds,
+      sourceCommitmentIds: open[0].sourceCommitmentIds,
+      sourceBlockerIds: open[0].sourceBlockerIds,
+    });
+    const previous = JSON.parse(open[0].content);
+    expect(refreshed.payload).toMatchObject({
+      summary: previous.summary,
+      recentFacts: previous.recentFacts,
+      recommendedQuestions: previous.recommendedQuestions,
+      recommendedNextSteps: previous.recommendedNextSteps,
+    });
+    expect(await runMeetingCsvBriefingStage(admin, input.operationKey)).toEqual(csv);
+    expect(await db.meeting.findUniqueOrThrow({ where: { id: meetingId } })).toMatchObject({ briefingSnapshotId: refreshed.snapshot.id });
+    expect(await db.briefingSnapshot.findUniqueOrThrow({ where: { id: open[0].id } })).toMatchObject({ expiresAt: expect.any(Date) });
   }, 60_000);
 });

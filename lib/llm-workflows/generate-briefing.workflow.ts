@@ -2,7 +2,7 @@ import { ObjectType } from "@prisma/client";
 import { z } from "zod";
 import { buildBriefingPrompt, briefingSchema, llmPromptVersions } from "@/lib/llm/prompt-registry";
 import { executeLLMTask } from "@/lib/llm/provider-registry";
-import type { MemoryRetrievalPackSurfaceTrace } from "@/lib/memory/retrieval-pack-adapter";
+import { mergeBriefingOutput, ruleBriefingOutput, type BriefingPayload } from "@/lib/memory/briefing-content";
 import { LlmOutputSchemaError, parseLlmJsonOrThrow } from "@/lib/llm/output-parse-error";
 
 const acceptedBriefingSchema = z.object({
@@ -10,27 +10,13 @@ const acceptedBriefingSchema = z.object({
   recommendedNextSteps: z.array(z.string()), importantFactHighlights: z.array(z.string()),
 }).strict();
 
-type BriefingLikePayload = {
-  summary: string;
-  recentFacts: Array<Record<string, unknown>>;
-  openCommitments: Array<Record<string, unknown>>;
-  activeBlockers: Array<Record<string, unknown>>;
-  recommendedQuestions: string[];
-  recommendedNextSteps: string[];
-  recentMeetings: Array<Record<string, unknown>>;
-  recentThreads: Array<Record<string, unknown>>;
-  retrievalPackTrace?: MemoryRetrievalPackSurfaceTrace | null;
-  generationMode?: string;
-  llmMeta?: Record<string, unknown>;
-};
-
 type BriefingWorkflowInput = {
   workspaceId: string;
   userId?: string | null;
   objectType: ObjectType;
   objectLabel: string;
   currentStage?: string | null;
-  fallbackPayload: BriefingLikePayload;
+  fallbackPayload: BriefingPayload;
   ordinaryOperationId?: string;
 };
 
@@ -62,12 +48,7 @@ export async function generateBriefingWithLLM(input: BriefingWorkflowInput) {
     inputSummary: `${input.objectLabel} 的简报生成`,
     outputMode: "json",
     jsonSchema: briefingSchema,
-    fallbackOutput: {
-      summary: input.fallbackPayload.summary,
-      recommendedQuestions: input.fallbackPayload.recommendedQuestions,
-      recommendedNextSteps: input.fallbackPayload.recommendedNextSteps,
-      importantFactHighlights: input.fallbackPayload.recentFacts.map((item) => String(item.content ?? item.title ?? "")).slice(0, 3),
-    },
+    fallbackOutput: ruleBriefingOutput(input.fallbackPayload),
     ordinaryOperationId: input.ordinaryOperationId,
     parseOutput: (rawText) => {
       const parsed = parseLlmJsonOrThrow<{
@@ -83,24 +64,8 @@ export async function generateBriefingWithLLM(input: BriefingWorkflowInput) {
     },
   });
 
-  const payload: BriefingLikePayload = {
-    ...input.fallbackPayload,
-    summary: result.output.summary || input.fallbackPayload.summary,
-    recommendedQuestions: result.output.recommendedQuestions?.length
-      ? result.output.recommendedQuestions.slice(0, 4)
-      : input.fallbackPayload.recommendedQuestions,
-    recommendedNextSteps: result.output.recommendedNextSteps?.length
-      ? result.output.recommendedNextSteps.slice(0, 4)
-      : input.fallbackPayload.recommendedNextSteps,
-    recentFacts:
-      result.output.importantFactHighlights?.length
-        ? result.output.importantFactHighlights.slice(0, 4).map((item, index) => ({
-            id: `llm-highlight-${index + 1}`,
-            title: item,
-            content: item,
-            confidence: 88,
-          }))
-        : input.fallbackPayload.recentFacts,
+  const payload: BriefingPayload = {
+    ...mergeBriefingOutput(input.fallbackPayload, result.output),
     generationMode: result.fallbackUsed ? "fallback" : "llm_enhanced",
     llmMeta: {
       provider: result.provider,
