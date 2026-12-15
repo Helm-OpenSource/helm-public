@@ -11,6 +11,11 @@ on:
   pull_request:
   # Any base branch: stacked PRs whose base is a feature branch need the same
   # checks as PRs into main/develop. `push:` stays limited to main/develop.
+  # Manual full run on an exact ref. The job conditions below already accept
+  # workflow_dispatch; without this trigger that branch was unreachable, so the
+  # receipt-gated MySQL jobs (Member Gateway, CAIO Stage1, CAIO Pro V1) could
+  # never run for a merged tree.
+  workflow_dispatch:
 
 # Cancel only superseded runs of this workflow on the same pull request.
 # All reruns, including older PR SHAs, keep unique run/attempt groups.
