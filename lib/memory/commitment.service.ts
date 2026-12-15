@@ -63,8 +63,8 @@ export async function getCommitments(input: {
   query?: string;
   status?: CommitmentStatus;
   onlyOpen?: boolean;
-}) {
-  const rows = await db.commitment.findMany({
+}, { client = db, referenceTime }: { client?: Pick<Prisma.TransactionClient, "commitment">; referenceTime?: number } = {}) {
+  const rows = await client.commitment.findMany({
     where: {
       workspaceId: input.workspaceId,
       ...(input.relatedContactId ? { relatedContactId: input.relatedContactId } : {}),
@@ -88,11 +88,10 @@ export async function getCommitments(input: {
     orderBy: [{ dueDate: "asc" }, { updatedAt: "desc" }],
   });
 
-  return rows.map((row) => ({
-    ...row,
-    status: deriveCommitmentStatus(row),
-    overdueFlag: deriveOverdueFlag(row),
-  }));
+  return rows.map(row => {
+    const status = deriveCommitmentStatus(row, referenceTime);
+    return { ...row, status, overdueFlag: referenceTime === undefined ? deriveOverdueFlag(row) : status === CommitmentStatus.OVERDUE };
+  });
 }
 
 export async function createCommitment(input: CreateCommitmentInput) {

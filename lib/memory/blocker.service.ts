@@ -77,8 +77,8 @@ export async function getBlockers(input: {
   query?: string;
   status?: BlockerStatus;
   onlyActive?: boolean;
-}) {
-  return db.blocker.findMany({
+}, client: Pick<Prisma.TransactionClient, "blocker"> = db) {
+  return client.blocker.findMany({
     where: {
       workspaceId: input.workspaceId,
       ...(input.relatedContactId ? { relatedContactId: input.relatedContactId } : {}),
