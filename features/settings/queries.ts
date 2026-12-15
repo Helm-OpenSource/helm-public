@@ -892,12 +892,13 @@ export async function getSettingsData(
       })
       .find((item) => item !== null) ?? null;
 
-  const csvJobs = recentImportEvents.flatMap(event => event.targetType === "ContactCsvImportJob" && event.targetId ? [event.targetId] : []);
+  const durableCsvTargets = new Set(["ContactCsvImportJob", "OpportunityCsvImportJob"]);
+  const csvJobs = recentImportEvents.flatMap(event => event.targetType && durableCsvTargets.has(event.targetType) && event.targetId ? [event.targetId] : []);
   const csvFailures = csvJobs.length ? (await db.importJob.findMany({
     where: { workspaceId, id: { in: csvJobs } }, select: { failedRecords: true },
   })).reduce((sum, job) => sum + job.failedRecords, 0) : 0;
   const recentImportFailures = recentImportEvents.reduce((sum, event) => {
-    if (event.targetType === "ContactCsvImportJob") return sum;
+    if (event.targetType && durableCsvTargets.has(event.targetType)) return sum;
     const metadata = safeParseJson<Record<string, unknown>>(event.metadata, {});
     return sum + Number(metadata.failedCount ?? 0);
   }, csvFailures);
