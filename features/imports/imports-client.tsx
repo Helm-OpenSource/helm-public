@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useMemo, useState, useSyncExternalStore, useTransition, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, useSyncExternalStore, useTransition, type ReactNode } from "react";
 import { Download, FileUp, RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 import { useWorkspaceUi } from "@/components/providers/workspace-ui-provider";
@@ -19,7 +19,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { BusinessLoopGapSummary } from "@/lib/operating-system/operating-gap";
 import { buildBusinessFirstSummaryItems } from "@/lib/presentation/business-first-surface-contract";
 import { buildBusinessLoopGapReadout } from "@/lib/presentation/business-loop-gap-readout";
-import { previewCsvImportAction, runCsvImportAction } from "@/features/imports/actions";
+import { contactCsvBrowserStateAction, previewCsvImportAction, runCsvImportAction } from "@/features/imports/actions";
 
 type ImportType = "contacts" | "opportunities" | "meetings";
 
@@ -68,6 +68,8 @@ type PreviewState = {
   totalRows: number;
   validation: string[];
   insights: string[];
+  contentHash?: string;
+  recoveryScope?: string;
 };
 
 type ImportsSummaryConnection = {
@@ -78,6 +80,35 @@ type ImportsSummaryConnection = {
 };
 
 const isDefined = <T,>(value: T | undefined): value is T => value !== undefined;
+type ContactRecovery = { contentHash: string; operationKey: string };
+type ContactRecoveryState = ContactRecovery & { state: "in_progress" | "partial" | "complete" | null };
+const contactRecoveryKey = (scope: string, entry: string) => `helm:contact-csv:v2:${scope}:${entry}`;
+
+function readRecoveryEntry(key: string): ContactRecovery | null {
+  const stored = localStorage.getItem(key);
+  if (!stored) return null;
+  const value: unknown = JSON.parse(stored);
+  if (typeof value !== "object" || value === null || !("contentHash" in value) || !("operationKey" in value)
+      || typeof value.contentHash !== "string" || !/^[0-9a-f]{64}$/.test(value.contentHash)
+      || typeof value.operationKey !== "string"
+      || (value.operationKey !== `contact-csv:${value.contentHash}`
+        && !/^contact-csv:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.operationKey))) {
+    throw new Error("Invalid contact import reference");
+  }
+  return { contentHash: value.contentHash, operationKey: value.operationKey };
+}
+
+function readContactRecovery(scope: string, contentHash?: string) {
+  const current = readRecoveryEntry(contactRecoveryKey(scope, contentHash ?? "latest"));
+  const recovery = current ?? readRecoveryEntry(`helm:contact-csv:v1:${scope}`);
+  return !contentHash || recovery?.contentHash === contentHash ? recovery : null;
+}
+
+function saveContactRecovery(scope: string, recovery: ContactRecovery) {
+  const data = JSON.stringify(recovery);
+  localStorage.setItem(contactRecoveryKey(scope, recovery.contentHash), data);
+  localStorage.setItem(contactRecoveryKey(scope, "latest"), data);
+}
 
 export function ImportsClient({
   configs,
@@ -97,7 +128,7 @@ export function ImportsClient({
   const [activeType, setActiveType] = useState<ImportType>("contacts");
   const [fileName, setFileName] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [csvText, setCsvText] = useState("");
+  const [contactRecovery, setContactRecovery] = useState<ContactRecoveryState | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [result, setResult] = useState<{
     importedCount: number;
@@ -116,32 +147,39 @@ export function ImportsClient({
   } | null>(null);
   const [pending, startTransition] = useTransition();
 
+  useEffect(() => {
+    if (activeType !== "contacts" || !capability.canManageImports) return;
+    let cancelled = false;
+    const recover = async () => {
+      const binding = await contactCsvBrowserStateAction();
+      if (cancelled || !binding.ok || !binding.enabled) return;
+      const saved = readContactRecovery(binding.scope);
+      if (!saved) return;
+      const receipt = await contactCsvBrowserStateAction(saved.operationKey, locale);
+      if (cancelled || !receipt.ok || !receipt.enabled || receipt.scope !== binding.scope) return;
+      setContactRecovery({ ...saved, state: receipt.state });
+      setResult(receipt.result);
+    };
+    void recover().catch(() => {
+      if (!cancelled) toast.error(english ? "Could not look up the last contact import" : "无法查询上次联系人导入");
+    });
+    return () => { cancelled = true; };
+  }, [activeType, capability.canManageImports, english, locale]);
+
   const activeConfig = configs[activeType];
   const mapping = preview?.mapping ?? {};
 
-  const handleFileChange = async (file?: File | null) => {
+  const handleFileChange = (file?: File | null) => {
     if (!file) return;
     setSelectedFile(file);
     setFileName(file.name);
-    setCsvText("");
     setPreview(null);
     setResult(null);
-    const text = await file.text();
-    setCsvText(text);
-  };
-
-  const resolveCsvText = async () => {
-    if (csvText.trim()) return csvText;
-    if (!selectedFile) return "";
-
-    const text = await selectedFile.text();
-    setCsvText(text);
-    return text;
   };
 
   const runPreview = () => {
     startTransition(async () => {
-      const resolvedCsvText = await resolveCsvText();
+      const resolvedCsvText = await selectedFile?.text() ?? "";
       const response = await previewCsvImportAction({
         type: activeType,
         csvText: resolvedCsvText,
@@ -154,19 +192,76 @@ export function ImportsClient({
         return;
       }
 
-      setPreview(response.preview);
+      const checked: PreviewState = response.preview;
+      setPreview(checked);
+      if (checked.contentHash && checked.recoveryScope) {
+        try {
+          const saved = readContactRecovery(checked.recoveryScope, checked.contentHash);
+          if (!saved) setContactRecovery(null);
+          else {
+            const receipt = await contactCsvBrowserStateAction(saved.operationKey, locale);
+            if (receipt.ok && receipt.enabled && receipt.scope === checked.recoveryScope) {
+              setContactRecovery({ ...saved, state: receipt.state });
+              setResult(receipt.result);
+            }
+          }
+        } catch {
+          toast.error(english ? "Could not look up the last contact import" : "无法查询上次联系人导入");
+        }
+      }
       toast.success(english ? `Preview generated: ${response.preview.totalRows} rows` : `已生成预览，共 ${response.preview.totalRows} 行`);
     });
   };
 
-  const runImport = () => {
+  const runImport = (startAfter?: string) => {
     startTransition(async () => {
-      const resolvedCsvText = await resolveCsvText();
-      const response = await runCsvImportAction({
-        type: activeType,
-        csvText: resolvedCsvText,
-        mapping,
-      });
+      const resolvedCsvText = await selectedFile?.text() ?? "";
+      let recovery: { operationKey: string; expectedHash: string; expectedScope: string } | undefined;
+      if (activeType === "contacts" && preview?.recoveryScope) {
+        const { contentHash, recoveryScope } = preview;
+        if (!contentHash) return;
+        try {
+          // Serialize the reservation across tabs. Release the lock before the import is sent.
+          recovery = await navigator.locks.request(contactRecoveryKey(recoveryScope, contentHash), async () => {
+            const saved = readContactRecovery(recoveryScope, contentHash);
+            if (saved) {
+              const receipt = await contactCsvBrowserStateAction(saved.operationKey, locale);
+              if (!receipt.ok || !receipt.enabled || receipt.scope !== recoveryScope) {
+                throw new Error("Contact import scope changed");
+              }
+              if (receipt.state === "complete" && saved.operationKey !== startAfter) {
+                setContactRecovery({ ...saved, state: receipt.state });
+                setResult(receipt.result);
+                toast.info(english ? "This import is complete. Choose Start a new import to run it again."
+                  : "这次导入已完成。需要再次导入时，请选择开始新的导入。");
+                return undefined;
+              }
+              if (receipt.state !== "complete") {
+                saveContactRecovery(recoveryScope, saved);
+                return { operationKey: saved.operationKey, expectedHash: contentHash, expectedScope: recoveryScope };
+              }
+            }
+            const operationKey = `contact-csv:${crypto.randomUUID()}`;
+            saveContactRecovery(recoveryScope, { operationKey, contentHash });
+            return { operationKey, expectedHash: contentHash, expectedScope: recoveryScope };
+          });
+        } catch {
+          toast.error(english ? "Could not save the import reference. Nothing was submitted." : "无法保存导入操作号，本次未提交。");
+          return;
+        }
+        if (!recovery) return;
+        setContactRecovery({ operationKey: recovery.operationKey, contentHash, state: "in_progress" });
+        setResult(null);
+      }
+
+      let response;
+      try {
+        response = await runCsvImportAction({ type: activeType, csvText: resolvedCsvText, mapping, ...recovery });
+      } catch (error) {
+        if (!recovery) throw error;
+        toast.error(english ? "Import result unavailable. Reload to check this operation." : "暂未收到导入结局，可重新加载查询原操作。");
+        return;
+      }
 
       if (!response.ok || !response.result) {
         toast.error(response.error ?? (english ? "Import failed" : "导入失败"));
@@ -174,21 +269,27 @@ export function ImportsClient({
       }
 
       setResult(response.result);
+      if (recovery) setContactRecovery({
+        operationKey: recovery.operationKey, contentHash: recovery.expectedHash,
+        state: response.result.failedCount ? "partial" : "complete",
+      });
       toast.success(english ? `Import complete: ${response.result.importedCount} rows succeeded` : `导入完成：成功 ${response.result.importedCount} 行`);
     });
   };
 
   const resetCurrent = () => {
+    setContactRecovery(null);
     setFileName("");
     setSelectedFile(null);
-    setCsvText("");
     setPreview(null);
     setResult(null);
   };
 
-  const canPreview = isHydrated && Boolean(selectedFile || csvText.trim());
-  const canImport =
-    isHydrated && capability.canManageImports && Boolean(preview && (selectedFile || csvText.trim()));
+  const canPreview = isHydrated && Boolean(selectedFile);
+  const canImport = isHydrated && capability.canManageImports && !!preview && !!selectedFile
+    && (!preview.recoveryScope || !!preview.contentHash);
+  const completedContactOperation = preview?.contentHash === contactRecovery?.contentHash &&
+    contactRecovery?.state === "complete" ? contactRecovery.operationKey : undefined;
   const headerOptions = preview?.headers ?? [];
 
   const statusSummary = useMemo(() => {
@@ -666,6 +767,7 @@ export function ImportsClient({
                           current
                             ? {
                                 ...current,
+                                contentHash: undefined,
                                 mapping: {
                                   ...current.mapping,
                                   [field.key]: value,
@@ -759,12 +861,28 @@ export function ImportsClient({
                       <p className="text-sm font-medium text-[color:var(--foreground)]">{english ? "Total rows" : "总行数"}</p>
                       <p className="mt-2 text-2xl font-semibold text-[color:var(--foreground)]">{preview?.totalRows ?? 0}</p>
                     </div>
-                    <Button data-testid={`import-run-${type}`} className="w-full" disabled={!canImport || pending} onClick={runImport}>
-                      {english ? "Start import" : "开始导入"}
+                    <Button data-testid={`import-run-${type}`} className="w-full" disabled={!canImport || pending}
+                      onClick={() => runImport(completedContactOperation)}>
+                      {completedContactOperation ? english ? "Start a new import" : "开始新的导入" : english ? "Start import" : "开始导入"}
                     </Button>
+                    {preview?.recoveryScope && !preview.contentHash ? (
+                      <p className="text-xs text-[color:var(--muted-foreground)]">
+                        {english ? "Generate a new preview for the selected column mappings." : "请按所选列映射重新生成预览。"}
+                      </p>
+                    ) : null}
                     {!capability.canManageImports ? (
                       <p className="text-xs leading-5 text-[color:var(--muted-foreground)]">
                         {capability.importManagementDeniedMessage}
+                      </p>
+                    ) : null}
+                    {type === "contacts" && contactRecovery ? (
+                      <p role="status" data-testid="contact-csv-operation" className="break-all text-xs text-[color:var(--muted-foreground)]">
+                        {english ? "Import reference" : "导入操作号"} {contactRecovery.operationKey}
+                        {contactRecovery.state !== "complete" ? (
+                          <span className="block">
+                            {english ? "To resume this import, select the same CSV and column mappings." : "选择同一 CSV 文件和列映射可继续这次导入。"}
+                          </span>
+                        ) : null}
                       </p>
                     ) : null}
                     {statusSummary ? (
@@ -778,7 +896,10 @@ export function ImportsClient({
                 <Card>
                   <CardHeader>
                     <CardTitle>{english ? "Import results" : "导入结果"}</CardTitle>
-                    <CardDescription>{english ? "Each failed row keeps its reason — fix and re-import." : "失败行保留原因，修了重导即可。"}</CardDescription>
+                    <CardDescription>{type === "contacts" && contactRecovery?.state === "partial"
+                      ? english ? "Re-upload the same CSV and mappings to retry failed rows. To correct CSV values, import only the corrected rows as a new file."
+                        : "用同一 CSV 和列映射重试失败行。若要修正单元格，只把修正后的行作为新的文件导入。"
+                      : english ? "Each failed row keeps its reason — fix and re-import." : "失败行保留原因，修了重导即可。"}</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
                     {result ? (
