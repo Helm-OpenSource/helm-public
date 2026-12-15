@@ -33,8 +33,8 @@ export async function readMeetingCsvFactSource(tx: Prisma.TransactionClient, wor
   const meeting = await tx.meeting.findFirst({
     where: { id: meetingId, workspaceId },
     select: {
-      id: true, title: true, startsAt: true, companyId: true, opportunityId: true,
-      company: { select: { workspaceId: true } }, opportunity: { select: { workspaceId: true } },
+      id: true, title: true, startsAt: true, companyId: true, opportunityId: true, ownerId: true,
+      company: { select: { workspaceId: true, name: true } }, opportunity: { select: { workspaceId: true, title: true } },
       contacts: { orderBy: { id: "asc" }, select: { id: true, name: true, workspaceId: true, archivedAt: true, mergedIntoId: true } },
       note: {
         select: {
@@ -50,13 +50,13 @@ export async function readMeetingCsvFactSource(tx: Prisma.TransactionClient, wor
       (meeting.opportunityId && meeting.opportunity?.workspaceId !== workspaceId) ||
       meeting.contacts.some(contact => contact.workspaceId !== workspaceId || contact.archivedAt || contact.mergedIntoId)) return null;
 
-  const { id, title, startsAt, companyId, opportunityId, contacts, note } = meeting;
+  const { id, title, startsAt, companyId, opportunityId, ownerId, company, opportunity, contacts, note } = meeting;
   const revision = createHash("sha256").update(JSON.stringify([
     id, title, startsAt, companyId, opportunityId, contacts.map(({ id, name }) => [id, name]),
     note.id, note.updatedAt, note.relationshipSummary, note.previousConclusion, note.meetingGoal,
     note.recommendedQuestions, note.riskAlerts, note.summary, note.keyDecisions, note.confirmations, note.liveTranscript,
   ])).digest("hex");
-  return { revision, meeting: { id, title, startsAt, companyId, opportunityId, contacts, note } };
+  return { revision, meeting: { id, title, startsAt, companyId, opportunityId, ownerId, company, opportunity, contacts, note } };
 }
 
 export async function stageMeetingCsvFacts(
