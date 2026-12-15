@@ -50,6 +50,7 @@ export function workspaceCsvEnabled(type: WorkspaceCsvType) {
     : process.env.HELM_OPPORTUNITY_CSV_WEB_IMPORT === "1";
 }
 const CONTACT_CSV_LIMIT_BYTES = 128 * 1024;
+const csvContentHash = z.string().regex(/^[0-9a-f]{64}$/);
 const contactCsvOperationKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const contactCsvInput = z.object({
   csvText: z.string().min(1).max(CONTACT_CSV_LIMIT_BYTES),
@@ -57,7 +58,7 @@ const contactCsvInput = z.object({
 }).strict();
 const contactCsvApplyInput = contactCsvInput.extend({
   operationKey: contactCsvOperationKey,
-  expectedHash: z.string().regex(/^[0-9a-f]{64}$/),
+  expectedHash: csvContentHash,
 });
 
 const CONTACT_CSV_LIMIT_ROWS = 100;
@@ -625,12 +626,13 @@ export function readMeetingCsvProgress(actor: Actor, operationKey: string) {
   return meetingCsvResult(actor, operationKey, "result");
 }
 
-export async function readWorkspaceCsvResult(actor: Actor, type: WorkspaceCsvType, operationKey: string) {
+export async function readWorkspaceCsvResult(actor: Actor, type: WorkspaceCsvType, operationKey: string, expectedHash?: string) {
   assertOperation(operationKey);
   return transaction(async tx => {
     await authorize(tx, actor, type, "result");
     const job = await findJob(tx, actor, type, operationKey);
     if (!job) throw new WorkspaceCsvError("not_found");
+    if (expectedHash !== undefined && job.contentHash !== expectedHash) throw new WorkspaceCsvError("operation_conflict");
     return resultOf(tx, type, job);
   });
 }
@@ -660,7 +662,12 @@ export async function workspaceCsvTerminal(request: Request, type: WorkspaceCsvT
       const query = new URL(request.url).searchParams;
       const key = contactCsvOperationKey.safeParse(query.get("operationKey"));
       if (query.size !== 1 || !key.success) return fail("invalid_operation", 400);
-      return Response.json(await readWorkspaceCsvResult(actor, type, key.data), { headers });
+      const condition = csvContentHash.optional().safeParse(request.headers.get("x-import-expected-hash") ?? undefined);
+      if (!condition.success) return fail("invalid_operation", 400);
+      const receipt = await readWorkspaceCsvResult(actor, type, key.data, condition.data);
+      // An older server can answer this GET while ignoring an unknown header.
+      // The caller may trust this proof only after the digest was checked above.
+      return Response.json(receipt, { headers: condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" } });
     }
     const body = await readBody(request);
     if (operation === "preview") {

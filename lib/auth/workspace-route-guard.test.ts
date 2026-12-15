@@ -27,6 +27,9 @@ describe("workspace route guard", () => {
   it("treats workspace shell pages as protected page navigations", () => {
     expect(isWorkspacePagePathname("/dashboard")).toBe(true);
     expect(isWorkspacePagePathname("/reports")).toBe(true);
+    expect(isWorkspacePagePathname("/runtime")).toBe(true);
+    expect(isWorkspacePagePathname("/runtime/problem-spaces/cm123/brief")).toBe(true);
+    expect(isWorkspacePagePathname("/runtime-review")).toBe(false);
     expect(isWorkspacePagePathname("/approvals/cm123")).toBe(true);
     expect(isWorkspacePagePathname("/settings")).toBe(true);
     expect(isWorkspacePagePathname("/admin/trials")).toBe(true);

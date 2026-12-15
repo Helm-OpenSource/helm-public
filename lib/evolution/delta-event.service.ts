@@ -1,7 +1,8 @@
-import { ActorType, RecommendationFeedbackType } from "@prisma/client";
+import { ActorType, RecommendationFeedbackType, type Prisma } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";
+import { DELTA_EVENTS, DELTA_FEEDBACK_EVENTS } from "./delta-event-types";
 
 type DeltaActorContext = {
   workspaceId: string;
@@ -20,22 +21,13 @@ type CreateDeltaEventInput = DeltaActorContext & {
   importance?: number;
 };
 
-const feedbackEventMap: Record<RecommendationFeedbackType, string> = {
-  APPROVED: "recommendation_approved",
-  REJECTED: "recommendation_rejected",
-  EDITED_AND_APPROVED: "recommendation_edited_and_approved",
-  IGNORED: "recommendation_ignored",
-  AUTO_EXECUTED: "action_auto_executed",
-  FAILED: "recommendation_failed",
-};
-
 function asActorType(value?: ActorType | string | null) {
   if (!value) return "SYSTEM";
   return String(value);
 }
 
-export async function createDeltaEvent(input: CreateDeltaEventInput) {
-  const created = await db.deltaEvent.create({
+export async function createDeltaEvent(input: CreateDeltaEventInput, client?: Prisma.TransactionClient) {
+  const created = await (client ?? db).deltaEvent.create({
     data: {
       workspaceId: input.workspaceId,
       actorType: asActorType(input.actorType),
@@ -50,6 +42,9 @@ export async function createDeltaEvent(input: CreateDeltaEventInput) {
     },
   });
 
+  // Callers composing a durable transaction already record their primary audit.
+  // The separate best-effort analytics client must stay outside that transaction.
+  if (client) return created;
   await logEvent({
     workspaceId: input.workspaceId,
     userId: input.actorId ?? undefined,
@@ -87,7 +82,7 @@ export async function recordRecommendationFeedbackDelta(input: DeltaActorContext
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: feedbackEventMap[input.feedbackType],
+    eventType: DELTA_FEEDBACK_EVENTS[input.feedbackType],
     objectType: input.recommendationObjectType,
     objectId: input.recommendationObjectId,
     sourceType: "RecommendationFeedback",
@@ -115,7 +110,7 @@ export async function recordOpportunityStageChangedDelta(input: DeltaActorContex
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "opportunity_stage_changed",
+    eventType: DELTA_EVENTS.opportunityStageChanged,
     objectType: "Opportunity",
     objectId: input.opportunityId,
     sourceType: "Opportunity",
@@ -132,11 +127,11 @@ export async function recordOpportunityStageChangedDelta(input: DeltaActorContex
 export async function recordCommitmentDelta(input: DeltaActorContext & {
   commitmentId: string;
   relatedOpportunityId?: string | null;
-  eventType: "commitment_overdue" | "commitment_fulfilled" | "commitment_status_updated";
+  eventType: typeof DELTA_EVENTS.commitmentOverdue | typeof DELTA_EVENTS.commitmentFulfilled | typeof DELTA_EVENTS.commitmentStatusUpdated;
   previousStatus?: string | null;
   nextStatus: string;
   title: string;
-}) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -147,25 +142,25 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
     objectId: input.commitmentId,
     sourceType: "Commitment",
     sourceId: input.commitmentId,
-    importance: input.eventType === "commitment_overdue" ? 74 : 58,
+    importance: input.eventType === DELTA_EVENTS.commitmentOverdue ? 74 : 58,
     payload: {
       title: input.title,
       previousStatus: input.previousStatus ?? null,
       nextStatus: input.nextStatus,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, client);
 }
 
 export async function recordBlockerDelta(input: DeltaActorContext & {
   blockerId: string;
   relatedOpportunityId?: string | null;
-  eventType: "blocker_created" | "blocker_resolved" | "blocker_status_updated";
+  eventType: typeof DELTA_EVENTS.blockerCreated | typeof DELTA_EVENTS.blockerResolved | typeof DELTA_EVENTS.blockerStatusUpdated;
   blockerType: string;
   title: string;
   severity?: number;
   resolutionNote?: string | null;
-}) {
+}, client?: Prisma.TransactionClient) {
   return createDeltaEvent({
     workspaceId: input.workspaceId,
     actorId: input.actorId,
@@ -177,9 +172,9 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
     sourceType: "Blocker",
     sourceId: input.blockerId,
     importance:
-      input.eventType === "blocker_created"
+      input.eventType === DELTA_EVENTS.blockerCreated
         ? Math.max(60, input.severity ?? 60)
-        : input.eventType === "blocker_resolved"
+        : input.eventType === DELTA_EVENTS.blockerResolved
           ? 48
           : 44,
     payload: {
@@ -189,7 +184,7 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
       resolutionNote: input.resolutionNote ?? null,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  });
+  }, client);
 }
 
 export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {
@@ -204,7 +199,7 @@ export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "memory_corrected",
+    eventType: DELTA_EVENTS.memoryCorrected,
     objectType: input.objectType,
     objectId: input.objectId,
     sourceType: "MemoryFact",
@@ -230,7 +225,7 @@ export async function recordPolicyChangedDelta(input: DeltaActorContext & {
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "policy_changed",
+    eventType: DELTA_EVENTS.policyChanged,
     objectType: "PolicyRule",
     objectId: input.policyRuleId,
     sourceType: "PolicyRule",
