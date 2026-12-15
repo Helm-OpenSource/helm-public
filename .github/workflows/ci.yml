@@ -2021,6 +2021,16 @@ jobs:
           HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
           HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
         run: npx playwright test tests/e2e/password-management.spec.ts
+      - name: Member access catalog browser regression
+        env:
+          PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          APP_URL: https://issuer.example.test
+          HELM_MEMBER_MCP_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_RESOURCE: https://terminal.example.test/business-actions
+          HELM_SHARED_AI_DEVICE_ENABLED: 'true'
+          HELM_SHARED_AI_DEVICE_RESOURCE: https://gateway.example.test:8743/mcp
+        run: npx playwright test tests/e2e/member-access-catalog.spec.ts
       - name: Password management browser regression (default configuration)
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'

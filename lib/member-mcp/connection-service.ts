@@ -12,9 +12,11 @@ import {
   SHARED_ACTIVE,
   SHARED_APPROVED,
   SHARED_BUSINESS_READ_RESOURCE,
+  SHARED_BUSINESS_SCOPES,
   SHARED_REQUESTED,
   readSharedBusinessDestinationPolicies,
   readStoredSharedBusinessScopes,
+  sharedApprovalInMembership,
   sharedScopesSchema,
 } from "@/lib/ai-device/access-contract";
 import {
@@ -28,6 +30,7 @@ import {
   requestedCapabilitiesSchema,
 } from "@/lib/ai-device/business-action-contract";
 import { endBusinessActionInTx } from "@/lib/ai-device/business-action-device";
+import { BUSINESS_CAPABILITY_LABELS, SHARED_CAPABILITY_LABELS, type CapabilityCatalogEntry } from "@/lib/member-mcp/capability-catalog";
 import { OPERATOR_CLI_CLIENT_TYPE, type OperatorCliClientType } from "@/lib/member-mcp/client-types";
 import {
   MEMBER_MCP_CLAIM_WINDOW_DAYS,
@@ -567,12 +570,74 @@ export async function endBusinessActionSession(input: {
 }
 
 export async function listMyMemberAgentConnections(workspaceId: string, userId: string, now = new Date()) {
-  const rows = await db.memberAgentConnection.findMany({
-    where: { workspaceId, userId },
-    orderBy: { requestedAt: "desc" },
-    take: 50,
+  const [rows, member] = await Promise.all([
+    db.memberAgentConnection.findMany({
+      where: { workspaceId, userId },
+      orderBy: { requestedAt: "desc" },
+      take: 50,
+    }),
+    db.membership.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId } },
+      select: { id: true, status: true, accessScope: true, joinedAt: true },
+    }),
+  ]);
+  return rows.map((row) => {
+    const connection = serializeMemberAgentConnection(row, now);
+    if (row.resourceType === SHARED_BUSINESS_READ_RESOURCE &&
+        (connection.status === "approved" || connection.status === "active") &&
+        (member?.status !== MembershipStatus.ACTIVE || member.id !== row.membershipId ||
+         externalScopeOf(member) !== null || !sharedApprovalInMembership(row.decidedAt, member.joinedAt))) {
+      return { ...connection, status: "membership_changed" };
+    }
+    return connection;
   });
-  return rows.map((row) => serializeMemberAgentConnection(row, now));
+}
+
+export async function listMyCapabilityCatalog(
+  member: { workspaceId: string; userId: string; id: string; joinedAt: Date },
+  offeredBusiness: readonly string[],
+  sharedDestinations: ReturnType<typeof readSharedBusinessDestinationPolicies>,
+  now: Date,
+) {
+  const business = offeredBusiness.filter((id) => Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id))
+    .map((id) => ({ id, label: BUSINESS_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }));
+  const shared = Object.keys(sharedDestinations).length
+    ? SHARED_BUSINESS_SCOPES.map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }))
+    : [];
+  if (business.length === 0 && shared.length === 0) return { business, shared };
+
+  const rows = await db.memberAgentConnection.findMany({
+    where: {
+      workspaceId: member.workspaceId, userId: member.userId, membershipId: member.id,
+      OR: [
+        { status: { in: [ACTION_REQUESTED, SHARED_REQUESTED] }, requestedAt: { gte: member.joinedAt } },
+        { status: { in: [ACTION_APPROVED, SHARED_APPROVED, SHARED_ACTIVE] }, decidedAt: { gte: member.joinedAt } },
+      ],
+    },
+    select: { resourceType: true, clientType: true, destinationPolicyRef: true, scopesJson: true,
+      status: true, claimDeadlineAt: true, expiresAt: true },
+  });
+
+  const businessById = new Map(business.map((entry) => [entry.id, entry] as const));
+  const sharedById = new Map<string, CapabilityCatalogEntry>(shared.map((entry) => [entry.id, entry]));
+  for (const row of rows) {
+    const status = resourceStatus(row, now);
+    if (status !== "requested" && status !== "approved" && status !== "active") continue;
+    const state = status === "requested" ? "pending" : "approved";
+    if (row.resourceType === BUSINESS_ACTION_RESOURCE && row.clientType === OPERATOR_CLI_CLIENT_TYPE) {
+      for (const id of readStoredBusinessActionScopes(row.scopesJson)) {
+        const entry = businessById.get(id);
+        if (entry && entry.state !== "approved") entry.state = state;
+      }
+    } else if (row.resourceType === SHARED_BUSINESS_READ_RESOURCE && row.destinationPolicyRef &&
+        sharedDestinations[row.clientType as MemberMcpClientType] === row.destinationPolicyRef) {
+      for (const id of readStoredSharedBusinessScopes(row.scopesJson)) {
+        const entry = sharedById.get(id);
+        if (entry && entry.state !== "approved") entry.state = state;
+      }
+    }
+  }
+  return { business, shared };
 }
 
 // What an approver may see: everything for workspace-capability holders,
