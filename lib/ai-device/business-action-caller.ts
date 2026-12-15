@@ -22,6 +22,9 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
+  "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
+  "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
   "conversation-capture/[sessionId]:GET": "platform.conversation-capture.get",
   "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
   "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
@@ -147,9 +150,10 @@ export function businessActionNotFound(): Response {
  */
 export function refuseBusinessActionRole(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
+  client?: Prisma.TransactionClient,
 ): Promise<Response> {
   const identified = { workspaceId: caller.workspace.id, userId: caller.user.id, connectionId: caller.connectionId };
-  return refuseIdentified("role_refused", identified, caller.route, caller.capability);
+  return refuseIdentified("role_refused", identified, caller.route, caller.capability, client);
 }
 
 // The class name and a driver code such as P2024 only, both fixed shapes.
