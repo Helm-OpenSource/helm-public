@@ -36,7 +36,7 @@ const zh = {
     workspaceTagline: "客户推进 · 判断 / 复核 / 沉淀",
     mobileCurrentActions: "今天待处理",
     localeLabel: "界面语言",
-    pilotBadge: "需你确认",
+    pilotBadge: "试点模式",
     demoEntry: "演示入口",
     demoEntryBody: "随时回到角色切换 / 演示账号 / 价值说明。",
     trialSignup: "申请试点",

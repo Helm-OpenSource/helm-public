@@ -20,16 +20,10 @@ const setupPageSource = readFileSync("app/setup/page.tsx", "utf8");
 
 describe("settings member read-only UI contract", () => {
   it("renders header actions only for viewers who can use them (no disabled buttons)", () => {
-    expect(settingsClientSource).toContain(
-      "canManagePolicies || canManageWorkspaceSetup ? (",
-    );
-    expect(settingsClientSource).toMatch(
-      /\{canManagePolicies \? \(\s*<Button\s+variant="secondary"\s+onClick=\{restoreDefaults\}\s+disabled=\{pending\}/,
-    );
-    expect(settingsClientSource).toContain("{canManageWorkspaceSetup ? (");
-    expect(settingsClientSource).not.toMatch(
-      /<Button variant="secondary" disabled>\s*\{messages\.settings\.rerunSetup\}/,
-    );
+    expect(settingsClientSource).toContain("(canManagePolicies || canManageWorkspaceSetup) &&");
+    expect(settingsClientSource).toMatch(/canManagePolicies \? \[\{\s*key: "restore",.*onClick: restoreDefaults/);
+    expect(settingsClientSource).toMatch(/canManageWorkspaceSetup \? \[\{\s*key: "setup", label: <Link href="\/setup">/);
+
   });
 
   it("keeps workspace-wide settings actions capability-gated", () => {
@@ -71,16 +65,16 @@ describe("settings member read-only UI contract", () => {
     );
     // The rules tab trigger follows policyRulesReadable; budgets/billing/connectors/pilot stay admin-only.
     expect(settingsClientSource).toMatch(
-      /\{policyRulesReadable \? \(\s*<TabsTrigger value="policies">/,
+      /policyRulesReadable \? \[\{ key: "policies"/,
     );
     expect(settingsClientSource).toMatch(
-      /\{settingsAdminView \? \(\s*<TabsTrigger value="budgets">/,
+      /settingsAdminView \? \[\{ key: "budgets"/,
     );
     // Reviewers see each rule as read-only values, never as disabled controls,
     // and none of the suggestion / adoption / formal-review sections.
     expect(settingsClientSource).toContain('data-settings-policy-readonly="true"');
     expect(settingsClientSource).toMatch(
-      /\{settingsAdminView \? \(\s*<>\s*<Card className="workspace-panel-muted">\s*<CardHeader>\s*<CardTitle>\s*\{english \? "Reusable work suggestions"/,
+      /\{settingsAdminView \? \(\s*<>\s*<Collapse[\s\S]{0,1000}"Reusable work suggestions"/,
     );
   });
 
@@ -100,7 +94,8 @@ describe("settings member read-only UI contract", () => {
   it("puts the organisation and the viewer's identity first", () => {
     const organizationCardIndex = settingsClientSource.indexOf("<SettingsOrganizationCard");
     expect(organizationCardIndex).toBeGreaterThan(-1);
-    expect(organizationCardIndex).toBeLessThan(settingsClientSource.indexOf("<Tabs "));
+    expect(organizationCardIndex).toBeGreaterThan(settingsClientSource.indexOf('{ key: "account"'));
+    expect(organizationCardIndex).toBeLessThan(settingsClientSource.indexOf("<AccountSettingsTab"));
     expect(accountSettingsTabSource).toContain('data-settings-organization-facts="true"');
     expect(accountSettingsTabSource).toContain('data-settings-viewer-identity="true"');
     expect(accountSettingsTabSource).toContain('english ? "Your role" : "你的角色"');

@@ -1397,6 +1397,32 @@ model AiDevicePairing {
   @@index([sourceDigest, expiresAt])
 }
 
+/// One operation awaiting the terminal operator's website confirmation.
+model BusinessActionConfirmation {
+  id                  String    @id @default(cuid())
+  userId              String
+  workspaceId         String
+  connectionId        String
+  grantId             String
+  capability          String    @db.VarChar(191)
+  route               String    @db.VarChar(191)
+  operationKeyDigest  String    @db.Char(64)
+  inputDigest         String    @db.Char(64)
+  summary             String    @db.VarChar(300)
+  reauth              Boolean
+  status              String    @db.VarChar(16)
+  createdAt           DateTime
+  expiresAt           DateTime
+  confirmedAt         DateTime?
+  confirmedSessionId  String?
+  method              String?   @db.VarChar(16)
+  passwordVerifiedAt  DateTime?
+  passwordSetAt       DateTime?
+
+  @@unique([workspaceId, userId, operationKeyDigest], map: "BusinessActionConfirmation_operation_key")
+  @@index([connectionId, status, expiresAt], map: "BusinessActionConfirmation_pending_idx")
+}
+
 /// One grant per approved shared AI connection, separate from seat and member credentials.
 model AiDeviceGrant {
   id                String    @id @default(cuid())
@@ -1727,6 +1753,7 @@ model Workspace {
   memoryDistillationCandidates             MemoryDistillationCandidate[]
   commitments                              Commitment[]
   blockers                                 Blocker[]
+  meetingMemoryWriteReceipts                MeetingMemoryWriteReceipt[]
   briefingSnapshots                        BriefingSnapshot[]
   recommendationLogs                       RecommendationLog[]
   recommendationFeedbacks                  RecommendationFeedback[]
@@ -1792,6 +1819,7 @@ model Workspace {
   sessionCheckpoints                       SessionCheckpoint[]
   memoryCandidates                         MemoryCandidate[]
   memoryPromotions                         MemoryPromotion[]
+  memoryPromotionOperations               RuntimeMemoryPromotionOperation[]
   verificationReports                      VerificationReport[]
   signalEvents                             SignalEvent[]
   truthConflicts                           TruthConflict[]
@@ -3469,6 +3497,52 @@ model MemoryPromotion {
   runtimeSession    RuntimeSession               @relation(fields: [runtimeSessionId], references: [id], onDelete: Cascade)
 
   @@index([workspaceId, runtimeSessionId, createdAt])
+}
+
+enum RuntimePromotionItemState {
+  PENDING
+  RECORDED
+  CANDIDATE_CHANGED
+  SCOPE_CONFLICT
+}
+
+enum RuntimePromotionMetricsState {
+  PENDING
+  RECORDED
+  NEWER_SNAPSHOT_KEPT
+}
+
+model RuntimeMemoryPromotionOperation {
+  id               String                        @id @default(cuid())
+  workspaceId      String
+  actorUserId      String
+  operationDigest  String                        @db.Char(64)
+  meetingId        String
+  runtimeSessionId String
+  capturedAt       DateTime
+  metricDate       DateTime
+  metricSnapshot   String                        @db.Text
+  metricsState     RuntimePromotionMetricsState  @default(PENDING)
+  workspace        Workspace                     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "RuntimePromotionOperation_workspace_fkey")
+  items            RuntimeMemoryPromotionItem[]
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "RuntimePromotionOperation_actor_op_key")
+  @@index([workspaceId, meetingId, capturedAt], map: "RuntimePromotionOperation_meeting_time_idx")
+}
+
+model RuntimeMemoryPromotionItem {
+  operationId       String
+  candidateId       String
+  candidateVersion  DateTime
+  candidateStatus   RuntimeMemoryCandidateStatus
+  state             RuntimePromotionItemState     @default(PENDING)
+  promotionId       String?
+  disposition       RuntimeMemoryPromotionStatus?
+  createdPromotion  Boolean                       @default(false)
+  operation         RuntimeMemoryPromotionOperation @relation(fields: [operationId], references: [id], onDelete: Cascade, map: "RuntimePromotionItem_operation_fkey")
+
+  @@id([operationId, candidateId])
+  @@index([operationId, state, candidateId], map: "RuntimePromotionItem_op_state_idx")
 }
 
 model VerificationReport {
@@ -6372,6 +6446,37 @@ model Blocker {
   @@index([workspaceId, relatedMeetingId, createdAt, id], map: "Blocker_workspace_meeting_created_idx")
   @@index([workspaceId, relatedOpportunityId])
   @@index([workspaceId, severity])
+}
+
+enum MeetingMemoryRecordKind {
+  BLOCKER
+  COMMITMENT
+}
+
+enum MeetingMemoryRecordInitialStatus {
+  OPEN
+  OVERDUE
+}
+
+model MeetingMemoryWriteReceipt {
+  id                   String                           @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  operationDigest      String                           @db.Char(64)
+  payloadDigest        String                           @db.Char(64)
+  meetingId            String
+  kind                 MeetingMemoryRecordKind
+  recordId             String
+  initialStatus        MeetingMemoryRecordInitialStatus
+  deltaEventId         String
+  createdAt            DateTime                         @default(now())
+  evolutionAttemptId   String?                          @db.Char(36)
+  evolutionLeaseUntil  DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace                        @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "MeetingMemoryWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "MeetingMemoryWrite_workspace_actor_op_key")
+  @@index([workspaceId, meetingId, createdAt], map: "MeetingMemoryWrite_workspace_meeting_time_idx")
 }
 
 model BriefingSnapshot {

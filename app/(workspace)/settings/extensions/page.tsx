@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { ArrowLeft, Boxes, Check, Lock, X } from "lucide-react";
 import { redirect } from "next/navigation";
 import {
@@ -7,7 +6,7 @@ import {
 } from "@/lib/auth/session";
 import { canManageWorkspaceSetup } from "@/lib/auth/settings-governance";
 import { db } from "@/lib/db";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import {
   Card,
   CardContent,
@@ -51,11 +50,8 @@ export default async function SettingsExtensionsPage() {
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6 px-6 py-8">
       <div>
-        <Button asChild size="sm" variant="ghost" className="-ml-2">
-          <Link href="/settings">
-            <ArrowLeft className="h-4 w-4" />
-            {english ? "Back to settings" : "返回设置"}
-          </Link>
+        <Button href="/settings" size="sm" variant="ghost" icon={<ArrowLeft className="h-4 w-4" />} className="-ml-2">
+          {english ? "Back to settings" : "返回设置"}
         </Button>
       </div>
 
