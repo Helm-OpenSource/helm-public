@@ -132,37 +132,41 @@ export function splitIntoSentences(...values: Array<string | null | undefined>) 
   return Array.from(new Set(source));
 }
 
-export function parseDueDateHint(baseDate: Date, text: string) {
+export function meetingMemoryDraftTitle(text: string) {
+  const characters = Array.from(text);
+  return characters.length > 18 ? `${characters.slice(0, 18).join("")}...` : text;
+}
+
+const dueDateHints = {
+  next_wednesday: {
+    pattern: /下周三前|下周三/,
+    date: (base: Date) => {
+      const start = startOfDay(base);
+      const delta = ((3 - start.getDay() + 7) % 7 || 7) + 7;
+      return endOfDay(addDays(start, delta));
+    },
+  },
+  within_48_hours: { pattern: /48小时内/, date: (base: Date) => addDays(base, 2) },
+  within_two_days: { pattern: /两天内|2天内/, date: (base: Date) => endOfDay(addDays(base, 2)) },
+  today: { pattern: /今日内|今天内/, date: endOfDay },
+  this_week: { pattern: /本周内/, date: (base: Date) => endOfDay(addDays(base, 4)) },
+  soon: { pattern: /尽快|尽早|24小时内/, date: (base: Date) => addDays(base, 1) },
+};
+export type DueDateHint = keyof typeof dueDateHints;
+export const dueDateHintKinds = Object.keys(dueDateHints) as readonly DueDateHint[];
+
+export function matchDueDateHint(text: string) {
   const normalized = text.replace(/\s+/g, "");
+  return dueDateHintKinds.find(kind => dueDateHints[kind].pattern.test(normalized));
+}
 
-  if (/下周三前|下周三/.test(normalized)) {
-    const start = startOfDay(baseDate);
-    const day = start.getDay();
-    const delta = ((3 - day + 7) % 7 || 7) + 7;
-    return endOfDay(addDays(start, delta));
-  }
+export function parseDueDateHint(baseDate: Date, text: string) {
+  const hint = matchDueDateHint(text);
+  return hint ? dueDateHints[hint].date(baseDate) : null;
+}
 
-  if (/48小时内/.test(normalized)) {
-    return addDays(baseDate, 2);
-  }
-
-  if (/两天内|2天内/.test(normalized)) {
-    return endOfDay(addDays(baseDate, 2));
-  }
-
-  if (/今日内|今天内/.test(normalized)) {
-    return endOfDay(baseDate);
-  }
-
-  if (/本周内/.test(normalized)) {
-    return endOfDay(addDays(baseDate, 4));
-  }
-
-  if (/尽快|尽早|24小时内/.test(normalized)) {
-    return addDays(baseDate, 1);
-  }
-
-  return null;
+export function overdueHintKindsAt(baseDate: Date, referenceTime: number) {
+  return dueDateHintKinds.filter(kind => dueDateHints[kind].date(baseDate).getTime() < referenceTime);
 }
 
 export function inferFactType(text: string): MemoryFactType {

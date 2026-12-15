@@ -496,7 +496,7 @@ export function previewCsvImport(input: {
   };
 }
 
-function generateMeetingActionTexts(
+export function generateMeetingActionTexts(
   notes: string,
   explicitActionItems?: string,
 ) {

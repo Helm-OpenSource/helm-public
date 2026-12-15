@@ -1,0 +1,444 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { type WorkspaceRole } from "@prisma/client";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { BUSINESS_ACTION_ROUTES } from "@/lib/ai-device/business-action-caller";
+import { db } from "@/lib/db";
+import { extractMeetingFactDrafts } from "@/lib/memory/fact-extraction.service";
+import { createMemoryFact } from "@/lib/memory/memory-fact.service";
+import {
+  importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress, runMeetingCsvFactStage, type WorkspaceCsvActor,
+} from "@/lib/imports/workspace-csv.service";
+
+const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
+if (process.env.CONTACT_CSV_MYSQL_REQUIRED === "1" && (!databaseUrl || databaseUrl !== process.env.DATABASE_URL)) {
+  throw new Error("Meeting CSV verification requires its migrated MySQL database.");
+}
+
+it("runs the meeting suite after migration and does not register a public meeting import", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const job = workflow.match(/^  caio-access-gateway-mysql:[\s\S]+?(?=^  [\w-]+:)/m)?.[0] ?? "";
+  expect(job).toContain("contains(github.event.pull_request.labels.*.name, 'ci:required-checks')");
+  expect(job).not.toContain("head_ref");
+  expect(job.indexOf("prisma/setup-db.ts prepare")).toBeGreaterThan(0);
+  expect(job.indexOf("lib/imports/meeting-csv.mysql.test.ts")).toBeGreaterThan(job.indexOf("prisma/setup-db.ts prepare"));
+  expect(isWorkspaceCsvType("meetings")).toBe(false);
+  expect(Object.keys(BUSINESS_ACTION_ROUTES).some(route => route.startsWith("imports/csv/meetings"))).toBe(false);
+});
+
+async function inTimezone<T>(
+  zone: string, operation: "preview" | "import" | "facts" | "ordinary-facts",
+  actor: WorkspaceCsvActor, input: object, referenceTime?: string,
+) {
+  const service = new URL("./workspace-csv.service.ts", import.meta.url).href;
+  const dbPath = new URL("../db.ts", import.meta.url).href;
+  const extractionPath = new URL("../memory/fact-extraction.service.ts", import.meta.url).href;
+  const script = `
+    import { writeFileSync } from "node:fs";
+    import { text } from "node:stream/consumers";
+    const service = await import(${JSON.stringify(service)});
+    const database = await import(${JSON.stringify(dbPath)});
+    const { previewMeetingCsvRows, importMeetingCsvRows, runMeetingCsvFactStage } = service.default ?? service;
+    const { db } = database.default ?? database;
+    try {
+      const { operation, actor, input, referenceTime } = JSON.parse(await text(process.stdin));
+      if (referenceTime) Date.now = () => Date.parse(referenceTime);
+      let result;
+      if (operation === "ordinary-facts") {
+        const extraction = await import(${JSON.stringify(extractionPath)});
+        const { extractMeetingFactDrafts } = extraction.default ?? extraction;
+        const meeting = await db.meeting.findUniqueOrThrow({ where: { id: input.meetingRef }, include: { contacts: true, note: true } });
+        result = extractMeetingFactDrafts({ workspaceId: actor.workspaceId, actorName: "Synthetic fact actor", meeting })
+          .find(draft => draft.content === input.sentence)?.freshnessScore;
+      } else if (operation === "facts") {
+        result = await runMeetingCsvFactStage(actor, input.operationKey);
+      } else {
+        result = await (operation === "preview" ? previewMeetingCsvRows : importMeetingCsvRows)(actor, input);
+      }
+      writeFileSync(3, JSON.stringify(result));
+    } finally {
+      await db.$disconnect();
+    }
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", "./scripts/node-hooks/allow-server-only.mjs",
+    "--input-type=module", "--eval", script], {
+    env: { ...process.env, TZ: zone, LLM_ENABLED: "false" }, timeout: 15_000, stdio: ["pipe", "ignore", "pipe", "pipe"],
+  });
+  let output = "", diagnostic = "";
+  child.stdio[3].on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  child.stderr.on("data", (chunk: Buffer) => { diagnostic += chunk.toString(); });
+  child.stdin.on("error", () => {});
+  child.stdin.end(JSON.stringify({ operation, actor, input, referenceTime }));
+  const [code] = await once(child, "close");
+  if (code !== 0) throw new Error(diagnostic || "CSV timezone fixture exited early");
+  return JSON.parse(output) as T;
+}
+
+(databaseUrl ? describe.sequential : describe.skip)("meeting CSV row staging on MySQL", () => {
+  const suffix = randomUUID().slice(0, 8);
+  let admin: WorkspaceCsvActor, other: WorkspaceCsvActor, operator: WorkspaceCsvActor,
+    viewer: WorkspaceCsvActor, external: WorkspaceCsvActor, workspaceId: string, foreignWorkspace: string;
+  const email = (stem: string) => `${stem}-${suffix}@example.test`;
+  const date = "2026-12-01T09:00:00Z";
+  const headers = "title,date,notes,participantEmails,companyName,opportunityTitle,actionItems";
+  const meet = (...rows: string[]) => [headers, ...rows].join("\n");
+  async function actor(name: string, role: WorkspaceRole, space: string) {
+    const user = await db.user.create({ data: { name, email: email(name) } });
+    await db.membership.create({ data: { workspaceId: space, userId: user.id, role, status: "ACTIVE" } });
+    const session = await db.authSession.create({ data: {
+      userId: user.id, providerType: "PASSWORD", sessionKeyHash: randomUUID(), activeWorkspaceId: space,
+      expiresAt: new Date(Date.now() + 600_000),
+    } });
+    return { channel: "browser", workspaceId: space, userId: user.id, sessionId: session.id } as const;
+  }
+  const counts = () => {
+    const where = { workspaceId };
+    return Promise.all([
+      db.meeting.count({ where }), db.meetingNote.count({ where }), db.actionItem.count({ where }),
+      db.memoryEntry.count({ where }), db.importJob.count({ where }), db.company.count({ where }),
+      db.usageLedger.count({ where: { ...where, usageType: "CRM_IMPORT" } }),
+      db.eventLog.count({ where: { ...where, eventName: { in: ["csv_import_completed", "meeting_memory_processed"] } } }),
+      db.auditLog.count({ where: { ...where, actionType: { in: ["CSV_IMPORT_COMPLETED", "MEETING_MEMORY_PROCESSED"] } } }),
+    ]);
+  };
+  async function command(csvText: string) {
+    const { contentHash: expectedHash } = await previewMeetingCsvRows(admin, { csvText });
+    return { csvText, expectedHash, operationKey: randomUUID() };
+  }
+
+  beforeAll(async () => {
+    if (databaseUrl !== process.env.DATABASE_URL) throw new Error("Use the isolated fixture database.");
+    const [home, foreign] = await Promise.all(["meetings", "foreign"].map(label => db.workspace.create({
+      data: { name: "Synthetic " + label, slug: label + "-" + suffix },
+    })));
+    workspaceId = home.id;
+    foreignWorkspace = foreign.id;
+    admin = await actor("admin", "ADMIN", workspaceId);
+    other = await actor("other", "ADMIN", workspaceId);
+    operator = await actor("operator", "OPERATOR", workspaceId);
+    viewer = await actor("viewer", "MEMBER", workspaceId);
+    external = await actor("foreign", "ADMIN", foreignWorkspace);
+  }, 120_000);
+  afterAll(() => db.$disconnect());
+
+  it("previews shape and bounded issue codes with a live authorized session and no business write", async () => {
+    const input = { csvText: meet(
+      `Confidential synthetic title,${date},Synthetic meeting note`,
+      `,${date},Notes only`,
+      "Invalid date,absent,Synthetic date",
+      `No note,${date},`,
+      `Overflow,${date},${"a".repeat(193)}`,
+    ) };
+    const before = await counts();
+    const receipt = await previewMeetingCsvRows(operator, input);
+    expect(receipt).toEqual({
+      contentHash: expect.stringMatching(/^[0-9a-f]{64}$/), totalRows: 5, rows: [
+        { rowNumber: 2, issue: null }, { rowNumber: 3, issue: "missing_title" },
+        { rowNumber: 4, issue: "invalid_date" }, { rowNumber: 5, issue: "missing_notes" },
+        { rowNumber: 6, issue: "value_too_long" },
+      ],
+    });
+    expect(JSON.stringify(receipt)).not.toContain("Confidential synthetic title");
+    await expect(previewMeetingCsvRows(viewer, input)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(previewMeetingCsvRows({ channel: "cli", workspaceId, userId: admin.userId,
+      connectionId: randomUUID(), credential: "unused-closed-channel" }, input)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(previewMeetingCsvRows(admin, { csvText: "title,date,notes\n\"Unclosed" })).rejects.toMatchObject({ code: "invalid_csv" });
+    expect(await counts()).toEqual(before);
+  });
+
+  it("rolls back a failed row and resumes its original number without recreating its committed meeting", async () => {
+    const company = await db.company.create({ data: { workspaceId, name: "Synthetic company" } });
+    const opportunity = await db.opportunity.create({ data: { workspaceId, title: "Synthetic opportunity", companyId: company.id,
+      ownerId: admin.userId, type: "CLIENT", stage: "NEW",
+    } });
+    const participants = await Promise.all(["first", "second"].map(name => db.contact.create({
+      data: { workspaceId, name, email: email(name) },
+    })));
+    const input = await command(meet(
+      `Shared review,${date},Confidential summary,"FIRST-${suffix.toUpperCase()}@example.test,${participants[1].email}",${company.name},${opportunity.title},Follow up;Send outline`,
+      `Shared review,${date},Recoverable synthetic note,,Rollback company`,
+    ));
+    const before = await counts();
+    await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` ADD CONSTRAINT `csv_meeting_row_test` CHECK (content <> 'Recoverable synthetic note')");
+    let firstRef: string;
+    try {
+      const partial = await importMeetingCsvRows(admin, input);
+      expect(partial).toEqual({
+        state: "in_progress", totalRows: 2, created: 1, memoryPending: 1, failed: 1, rows: [
+          { rowNumber: 2, status: "created", meetingRef: expect.any(String), memoryStage: "pending" },
+          { rowNumber: 3, status: "failed", error: "row_failed" },
+        ],
+      });
+      const first = partial.rows[0];
+      if (first.status !== "created") throw new Error("The first fixture was not staged");
+      firstRef = first.meetingRef;
+      expect(await counts()).toEqual(before.map((value, index) => value + [1, 1, 2, 1, 1, 0, 0, 0, 0][index]));
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(await db.meeting.findUniqueOrThrow({ where: { id: firstRef }, include: { contacts: true, note: true, actionItems: true } }))
+        .toMatchObject({ companyId: company.id, opportunityId: opportunity.id, ownerId: admin.userId,
+          status: "COMPLETED", note: { summary: "Confidential summary" },
+        });
+      expect(await db.contact.count({ where: { workspaceId, meetings: { some: { id: firstRef } } } })).toBe(2);
+      expect(await db.actionItem.count({ where: { workspaceId, meetingId: firstRef, status: "SUGGESTED", executionMode: "SUGGEST_ONLY" } })).toBe(2);
+      expect(JSON.stringify(partial)).not.toContain("Confidential summary");
+      expect(await db.company.count({ where: { workspaceId, name: "Rollback company" } })).toBe(0);
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_row_test`");
+    }
+
+    const [one, two] = await Promise.all([importMeetingCsvRows(admin, input), importMeetingCsvRows(admin, input)]);
+    expect(one).toEqual(two);
+    expect(one).toMatchObject({ state: "in_progress", created: 2, memoryPending: 2, failed: 0,
+      rows: [{ status: "created", meetingRef: firstRef, memoryStage: "pending" }, { status: "created", memoryStage: "pending" }],
+    });
+    expect(await counts()).toEqual(before.map((value, index) => value + [2, 2, 3, 2, 1, 1, 0, 0, 0][index]));
+    expect(await db.meeting.count({ where: { workspaceId, title: "Shared review", startsAt: new Date(date) } })).toBe(2);
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey }, include: { items: true } });
+    expect(job.status).toBe("RUNNING");
+    expect(job.finishedAt).toBeNull();
+    expect(job.items).toHaveLength(2);
+    expect(job.items.every(item => item.payload === null)).toBe(true);
+    for (const item of job.items) expect(JSON.parse(item.normalizedPayload ?? "null")).toEqual({
+      memoryStage: "pending", sourceRevision: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    const after = await counts();
+    const changed = await command(input.csvText.replace("Confidential summary", "Changed summary"));
+    await expect(importMeetingCsvRows(admin, { ...changed, operationKey: input.operationKey })).rejects.toMatchObject({ code: "operation_conflict" });
+    await expect(readMeetingCsvProgress(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(readMeetingCsvProgress(external, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await db.membership.update({ where: { workspaceId_userId: { workspaceId, userId: admin.userId } }, data: { status: "INACTIVE" } });
+    try {
+      await expect(importMeetingCsvRows(admin, input)).rejects.toMatchObject({ code: "forbidden" });
+      await expect(readMeetingCsvProgress(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+    } finally {
+      await db.membership.update({ where: { workspaceId_userId: { workspaceId, userId: admin.userId } }, data: { status: "ACTIVE" } });
+    }
+    expect(await counts()).toEqual(after);
+  });
+
+  it("refuses missing or ambiguous associations and never links records from another workspace", async () => {
+    const foreign = await db.contact.create({ data: { workspaceId: foreignWorkspace, name: "Foreign", email: email("foreign-contact") } });
+    const archived = await db.contact.create({ data: { workspaceId, name: "Archived", email: email("archived"), archivedAt: new Date() } });
+    await db.opportunity.createMany({ data: [
+      { workspaceId, title: "Ambiguous opportunity", type: "CLIENT", stage: "NEW" },
+      { workspaceId, title: "Ambiguous opportunity", type: "CLIENT", stage: "NEW" },
+      { workspaceId: foreignWorkspace, title: "Foreign opportunity", type: "CLIENT", stage: "NEW" },
+    ] });
+    await db.company.createMany({ data: [{ workspaceId, name: "Ambiguous company" }, { workspaceId, name: "Ambiguous company" }] });
+    const input = await command(meet(
+      `Foreign contact,${date},Synthetic notes,${foreign.email}`,
+      `Archived contact,${date},Synthetic notes,${archived.email}`,
+      `Foreign opportunity,${date},Synthetic notes,,,Foreign opportunity`,
+      `Duplicate opportunity,${date},Synthetic notes,,,Ambiguous opportunity`,
+      `Duplicate company,${date},Synthetic notes,,Ambiguous company`,
+      `Missing match,${date},Synthetic notes,,Conflicting company,Synthetic opportunity`,
+    ));
+    const before = await counts();
+    const result = await importMeetingCsvRows(admin, input);
+    expect(result).toMatchObject({ state: "partial", created: 0, memoryPending: 0, failed: 6, rows: [
+      { status: "failed", error: "contact_unavailable" }, { status: "failed", error: "contact_unavailable" },
+      { status: "failed", error: "opportunity_unavailable" }, { status: "failed", error: "opportunity_unavailable" },
+      { status: "failed", error: "company_ambiguous" }, { status: "failed", error: "association_conflict" },
+    ] });
+    expect(await counts()).toEqual(before.map((value, index) => value + Number(index === 4)));
+  });
+  it.each([
+    { start: "UTC", retry: "Asia/Shanghai", label: "from-utc",
+      dates: ["2026-03-18 10:00", "2026-12-01", "2026-03-18T10:00:00+08:00"],
+      instants: ["2026-03-18T10:00:00.000Z", "2026-12-01T09:00:00.000Z", "2026-03-18T02:00:00.000Z"] },
+    { start: "Asia/Shanghai", retry: "UTC", label: "from-shanghai",
+      dates: ["2026-03-18 10:00", "2026-12-01", "2026-03-18T10:00:00+08:00"],
+      instants: ["2026-03-18T02:00:00.000Z", "2026-12-01T01:00:00.000Z", "2026-03-18T02:00:00.000Z"] },
+    { start: "America/New_York", retry: "UTC", label: "from-new-york",
+      dates: ["2026-03-18 10:00", "2026-03-08 02:30", "2026-11-01 01:30", "2026-11-01T01:30:00-05:00"],
+      instants: ["2026-03-18T14:00:00.000Z", "2026-03-08T07:30:00.000Z", "2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000Z"] },
+  ])("retains the first host's meeting instants when retrying from $start in $retry", async ({ start, retry, label, dates, instants }) => {
+    const titles = dates.map((_, index) => `Synthetic ${label} ${index}`);
+    const marker = `Retry dated row ${label}`;
+    const csvText = meet(...dates.map((date, index) => `${titles[index]},${date},${index === 0 ? "Preserved date fixture" : marker}`));
+    const { contentHash: expectedHash } = await inTimezone<Awaited<ReturnType<typeof previewMeetingCsvRows>>>(
+      start, "preview", admin, { csvText },
+    );
+    const input = { csvText, expectedHash, operationKey: randomUUID() };
+    // The first row commits; all other actual row transactions roll back.
+    await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_timezone_test\` CHECK (content <> '${marker}')`);
+    let originalRef: string;
+    try {
+      const partial = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>(start, "import", admin, input);
+      expect(partial).toMatchObject({ created: 1, failed: dates.length - 1 });
+      const first = partial.rows[0];
+      if (first.status !== "created") throw new Error("The original fixture row did not commit");
+      originalRef = first.meetingRef;
+      const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey: input.operationKey } });
+      expect(JSON.parse(job.summaryJson ?? "null")).toEqual({ meetingStartsAt: instants });
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_timezone_test`");
+    }
+    const restored = await inTimezone<Awaited<ReturnType<typeof importMeetingCsvRows>>>(retry, "import", admin, input);
+    expect(restored).toMatchObject({ created: dates.length, memoryPending: dates.length, failed: 0 });
+    expect(restored.rows[0]).toMatchObject({ meetingRef: originalRef });
+    const found = await db.meeting.findMany({ where: { workspaceId, title: { in: titles } }, orderBy: { title: "asc" } });
+    expect(found.map(row => row.startsAt.toISOString())).toEqual(instants);
+    expect(found.every(row => row.endsAt.getTime() - row.startsAt.getTime() === 3_600_000)).toBe(true);
+  }, 45_000);
+
+  it("binds deterministic facts to the imported revision and atomically resumes only the unfinished row", async () => {
+    const notes = ["客户明确偏好异步确认。团队承诺整理方案。", "资料仍待收齐。合同审批有阻塞。", "会议纪要必须保持原版本。"];
+    const input = await command(meet(...notes.map((note, index) => `Fact stage fixture ${index},${date},${note}`)));
+    const receipt = await importMeetingCsvRows(admin, input);
+    const refs = receipt.rows.map(row => row.status === "created" ? row.meetingRef : null);
+    if (refs.some(ref => !ref)) throw new Error("Expected the fixture rows to be staged");
+    const [first, second, changed] = refs as string[];
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_FACTS_STAGED" };
+    const eventWhere = { workspaceId, eventName: "meeting_csv_facts_staged" };
+    const facts = (sourceId: string) => db.memoryFact.findMany({ where: { workspaceId, sourceId }, select: { id: true, title: true, content: true }, orderBy: { id: "asc" } });
+    expect(await db.memoryFact.count({ where: { workspaceId, sourceId: { in: [first, second, changed] } } })).toBe(0);
+    expect(await db.eventLog.count({ where: eventWhere })).toBe(0);
+
+    const original = await db.meeting.findUniqueOrThrow({ where: { id: first }, include: { contacts: true, note: true } });
+    const [summary] = extractMeetingFactDrafts({
+      workspaceId, actorName: "Synthetic fact actor", actorUserId: admin.userId, actorType: "USER", meeting: original,
+    });
+    const seeded = await createMemoryFact(summary);
+    await db.meetingNote.update({ where: { meetingId: changed }, data: { summary: "Edited after import" } });
+    await expect(runMeetingCsvFactStage(other, input.operationKey)).rejects.toMatchObject({ code: "not_found" });
+    await expect(runMeetingCsvFactStage(viewer, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+
+    const failedRow = await db.importItem.findFirstOrThrow({ where: { workspaceId, mappedObjectId: second } });
+    // Fail the row's final event write, after its facts and audit insert.
+    await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_facts_test\`
+      CHECK (eventName <> 'meeting_csv_facts_staged' OR targetId <> '${failedRow.id}')`);
+    try {
+      const partial = await runMeetingCsvFactStage(admin, input.operationKey);
+      expect(partial).toMatchObject({ memoryPending: 3, rows: [
+        { status: "created", memoryStage: "facts_ready", facts: { created: expect.any(Number), duplicates: 1, conflicts: 0 } },
+        { status: "created", memoryStage: "facts_failed" },
+        { status: "created", memoryStage: "source_changed" },
+      ] });
+      expect((await facts(first)).filter(fact => fact.title === seeded.title && fact.content === seeded.content))
+        .toEqual([{ id: seeded.id, title: seeded.title, content: seeded.content }]);
+      expect(await facts(second)).toEqual([]);
+      expect(await facts(changed)).toEqual([]);
+      expect(await db.auditLog.count({ where: auditWhere })).toBe(1);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(1);
+      expect(await readMeetingCsvProgress(admin, input.operationKey)).toEqual(partial);
+      expect(JSON.stringify(partial)).not.toContain(notes[0]);
+      expect(JSON.stringify(partial)).not.toContain("sourceRevision");
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_facts_test`");
+    }
+
+    await db.membership.update({ where: { workspaceId_userId: { workspaceId, userId: admin.userId } }, data: { status: "INACTIVE" } });
+    try {
+      await expect(runMeetingCsvFactStage(admin, input.operationKey)).rejects.toMatchObject({ code: "forbidden" });
+      expect(await facts(second)).toEqual([]);
+      expect(await db.eventLog.count({ where: eventWhere })).toBe(1);
+    } finally {
+      await db.membership.update({ where: { workspaceId_userId: { workspaceId, userId: admin.userId } }, data: { status: "ACTIVE" } });
+    }
+
+    const originalFacts = await facts(first);
+    const [one, two] = await Promise.all([runMeetingCsvFactStage(admin, input.operationKey), runMeetingCsvFactStage(admin, input.operationKey)]);
+    expect(one).toEqual(two);
+    expect(one).toMatchObject({ state: "in_progress", memoryPending: 3,
+      rows: [{ memoryStage: "facts_ready" }, { memoryStage: "facts_ready" }, { memoryStage: "source_changed" }],
+    });
+    expect(await facts(first)).toEqual(originalFacts);
+    expect((await facts(second)).length).toBeGreaterThan(0);
+    expect(await facts(changed)).toEqual([]);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(2);
+    expect(await db.eventLog.count({ where: eventWhere })).toBe(2);
+    const stageAudits = await db.auditLog.findMany({ where: auditWhere, select: { summary: true, payload: true } });
+    for (const entry of stageAudits) {
+      expect(entry.summary).toBe("Imported meeting facts staged");
+      expect(Object.keys(JSON.parse(entry.payload ?? "{}")).sort()).toEqual(["conflicts", "created", "duplicates"]);
+    }
+    expect(await db.eventLog.count({ where: { workspaceId, eventName: "csv_import_completed" } })).toBe(0);
+  }, 45_000);
+
+  it("preserves fact text, Unicode titles and first-run scoring across recovery on another host and day", async () => {
+    const sentence = `今天内确认${"一".repeat(12)}📆方案`;
+    const title = `今天内确认${"一".repeat(12)}📆...`;
+    const originalFact = { id: expect.any(String), title, content: sentence, freshnessScore: 70 };
+    const marker = `${sentence}。延期的基础行。`;
+    const start = "2026-01-08T06:00:00Z";
+    const input = await command(meet(
+      `Scoring committed,${start},${sentence}。`,
+      `Scoring rolled back,${start},${sentence}。`,
+      `Scoring delayed base row,${start},${marker}`,
+    ));
+    const auditWhere = { workspaceId, actionType: "MEETING_CSV_FACTS_STAGED" };
+    const before = await db.auditLog.count({ where: auditWhere });
+    const facts = (sourceId: string) => db.memoryFact.findMany({
+      where: { workspaceId, sourceId, content: sentence },
+      select: { id: true, title: true, content: true, freshnessScore: true },
+    });
+
+    await db.$executeRawUnsafe(`ALTER TABLE \`MemoryEntry\` ADD CONSTRAINT \`csv_meeting_scoring_base_test\`
+      CHECK (content <> '${marker}')`);
+    let first: string, second: string, committed: Awaited<ReturnType<typeof facts>>;
+    try {
+      const receipt = await importMeetingCsvRows(admin, input);
+      expect(receipt).toMatchObject({ created: 2, failed: 1 });
+      const [firstRow, secondRow] = receipt.rows;
+      if (firstRow.status !== "created" || secondRow.status !== "created") throw new Error("Expected two committed rows");
+      first = firstRow.meetingRef;
+      second = secondRow.meetingRef;
+      const failedRow = await db.importItem.findFirstOrThrow({ where: { workspaceId, mappedObjectId: second } });
+      await db.$executeRawUnsafe(`ALTER TABLE \`EventLog\` ADD CONSTRAINT \`csv_meeting_scoring_facts_test\`
+        CHECK (eventName <> 'meeting_csv_facts_staged' OR targetId <> '${failedRow.id}')`);
+      try {
+        const partial = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>(
+          "UTC", "facts", admin, input, "2026-01-08T20:00:00Z",
+        );
+        expect(partial.rows).toMatchObject([{ memoryStage: "facts_ready" }, { memoryStage: "facts_failed" }, { status: "failed" }]);
+        committed = await facts(first);
+        expect(committed).toEqual([originalFact]);
+        expect(await facts(second)).toEqual([]);
+        expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 1);
+      } finally {
+        await db.$executeRawUnsafe("ALTER TABLE `EventLog` DROP CHECK `csv_meeting_scoring_facts_test`");
+      }
+    } finally {
+      await db.$executeRawUnsafe("ALTER TABLE `MemoryEntry` DROP CHECK `csv_meeting_scoring_base_test`");
+    }
+
+    await inTimezone("Asia/Shanghai", "import", admin, input);
+    const restored = await inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>(
+      "Asia/Shanghai", "facts", admin, input, "2026-01-10T09:00:00Z",
+    );
+    expect(restored.rows).toMatchObject([
+      { meetingRef: first, memoryStage: "facts_ready" }, { meetingRef: second, memoryStage: "facts_ready" }, { memoryStage: "facts_ready" },
+    ]);
+    const third = restored.rows[2];
+    if (third.status !== "created") throw new Error("Expected the delayed base row to commit");
+    expect(await facts(first)).toEqual(committed);
+    expect(await facts(second)).toEqual([originalFact]);
+    expect(await facts(third.meetingRef)).toEqual([originalFact]);
+    expect(await db.auditLog.count({ where: auditWhere })).toBe(before + 3);
+    const legacyInput = { meetingRef: first, sentence };
+    expect(await inTimezone("Asia/Shanghai", "ordinary-facts", admin, legacyInput, "2026-01-08T20:00:00Z")).toBe(85);
+    expect(await inTimezone("UTC", "ordinary-facts", admin, legacyInput, "2026-01-10T09:00:00Z")).toBe(85);
+  }, 45_000);
+
+  it("uses one scoring snapshot when two workers start the same operation", async () => {
+    const sentence = "今天内确认方案";
+    const date = "2026-01-08T06:00:00Z";
+    const input = await command(meet(`Concurrent scoring one,${date},${sentence}。`, `Concurrent scoring two,${date},${sentence}。`));
+    await importMeetingCsvRows(admin, input);
+    const [first, second] = await Promise.all([
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>("UTC", "facts", admin, input, "2026-01-08T20:00:00Z"),
+      inTimezone<Awaited<ReturnType<typeof runMeetingCsvFactStage>>>("Asia/Shanghai", "facts", admin, input, "2026-01-08T20:00:00Z"),
+    ]);
+    expect(second).toEqual(first);
+    const refs = first.rows.flatMap(row => row.status === "created" ? [row.meetingRef] : []);
+    expect(refs).toHaveLength(2);
+    expect(first.rows).toMatchObject([{ memoryStage: "facts_ready" }, { memoryStage: "facts_ready" }]);
+    const facts = await db.memoryFact.findMany({ where: { workspaceId, sourceId: { in: refs }, content: sentence } });
+    expect(facts).toHaveLength(2);
+    expect([70, 85]).toContain(facts[0].freshnessScore);
+    expect(facts[1].freshnessScore).toBe(facts[0].freshnessScore);
+  }, 45_000);
+});
