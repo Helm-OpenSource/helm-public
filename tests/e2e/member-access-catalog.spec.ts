@@ -90,7 +90,8 @@ test("members see their own workspace capabilities and explicitly request unappr
   await connection(otherMine, "platform.commitment.list", "action_approved");
   await connection(other, "platform.llm-log.list", "action_approved");
   await connection(mine, "platform.llm-log.list", "revoked");
-  await connection(mine, "fixture.long-visible-scope.from-an-existing-connection-record", "revoked");
+  const longScope = "fixture.long-visible-scope.from-an-existing-connection-record";
+  await connection(mine, longScope, "revoked");
   await connection(mine, "identity.read", "shared_approved", { deviceLabel: "Current period shared device" });
   await connection(mine, "ops.followup.read", "shared_approved", {
     decidedAt: yesterday, deviceLabel: "Previous period shared device",
@@ -144,7 +145,25 @@ test("members see their own workspace capabilities and explicitly request unappr
   await expectNoPageOverflow();
   const records = page.getByRole("region", { name: "本人接入记录" });
   await expect(records).toHaveCSS("overflow-x", "auto");
-  expect(await records.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  const record = (device: string) => records.locator("tbody tr").filter({ hasText: device });
+  const oldRecord = record("Previous period shared device");
+  const currentRecord = record("Current period shared device");
+  await expect(records.locator("thead")).toBeHidden();
+  await expect(currentRecord).toHaveCSS("display", "block");
+  for (const label of ["客户端", "设备", "状态", "申请时间", "到期", "最近使用"]) {
+    await expect(currentRecord.getByText(`${label}：`, { exact: true })).toBeVisible();
+  }
+  await expect.poll(() => records.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  const longScopeText = records.getByText(longScope, { exact: true });
+  await expect(longScopeText).toBeVisible();
+  await expect.poll(() => longScopeText.evaluate((el) => {
+    const bounds = el.getBoundingClientRect();
+    const text = document.createRange();
+    text.selectNodeContents(el);
+    return Array.from(text.getClientRects()).every(rect =>
+      rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1,
+    );
+  })).toBe(true);
   const columns = await catalog.evaluate((region) => ({
     states: [...region.querySelectorAll("li > span:nth-child(2)")].map(node => Math.round(node.getBoundingClientRect().left)),
     actions: [...region.querySelectorAll("li > button")].map(node => Math.round(node.getBoundingClientRect().left)),
@@ -153,12 +172,12 @@ test("members see their own workspace capabilities and explicitly request unappr
   expect(new Set(columns.actions).size).toBe(1);
   await page.screenshot({ path: test.info().outputPath("catalog-mobile.png"), fullPage: true });
 
-  const oldRecord = records.getByRole("row").filter({ hasText: "Previous period shared device" });
-  const currentRecord = records.getByRole("row").filter({ hasText: "Current period shared device" });
   await expect(oldRecord).toContainText("成员期已变更，需重新申请");
   await expect(oldRecord.getByRole("link", { name: "确认设备配对" })).toHaveCount(0);
-  await expect(currentRecord.getByRole("link", { name: "确认设备配对" })).toBeVisible();
-  await currentRecord.getByRole("link", { name: "确认设备配对" }).click();
+  const pairingLink = currentRecord.getByRole("link", { name: "确认设备配对" });
+  await pairingLink.scrollIntoViewIfNeeded();
+  await expect(pairingLink).toBeInViewport({ ratio: 1 });
+  await pairingLink.click();
   await expect(page).toHaveURL(/\/ai-device$/);
   const approved = page.getByLabel("已批准的接入");
   await expect(approved.getByRole("option", { name: /Current period shared device/ })).toHaveCount(1);
@@ -195,6 +214,13 @@ test("members see their own workspace capabilities and explicitly request unappr
   await expect(row("查看模型调用日志")).toContainText("审批中");
   await expect(row("查看阻碍")).toContainText("已批准");
   await expectNoPageOverflow();
+  const recordsTable = records.getByRole("table");
+  await expect(recordsTable).toHaveCSS("display", "table");
+  await expect(recordsTable.getByRole("columnheader")).toHaveText([
+    "客户端", "设备", "状态", "申请时间", "到期", "最近使用", "操作",
+  ]);
+  await expect(currentRecord).toHaveCSS("display", "table-row");
+  await expect(currentRecord.getByText("客户端：", { exact: true })).toBeHidden();
   await page.screenshot({ path: test.info().outputPath("catalog-desktop.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
 
@@ -224,7 +250,7 @@ test("members see their own workspace capabilities and explicitly request unappr
   await useSession(applicantSession);
   await page.reload();
   await expect(row("查看模型调用日志")).toContainText("已批准");
-  await records.getByRole("row").filter({ hasText: "Synthetic applicant device" })
+  await record("Synthetic applicant device")
     .getByRole("button", { name: "吊销" }).click();
   await expect(row("查看模型调用日志")).toContainText("未授权");
   await expect(row("查看管理报告")).toContainText("审批中");
