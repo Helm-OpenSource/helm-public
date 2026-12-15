@@ -28,6 +28,7 @@ describe("AI access request contract", () => {
     const gatewayScopes = [
       "identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read",
       "cases.assigned-counts.read", "finance.wallet-summary.read", "bd.my-opportunities.read", "seat.dial-status.read",
+      "management.funnel.read",
     ];
     expect([...SHARED_BUSINESS_SCOPES].sort()).toEqual([...gatewayScopes].sort());
     expect(SHARED_BUSINESS_SCOPES.every((scope) => scope.endsWith(".read"))).toBe(true);

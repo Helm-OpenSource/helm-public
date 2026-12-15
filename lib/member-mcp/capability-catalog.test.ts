@@ -100,7 +100,7 @@ describe("Core business capability catalog", () => {
 });
 
 describe("shared read capability catalog", () => {
-  it("labels the five gateway scopes and reflects only matching destination approvals", async () => {
+  it("labels the additional gateway scopes and reflects only matching destination approvals", async () => {
     expect(await listMyCapabilityCatalog(member, [], {}, now)).toEqual({ business: [], shared: [] });
     expect(findMany).not.toHaveBeenCalled();
 
@@ -115,13 +115,14 @@ describe("shared read capability catalog", () => {
     ]);
 
     const { shared } = await listMyCapabilityCatalog(member, [], { codex: "fixture.managed.v1" }, now);
-    expect(shared).toHaveLength(9);
+    expect(shared).toHaveLength(10);
     expect(shared.slice(4)).toEqual([
       { id: "ops.lines.read", label: "查看线路外呼计数", state: "approved" },
       { id: "cases.assigned-counts.read", label: "查看本人分派案件数", state: "pending" },
       { id: "finance.wallet-summary.read", label: "查看计费钱包余额", state: "unapproved" },
       { id: "bd.my-opportunities.read", label: "查看本人商机", state: "unapproved" },
       { id: "seat.dial-status.read", label: "查看坐席拨号状态", state: "unapproved" },
+      { id: "management.funnel.read", label: "查看经营漏斗汇总", state: "unapproved" },
     ]);
     expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ workspaceId: member.workspaceId, userId: member.userId, membershipId: member.id }),

@@ -17,6 +17,7 @@ export const SHARED_BUSINESS_SCOPES = [
   "finance.wallet-summary.read",
   "bd.my-opportunities.read",
   "seat.dial-status.read",
+  "management.funnel.read",
 ] as const;
 
 // These stored phases are intentionally unknown to pre-resource binaries.

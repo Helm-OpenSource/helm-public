@@ -114,7 +114,7 @@ describe("member connection settings", () => {
     await off.done();
   });
 
-  it("names all nine shared read scopes on the request form", async () => {
+  it("names all ten shared read scopes on the request form", async () => {
     const view = await render(false);
     try {
       const form = view.container.querySelector("form")!;
@@ -122,7 +122,7 @@ describe("member connection settings", () => {
       const labels = Array.from(form.querySelectorAll("fieldset label"));
       expect(labels.map((label) => label.textContent)).toEqual([
         "查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查看线路外呼计数",
-        "查看本人分派案件数", "查看计费钱包余额", "查看本人商机", "查看坐席拨号状态",
+        "查看本人分派案件数", "查看计费钱包余额", "查看本人商机", "查看坐席拨号状态", "查看经营漏斗汇总",
       ]);
       expect(labels.filter((label) => label.querySelector<HTMLInputElement>("input")!.checked)
         .map((label) => label.textContent)).toEqual(["查看接入身份"]);

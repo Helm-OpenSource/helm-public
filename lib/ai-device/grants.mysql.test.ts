@@ -123,6 +123,7 @@ mysql("shared AI grant persistence", () => {
     const gatewayScopes = [
       "identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read",
       "cases.assigned-counts.read", "finance.wallet-summary.read", "bd.my-opportunities.read", "seat.dial-status.read",
+      "management.funnel.read",
     ];
     const { pair, connection } = await requestBoundFixture(gatewayScopes);
     const claimed = await claimAiDevice(pair.pollSecret, now);
@@ -130,6 +131,31 @@ mysql("shared AI grant persistence", () => {
     expect(claimed.identity.scopes).toEqual(gatewayScopes);
     expect((await readAiDeviceIdentity(claimed.accessToken, now))?.scopes).toEqual(gatewayScopes);
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+  });
+
+  // The funnel scope adds no authorization of its own: the member standing
+  // rechecked on every introspection must still drop it.
+  it.each([
+    ["an inactive membership", { status: MembershipStatus.INACTIVE }, { status: MembershipStatus.ACTIVE }],
+    ["an external member scope", { accessScope: "partner-portal" }, { accessScope: null }],
+  ] as const)("stops introspecting a funnel read grant for %s", async (_case, change, restore) => {
+    const { pair } = await requestBoundFixture(["management.funnel.read"]);
+    const grant = await claimAiDevice(pair.pollSecret, now);
+    if (grant.status !== "claimed") throw new Error("Missing fixture credential");
+    try {
+      expect(grant.identity.scopes).toEqual(["management.funnel.read"]);
+      expect((await readAiDeviceIdentity(grant.accessToken, now))?.scopes).toContain("management.funnel.read");
+      await db.membership.update({ where: { id: membershipId }, data: change });
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+    } finally {
+      // Revoke after the restore (standing is back) even if the restore throws,
+      // so a stray grant cannot count against later cases' connection cap.
+      try {
+        await db.membership.update({ where: { id: membershipId }, data: restore });
+      } finally {
+        await revokeAiDevice(grant.refreshToken, now);
+      }
+    }
   });
 
   it("does not issue after pairing expiry or after a bound application changes", async () => {
