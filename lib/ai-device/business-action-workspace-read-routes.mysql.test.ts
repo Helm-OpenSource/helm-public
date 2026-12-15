@@ -36,6 +36,7 @@ vi.mock("@/lib/helm-v2/runtime-upgrade", async (importOriginal) => {
     getRuntimeCacheHealth: vi.fn(actual.getRuntimeCacheHealth),
     listConsolidationJobsForWorkspace: vi.fn(actual.listConsolidationJobsForWorkspace),
     listProblemSpacesForWorkspace: vi.fn(actual.listProblemSpacesForWorkspace),
+    listTerminalProblemSpaces: vi.fn(actual.listTerminalProblemSpaces),
     readProblemSpaceEdgeBrief: vi.fn(actual.readProblemSpaceEdgeBrief),
     listReflectionJobsForWorkspace: vi.fn(actual.listReflectionJobsForWorkspace),
     listTerminalRuntimeJobsForWorkspace: vi.fn(actual.listTerminalRuntimeJobsForWorkspace),
@@ -71,6 +72,7 @@ import {
   getRuntimeCacheHealth,
   listConsolidationJobsForWorkspace,
   listProblemSpacesForWorkspace,
+  listTerminalProblemSpaces,
   listReflectionJobsForWorkspace,
   listTerminalRuntimeJobsForWorkspace,
   readProblemSpaceEdgeBrief,
@@ -130,9 +132,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
       workspaceId, sessionKey: `session-${marker}-${suffix}`, label: `Label ${marker}`, currentStage: "fixture", boundaryNote: "fixture",
       meetingId: meeting.id,
     } });
-    await db.problemSpace.create({ data: {
-      workspaceId, runtimeSessionId: session.id, problemKey: `problem-${marker}-${suffix}`, title: `Problem ${marker}`, summary: "fixture", nextStep: "fixture",
-    } });
     const statuses = Object.values(ConsolidationJobStatus);
     for (const { kind, types } of runtimeJobRoutes) {
       const rows = [];
@@ -159,9 +158,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
     { key: "helm-v2/runtime/cache-health:GET", capability: "platform.runtime-cache.health", path: () => "/api/helm-v2/runtime/cache-health",
       get: (request) => cacheHealthRoute(request), reached: vi.mocked(getRuntimeCacheHealth),
       shows: (marker) => `"tokensSaved":${tokensSaved[marker]}` },
-    { key: "helm-v2/runtime/problem-spaces:GET", capability: "platform.runtime-problem-space.list",
-      path: () => "/api/helm-v2/runtime/problem-spaces", get: (request) => problemSpacesRoute(request),
-      reached: vi.mocked(listProblemSpacesForWorkspace) },
     ...jobReads,
   ],
 });
@@ -333,6 +329,208 @@ const cacheHealthUrl = "https://site.example.test/api/helm-v2/runtime/cache-heal
       }));
     } finally {
       log.mockRestore();
+    }
+  });
+});
+
+const spacesKey = "helm-v2/runtime/problem-spaces:GET";
+const spacesCapability = "platform.runtime-problem-space.list";
+const spacesUrl = "https://site.example.test/api/helm-v2/runtime/problem-spaces";
+
+describeOperatorReadRoutes("administrator terminal on the problem-space list", {
+  readerRole: WorkspaceRole.ADMIN,
+  website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
+  async seed(workspaceId, marker, suffix) {
+    const session = await db.runtimeSession.create({ data: {
+      workspaceId, sessionKey: `spaces-session-${marker}-${suffix}`,
+      label: "fixture", currentStage: "fixture", boundaryNote: "fixture",
+    } });
+    const id = `problem-${marker}-${suffix}`;
+    await db.problemSpace.create({ data: {
+      id, workspaceId, runtimeSessionId: session.id, problemKey: id,
+      title: `Private problem ${marker}`, summary: "fixture", nextStep: "fixture",
+    } });
+  },
+  routes: [{
+    key: spacesKey, capability: spacesCapability,
+    path: () => "/api/helm-v2/runtime/problem-spaces", get: (request) => problemSpacesRoute(request),
+    reached: vi.mocked(listProblemSpacesForWorkspace), terminalReached: vi.mocked(listTerminalProblemSpaces),
+    withheld: (marker) => [`Private problem ${marker}`],
+    terminal: (website) => ({
+      success: true, data: {
+        problemSpaces: (website as { data: { id: string; status: string; updatedAt: string }[] }).data.map(
+          ({ id, status, updatedAt }) => ({ problemRef: id, status, updatedAt })),
+        nextCursor: null,
+      },
+    }),
+  }],
+});
+
+(databaseUrl ? describe.sequential : describe.skip)("audited terminal problem-space list against MySQL", () => {
+  let workspaceId: string;
+  let admin: FixtureMember;
+  let access: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let owner: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let operator: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let otherWorkspace: Awaited<ReturnType<typeof claimBusinessAccessToken>>;
+  let meetingId: string;
+  let otherMeetingId: string;
+  let currentSessionId: string;
+  let suffix: string;
+  const privateText = "Synthetic private problem text";
+  const updatedAt = new Date("2026-01-01T00:00:00.000Z");
+
+  const get = (query = "", token: string | null = access.accessToken) =>
+    problemSpacesRoute(businessRequest(`${spacesUrl}${query}`, token));
+  const audit = (connectionId: string, actionType = "BUSINESS_ACTION_READ_SUCCEEDED") =>
+    db.auditLog.findMany({
+      where: { targetId: connectionId, actionType },
+      select: { workspaceId: true, userId: true, payload: true },
+    });
+
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    enableBusinessActionChannel([spacesKey]);
+    const now = await databaseNow();
+    suffix = `${process.pid.toString(36)}-${now.getTime().toString(36)}`;
+    meetingId = `spaces-meeting-${suffix}`;
+    otherMeetingId = `other-meeting-${suffix}`;
+    workspaceId = await createBusinessWorkspace(`spaces-home-${suffix}`, [spacesCapability]);
+    const elsewhere = await createBusinessWorkspace(`spaces-other-${suffix}`, [spacesCapability]);
+    const member = (tag: string, role: WorkspaceRole, ws = workspaceId) =>
+      addBusinessMember(ws, `spaces-${tag}-${suffix}@example.test`, role, now);
+    admin = await member("admin", WorkspaceRole.ADMIN);
+    const approver = await member("approver", WorkspaceRole.ADMIN);
+    access = await claimBusinessAccessToken(admin, approver, [spacesCapability], now);
+    owner = await claimBusinessAccessToken(await member("owner", WorkspaceRole.OWNER), approver, [spacesCapability], now);
+    operator = await claimBusinessAccessToken(await member("operator", WorkspaceRole.OPERATOR), approver, [spacesCapability], now);
+    otherWorkspace = await claimBusinessAccessToken(await member("other", WorkspaceRole.ADMIN, elsewhere),
+      await member("other-approver", WorkspaceRole.ADMIN, elsewhere), [spacesCapability], now);
+    const session = (ws: string, key: string) => db.runtimeSession.create({ data: {
+      workspaceId: ws, sessionKey: `${key}-${suffix}`, label: "fixture", currentStage: "fixture", boundaryNote: "fixture",
+    } });
+    currentSessionId = (await session(workspaceId, "spaces-current")).id;
+    const otherSessionId = (await session(elsewhere, "spaces-other")).id;
+    const row = (ref: string, ws: string, runtimeSessionId: string, meeting: string) => ({
+      id: `${suffix}-${ref}`, workspaceId: ws, runtimeSessionId, meetingId: meeting,
+      problemKey: `spaces-${suffix}-${ref}`, title: privateText, summary: privateText, nextStep: privateText,
+      ownerHint: privateText, evidenceRefs: privateText, updatedAt, status: "WAITING_ON_SIGNAL" as const,
+    });
+    const ids = Array.from({ length: 21 }, (_, index) => `p${String(index).padStart(2, "0")}`);
+    await db.problemSpace.createMany({ data: [
+      ...[...ids, "A", "_B", "a-c"].map((id) => row(id, workspaceId, currentSessionId, meetingId)),
+      row("other-meeting", workspaceId, currentSessionId, otherMeetingId),
+      row("other-workspace", elsewhere, otherSessionId, otherMeetingId),
+      row("crossed-session", workspaceId, otherSessionId, meetingId),
+    ] });
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("projects only the scoped rows, follows database ID ordering and audits each page", async () => {
+    const before = await db.problemSpace.count();
+    const beforeEvents = await db.eventLog.count({ where: { workspaceId } });
+    const expected = (await db.problemSpace.findMany({
+      where: { workspaceId, meetingId, runtimeSessionId: currentSessionId },
+      orderBy: { id: "asc" },
+      select: { id: true },
+    })).map(({ id }) => ({ problemRef: id, status: "WAITING_ON_SIGNAL", updatedAt: updatedAt.toISOString() }));
+    expect(expected).toHaveLength(24);
+    const firstQuery = `?meetingId=${meetingId}`;
+    const cursor = expected[19].problemRef;
+    const first = await get(firstQuery);
+    expect([first.status, first.headers.get("cache-control"), await first.json()]).toEqual([200, "no-store", {
+      success: true, data: { problemSpaces: expected.slice(0, 20), nextCursor: cursor },
+    }]);
+    const second = await get(`${firstQuery}&cursor=${cursor}`);
+    expect([second.status, await second.json()]).toEqual([200, {
+      success: true, data: { problemSpaces: expected.slice(20), nextCursor: null },
+    }]);
+    for (const [query, token] of [
+      [`?meetingId=${meetingId}`, otherWorkspace.accessToken],
+      [`?meetingId=${meetingId}&cursor=zzzzzz`, owner.accessToken],
+    ]) {
+      const empty = await get(query, token);
+      expect([empty.status, await empty.json()]).toEqual([200, {
+        success: true, data: { problemSpaces: [], nextCursor: null },
+      }]);
+    }
+    const receipts = (await audit(access.connectionId)).map(({ payload, ...identity }) => ({
+      ...identity, payload: JSON.parse(payload ?? "null"),
+    }));
+    expect(receipts).toEqual(Array.from({ length: 2 }, () => ({
+      workspaceId, userId: admin.actor.userId, payload: { route: spacesKey, capability: spacesCapability },
+    })));
+    expect(await db.problemSpace.count()).toBe(before);
+    expect(await db.eventLog.count({ where: { workspaceId } })).toBe(beforeEvents);
+  });
+
+  it("keeps the browser projection and narrows the terminal independently of the browser", async () => {
+    const member = await db.membership.findUniqueOrThrow({ where: { id: admin.membershipId },
+      include: { user: { include: { memberships: { include: { workspace: true } } } }, workspace: true } });
+    vi.mocked(requireCurrentUser).mockResolvedValue(member.user);
+    vi.mocked(getCurrentWorkspace).mockResolvedValue(member.workspace);
+    try {
+      const browser = await get(`?meetingId=${otherMeetingId}&cursor=ignored`, null);
+      expect(browser.status).toBe(200);
+      expect(await browser.json()).toEqual({ success: true, data: [
+        expect.objectContaining({ id: `${suffix}-other-meeting`, title: privateText, evidenceRefs: privateText }),
+      ] });
+    } finally {
+      vi.mocked(requireCurrentUser).mockReset();
+      vi.mocked(getCurrentWorkspace).mockReset();
+    }
+  });
+
+  it("refuses insufficient terminal role and invalid queries before reading", async () => {
+    vi.mocked(listTerminalProblemSpaces).mockClear();
+    const result = await get("", operator.accessToken);
+    expect([result.status, result.headers.get("cache-control"), await result.json()])
+      .toEqual([403, "no-store", { error: { code: "route_not_allowed" } }]);
+    expect((await audit(operator.connectionId, "BUSINESS_ACTION_CALL_REFUSED")).map(({ payload }) => JSON.parse(payload ?? "null")))
+      .toEqual([{ route: spacesKey, capability: spacesCapability, code: "role_refused" }]);
+    await db.membership.update({ where: { id: admin.membershipId }, data: { role: WorkspaceRole.BILLING_ADMIN } });
+    try {
+      const downgraded = await get();
+      expect([downgraded.status, downgraded.headers.get("cache-control"), await downgraded.json()])
+        .toEqual([403, "no-store", { error: { code: "route_not_allowed" } }]);
+    } finally {
+      await db.membership.update({ where: { id: admin.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+    }
+    for (const suffix of ["?cursor=", "?cursor=%2F", `?cursor=${"a".repeat(65)}`,
+      "?cursor=a&cursor=b", "?meetingId=a&meetingId=b", "?workspaceId=elsewhere", "?meetingId=%20"]) {
+      const invalid = await get(suffix);
+      expect([invalid.status, invalid.headers.get("cache-control"), await invalid.json()])
+        .toEqual([400, "no-store", { error: { code: "invalid_query" } }]);
+    }
+    vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", "");
+    try {
+      const disabled = await get();
+      expect([disabled.status, await disabled.text()]).toEqual([404, ""]);
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ROUTES", spacesKey);
+    }
+    expect(listTerminalProblemSpaces).not.toHaveBeenCalled();
+  });
+
+  it("withholds the projection if the read or audit is unavailable", async () => {
+    const baseline = await audit(access.connectionId);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fault = Object.assign(new Error(privateText), { code: "P2024" });
+    try {
+      vi.mocked(listTerminalProblemSpaces).mockRejectedValueOnce(fault);
+      const readFailed = await get();
+      expect([readFailed.status, await readFailed.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      vi.mocked(writeAuditLog).mockRejectedValueOnce(fault);
+      const auditFailed = await get();
+      expect([auditFailed.status, await auditFailed.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      expect(await audit(access.connectionId)).toEqual(baseline);
+      expect(warn.mock.calls.flat().join(" ")).not.toContain(privateText);
+    } finally {
+      warn.mockRestore();
     }
   });
 });

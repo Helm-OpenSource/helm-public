@@ -164,6 +164,8 @@ describe("business action route entry: configuration", () => {
       } else if (key === "helm-v2/runtime/session-trace:GET") {
         expect(body, key).toMatch(/if \(caller\.kind === "browser"\) return businessActionNotFound\(\);/);
         expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
+      } else if (key === "helm-v2/runtime/problem-spaces:GET") {
+        expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) \{\s*if \(caller\.membership\.role !== WorkspaceRole\.OWNER && caller\.membership\.role !== WorkspaceRole\.ADMIN\) \{\s*return refuseBusinessActionRole\(caller\);/);
       } else {
         expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
       }
@@ -172,7 +174,7 @@ describe("business action route entry: configuration", () => {
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/problem-spaces:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });
