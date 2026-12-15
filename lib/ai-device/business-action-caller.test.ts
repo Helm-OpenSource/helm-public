@@ -85,10 +85,15 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
       "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
       "llm/logs:GET": "platform.llm-log.list",
+      "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
+      "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
+      "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
       "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+      "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+      "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
     });
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);
@@ -137,7 +142,9 @@ describe("business action route entry: configuration", () => {
       const body = source.slice(start, next === -1 ? undefined : next);
       if (!roleCheck.test(body)) continue;
       refusing.push(key);
-      if (key === "helm-v2/runtime/session-trace:GET") {
+      if (key === "helm-v2/runtime/player-coach/queue:GET") {
+        expect(body, key).toContain("return result instanceof Response ? result : refuseBusinessActionRole(result);");
+      } else if (key === "helm-v2/runtime/session-trace:GET") {
         expect(body, key).toMatch(/if \(caller\.kind === "browser"\) return businessActionNotFound\(\);/);
         expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
       } else {
@@ -148,7 +155,7 @@ describe("business action route entry: configuration", () => {
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });

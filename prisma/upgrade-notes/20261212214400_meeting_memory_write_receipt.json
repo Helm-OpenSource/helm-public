@@ -1,0 +1,32 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261212214400_meeting_memory_write_receipt",
+  "summary": {
+    "zh": "新增会议阻碍与承诺的原操作回执和演进刷新状态。",
+    "en": "Adds original-operation receipts and evolution refresh state for meeting blockers and commitments."
+  },
+  "ddl": [
+    {
+      "table": "MeetingMemoryWriteReceipt",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先停用终端写路由，再回退页面和服务。保留已提交业务记录、差量和操作回执。",
+      "en": "Disable terminal write routes before rolling back the page and service. Preserve committed records, deltas, and receipts."
+    }
+  },
+  "order": "independent",
+  "env": [],
+  "verification": [
+    {
+      "zh": "迁移后确认工作区、主体和操作摘要的唯一索引。旧业务表无需重建。",
+      "en": "Verify the unique key over workspace, actor and operation digest. Existing business tables do not need a rebuild."
+    }
+  ]
+}
