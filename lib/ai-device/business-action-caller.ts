@@ -37,6 +37,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
   "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+  "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+  "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
 });
 
@@ -143,6 +145,10 @@ export function businessActionNotFound(): Response {
   return answer(null);
 }
 
+export function businessActionUnavailable(): Response {
+  return answer("temporarily_unavailable");
+}
+
 /**
  * A route's own role check turned down an operator terminal caller. The
  * terminal gets the closed set's 403 and one audit row, as for a missing
@@ -173,7 +179,8 @@ function errorForm(error: unknown) {
  * classified. The connection must hold the key's capability, and the member's
  * records, role included, are read at this moment.
  *
- * `table` replaces the code's route table in tests only.
+ * `table` replaces the code's route table in tests only. `client` keeps the
+ * authorization reads in the business action's transaction.
  */
 export async function resolveBusinessActionCaller(
   request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},

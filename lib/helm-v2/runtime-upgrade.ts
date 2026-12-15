@@ -7,6 +7,7 @@ import {
   RuntimeEventStatus,
   type ArtifactBundle,
   type MemoryItem,
+  type Prisma,
 } from "@prisma/client";
 import { logEvent } from "@/lib/analytics";
 import { writeAuditLog } from "@/lib/audit";
@@ -14813,14 +14814,28 @@ export async function readProblemSpaceEdgeBrief(input: {
   return { problemStatus: problemSpace.status, brief };
 }
 
+function storedPlayerCoachBriefScope(workspaceId: string): Prisma.EdgeBriefWhereInput {
+  return {
+    workspaceId,
+    audience: "PLAYER_COACH",
+    runtimeSession: { is: { workspaceId } },
+    OR: [{ problemSpaceId: null }, { problemSpace: { is: { workspaceId } } }],
+  };
+}
+
+export async function getPlayerCoachQueueReferences(client: Prisma.TransactionClient, workspaceId: string) {
+  const briefs = await client.edgeBrief.findMany({
+    where: storedPlayerCoachBriefScope(workspaceId),
+    select: { id: true, updatedAt: true },
+    orderBy: [{ updatedAt: "desc" }, { id: "asc" }],
+    take: 12,
+  });
+  return briefs.map(({ id, updatedAt }) => ({ briefRef: id, updatedAt }));
+}
+
 function readStoredPlayerCoachBriefs(workspaceId: string, take: number) {
   return db.edgeBrief.findMany({
-    where: {
-      workspaceId,
-      audience: "PLAYER_COACH",
-      runtimeSession: { is: { workspaceId } },
-      OR: [{ problemSpaceId: null }, { problemSpace: { is: { workspaceId } } }],
-    },
+    where: storedPlayerCoachBriefScope(workspaceId),
     select: { id: true, title: true, summary: true, updatedAt: true, problemSpaceId: true, runtimeSessionId: true },
     orderBy: { updatedAt: "desc" },
     take,
@@ -16340,22 +16355,25 @@ export async function updateConsolidationJobStatus(input: {
   return updated;
 }
 
-async function listRuntimeJobsForWorkspace(
-  workspaceId: string,
-  kind: "reflection" | "consolidation",
-) {
-  const jobs = await db.consolidationJob.findMany({
+type RuntimeJobKind = "reflection" | "consolidation";
+
+function workspaceRuntimeJobList(workspaceId: string, kind: RuntimeJobKind) {
+  return {
     where: {
       workspaceId,
       jobType:
         kind === "reflection"
-          ? {
-              in: [...REFLECTION_JOB_TYPES],
-            }
-          : {
-              notIn: [...REFLECTION_JOB_TYPES],
-            },
+          ? { in: [...REFLECTION_JOB_TYPES] }
+          : { notIn: [...REFLECTION_JOB_TYPES] },
     },
+    orderBy: { createdAt: "desc" as const },
+    take: 12,
+  };
+}
+
+async function listRuntimeJobsForWorkspace(workspaceId: string, kind: RuntimeJobKind) {
+  const jobs = await db.consolidationJob.findMany({
+    ...workspaceRuntimeJobList(workspaceId, kind),
     include: {
       runtimeSession: {
         select: {
@@ -16365,8 +16383,6 @@ async function listRuntimeJobsForWorkspace(
         },
       },
     },
-    orderBy: { createdAt: "desc" },
-    take: 12,
   });
 
   return jobs.map((job) => ({
@@ -16382,6 +16398,20 @@ export async function listConsolidationJobsForWorkspace(workspaceId: string) {
 
 export async function listReflectionJobsForWorkspace(workspaceId: string) {
   return listRuntimeJobsForWorkspace(workspaceId, "reflection");
+}
+
+export async function listTerminalRuntimeJobsForWorkspace(workspaceId: string, kind: RuntimeJobKind) {
+  const jobs = await db.consolidationJob.findMany({
+    ...workspaceRuntimeJobList(workspaceId, kind),
+    select: { id: true, status: true, createdAt: true, pausedAt: true, completedAt: true },
+  });
+  return jobs.map(({ id, status, createdAt, pausedAt, completedAt }) => ({
+    jobRef: id,
+    status,
+    createdAt,
+    pausedAt,
+    completedAt,
+  }));
 }
 
 export async function getMeetingRuntimeUpgradeSummary(
