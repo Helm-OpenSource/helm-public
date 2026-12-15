@@ -892,10 +892,16 @@ export async function getSettingsData(
       })
       .find((item) => item !== null) ?? null;
 
+  const durableCsvTargets = new Set(["ContactCsvImportJob", "OpportunityCsvImportJob"]);
+  const csvJobs = recentImportEvents.flatMap(event => event.targetType && durableCsvTargets.has(event.targetType) && event.targetId ? [event.targetId] : []);
+  const csvFailures = csvJobs.length ? (await db.importJob.findMany({
+    where: { workspaceId, id: { in: csvJobs } }, select: { failedRecords: true },
+  })).reduce((sum, job) => sum + job.failedRecords, 0) : 0;
   const recentImportFailures = recentImportEvents.reduce((sum, event) => {
+    if (event.targetType && durableCsvTargets.has(event.targetType)) return sum;
     const metadata = safeParseJson<Record<string, unknown>>(event.metadata, {});
     return sum + Number(metadata.failedCount ?? 0);
-  }, 0);
+  }, csvFailures);
   const dingtalkIngestionPreview = recentDingTalkIngestionRows.map((row) => {
     const draftPayload = safeParseJson<Record<string, unknown>>(row.draftPayload, {});
     const subject =

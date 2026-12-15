@@ -6,6 +6,7 @@ const { serviceGovernanceMock, dbMock, evolutionDeltaMock, evolutionPatternMock,
     assertWorkspaceMemoryServiceAccess: vi.fn(),
   },
   dbMock: {
+    $transaction: vi.fn(),
     memoryFact: {
       findFirst: vi.fn(),
       update: vi.fn(),
@@ -62,6 +63,7 @@ import {
 describe("memory correction service governance", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    dbMock.$transaction.mockImplementation(async (work: (client: typeof dbMock) => Promise<unknown>) => work(dbMock));
   });
 
   it("re-checks memory governance before confirming a fact", async () => {
@@ -85,6 +87,7 @@ describe("memory correction service governance", () => {
       userId: "user-1",
       actorType: ActorType.USER,
       english: true,
+      client: dbMock,
     });
     expect(dbMock.memoryFact.findFirst).not.toHaveBeenCalled();
   });
@@ -112,6 +115,7 @@ describe("memory correction service governance", () => {
       userId: "user-1",
       actorType: ActorType.USER,
       english: false,
+      client: dbMock,
     });
     expect(dbMock.memoryFact.findFirst).not.toHaveBeenCalled();
   });
@@ -137,6 +141,7 @@ describe("memory correction service governance", () => {
       userId: "user-1",
       actorType: ActorType.USER,
       english: true,
+      client: dbMock,
     });
     expect(dbMock.memoryFact.findFirst).not.toHaveBeenCalled();
   });
@@ -162,6 +167,7 @@ describe("memory correction service governance", () => {
       userId: "user-1",
       actorType: ActorType.USER,
       english: true,
+      client: dbMock,
     });
     expect(dbMock.memoryFact.findFirst).not.toHaveBeenCalled();
   });
