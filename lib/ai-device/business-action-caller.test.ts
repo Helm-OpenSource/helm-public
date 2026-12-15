@@ -83,6 +83,7 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
       "llm/logs:GET": "platform.llm-log.list",
       "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
       "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
@@ -143,6 +144,9 @@ describe("business action route entry: configuration", () => {
       refusing.push(key);
       if (key === "helm-v2/runtime/player-coach/queue:GET") {
         expect(body, key).toContain("return result instanceof Response ? result : refuseBusinessActionRole(result);");
+      } else if (key === "helm-v2/runtime/session-trace:GET") {
+        expect(body, key).toMatch(/if \(caller\.kind === "browser"\) return businessActionNotFound\(\);/);
+        expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
       } else {
         expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
       }
@@ -151,7 +155,7 @@ describe("business action route entry: configuration", () => {
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "helm-v2/runtime/player-coach/queue:GET", "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });
