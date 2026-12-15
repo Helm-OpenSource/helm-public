@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { type WorkspaceRole } from "@prisma/client";
+import { PrismaClient, type WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { previewCsvImportAction, runCsvImportAction, workspaceCsvBrowserStateAction } from "@/features/imports/actions";
 import { generateMeetingActionItemsAction } from "@/features/meetings/actions";
@@ -24,9 +24,10 @@ import { createMemoryFact } from "@/lib/memory/memory-fact.service";
 import { registerAutomaticMeetingSuggestions } from "@/lib/memory/meeting-suggestions";
 import { meetingTimelineSource } from "@/lib/memory/meeting-timeline";
 import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-distillation";
+import { bindMeetingCsvRow, prepareMeetingCsvRowWrite } from "@/lib/imports/meeting-csv-row-binding";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
-  importMeetingCsvRows, isWorkspaceCsvType, previewMeetingCsvRows, readMeetingCsvProgress,
+  importMeetingCsvRows, isWorkspaceCsvType, prepareMeetingCsvForService, prepareMeetingCsvForServiceV2, previewMeetingCsvRows, previewWorkspaceCsvForBrowser, readMeetingCsvProgress,
   runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvBriefingStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
   runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, settleMeetingCsvImport, type WorkspaceCsvActor,
@@ -45,7 +46,7 @@ if (process.env.CONTACT_CSV_MYSQL_REQUIRED === "1" && (!databaseUrl || databaseU
   throw new Error("Meeting CSV verification requires its migrated MySQL database.");
 }
 
-it("runs the meeting suite after migration and does not register a public meeting import", () => {
+it("runs the meeting suite after migration and leaves terminal meeting routes disabled", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
   const job = workflow.match(/^  caio-access-gateway-mysql:[\s\S]+?(?=^  [\w-]+:)/m)?.[0] ?? "";
   expect(job).toContain("contains(github.event.pull_request.labels.*.name, 'ci:required-checks')");
@@ -53,7 +54,41 @@ it("runs the meeting suite after migration and does not register a public meetin
   expect(job.indexOf("prisma/setup-db.ts prepare")).toBeGreaterThan(0);
   expect(job.indexOf("lib/imports/meeting-csv.mysql.test.ts")).toBeGreaterThan(job.indexOf("prisma/setup-db.ts prepare"));
   expect(isWorkspaceCsvType("meetings")).toBe(false);
-  expect(Object.keys(BUSINESS_ACTION_ROUTES).some(route => route.startsWith("imports/csv/meetings"))).toBe(false);
+  expect(Object.keys(BUSINESS_ACTION_ROUTES).filter(route => route.startsWith("imports/csv/meetings"))).toEqual([]);
+});
+
+it("encodes the private row commitment in canonical order", () => {
+  const hash = "a".repeat(64);
+  const mapped = { actionItems: "", notes: 'Line 1\n"Line 2"', opportunityTitle: "",
+    companyName: "", participantEmails: "", date: "", title: "Fixture 🚀" };
+  const commitment = bindMeetingCsvRow(hash, { rowNumber: 2, mapped });
+  expect(commitment).toEqual({ rowNumber: 2, digest: "b015e807585c9b96c4611d867d708cbaea8f917ad4b12c64ac1b848402eca958" });
+  expect(bindMeetingCsvRow("b".repeat(64), { rowNumber: 2, mapped })).not.toEqual(commitment);
+  expect(() => bindMeetingCsvRow(hash, { rowNumber: 1, mapped })).toThrow("invalid_meeting_csv_row_binding");
+  expect(() => bindMeetingCsvRow(hash, { rowNumber: 2, mapped: { ...mapped, raw: "Unmapped" } }))
+    .toThrow("invalid_meeting_csv_row_binding");
+});
+
+it("binds frozen dates and Core projections on v2 without altering v1", () => {
+  const hash = "a".repeat(64);
+  const mapped = { title: "Fixture 🚀", date: "2026-12-13", participantEmails: "A@example.test; a@example.test",
+    companyName: "", opportunityTitle: "", notes: "First decision。Next decision", actionItems: "Do one;Do two" };
+  const row = { rowNumber: 2, mapped };
+  const starts = new Date("2026-12-13T10:00:00.000Z");
+  const prepared = prepareMeetingCsvRowWrite(hash, row, starts);
+  const [domain, contents, number, v1, frozen, projection] = JSON.parse(prepared.bytes);
+  expect([domain, contents, number, v1, frozen]).toEqual(["meeting-csv-row:v2", hash, 2,
+    bindMeetingCsvRow(hash, row).digest, starts.toISOString()]);
+  expect(projection).toMatchObject({ kind: "ready", startsAt: starts.toISOString(), endsAt: "2026-12-13T11:00:00.000Z",
+    emails: ["a@example.test"], actionTexts: ["Do one", "Do two"], confirmations: "Do one;Do two",
+    confirmationsAuthored: true, keyDecisions: "First decision\nNext decision" });
+  expect(projection).not.toHaveProperty("sourceRevision");
+  expect(prepareMeetingCsvRowWrite(hash, row, new Date(starts.getTime() + 1)).digest).not.toBe(prepared.digest);
+  expect(prepareMeetingCsvRowWrite(hash, { ...row, rowNumber: 3 }, starts).digest).not.toBe(prepared.digest);
+  expect(prepareMeetingCsvRowWrite(hash, { ...row, mapped: { ...mapped, actionItems: "Different" } }, starts).digest).not.toBe(prepared.digest);
+  const rejected = prepareMeetingCsvRowWrite(hash, row, null);
+  expect(JSON.parse(rejected.bytes).slice(4)).toEqual([null, { kind: "rejected", code: "invalid_date" }]);
+  expect(rejected.bytes).not.toContain(mapped.notes);
 });
 
 async function inTimezone<T>(
@@ -177,6 +212,139 @@ async function inTimezone<T>(
     external = await actor("foreign", "ADMIN", foreignWorkspace);
   }, 120_000);
   afterAll(() => db.$disconnect());
+
+  it("prepares every mapped row without opening a job and preserves the native calendar", async () => {
+    const browserOrigin = "https://fixture.example.test";
+    const key = randomUUID();
+    const home = await db.workspace.create({ data: { name: "Preparation fixture", slug: "prepare-" + suffix } });
+    const preparer = await actor("preparation", "ADMIN", home.id);
+    const session = await db.authSession.create({ data: {
+      userId: preparer.userId, providerType: "PHONE_CODE", activeWorkspaceId: preparer.workspaceId,
+      expiresAt: new Date(Date.now() + 600_000), sessionKeyHash: createHash("sha256").update(key).digest("hex"),
+    } });
+    const privateUrl = process.env.CSV_PREPARATION_TEST_READ_URL;
+    const reader = privateUrl ? new PrismaClient({ datasourceUrl: privateUrl, log: [] }) : db;
+    const operationKey = "meeting-csv:" + randomUUID();
+    const csvText = [
+      "When,Description,Subject",
+      "2026-11-01 01:30,Local fall transition,First",
+      ",Undated,Second",
+      "2026-12-31T23:50:00-05:00,Crosses midnight,Third",
+      '2026-12-13,"Line one\nLine two",Fourth',
+      "2026-12-13,Duplicate,Fifth",
+      "2026-12-13,Duplicate,Fifth",
+      "2026-12-14,Last row,Seventh",
+    ].join("\n");
+    const mapping = { notes: "Description", date: "When", title: "Subject" };
+    const preview = await previewWorkspaceCsvForBrowser("meetings", session.id, { csvText, mapping }, true);
+    expect(preview.sampleRows).toHaveLength(5);
+    const submission = { csvText, mapping, operationKey, expectedHash: preview.contentHash, expectedScope: preview.recoveryScope };
+    const request = (input: object, cookie = `${SESSION_ID_COOKIE}=${key}`, origin = browserOrigin) =>
+      new Request(browserOrigin, { method: "POST", body: JSON.stringify(input), headers: {
+        "content-type": "application/json", origin, "sec-fetch-site": "same-origin", cookie,
+      } });
+    const access = { channel: "web" as const, browserOrigin, client: reader };
+    const state = () => Promise.all([
+      db.meeting.count({ where: { workspaceId: home.id } }), db.importJob.count({ where: { workspaceId: home.id } }),
+      db.usageLedger.count({ where: { workspaceId: home.id } }), db.eventLog.count({ where: { workspaceId: home.id } }),
+      db.importSource.count({ where: { workspaceId: home.id } }), db.importItem.count({ where: { workspaceId: home.id } }),
+      db.billingAccount.count({ where: { workspaceId: home.id } }), db.trialState.count({ where: { workspaceId: home.id } }),
+      db.workerEntitlement.count({ where: { workspaceId: home.id } }),
+    ]);
+    try {
+      const before = await state();
+      const prepared = await prepareMeetingCsvForService(request(submission), access);
+      expect(prepared.ok).toBe(true);
+      if (!prepared.ok) throw new Error("Preparation refused");
+      const writer = await prepareMeetingCsvForServiceV2(request(submission), access);
+      expect(writer.ok).toBe(true);
+      if (!writer.ok) throw new Error("Writer preparation refused");
+      expect(writer.rowBinding.version).toBe(2);
+      expect(writer.contentHash).toBe(prepared.contentHash);
+      expect(writer.meetingStartsAt).toEqual(prepared.meetingStartsAt);
+      expect(writer.calendar).toEqual(prepared.calendar);
+      expect(writer.rowWrites).toHaveLength(7);
+      for (const [index, payload] of writer.rowWrites.entries()) {
+        expect(writer.rowBinding.rows[index]).toEqual({ rowNumber: payload.rowNumber,
+          digest: createHash("sha256").update(payload.bytes).digest("hex") });
+        expect(JSON.parse(payload.bytes)[3]).toBe(prepared.rowBinding.rows[index].digest);
+      }
+      expect(JSON.parse(writer.rowWrites[1].bytes).at(-1)).toEqual({ kind: "rejected", code: "invalid_date" });
+      expect(prepared).not.toHaveProperty("rowWrites");
+      const injected = await prepareMeetingCsvForServiceV2(request({ ...submission, rowWrites: writer.rowWrites }), access);
+      expect(!injected.ok && injected.response.status).toBe(400);
+      expect(prepared.rowBinding.version).toBe(1);
+      expect(prepared.rowBinding.rows.map(row => row.rowNumber)).toEqual([2, 3, 4, 5, 6, 7, 8]);
+      const [first] = preview.sampleRows;
+      expect(prepared.rowBinding.rows[0]).toEqual(bindMeetingCsvRow(prepared.contentHash, first));
+      expect(bindMeetingCsvRow(prepared.contentHash, { ...first, mapped: { ...first.mapped, notes: "Changed" } }))
+        .not.toEqual(prepared.rowBinding.rows[0]);
+      expect(bindMeetingCsvRow(prepared.contentHash, { ...first, rowNumber: 3 })).not.toEqual(prepared.rowBinding.rows[1]);
+      expect(prepared.rowBinding.rows[4].digest).not.toBe(prepared.rowBinding.rows[5].digest);
+      const swapped = await prepareMeetingCsvForService(request({ ...submission,
+        mapping: { ...mapping, title: "Description", notes: "Subject" } }), access);
+      expect(!swapped.ok && swapped.response.status).toBe(409);
+      const second = ",Undated,Second", seventh = "2026-12-14,Last row,Seventh";
+      const reorderedCsv = csvText.replace(second, "Swap placeholder").replace(seventh, second).replace("Swap placeholder", seventh);
+      const reordered = await prepareMeetingCsvForService(request({ ...submission, csvText: reorderedCsv }), access);
+      expect(!reordered.ok && reordered.response.status).toBe(409);
+      expect(JSON.stringify(prepared.rowBinding)).not.toContain("Local fall transition");
+      const repeated = await prepareMeetingCsvForService(request({ ...submission,
+        mapping: { title: "Subject", date: "When", notes: "Description" } }), access);
+      expect(repeated.ok && repeated.rowBinding).toEqual(prepared.rowBinding);
+      expect(prepared.meetingStartsAt).toHaveLength(7);
+      expect(prepared.meetingStartsAt[1]).toBeNull();
+      expect(prepared.meetingStartsAt[6]).not.toBeNull();
+      expect(prepared.calendar.deadlines).toHaveLength(7);
+      expect(prepared.proof).toEqual({ channel: "web", credentialId: session.id, digest: session.sessionKeyHash,
+        workspaceId: preparer.workspaceId, userId: preparer.userId, audience: null });
+      expect(prepared.contentHash).toBe(preview.contentHash);
+      for (const invalid of [
+        request({ ...submission, actor: { workspaceId } }),
+        request({ ...submission, calendar: {} }),
+        request({ ...submission, expectedScope: "0".repeat(64) }),
+        request({ ...submission, mapping: { ...mapping, date: "No such column" } }),
+        request({ ...submission, csvText: csvText.replace("Seventh", "Changed") }),
+        request({ ...submission, csvText: "When,Description,Subject\n" + "2026-12-13,Notes,Title\n".repeat(101) }),
+        request({ ...submission, csvText: "When,Description,Subject\n2026-12-13,Notes," + "名".repeat(44_000) }),
+        request(submission, `${SESSION_ID_COOKIE}=${key}; ${SESSION_ID_COOKIE}=${key}`),
+        request(submission, `${SESSION_ID_COOKIE}=${key}`, "https://other.example.test"),
+        new Request(browserOrigin),
+      ]) expect((await prepareMeetingCsvForService(invalid, access)).ok).toBe(false);
+      const fullCsv = "When,Description,Subject\n" + "2026-12-13,Notes,Title\n".repeat(100);
+      const full = await previewWorkspaceCsvForBrowser("meetings", session.id, { csvText: fullCsv, mapping }, true);
+      const fullPreparation = await prepareMeetingCsvForService(request({ ...submission, csvText: fullCsv, expectedHash: full.contentHash }), access);
+      expect(fullPreparation.ok && fullPreparation.meetingStartsAt).toHaveLength(100);
+      expect(fullPreparation.ok && fullPreparation.rowBinding.rows.at(-1)?.rowNumber).toBe(101);
+      await db.membership.create({ data: { workspaceId: foreignWorkspace, userId: preparer.userId, role: "ADMIN", status: "ACTIVE" } });
+      await db.authSession.update({ where: { id: session.id }, data: { activeWorkspaceId: foreignWorkspace } });
+      expect((await prepareMeetingCsvForService(request(submission), access)).ok).toBe(false);
+      await db.authSession.update({ where: { id: session.id }, data: { activeWorkspaceId: home.id, providerType: "PASSWORD" } });
+      expect((await prepareMeetingCsvForService(request(submission), access)).ok).toBe(true);
+      await db.authSession.update({ where: { id: session.id }, data: { expiresAt: new Date(0) } });
+      expect((await prepareMeetingCsvForService(request(submission), access)).ok).toBe(false);
+      await db.authSession.update({ where: { id: session.id }, data: { expiresAt: new Date(Date.now() + 600_000), revokedAt: new Date() } });
+      expect((await prepareMeetingCsvForService(request(submission), access)).ok).toBe(false);
+      expect(await state()).toEqual(before);
+
+      const originalReceipt = await importMeetingCsvRows(preparer, submission);
+      expect(await readMeetingCsvProgress(preparer, operationKey)).toEqual(originalReceipt);
+      expect(JSON.stringify(originalReceipt)).not.toContain(prepared.rowBinding.rows[0].digest);
+      const job = await db.importJob.findFirstOrThrow({ where: { workspaceId: home.id, operationKey } });
+      const written = await db.importItem.findFirstOrThrow({ where: { importJobId: job.id, externalType: "meeting", externalId: "2" } });
+      const meeting = await db.meeting.findUniqueOrThrow({ where: { id: written.mappedObjectId! }, include: { note: true } });
+      const firstProjection = JSON.parse(writer.rowWrites[0].bytes).at(-1);
+      expect(firstProjection).toMatchObject({
+        kind: "ready", title: meeting.title, startsAt: meeting.startsAt.toISOString(), endsAt: meeting.endsAt?.toISOString(),
+        notes: meeting.note?.summary, confirmations: meeting.note?.confirmations, keyDecisions: meeting.note?.keyDecisions,
+      });
+      const calendar = await db.importItem.findFirstOrThrow({ where: { importJobId: job.id, externalType: "meeting_commitments", externalId: "calendar" } });
+      expect(JSON.parse(job.summaryJson!).meetingStartsAt).toEqual(prepared.meetingStartsAt);
+      expect(JSON.parse(calendar.normalizedPayload!)).toEqual(prepared.calendar);
+    } finally {
+      if (reader !== db) await reader.$disconnect();
+    }
+  }, 30_000);
 
   it("previews shape and bounded issue codes with a live authorized session and no business write", async () => {
     const input = { csvText: meet(
@@ -2200,4 +2368,5 @@ async function inTimezone<T>(
       vi.unstubAllEnvs();
     }
   }, 60_000);
+
 });

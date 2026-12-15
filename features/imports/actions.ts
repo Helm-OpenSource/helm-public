@@ -2,6 +2,7 @@
 
 import { ActorType, UsageType } from "@prisma/client";
 import { revalidatePath } from "next/cache";
+import { cookies, headers } from "next/headers";
 import { z } from "zod";
 import {
   canManageWorkspaceImports,
@@ -10,6 +11,9 @@ import {
 import { ensureWorkspaceProcessingAllowed, recordUsageLedgerEntry } from "@/lib/billing/foundation";
 import { resolveUiLocale, supportedUiLocales } from "@/lib/i18n/config";
 import { getCurrentWorkspaceSession, getSessionId } from "@/lib/auth/session";
+import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
+import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
+import { requiresDedicatedMeetingImport } from "@/lib/imports/dedicated-meeting-import";
 import { previewCsvImport, runCsvImport, type ImportResult, type ImportType } from "@/lib/imports";
 import {
   importWorkspaceCsv, isWorkspaceCsvBrowserReference, isWorkspaceCsvType, previewWorkspaceCsvForBrowser, runMeetingCsvImport,
@@ -186,7 +190,7 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>): P
 
   const type = parsed.data.type;
   const durableType = workspaceCsvEnabled(type) ? type : null;
-  if (!durableType && parsed.data.expectedScope) {
+  if (!durableType && (parsed.data.expectedScope || (type === "meetings" && requiresDedicatedMeetingImport()))) {
     return { ok: false, error: english ? "CSV import is unavailable" : "CSV 导入暂不可用" };
   }
   let result: CsvWebResult;
@@ -200,7 +204,20 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>): P
       }
       const submission = { ...parsed.data, operationKey, expectedHash };
       if (durableType === "meetings") {
-        meetingReceipt = await runMeetingCsvImport(actor, submission);
+        let request: Request | undefined;
+        if (requiresDedicatedMeetingImport()) {
+          const [incoming, cookieStore] = await Promise.all([headers(), cookies()]);
+          const holder = cookieStore.get(SESSION_ID_COOKIE)?.value;
+          const origin = resolveTrustedPublicOrigin(process.env);
+          if (!holder || incoming.has("authorization") || incoming.get("origin") !== origin ||
+              incoming.get("sec-fetch-site") !== "same-origin") throw new WorkspaceCsvError("not_found");
+          request = new Request(new URL("/api/imports/csv/meetings", origin), {
+            method: "POST", headers: { "Content-Type": "application/json", Origin: origin,
+              "Sec-Fetch-Site": "same-origin", Cookie: SESSION_ID_COOKIE + "=" + holder },
+            body: JSON.stringify({ csvText: submission.csvText, mapping: submission.mapping, expectedScope, expectedHash, operationKey }),
+          });
+        }
+        meetingReceipt = await runMeetingCsvImport(actor, submission, request);
         if (meetingReceipt.state === "in_progress") return {
           ok: false, meetingReceipt,
           error: english ? "Import is still processing. Retry this same import." : "导入仍在进行，请用同一文件重试。",
@@ -215,6 +232,9 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>): P
       }
     } catch (error) {
       if (!(error instanceof WorkspaceCsvError)) throw error;
+      if (error.code === "temporarily_unavailable") {
+        return { ok: false, error: english ? "Import result unavailable. Reload to check this operation." : "暂未收到导入结局，可重新加载查询原操作。" };
+      }
       return { ok: false, error: english ? "CSV import refused" : "CSV 导入已拒绝" };
     }
   } else {

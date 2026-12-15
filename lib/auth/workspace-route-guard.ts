@@ -45,6 +45,7 @@ export const WORKSPACE_PAGE_PREFIXES = [
   "/reinforcements",
   "/reports",
   "/review-requests",
+  "/runtime",
   "/sales-conversations",
   "/sales-followups",
   "/sales-objections",
