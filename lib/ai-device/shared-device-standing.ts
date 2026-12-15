@@ -4,12 +4,12 @@ import { MembershipStatus, type Prisma } from "@prisma/client";
 import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { readMemberMcpWorkspaceFlags, type MemberMcpClientType } from "@/lib/member-mcp/contract";
-import { SHARED_BUSINESS_READ_RESOURCE, readSharedBusinessAccessPolicy, readStoredSharedBusinessScopes } from "./access-contract";
+import { SHARED_BUSINESS_READ_RESOURCE, readSharedBusinessAccessPolicy, readStoredSharedBusinessScopes, sharedApprovalInMembership } from "./access-contract";
 import type { AiDeviceIdentity } from "./device-contract";
 
 export const sharedDeviceStandingSelect = {
   id: true, workspaceId: true, userId: true, membershipId: true,
-  clientType: true, resourceType: true, destinationPolicyRef: true, scopesJson: true,
+  clientType: true, resourceType: true, destinationPolicyRef: true, scopesJson: true, decidedAt: true,
 } as const satisfies Prisma.MemberAgentConnectionSelect;
 
 type StandingConnection = Prisma.MemberAgentConnectionGetPayload<{ select: typeof sharedDeviceStandingSelect }>;
@@ -40,7 +40,7 @@ export async function readDeviceMemberStanding(
 export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date) {
   if (row.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !row.destinationPolicyRef) return null;
   const member = await readDeviceMemberStanding(tx, row);
-  if (!member) return null;
+  if (!member || !sharedApprovalInMembership(row.decidedAt, member.generations.membershipJoinedAt)) return null;
   const flags = readMemberMcpWorkspaceFlags(member.featureFlagsJson);
   const policy = readSharedBusinessAccessPolicy(member.featureFlagsJson);
   const client = row.clientType as MemberMcpClientType;

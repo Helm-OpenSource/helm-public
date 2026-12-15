@@ -8,11 +8,10 @@ import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceRuntime } from "@/lib/auth/capture-runtime-governance";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { getCurrentWorkspaceSessionOrNull } from "@/lib/auth/session";
-import { isWriteConflictError, runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
+import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { db } from "@/lib/db";
-import { readProblemSpaceEdgeBrief } from "./runtime-upgrade";
 import { buildProblemSpaceBriefContent, mapProblemSpaceStatusToCoordinationOutcome, problemSpaceBriefAudienceSchema } from "./runtime-upgrade-problem-space";
-import { buildProblemSpaceBriefProjection, readProblemSpaceBriefProjection } from "./problem-space-brief-projection";
+import { buildProblemSpaceBriefProjection, isProblemSpaceBriefWriteConflict, nextProblemSpaceBriefTime, readProblemSpaceBriefProjection } from "./problem-space-brief-projection";
 import { parseRuntimeStringList } from "./runtime-upgrade-reflection";
 
 export const problemSpaceBriefOperationKey = z.uuid().transform((key) => key.toLowerCase());
@@ -26,7 +25,8 @@ export const PROBLEM_SPACE_BRIEF_REVISION_HEADER = "x-problem-space-brief-revisi
 export type BriefGenerationInput = z.infer<typeof problemSpaceBriefGenerationInput>;
 
 type Target = { workspaceId: string; problemSpaceId: string; audience: EdgeBriefAudience };
-type View = NonNullable<Awaited<ReturnType<typeof readProblemSpaceEdgeBrief>>>;
+type BriefVersion = { id: string; createdAt: Date; updatedAt: Date };
+type View = { problemStatus: string; problemUpdatedAt: Date; brief: BriefVersion | null };
 export type BriefGenerationActor = { workspaceId: string; userId: string; connectionId: string | null };
 
 function digest(value: string) {
@@ -58,7 +58,7 @@ function outcome(receipt: EdgeBriefGenerationReceipt, operationKey: string) {
 
 export function transactProblemSpaceBriefGeneration<T>(change: (tx: Prisma.TransactionClient) => Promise<T>) {
   return runWithWriteConflictRetry(() => db.$transaction(change, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), {
-    isConflict: (error) => isWriteConflictError(error) || (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002"),
+    isConflict: isProblemSpaceBriefWriteConflict,
   });
 }
 
@@ -82,20 +82,26 @@ export async function generateProblemSpaceBrief(
     : { state: "idempotency_conflict" as const };
 
   const target = { workspaceId, problemSpaceId, audience };
-  const view = await readProblemSpaceEdgeBrief(target, tx);
-  if (!view) return { state: "problem_space_not_found" as const };
+  const problem = await tx.problemSpace.findFirst({ where: { id: problemSpaceId, workspaceId, runtimeSession: { workspaceId } } });
+  if (!problem) return { state: "problem_space_not_found" as const };
+  // MySQL can keep an in-flight lock wait beyond Prisma's interactive transaction deadline.
+  const [locked] = await tx.$queryRaw<BriefVersion[]>`
+    SELECT id, createdAt, updatedAt FROM EdgeBrief
+    WHERE workspaceId = ${workspaceId} AND problemSpaceId = ${problemSpaceId}
+      AND runtimeSessionId = ${problem.runtimeSessionId} AND audience = ${audience}
+    ORDER BY updatedAt DESC, id ASC LIMIT 1 FOR UPDATE NOWAIT
+  `;
+  const view = { problemStatus: problem.status, problemUpdatedAt: problem.updatedAt, brief: locked ?? null };
   if (problemSpaceBriefRevision(target, view) !== expectedRevision || (action === "generate") !== (view.brief === null))
     return { state: "revision_changed" as const };
 
-  const problem = await tx.problemSpace.findFirst({ where: { id: problemSpaceId, workspaceId, runtimeSession: { workspaceId } } });
-  if (!problem) return { state: "problem_space_not_found" as const };
   const assignment = await tx.driAssignment.findFirst({ where: { workspaceId, problemSpaceId }, orderBy: { createdAt: "desc" } });
   const coordinationOutcome = mapProblemSpaceStatusToCoordinationOutcome(problem.status);
   const content = buildProblemSpaceBriefContent({ audience, problemSpace: problem, coordinationOutcome,
     evidenceRefs: parseRuntimeStringList(problem.evidenceRefs), assignedUserName: assignment?.assignedUserName ?? problem.ownerHint,
     assignedByName: assignment?.assignedByName, assignmentNote: assignment?.note });
   const recordedAt = await aiDeviceNow(tx);
-  const generatedAt = new Date(Math.max(recordedAt.getTime(), (view.brief?.updatedAt.getTime() ?? 0) + 1));
+  const generatedAt = nextProblemSpaceBriefTime(recordedAt, view.brief);
   const projection = JSON.stringify(buildProblemSpaceBriefProjection(problem, coordinationOutcome, "explicit_generation", generatedAt));
   const data = { ...content, title: `${problem.title} (${audience})`, projectionJson: projection, updatedAt: generatedAt };
   const brief = view.brief

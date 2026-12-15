@@ -37,11 +37,17 @@ vi.mock("@/lib/audit", () => ({
   writeAuditLog: auditMock.writeAuditLog,
 }));
 
+import { ORG_ADMIN_SUPPORT_PACK_PATH, ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER } from "@/lib/auth/org-admin-support-pack-download";
 import { GET as exportOrgAdminSupportPackRoute } from "@/app/api/settings/org-admin/support-pack/route";
+
+function exportRequest(query = "") {
+  return new Request(`https://example.com${ORG_ADMIN_SUPPORT_PACK_PATH}${query}`);
+}
 
 describe("org-admin support-pack route", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    auditMock.writeAuditLog.mockResolvedValue({ id: "synthetic-export-receipt" });
     sessionMock.getCurrentWorkspaceSession.mockResolvedValue({
       authSessionId: "current-session",
       user: { id: "user-1", name: "Owner" },
@@ -53,9 +59,10 @@ describe("org-admin support-pack route", () => {
   });
 
   it("rejects export without org-admin support-pack capability", async () => {
-    const response = await exportOrgAdminSupportPackRoute();
+    const response = await exportOrgAdminSupportPackRoute(exportRequest());
 
     expect(response.status).toBe(403);
+    expect(response.headers.get(ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER)).toBeNull();
     await expect(response.json()).resolves.toMatchObject({
       success: false,
       message: "denied",
@@ -64,7 +71,23 @@ describe("org-admin support-pack route", () => {
     expect(auditMock.writeAuditLog).not.toHaveBeenCalled();
   });
 
-  it("exports support-pack and writes audit when capability is present", async () => {
+  it.each(["?workspaceId=other-workspace", "?workspaceId=", "?workspaceId=workspace-1&workspaceId=other-workspace"])(
+    "rejects mismatched or ambiguous workspace scope before exporting (%s)",
+    async query => {
+      settingsGovernanceMock.canExportWorkspaceAdminSupportPack.mockReturnValue(true);
+
+      const response = await exportOrgAdminSupportPackRoute(exportRequest(query));
+
+      expect(response.status).toBe(409);
+      expect(response.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+      expect(response.headers.get(ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER)).toBeNull();
+      expect(response.headers.get("content-disposition")).toBeNull();
+      expect(orgAdminGovernanceMock.buildOrgAdminSupportPack).not.toHaveBeenCalled();
+      expect(auditMock.writeAuditLog).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns the support-pack and exact receipt only after the audit write succeeds", async () => {
     settingsGovernanceMock.canExportWorkspaceAdminSupportPack.mockReturnValue(true);
     orgAdminGovernanceMock.buildOrgAdminSupportPack.mockResolvedValue({
       version: "v1",
@@ -331,12 +354,14 @@ describe("org-admin support-pack route", () => {
       },
     });
 
-    const response = await exportOrgAdminSupportPackRoute();
+    const response = await exportOrgAdminSupportPackRoute(exportRequest("?workspaceId=workspace-1"));
 
     expect(orgAdminGovernanceMock.buildOrgAdminSupportPack).toHaveBeenCalledWith("workspace-1", {
       currentAuthSessionId: "current-session",
     });
     expect(response.status).toBe(200);
+    expect(response.headers.get(ORG_ADMIN_SUPPORT_PACK_RECEIPT_HEADER)).toBe("synthetic-export-receipt");
+    expect(auditMock.writeAuditLog).toHaveBeenCalledTimes(1);
     expect(response.headers.get("cache-control")).toBe("private, no-store, max-age=0");
     expect(response.headers.get("vary")).toBe("Cookie");
     expect(response.headers.get("x-robots-tag")).toBe("noindex, nofollow");
@@ -793,5 +818,7 @@ describe("org-admin support-pack route", () => {
         }),
       }),
     );
+    auditMock.writeAuditLog.mockRejectedValueOnce(new Error("synthetic audit write failure"));
+    await expect(exportOrgAdminSupportPackRoute(exportRequest())).rejects.toThrow("synthetic audit write failure");
   });
 });

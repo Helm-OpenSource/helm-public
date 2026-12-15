@@ -1,5 +1,6 @@
-import { ProblemSpaceStatus } from "@prisma/client";
+import { Prisma, ProblemSpaceStatus } from "@prisma/client";
 import { z } from "zod";
+import { isWriteConflictError } from "@/lib/db/conflict-aware-write";
 import type { HelmV21CoordinationOutcome } from "./contracts";
 
 const projectionSchema = z.strictObject({
@@ -12,6 +13,16 @@ const projectionSchema = z.strictObject({
 });
 
 type Projection = z.infer<typeof projectionSchema>;
+
+export function isProblemSpaceBriefWriteConflict(error: unknown) {
+  return isWriteConflictError(error) || (error instanceof Prisma.PrismaClientKnownRequestError &&
+    (error.code === "P2002" || (error.code === "P2010" && String(error.meta?.code) === "3572")));
+}
+
+export function nextProblemSpaceBriefTime(now: Date, prior: { createdAt: Date; updatedAt: Date } | null) {
+  if (!prior) return now;
+  return new Date(Math.max(+now, +prior.createdAt, +prior.updatedAt + 1));
+}
 
 export function buildProblemSpaceBriefProjection(
   problem: { status: ProblemSpaceStatus; updatedAt: Date },

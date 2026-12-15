@@ -25,16 +25,15 @@ import { getCaptureSessionDetails, getRecentCaptureSessions } from "@/lib/conver
 import { db } from "@/lib/db";
 
 /**
- * Model call logs and capture session records are admin reads: owners, billing
- * admins and admins (the roles that read the admin audit) see them all. Every
- * other member sees only capture sessions they started, and no call logs.
+ * Owners and workspace admins see all capture records and model call logs.
+ * Other members see only the capture sessions they started.
  *
  * Shares the gateway job's isolated database, like api-user-fields.mysql.test.ts.
  */
 const databaseUrl = process.env.CAIO_ACCESS_GATEWAY_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
 const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
-const ADMIN_ROLES: WorkspaceRole[] = [WorkspaceRole.OWNER, WorkspaceRole.BILLING_ADMIN, WorkspaceRole.ADMIN];
+const ADMIN_ROLES: WorkspaceRole[] = [WorkspaceRole.OWNER, WorkspaceRole.ADMIN];
 const ROLES = Object.values(WorkspaceRole);
 // All synthetic.
 const logInput = `fixture-call-input-${suffix}`;
@@ -44,6 +43,7 @@ mysql("who reads call logs and capture sessions", () => {
   let workspaceId: string;
   const people = new Map<WorkspaceRole, { userId: string; membershipId: string }>();
   let ownSessionId: string;
+  let billingSessionId: string;
   let unattributedSessionId: string;
   let signedIn: WorkspaceRole;
 
@@ -66,6 +66,7 @@ mysql("who reads call logs and capture sessions", () => {
     // Usage snapshots are dated by day; the analytics window ends at the start of today.
     await db.dailyUsageSnapshot.create({ data: { workspaceId, userId: member.userId, date: startOfDay(new Date()), loginCount: 1 } });
     ownSessionId = (await db.captureSession.create({ data: { workspaceId, userId: member.userId, title: "Member capture" } })).id;
+    billingSessionId = (await db.captureSession.create({ data: { workspaceId, userId: people.get(WorkspaceRole.BILLING_ADMIN)!.userId, title: "Billing capture" } })).id;
     unattributedSessionId = (await db.captureSession.create({ data: { workspaceId, title: "Unattributed capture" } })).id;
 
     const session = async () => {
@@ -100,17 +101,16 @@ mysql("who reads call logs and capture sessions", () => {
     }
   });
 
-  it.each(ROLES)("shows member emails and recent calls on analytics only to admins (%s)", async (role) => {
+  it.each(ROLES)("limits analytics member emails and recent model calls by their separate permissions (%s)", async (role) => {
     const analytics = await getAnalyticsOverview(workspaceId, role);
     const member = people.get(WorkspaceRole.MEMBER)!;
     const text = JSON.stringify(analytics);
+    const showMemberEmail = ADMIN_ROLES.includes(role) || role === WorkspaceRole.BILLING_ADMIN;
+    expect.soft(analytics.userUsage.map((usage) => usage.user.email)).toEqual([showMemberEmail ? memberEmail(WorkspaceRole.MEMBER) : null]);
     if (ADMIN_ROLES.includes(role)) {
-      expect.soft(analytics.userUsage.map((usage) => usage.user.email)).toEqual([memberEmail(WorkspaceRole.MEMBER)]);
       expect.soft(analytics.llmOverview.recentLogs?.map((log) => log.user)).toEqual([{ id: member.userId, name: "Fixture MEMBER" }]);
     } else {
-      expect.soft(analytics.userUsage.map((usage) => usage.user)).toEqual([{ id: member.userId, name: "Fixture MEMBER", email: null }]);
       expect.soft(analytics.llmOverview.recentLogs).toBeNull();
-      expect.soft(text).not.toContain(memberEmail(WorkspaceRole.MEMBER));
       expect.soft(text).not.toContain(logInput);
     }
     expect.soft(analytics.llmOverview.totalCalls).toBe(1);
@@ -126,9 +126,10 @@ mysql("who reads call logs and capture sessions", () => {
   it.each(ROLES)("lets %s read the capture sessions its role allows", async (role) => {
     signedIn = role;
     const admin = ADMIN_ROLES.includes(role);
-    const visible = admin ? [ownSessionId, unattributedSessionId] : role === WorkspaceRole.MEMBER ? [ownSessionId] : [];
+    const visible = admin ? [ownSessionId, billingSessionId, unattributedSessionId]
+      : role === WorkspaceRole.MEMBER ? [ownSessionId] : role === WorkspaceRole.BILLING_ADMIN ? [billingSessionId] : [];
     expect.soft((await getRecentCaptureSessions(workspaceId, viewer(role))).map((s) => s.id).sort()).toEqual([...visible].sort());
-    for (const sessionId of [ownSessionId, unattributedSessionId]) {
+    for (const sessionId of [ownSessionId, billingSessionId, unattributedSessionId]) {
       const allowed = visible.includes(sessionId);
       expect.soft((await getCaptureSessionDetails(workspaceId, sessionId, viewer(role)))?.id ?? null).toBe(allowed ? sessionId : null);
       for (const route of [captureSessionRoute, captureResultsRoute]) {
@@ -136,7 +137,7 @@ mysql("who reads call logs and capture sessions", () => {
           params: Promise.resolve({ sessionId }),
         });
         expect.soft(response.status, `${role} ${sessionId}`).toBe(allowed ? 200 : 404);
-        if (!allowed) expect.soft(await response.text()).not.toMatch(/Member capture|Unattributed capture/u);
+        if (!allowed) expect.soft(await response.text()).not.toMatch(/Member capture|Billing capture|Unattributed capture/u);
       }
     }
   });
