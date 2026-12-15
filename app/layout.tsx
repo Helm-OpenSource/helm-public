@@ -1,3 +1,4 @@
+import { AntdRegistry } from "@ant-design/nextjs-registry";
 import type { Metadata } from "next";
 import { cookies } from "next/headers";
 import { AppToaster } from "@/components/shared/toaster";
@@ -29,7 +30,7 @@ export default async function RootLayout({
       data-workspace-motion="standard"
     >
       <body className="min-h-screen antialiased">
-        {children}
+        <AntdRegistry>{children}</AntdRegistry>
         <AppToaster />
       </body>
     </html>

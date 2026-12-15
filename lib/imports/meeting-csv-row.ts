@@ -35,7 +35,12 @@ export function readMeetingCsvRow(mapped: Record<string, string>, startsAt: Date
   const strings = [title, companyName, opportunityTitle, notes, actionItems, ...actionTexts];
   if (strings.some(value => Array.from(value).length > 191)) throw new InvalidMeetingCsvRow("value_too_long");
   const emails = [...new Set(participantEmails.split(/[,;|\n]/).map(value => value.trim().toLowerCase()).filter(Boolean))];
-  return { title, notes, actionItems, companyName, opportunityTitle, startsAt, actionTexts, emails };
+  return {
+    title, notes, companyName, opportunityTitle, startsAt, endsAt: addHours(startsAt, 1), actionTexts, emails,
+    confirmations: actionItems || meetingCsvFollowupPlaceholder,
+    confirmationsAuthored: Boolean(actionItems),
+    keyDecisions: notes.split(/[。！？]/).map(value => value.trim()).filter(Boolean).slice(0, 3).join("\n"),
+  };
 }
 
 export async function createMeetingCsvRow(
@@ -81,7 +86,7 @@ export async function createMeetingCsvRow(
   const meeting = await tx.meeting.create({
     data: {
       workspaceId, companyId, opportunityId, ownerId, title: row.title, agenda: "由 CSV 会议纪要导入生成",
-      startsAt: row.startsAt, endsAt: addHours(row.startsAt, 1), status: "COMPLETED",
+      startsAt: row.startsAt, endsAt: row.endsAt, status: "COMPLETED",
       contacts: { connect: contacts.map(({ id }) => ({ id })) },
     },
     select: { id: true, updatedAt: true },
@@ -89,8 +94,7 @@ export async function createMeetingCsvRow(
   await tx.meetingNote.create({
     data: {
       workspaceId, meetingId: meeting.id, noteKind: "SUMMARY", summary: row.notes, liveTranscript: row.notes,
-      confirmations: row.actionItems || meetingCsvFollowupPlaceholder,
-      keyDecisions: row.notes.split(/[。！？]/).map(value => value.trim()).filter(Boolean).slice(0, 3).join("\n"),
+      confirmations: row.confirmations, keyDecisions: row.keyDecisions,
     },
   });
   if (row.actionTexts.length) {
@@ -112,7 +116,7 @@ export async function createMeetingCsvRow(
   });
   const factSource = await readMeetingCsvFactSource(tx, workspaceId, meeting.id);
   if (!factSource) throw new InvalidMeetingCsvRow("row_failed");
-  const ownership: MeetingCsvCommitmentReceipt = { ownerId, confirmationsAuthored: Boolean(row.actionItems), phase: { stage: "pending" } };
+  const ownership: MeetingCsvCommitmentReceipt = { ownerId, confirmationsAuthored: row.confirmationsAuthored, phase: { stage: "pending" } };
   await tx.importItem.create({
     data: {
       ...meetingCsvCommitmentKey(importRow.jobId, importRow.rowNumber), workspaceId,

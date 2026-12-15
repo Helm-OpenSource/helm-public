@@ -1,13 +1,14 @@
 "use client";
 
+import { Checkbox } from "antd";
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { Check, Copy, KeyRound, RefreshCcw, ShieldAlert, Unplug } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button } from "@/components/ui/antd-action-button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Input } from "antd";
+import { Select } from "antd";
 
 type Connection = {
   id: string;
@@ -242,26 +243,17 @@ export function QoderWorkConnectionCard({
               {english ? "Create a device connection" : "创建设备连接"}
             </p>
             <Input value={displayName} onChange={(event) => setDisplayName(event.target.value)} aria-label={english ? "Device name" : "设备名称"} />
-            <Select
-              value={programId}
-              onValueChange={(value) => {
+            <Select virtual={false} value={programId} onChange={(value) => {
                 setProgramId(value);
                 const program = data?.programs.find((item) => item.id === value);
                 setSourceIds(program?.sources.map((source) => source.id) ?? []);
-              }}
-            >
-              <SelectTrigger aria-label={english ? "Observation program" : "观察计划"}><SelectValue placeholder={english ? "Select an active observation program" : "选择有效观察计划"} /></SelectTrigger>
-              <SelectContent>
-                {data?.programs.map((program) => <SelectItem key={program.id} value={program.id}>{program.purpose}</SelectItem>)}
-              </SelectContent>
-            </Select>
+              }} aria-label={english ? "Observation program" : "观察计划"} placeholder={english ? "Select an active observation program" : "选择有效观察计划"} options={[...((data?.programs.map((program) => ({ value: program.id, label: program.purpose }))) ?? [])]} />
             {selectedProgram ? (
               <fieldset className="space-y-2">
                 <legend className="text-xs font-medium text-[color:var(--muted-foreground)]">{english ? "Allowed sources" : "允许的数据来源"}</legend>
                 {selectedProgram.sources.map((source) => (
                   <label key={source.id} className="flex items-start gap-2 text-sm text-[color:var(--foreground)]">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={sourceIds.includes(source.id)}
                       onChange={(event) => setSourceIds((current) => event.target.checked ? [...new Set([...current, source.id])] : current.filter((id) => id !== source.id))}
                       className="mt-1"
@@ -279,8 +271,7 @@ export function QoderWorkConnectionCard({
               <div className="grid gap-2 sm:grid-cols-2">
                 {DEFAULT_SCOPES.map((scope) => (
                   <label key={scope} className="flex items-start gap-2 text-sm text-[color:var(--foreground)]">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={scopes.includes(scope)}
                       onChange={(event) => setScopes((current) => event.target.checked ? [...new Set([...current, scope])] : current.filter((item) => item !== scope))}
                       className="mt-1"
@@ -290,23 +281,12 @@ export function QoderWorkConnectionCard({
                 ))}
               </div>
             </fieldset>
-            <Select
-              value={classification}
-              onValueChange={(value) => {
+            <Select virtual={false} value={classification} onChange={(value) => {
                 setClassification(value);
                 if (value === "public") {
                   setScopes((current) => current.filter((scope) => scope.endsWith(":propose")));
                 }
-              }}
-            >
-              <SelectTrigger aria-label={english ? "Maximum data classification" : "最高数据等级"}><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="public">public</SelectItem>
-                <SelectItem value="internal">internal</SelectItem>
-                <SelectItem value="confidential">confidential</SelectItem>
-                <SelectItem value="restricted">restricted metadata-only</SelectItem>
-              </SelectContent>
-            </Select>
+              }} aria-label={english ? "Maximum data classification" : "最高数据等级"} options={[{ value: "public", label: "public" }, { value: "internal", label: "internal" }, { value: "confidential", label: "confidential" }, { value: "restricted", label: "restricted metadata-only" }]} />
             {classification === "public" ? <p className="text-xs leading-5 text-[color:var(--muted-foreground)]">{english ? "Public-only connections may propose candidates but cannot read Helm's internal operating projection." : "public-only 连接可提交候选，但不能读取 Helm 的 internal 经营投影。"}</p> : null}
             <Button type="button" disabled={pending || loading || !programId || sourceIds.length === 0 || scopes.length === 0} onClick={createConnection}>
               <Check className="size-4" aria-hidden="true" />

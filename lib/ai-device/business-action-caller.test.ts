@@ -66,6 +66,7 @@ afterEach(() => {
 describe("business action route entry: configuration", () => {
   it("admits the reviewed routes in code, each calling the entry with its own key, and lists none by default", () => {
     expect(BUSINESS_ACTION_ROUTES).toEqual({
+      "evolution/delta-events:GET": "platform.evolution-delta-events.list",
       "imports/csv/contacts/preview:POST": "platform.contact-csv.preview",
       "imports/csv/contacts:GET": "platform.contact-csv.result",
       "imports/csv/contacts:POST": "platform.contact-csv.run",
@@ -85,24 +86,34 @@ describe("business action route entry: configuration", () => {
       "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
       "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
       "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+      "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+      "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
+      "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
+      "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
       "llm/logs:GET": "platform.llm-log.list",
+      "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
+      "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
+      "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
       "memory/facts:GET": "platform.memory-fact.list",
       "memory/timeline:GET": "platform.memory.timeline",
+      "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+      "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
+      "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
     });
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
       expect(source, key).toMatch(new RegExp(`export async function ${method}\\(\\s*request: Request`));
-      expect(source, key).toContain(`resolveBusinessActionCaller(request, "${key}")`);
+      expect(source, key).toMatch(new RegExp(`resolveBusinessActionCaller\\(request, "${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[,)]`));
     }
     // And no route passes a key the table does not admit.
     const called = routeFiles(path.join(root, "app/api")).flatMap((file) =>
-      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"\)/g)].map((match) => match[1]));
+      [...readFileSync(file, "utf8").matchAll(/resolveBusinessActionCaller\(request, "([^"]+)"(?:,|\))/g)].map((match) => match[1]));
     expect(called.sort()).toEqual(Object.keys(BUSINESS_ACTION_ROUTES).sort());
     expect(readBusinessActionRoutes({})).toEqual([]);
     expect(readBusinessActionRoutes({ HELM_BUSINESS_ACTION_ROUTES: "evolution/patterns:GET" })).toEqual(["evolution/patterns:GET"]);
@@ -140,12 +151,20 @@ describe("business action route entry: configuration", () => {
       const body = source.slice(start, next === -1 ? undefined : next);
       if (!roleCheck.test(body)) continue;
       refusing.push(key);
-      expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      if (key === "helm-v2/runtime/player-coach/queue:GET") {
+        expect(body, key).toContain("return result instanceof Response ? result : refuseBusinessActionRole(result);");
+      } else if (key === "helm-v2/runtime/session-trace:GET") {
+        expect(body, key).toMatch(/if \(caller\.kind === "browser"\) return businessActionNotFound\(\);/);
+        expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
+      } else {
+        expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
+      }
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
+      "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });

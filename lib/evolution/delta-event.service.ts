@@ -2,6 +2,7 @@ import { ActorType, RecommendationFeedbackType, type Prisma } from "@prisma/clie
 import { logEvent } from "@/lib/analytics";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";
+import { DELTA_EVENTS, DELTA_FEEDBACK_EVENTS } from "./delta-event-types";
 
 type DeltaActorContext = {
   workspaceId: string;
@@ -18,15 +19,6 @@ type CreateDeltaEventInput = DeltaActorContext & {
   sourceId?: string | null;
   payload?: unknown;
   importance?: number;
-};
-
-const feedbackEventMap: Record<RecommendationFeedbackType, string> = {
-  APPROVED: "recommendation_approved",
-  REJECTED: "recommendation_rejected",
-  EDITED_AND_APPROVED: "recommendation_edited_and_approved",
-  IGNORED: "recommendation_ignored",
-  AUTO_EXECUTED: "action_auto_executed",
-  FAILED: "recommendation_failed",
 };
 
 function asActorType(value?: ActorType | string | null) {
@@ -90,7 +82,7 @@ export async function recordRecommendationFeedbackDelta(input: DeltaActorContext
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: feedbackEventMap[input.feedbackType],
+    eventType: DELTA_FEEDBACK_EVENTS[input.feedbackType],
     objectType: input.recommendationObjectType,
     objectId: input.recommendationObjectId,
     sourceType: "RecommendationFeedback",
@@ -118,7 +110,7 @@ export async function recordOpportunityStageChangedDelta(input: DeltaActorContex
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "opportunity_stage_changed",
+    eventType: DELTA_EVENTS.opportunityStageChanged,
     objectType: "Opportunity",
     objectId: input.opportunityId,
     sourceType: "Opportunity",
@@ -135,7 +127,7 @@ export async function recordOpportunityStageChangedDelta(input: DeltaActorContex
 export async function recordCommitmentDelta(input: DeltaActorContext & {
   commitmentId: string;
   relatedOpportunityId?: string | null;
-  eventType: "commitment_overdue" | "commitment_fulfilled" | "commitment_status_updated";
+  eventType: typeof DELTA_EVENTS.commitmentOverdue | typeof DELTA_EVENTS.commitmentFulfilled | typeof DELTA_EVENTS.commitmentStatusUpdated;
   previousStatus?: string | null;
   nextStatus: string;
   title: string;
@@ -150,7 +142,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
     objectId: input.commitmentId,
     sourceType: "Commitment",
     sourceId: input.commitmentId,
-    importance: input.eventType === "commitment_overdue" ? 74 : 58,
+    importance: input.eventType === DELTA_EVENTS.commitmentOverdue ? 74 : 58,
     payload: {
       title: input.title,
       previousStatus: input.previousStatus ?? null,
@@ -163,7 +155,7 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
 export async function recordBlockerDelta(input: DeltaActorContext & {
   blockerId: string;
   relatedOpportunityId?: string | null;
-  eventType: "blocker_created" | "blocker_resolved" | "blocker_status_updated";
+  eventType: typeof DELTA_EVENTS.blockerCreated | typeof DELTA_EVENTS.blockerResolved | typeof DELTA_EVENTS.blockerStatusUpdated;
   blockerType: string;
   title: string;
   severity?: number;
@@ -180,9 +172,9 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
     sourceType: "Blocker",
     sourceId: input.blockerId,
     importance:
-      input.eventType === "blocker_created"
+      input.eventType === DELTA_EVENTS.blockerCreated
         ? Math.max(60, input.severity ?? 60)
-        : input.eventType === "blocker_resolved"
+        : input.eventType === DELTA_EVENTS.blockerResolved
           ? 48
           : 44,
     payload: {
@@ -207,7 +199,7 @@ export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "memory_corrected",
+    eventType: DELTA_EVENTS.memoryCorrected,
     objectType: input.objectType,
     objectId: input.objectId,
     sourceType: "MemoryFact",
@@ -233,7 +225,7 @@ export async function recordPolicyChangedDelta(input: DeltaActorContext & {
     actorId: input.actorId,
     actorType: input.actorType,
     sourcePage: input.sourcePage,
-    eventType: "policy_changed",
+    eventType: DELTA_EVENTS.policyChanged,
     objectType: "PolicyRule",
     objectId: input.policyRuleId,
     sourceType: "PolicyRule",

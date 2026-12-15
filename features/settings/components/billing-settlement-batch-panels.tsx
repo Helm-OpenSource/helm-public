@@ -8,8 +8,8 @@ import {
 } from "@/lib/billing/settlement-posture";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/antd-action-button";
+import { Input } from "antd";
 import { settlementBatchStatusLabels } from "@/features/settings/formatters/labels";
 import { formatSettlementBatchReference } from "@/features/settings/formatters/settlement-formatters";
 import type { SettingsClientProps } from "@/features/settings/types/settings-client-props";
