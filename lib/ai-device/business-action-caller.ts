@@ -36,6 +36,17 @@ export const OPPORTUNITY_CSV_ROUTES = {
   result: "imports/csv/opportunities:GET",
 } as const;
 
+export const MEETING_CSV_CAPABILITIES = {
+  preview: "platform.meeting-csv.preview",
+  import: "platform.meeting-csv.run",
+  result: "platform.meeting-csv.result",
+} as const;
+export const MEETING_CSV_ROUTES = {
+  preview: "imports/csv/meetings/preview:POST",
+  import: "imports/csv/meetings:POST",
+  result: "imports/csv/meetings:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   "evolution/delta-events:GET": "platform.evolution-delta-events.list",
   [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,

@@ -7,6 +7,7 @@ export interface BoundedRequestBytesLimits {
   maxBytes: number;
   /** Total elapsed reading budget, an integer from one through 2^31 - 1 milliseconds. */
   timeoutMs: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -24,6 +25,9 @@ export async function readBoundedRequestBytes(
     return { ok: false, code: "invalid_limits" };
   }
   if (!body) return { ok: true, bytes: new Uint8Array() };
+  const abort = Symbol("abort");
+  let stop: () => void = () => {};
+  const canceled = new Promise<typeof abort>(resolve => { stop = () => resolve(abort); });
   const deadline = performance.now() + limits.timeoutMs;
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try { reader = body.getReader(); } catch { return { ok: false, code: "body_unavailable" }; }
@@ -61,13 +65,17 @@ export async function readBoundedRequestBytes(
   try {
     // One race for the entire loop: empty/tiny chunks must not accumulate
     // reactions on a shared, unresolved deadline promise.
-    const result = await Promise.race([consume(), expired]);
+    if (limits.signal?.aborted) return fail("body_unavailable");
+    limits.signal?.addEventListener("abort", stop, { once: true });
+    const result = await Promise.race([consume(), expired, canceled]);
+    if (result === abort) { stopped = true; return fail("body_unavailable"); }
     if (result === timeout) { stopped = true; return fail("body_timeout"); }
     return result;
   } catch {
     return fail("body_unavailable");
   } finally {
     stopped = true;
+    limits.signal?.removeEventListener("abort", stop);
     clearTimeout(timer);
     reader.releaseLock();
   }

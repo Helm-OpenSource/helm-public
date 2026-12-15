@@ -2,6 +2,7 @@
 
 import { ActorType, UsageType } from "@prisma/client";
 import { revalidatePath } from "next/cache";
+import { cookies, headers } from "next/headers";
 import { z } from "zod";
 import {
   canManageWorkspaceImports,
@@ -10,11 +11,14 @@ import {
 import { ensureWorkspaceProcessingAllowed, recordUsageLedgerEntry } from "@/lib/billing/foundation";
 import { resolveUiLocale, supportedUiLocales } from "@/lib/i18n/config";
 import { getCurrentWorkspaceSession, getSessionId } from "@/lib/auth/session";
+import { SESSION_ID_COOKIE } from "@/lib/auth/session-cookies";
+import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
+import { requiresDedicatedMeetingImport } from "@/lib/imports/dedicated-meeting-import";
 import { previewCsvImport, runCsvImport, type ImportResult, type ImportType } from "@/lib/imports";
 import {
-  importWorkspaceCsv, isWorkspaceCsvBrowserReference, isWorkspaceCsvType, previewWorkspaceCsvForBrowser,
-  readWorkspaceCsvResult, workspaceCsvBrowserBinding, workspaceCsvEnabled, WorkspaceCsvError, type WorkspaceCsvResult,
-  type WorkspaceCsvType,
+  importWorkspaceCsv, isWorkspaceCsvBrowserReference, isWorkspaceCsvType, previewWorkspaceCsvForBrowser, runMeetingCsvImport,
+  readMeetingCsvImportResult, readWorkspaceCsvResult, workspaceCsvBrowserBinding, workspaceCsvEnabled, WorkspaceCsvError,
+  type DurableCsvType, type MeetingCsvImportReceipt, type WorkspaceCsvResult,
 } from "@/lib/imports/workspace-csv.service";
 
 const previewSchema = z.object({
@@ -62,17 +66,52 @@ function webResult(receipt: WorkspaceCsvResult, english: boolean): ImportResult 
   };
 }
 
+type MeetingCsvWebResult = Omit<ImportResult, "stats"> & {
+  stats: Pick<ImportResult["stats"], "createdCount" | "updatedCount" | "hydratedMeetings">;
+};
+
+export type CsvWebResult = ImportResult | MeetingCsvWebResult;
+
+function webMeetingResult(receipt: MeetingCsvImportReceipt, english: boolean): MeetingCsvWebResult {
+  const messages = {
+    missing_title: ["Meeting title is required", "缺少会议标题"],
+    invalid_date: ["Meeting date is invalid", "会议日期无效"],
+    missing_notes: ["Meeting notes are required", "缺少会议纪要"],
+    value_too_long: ["A meeting field is too long", "会议字段过长"],
+    owner_unavailable: ["Owner is unavailable or ambiguous", "负责人无效或有多条匹配"],
+    contact_unavailable: ["Contact is unavailable or ambiguous", "联系人无效或有多条匹配"],
+    company_ambiguous: ["More than one company matches", "有多家公司匹配"],
+    company_unavailable: ["Company is unavailable", "公司不可用"],
+    opportunity_unavailable: ["Opportunity is unavailable or ambiguous", "商机无效或有多条匹配"],
+    association_conflict: ["Company and opportunity do not match", "公司与商机不匹配"],
+    row_failed: ["This row could not be imported", "这一行暂时无法导入"],
+  } as const;
+  return {
+    importedCount: receipt.created, failedCount: receipt.failed,
+    errors: receipt.rows.flatMap(row => row.status === "failed"
+      ? [{ rowNumber: row.rowNumber, message: messages[row.error][english ? 0 : 1] }] : []),
+    stats: { createdCount: receipt.created, updatedCount: 0, hydratedMeetings: receipt.created },
+  };
+}
+
 export async function contactCsvBrowserStateAction(operationKey?: string, locale?: (typeof supportedUiLocales)[number]) {
   return workspaceCsvBrowserStateAction("contacts", operationKey, locale);
 }
 
-export async function workspaceCsvBrowserStateAction(type: WorkspaceCsvType, operationKey?: string, locale?: (typeof supportedUiLocales)[number]) {
-  if (!isWorkspaceCsvType(type)) return { ok: false } as const;
+export async function workspaceCsvBrowserStateAction(type: DurableCsvType, operationKey?: string, locale?: (typeof supportedUiLocales)[number]) {
+  if (type !== "meetings" && !isWorkspaceCsvType(type)) return { ok: false } as const;
   if (!workspaceCsvEnabled(type)) return { ok: true, enabled: false } as const;
   try {
     const { actor, scope } = await workspaceCsvBrowserBinding(type, await getSessionId());
     if (!operationKey) return { ok: true, enabled: true, scope, state: null, result: null } as const;
     try {
+      if (type === "meetings") {
+        const meetingReceipt = await readMeetingCsvImportResult(actor, operationKey);
+        return {
+          ok: true, enabled: true, scope, state: meetingReceipt.state, meetingReceipt,
+          result: meetingReceipt.state === "in_progress" ? null : webMeetingResult(meetingReceipt, resolveUiLocale(locale) === "en-US"),
+        } as const;
+      }
       const receipt = await readWorkspaceCsvResult(actor, type, operationKey);
       return {
         ok: true, enabled: true, scope, state: receipt.state,
@@ -99,7 +138,7 @@ export async function previewCsvImportAction(input: z.infer<typeof previewSchema
     };
   }
 
-  if (isWorkspaceCsvType(parsed.data.type) && workspaceCsvEnabled(parsed.data.type)) {
+  if (workspaceCsvEnabled(parsed.data.type)) {
     try {
       return { ok: true, preview: await previewWorkspaceCsvForBrowser(parsed.data.type, await getSessionId(), parsed.data, english) };
     } catch (error) {
@@ -124,7 +163,10 @@ export async function previewCsvImportAction(input: z.infer<typeof previewSchema
   };
 }
 
-export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
+export async function runCsvImportAction(input: z.infer<typeof importSchema>): Promise<
+  { ok: false; error: string; meetingReceipt?: MeetingCsvImportReceipt }
+  | { ok: true; result: CsvWebResult; meetingReceipt?: MeetingCsvImportReceipt }
+> {
   const session = await getCurrentWorkspaceSession();
   const user = session.user;
   const workspace = session.workspace;
@@ -147,11 +189,12 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
   }
 
   const type = parsed.data.type;
-  const durableType = isWorkspaceCsvType(type) && workspaceCsvEnabled(type) ? type : null;
-  if (!durableType && parsed.data.expectedScope) {
+  const durableType = workspaceCsvEnabled(type) ? type : null;
+  if (!durableType && (parsed.data.expectedScope || (type === "meetings" && requiresDedicatedMeetingImport()))) {
     return { ok: false, error: english ? "CSV import is unavailable" : "CSV 导入暂不可用" };
   }
-  let result: ImportResult;
+  let result: CsvWebResult;
+  let meetingReceipt: MeetingCsvImportReceipt | undefined;
   if (durableType) {
     try {
       const { expectedHash, expectedScope, operationKey } = parsed.data;
@@ -159,13 +202,39 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
       if (scope !== expectedScope || !expectedHash || !operationKey || !isWorkspaceCsvBrowserReference(durableType, operationKey, expectedHash)) {
         throw new WorkspaceCsvError("operation_conflict");
       }
-      const receipt = await importWorkspaceCsv(actor, durableType, { ...parsed.data, operationKey, expectedHash });
-      if (receipt.state === "in_progress") {
-        return { ok: false, error: english ? "Import is still processing. Retry this same import." : "导入仍在进行，请用同一文件重试。" };
+      const submission = { ...parsed.data, operationKey, expectedHash };
+      if (durableType === "meetings") {
+        let request: Request | undefined;
+        if (requiresDedicatedMeetingImport()) {
+          const [incoming, cookieStore] = await Promise.all([headers(), cookies()]);
+          const holder = cookieStore.get(SESSION_ID_COOKIE)?.value;
+          const origin = resolveTrustedPublicOrigin(process.env);
+          if (!holder || incoming.has("authorization") || incoming.get("origin") !== origin ||
+              incoming.get("sec-fetch-site") !== "same-origin") throw new WorkspaceCsvError("not_found");
+          request = new Request(new URL("/api/imports/csv/meetings", origin), {
+            method: "POST", headers: { "Content-Type": "application/json", Origin: origin,
+              "Sec-Fetch-Site": "same-origin", Cookie: SESSION_ID_COOKIE + "=" + holder },
+            body: JSON.stringify({ csvText: submission.csvText, mapping: submission.mapping, expectedScope, expectedHash, operationKey }),
+          });
+        }
+        meetingReceipt = await runMeetingCsvImport(actor, submission, request);
+        if (meetingReceipt.state === "in_progress") return {
+          ok: false, meetingReceipt,
+          error: english ? "Import is still processing. Retry this same import." : "导入仍在进行，请用同一文件重试。",
+        };
+        result = webMeetingResult(meetingReceipt, english);
+      } else {
+        const receipt = await importWorkspaceCsv(actor, durableType, submission);
+        if (receipt.state === "in_progress") {
+          return { ok: false, error: english ? "Import is still processing. Retry this same import." : "导入仍在进行，请用同一文件重试。" };
+        }
+        result = webResult(receipt, english);
       }
-      result = webResult(receipt, english);
     } catch (error) {
       if (!(error instanceof WorkspaceCsvError)) throw error;
+      if (error.code === "temporarily_unavailable") {
+        return { ok: false, error: english ? "Import result unavailable. Reload to check this operation." : "暂未收到导入结局，可重新加载查询原操作。" };
+      }
       return { ok: false, error: english ? "CSV import refused" : "CSV 导入已拒绝" };
     }
   } else {
@@ -180,6 +249,7 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
   revalidatePath("/memory");
   revalidatePath("/dashboard");
   revalidatePath("/search");
+  if (meetingReceipt) revalidatePath("/meetings");
   if (!durableType) await recordUsageLedgerEntry({
     workspaceId: workspace.id,
     userId: user.id,
@@ -194,5 +264,6 @@ export async function runCsvImportAction(input: z.infer<typeof importSchema>) {
   return {
     ok: true,
     result,
+    ...(meetingReceipt && { meetingReceipt }),
   };
 }

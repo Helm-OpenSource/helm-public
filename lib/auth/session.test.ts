@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MembershipStatus, WorkspaceRole, WorkspaceStatus } from "@prisma/client";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
@@ -81,6 +82,7 @@ import {
   getCurrentExternalMemberScope,
   getCurrentUser,
   getSessionId,
+  readPasswordSessionForService,
   rotateCurrentAuthSession,
   revokeWorkspaceAuthSessionsByScope,
   revokeWorkspaceAuthSessionById,
@@ -1905,5 +1907,55 @@ describe("external member prefix lock", () => {
       }),
     );
     await expect(getSessionId()).resolves.toBeNull();
+  });
+});
+
+
+describe("trusted service password-session proof", () => {
+  const session = {
+    id: "session-active", userId: "user-a", activeWorkspaceId: "workspace-a",
+    providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD, revokedAt: null, expiresAt: ACTIVE_SESSION_EXPIRES_AT,
+  };
+  const membership = {
+    role: WorkspaceRole.OPERATOR, status: MembershipStatus.ACTIVE, accessScope: null,
+    workspace: { slug: "workspace-a", systemKey: null, status: WorkspaceStatus.ACTIVE },
+  };
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbMock.authSession.findUnique.mockResolvedValue(session);
+    dbMock.membership.findUnique.mockResolvedValue(membership);
+  });
+
+  it("derives a proof from the cookie and uses only the existing active workspace", async () => {
+    const key = "synthetic-service-cookie";
+    const digest = createHash("sha256").update(key).digest("hex");
+    expect(await readPasswordSessionForService(key)).toEqual({
+      sessionId: session.id, sessionKeyHash: digest, workspaceId: session.activeWorkspaceId, userId: session.userId,
+      role: membership.role,
+    });
+    expect(dbMock.authSession.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { sessionKeyHash: digest } }));
+    expect(dbMock.membership.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: { workspaceId_userId: { workspaceId: session.activeWorkspaceId, userId: session.userId } },
+    }));
+    expect(cookiesMock).not.toHaveBeenCalled();
+    expect(ensureWorkspaceCommercialFoundationMock).not.toHaveBeenCalled();
+    expect(dbMock.authSession.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { providerType: AUTH_SESSION_PROVIDER_TYPES.PHONE_CODE },
+    { activeWorkspaceId: null }, { expiresAt: new Date(0) }, { revokedAt: new Date(0) },
+  ])("returns no proof for an unusable session %o", async patch => {
+    dbMock.authSession.findUnique.mockResolvedValue({ ...session, ...patch });
+    expect(await readPasswordSessionForService("synthetic")).toBeNull();
+    expect(dbMock.membership.findUnique).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: MembershipStatus.INACTIVE }, { accessScope: "external-fixture" },
+    { workspace: { ...membership.workspace, status: WorkspaceStatus.SUSPENDED } },
+  ])("refuses a disallowed active workspace membership %o", async patch => {
+    dbMock.membership.findUnique.mockResolvedValue({ ...membership, ...patch });
+    expect(await readPasswordSessionForService("synthetic")).toBeNull();
   });
 });
