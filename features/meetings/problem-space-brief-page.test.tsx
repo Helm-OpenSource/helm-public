@@ -1,14 +1,15 @@
 import type { ComponentProps } from "react";
+import { WorkspaceRole } from "@prisma/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import ProblemSpaceBriefPage from "@/app/(workspace)/runtime/problem-spaces/[id]/brief/page";
 import { ProblemSpaceReadCard } from "./problem-space-read-card";
 
-const { read } = vi.hoisted(() => ({ read: vi.fn() }));
+const { read, workspaceSession } = vi.hoisted(() => ({ read: vi.fn(), workspaceSession: vi.fn() }));
 vi.mock("@/lib/helm-v2/runtime-upgrade", () => ({ readProblemSpaceEdgeBrief: read }));
-vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspace: async () => ({ id: "workspace-brief-fixture", defaultLocale: "zh-CN" }) }));
+vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspaceSession: workspaceSession }));
 vi.mock("@/lib/i18n/request-locale.server", () => ({ getRequestUiLocaleCandidate: async () => "zh-CN", getDeploymentProfileDefaultLocaleCandidate: () => undefined }));
-vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("not found fixture"); } }));
+vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("not found fixture"); }, useRouter: () => ({}) }));
 
 const first = "problem-first-fixture";
 const second = "problem-second-fixture";
@@ -25,10 +26,13 @@ const page = async (id: string, audience?: string) => renderToStaticMarkup(await
 
 describe("read-only problem-space brief pages", () => {
   beforeEach(() => {
+    workspaceSession.mockReturnValue({ workspace: { id: "workspace-brief-fixture", defaultLocale: "zh-CN" },
+      membership: { role: WorkspaceRole.REVIEWER }, user: { id: "user-brief-fixture" } });
     read.mockReset();
     read.mockImplementation(async ({ problemSpaceId, audience }) => {
-      if (problemSpaceId === first) return { brief: olderBrief };
-      if (problemSpaceId === second) return { brief: audience === "IC" ? secondBrief : null };
+      const problem = { problemStatus: "WATCHING", problemUpdatedAt: new Date("2026-12-01T08:00:00.000Z") };
+      if (problemSpaceId === first) return { ...problem, brief: olderBrief };
+      if (problemSpaceId === second) return { ...problem, brief: audience === "IC" ? secondBrief : null };
       return null;
     });
   });
@@ -67,5 +71,14 @@ describe("read-only problem-space brief pages", () => {
     await expect(page("inaccessible-fixture")).rejects.toThrow("not found fixture");
     read.mockRejectedValueOnce(new Error("read failure fixture"));
     await expect(page(first)).rejects.toThrow("read failure fixture");
+  });
+
+  it("renders the explicit generation or refresh control only for the existing workspace management role", async () => {
+    expect(await page(second)).not.toContain("生成简报</button>");
+    expect(await page(first)).not.toContain("刷新简报</button>");
+    workspaceSession.mockReturnValue({ workspace: { id: "workspace-brief-fixture", defaultLocale: "zh-CN" },
+      membership: { role: WorkspaceRole.OPERATOR }, user: { id: "user-brief-fixture" } });
+    expect(await page(second)).toContain("生成简报</button>");
+    expect(await page(first)).toContain("刷新简报</button>");
   });
 });

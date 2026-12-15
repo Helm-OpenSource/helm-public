@@ -1,4 +1,5 @@
-import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { WorkspaceRole } from "@prisma/client";
+import { auditedBusinessActionRead, refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { z } from "zod";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, requireCurrentUser } from "@/lib/auth/session";
 import {
@@ -18,7 +19,7 @@ import {
   getWorkspaceAssignableOwnerDeniedMessage,
   resolveWorkspaceAssignableOwnerId,
 } from "@/lib/auth/workspace-data-governance";
-import { createRuntimeProblemSpace, listProblemSpacesForWorkspace } from "@/lib/helm-v2/runtime-upgrade";
+import { createRuntimeProblemSpace, listProblemSpacesForWorkspace, listTerminalProblemSpaces } from "@/lib/helm-v2/runtime-upgrade";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 const createProblemSpaceSchema = z
@@ -39,13 +40,34 @@ const createProblemSpaceSchema = z
     path: ["sessionId"],
   });
 
+const reference = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+const terminalQuery = z.object({
+  meetingId: reference.optional(),
+  cursor: reference.optional(),
+}).strict();
+
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "helm-v2/runtime/problem-spaces:GET");
   if (caller.kind === "refused") return caller.response;
-  if (caller.kind === "browser") await requireCurrentUser();
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
-  const url = new URL(request.url);
-  const meetingId = url.searchParams.get("meetingId") ?? undefined;
+  const { searchParams } = new URL(request.url);
+  if (caller.kind === "business_action") {
+    if (caller.membership.role !== WorkspaceRole.OWNER && caller.membership.role !== WorkspaceRole.ADMIN) {
+      return refuseBusinessActionRole(caller);
+    }
+    const query = terminalQuery.safeParse(Object.fromEntries(searchParams));
+    if (!query.success || searchParams.size !== Object.keys(query.data).length) {
+      return Response.json({ error: { code: "invalid_query" } }, { status: 400, headers: { "Cache-Control": "no-store" } });
+    }
+    return auditedBusinessActionRead(caller, async () => {
+      const page = await listTerminalProblemSpaces({ workspaceId: caller.workspace.id, ...query.data });
+      for (const { problemRef } of page.problemSpaces) reference.parse(problemRef);
+      return page;
+    });
+  }
+
+  await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
+  const meetingId = searchParams.get("meetingId") ?? undefined;
   const data = await listProblemSpacesForWorkspace({
     workspaceId: workspace.id,
     meetingId,

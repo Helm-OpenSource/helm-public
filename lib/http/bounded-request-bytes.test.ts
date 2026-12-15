@@ -41,6 +41,16 @@ describe("readBoundedRequestBytes", () => {
     expect(await readBoundedRequestBytes(body, { ...limits, timeoutMs: 10 })).toEqual({ ok: false, code: "body_timeout" });
     expect(cancel).toHaveBeenCalledOnce(); expect(body.locked).toBe(false);
   });
+  it("cancels a stalled read when the caller disconnects", async () => {
+    const abort = new AbortController();
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const body = new ReadableStream<Uint8Array>({ cancel });
+    const result = readBoundedRequestBytes(body, { ...limits, timeoutMs: 10_000, signal: abort.signal });
+    abort.abort();
+    expect(await result).toEqual({ ok: false, code: "body_unavailable" });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  });
   it("enforces elapsed time even when immediate chunks starve timers", async () => {
     let reads = 0;
     vi.spyOn(performance, "now").mockImplementation(() => reads++ * 10);
