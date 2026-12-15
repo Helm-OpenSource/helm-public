@@ -224,7 +224,14 @@ export function AiAccessClient() {
   const sessions = overview.businessSessions ?? {};
   const catalog = overview.capabilityCatalog;
   const businessLabels = new Map(catalog?.business.map(({ id, label }) => [id, label]));
+  const resetRequestScopes = () => {
+    setSharedScopes(["identity.read"]);
+    setBusinessScopes([]);
+    setIncludeWrite(false);
+    setIncludeTasks(false);
+  };
   const startRequest = (resource: typeof BUSINESS_ACTION_RESOURCE | typeof SHARED_BUSINESS_READ_RESOURCE, id: string) => {
+    resetRequestScopes();
     setPurpose(resource);
     if (resource === BUSINESS_ACTION_RESOURCE) {
       setClientType(OPERATOR_CLI_CLIENT_TYPE);
@@ -295,12 +302,14 @@ export function AiAccessClient() {
             : shared ? { resourceType: SHARED_BUSINESS_READ_RESOURCE, scopeIds: sharedScopes }
             : { includeWrite, includeTasks }),
         }, () => {
-          setDeviceLabel(""); setIncludeWrite(false); setIncludeTasks(false); setBusinessScopes([]);
+          setDeviceLabel("");
+          resetRequestScopes();
           setMessage("已提交申请，等待批准。");
         });
       }}>
         {(purpose !== MEMBER_COLLABORATION_RESOURCE || sharedClients.length > 0 || overview.businessAction) && <label className="text-sm">接入用途
           <select className="block border p-2" value={purpose} onChange={event => {
+            resetRequestScopes();
             setPurpose(event.target.value);
             setClientType(event.target.value === BUSINESS_ACTION_RESOURCE ? OPERATOR_CLI_CLIENT_TYPE : "");
           }} disabled={(!overview.runtimeEnabled && !overview.businessAction) || pending}>

@@ -1,13 +1,17 @@
 import "server-only";
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ActorType, MembershipStatus, Prisma, type AiDeviceGrant, type MemberAgentConnection, type WorkspaceRole } from "@prisma/client";
+import { ActorType, MembershipStatus, Prisma, type AiDeviceGrant, type MemberAgentConnection, type Workspace, type WorkspaceRole } from "@prisma/client";
 import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { jsonStringify } from "@/lib/utils";
-import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
+import {
+  getRegisteredExternalMemberSurface,
+  readRegisteredBusinessCapabilityLabel,
+  type BusinessCapabilityLabelMember,
+} from "@/lib/extensions/registry-contract";
 import type { MemberObjectClassification } from "@/lib/member-gateway/types";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import {
@@ -792,13 +796,17 @@ export async function listMyMemberAgentConnections(workspaceId: string, userId: 
 }
 
 export async function listMyCapabilityCatalog(
-  member: { workspaceId: string; userId: string; id: string; joinedAt: Date },
+  member: BusinessCapabilityLabelMember & { joinedAt: Date; workspace: Pick<Workspace, "id" | "status"> },
   offeredBusiness: readonly string[],
   sharedDestinations: ReturnType<typeof readSharedBusinessDestinationPolicies>,
   now: Date,
 ) {
-  const business = offeredBusiness.filter((id) => Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id))
-    .map((id) => ({ id, label: BUSINESS_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }));
+  const business = (await Promise.all(offeredBusiness.map(async (id): Promise<CapabilityCatalogEntry | null> => {
+    const label = Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id)
+      ? BUSINESS_CAPABILITY_LABELS[id]
+      : await readRegisteredBusinessCapabilityLabel(member, member.workspace, id);
+    return label === undefined ? null : { id, label, state: "unapproved" };
+  }))).filter((entry) => entry !== null);
   const shared = Object.keys(sharedDestinations).length
     ? SHARED_BUSINESS_SCOPES.map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }))
     : [];

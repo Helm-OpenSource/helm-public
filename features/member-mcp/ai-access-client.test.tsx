@@ -114,6 +114,86 @@ describe("member connection settings", () => {
     await off.done();
   });
 
+  it("drops stale permissions when switching request purpose", async () => {
+    const view = await render(true);
+    try {
+      const form = view.container.querySelector("form")!;
+      const purpose = form.querySelector("select")!;
+      const scope = (label: string) => [...form.querySelectorAll("label")]
+        .find((element) => element.textContent?.startsWith(label))!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      const switchPurpose = (value: string) => act(async () => setValue(purpose, value));
+
+      await act(async () => {
+        scope("同时申请写入").click();
+        scope("同时申请任务").click();
+      });
+      expect(scope("同时申请写入").checked).toBe(true);
+      expect(scope("同时申请任务").checked).toBe(true);
+
+      await switchPurpose("shared_business_read");
+      await act(async () => scope("查看管理报告").click());
+      expect(scope("查看管理报告").checked).toBe(true);
+
+      await switchPurpose("business_action");
+      await act(async () => scope("fixture.record.read").click());
+      expect(scope("fixture.record.read").checked).toBe(true);
+
+      await switchPurpose("shared_business_read");
+      expect(scope("查看管理报告").checked).toBe(false);
+      expect(scope("查看接入身份").checked).toBe(true);
+
+      await switchPurpose("business_action");
+      expect(scope("fixture.record.read").checked).toBe(false);
+
+      await switchPurpose("member_collaboration");
+      expect(scope("同时申请写入").checked).toBe(false);
+      expect(scope("同时申请任务").checked).toBe(false);
+      expect(view.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+    } finally {
+      await view.done();
+    }
+  });
+
+  it("preserves a failed shared request and restores its default after success", async () => {
+    const view = await render(true);
+    try {
+      const form = view.container.querySelector("form")!;
+      const [purpose, client] = [...form.querySelectorAll("select")];
+      const device = form.querySelector<HTMLInputElement>('input[placeholder="例如：办公室 MacBook"]')!;
+      const scope = (label: string) => [...form.querySelectorAll("fieldset label")]
+        .find((element) => element.textContent === label)!
+        .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+
+      await act(async () => setValue(purpose, "shared_business_read"));
+      await act(async () => setValue(client, "codex"));
+      await act(async () => setValue(device, "Fixture laptop"));
+      await act(async () => {
+        scope("查看接入身份").click();
+        scope("查看管理报告").click();
+      });
+      view.fetch.mockResolvedValueOnce(Response.json({ error: "TOO_MANY_OPEN" }, { status: 409 }));
+      await act(async () => form.requestSubmit());
+      await settle();
+      expect(scope("查看管理报告").checked).toBe(true);
+      expect(scope("查看接入身份").checked).toBe(false);
+      expect(device.value).toBe("Fixture laptop");
+
+      await act(async () => form.requestSubmit());
+      await settle();
+      expect(view.fetch.mock.calls.filter(([, init]) => init?.method === "POST").map(([, init]) => JSON.parse(String(init?.body))))
+        .toEqual(Array.from({ length: 2 }, () => ({
+          action: "request", clientType: "codex", deviceLabel: "Fixture laptop",
+          resourceType: "shared_business_read", scopeIds: ["management.report.read"],
+        })));
+      expect(scope("查看管理报告").checked).toBe(false);
+      expect(scope("查看接入身份").checked).toBe(true);
+      expect(device.value).toBe("");
+    } finally {
+      await view.done();
+    }
+  });
+
   it("clears the requested capabilities once a terminal request is submitted", async () => {
     const view = await render(true);
     const form = view.container.querySelector("form")!;

@@ -93,7 +93,7 @@ export async function GET() {
     // Owners and admins only: protected-response reasons are shown here.
     manager ? listMemberResponsesNeedingHuman(workspace.id) : Promise.resolve(null),
     actor.membershipActive
-      ? listMyCapabilityCatalog(membership, businessPolicy?.capabilities ?? [], sharedDestinations, now)
+      ? listMyCapabilityCatalog({ ...membership, workspace }, businessPolicy?.capabilities ?? [], sharedDestinations, now)
       : Promise.resolve({ business: [], shared: [] }),
   ]);
   const businessIds = businessPolicy
