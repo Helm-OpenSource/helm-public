@@ -93,6 +93,8 @@ describe("business action route entry: configuration", () => {
       "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
       "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
       "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST": "platform.runtime-problem-space.brief-generate",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET": "platform.runtime-problem-space.brief-generation-result",
       "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
       "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
       "llm/logs:GET": "platform.llm-log.list",
@@ -166,6 +168,8 @@ describe("business action route entry: configuration", () => {
         expect(body, key).toMatch(/if \(!canReviewWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, tx\);/);
       } else if (key === "helm-v2/runtime/problem-spaces:GET") {
         expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) \{\s*if \(caller\.membership\.role !== WorkspaceRole\.OWNER && caller\.membership\.role !== WorkspaceRole\.ADMIN\) \{\s*return refuseBusinessActionRole\(caller\);/);
+      } else if (body.includes('if (caller.kind === "browser") return new Response(null, { status: 404, headers });')) {
+        expect(body, key).toMatch(/if \(!canManageWorkspaceRuntime\(caller\.membership\.role\)\) return refuseBusinessActionRole\(caller, client\);/);
       } else {
         expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
       }
@@ -174,7 +178,9 @@ describe("business action route entry: configuration", () => {
     expect(refusing.sort()).toEqual([
       "evolution/delta-events:GET",
       "evolution/insights:GET", "evolution/patterns:GET", "evolution/skill-suggestions:GET", "evolution/strategy-suggestions:GET",
-      "helm-v2/runtime/player-coach/queue:GET", "helm-v2/runtime/problem-spaces:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
+      "helm-v2/runtime/player-coach/queue:GET",
+      "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET", "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST",
+      "helm-v2/runtime/problem-spaces:GET", "helm-v2/runtime/session-trace:GET", "llm/logs:GET",
     ]);
   });
 });
