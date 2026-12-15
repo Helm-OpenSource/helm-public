@@ -29,6 +29,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "conversation-capture/[sessionId]/results:GET": "platform.conversation-capture.get",
   "helm-v2/runtime/cache-health:GET": "platform.runtime-cache.health",
   "helm-v2/runtime/consolidation/jobs:GET": "platform.runtime-consolidation-job.list",
+  "helm-v2/runtime/memory/promote:POST": "platform.runtime-memory.promote-meeting",
+  "helm-v2/runtime/memory/promote:GET": "platform.runtime-memory.promotion-result",
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
   "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",

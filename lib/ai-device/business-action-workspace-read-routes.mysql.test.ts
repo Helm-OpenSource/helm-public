@@ -1,6 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { ConsolidationJobStatus, WorkspaceRole } from "@prisma/client";
+import { ConsolidationJobStatus, type Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/ai-device/business-action-caller", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai-device/business-action-caller")>();
+  return { ...actual, resolveBusinessActionCaller: vi.fn(actual.resolveBusinessActionCaller) };
+});
+vi.mock("@/lib/ai-device/device-clock", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ai-device/device-clock")>();
+  return { ...actual, aiDeviceNow: vi.fn(actual.aiDeviceNow) };
+});
 
 // Call counters around the real session functions and the real read services.
 vi.mock("@/lib/audit", async (importOriginal) => {
@@ -50,6 +59,9 @@ import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consoli
 import { GET as problemSpaceBriefRoute } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/route";
 import { GET as problemSpacesRoute } from "@/app/api/helm-v2/runtime/problem-spaces/route";
 import { GET as reflectionJobsRoute } from "@/app/api/helm-v2/runtime/reflection/jobs/route";
+import { GET as readPromotion, POST as runPromotion } from "@/app/api/helm-v2/runtime/memory/promote/route";
+import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, getCurrentWorkspaceSessionOrNull, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
@@ -643,5 +655,196 @@ const readElsewhere = "fixture.other.read";
       secondFinished.resolve([]);
       await Promise.allSettled([firstRequest, secondRequest]);
     }
+  });
+});
+
+const promotionPath = "https://site.example.test/api/helm-v2/runtime/memory/promote";
+const promotionRoutes = ["helm-v2/runtime/memory/promote:POST", "helm-v2/runtime/memory/promote:GET"];
+const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.runtime-memory.promotion-result"];
+
+(databaseUrl ? describe.sequential : describe.skip)("meeting runtime memory promotion against MySQL", () => {
+  let workspaceId: string;
+  let member: Awaited<ReturnType<typeof addBusinessMember>>;
+  let token: string;
+  let readOnlyToken: string;
+  let otherToken: string;
+  let foreignMeeting: string;
+  const prefix = randomUUID();
+  const meeting = (workspace = workspaceId, id?: string) => db.meeting.create({ data: { id, workspaceId: workspace, title: "Synthetic meeting",
+    startsAt: new Date(), endsAt: new Date() } });
+  const session = (meetingId: string, timestamp: Date, id?: string) => db.runtimeSession.create({ data: { id, workspaceId, meetingId,
+    sessionKey: randomUUID(), label: "Fixture", currentStage: "test", boundaryNote: "fixture", createdAt: timestamp } });
+  const candidate = (runtimeSessionId: string, suffix: string, data: Partial<Prisma.MemoryCandidateUncheckedCreateInput> = {}) =>
+    db.memoryCandidate.create({ data: { workspaceId, runtimeSessionId, id: `${prefix}-${suffix}`, candidateKey: `${prefix}-${suffix}`,
+      summary: "private fixture summary", sourceVerification: "private verification", sourceStatus: "fixture",
+      reviewerNote: "private fixture review", ...data } });
+  const post = (meetingId: string, operationKey: string, access = token) => runPromotion(new Request(promotionPath, {
+    method: "POST", headers: { authorization: `Bearer ${access}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ meetingId, operationKey }),
+  }));
+  const get = (meetingId: string, operationKey: string, access = token, cursor?: string) => {
+    const query = new URLSearchParams({ meetingId, operationKey });
+    if (cursor) query.set("cursor", cursor);
+    return readPromotion(businessRequest(`${promotionPath}?${query}`, access));
+  };
+  const parse = async (response: Response) => {
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).not.toMatch(/private fixture|sourceVerification|rationale|reviewerNote/);
+    return JSON.parse(text).data;
+  };
+
+  beforeAll(async () => {
+    if (process.env.DATABASE_URL !== databaseUrl) throw new Error("Use the isolated fixture database.");
+    enableBusinessActionChannel(promotionRoutes);
+    const now = await databaseNow();
+    workspaceId = await createBusinessWorkspace(`runtime-promotion-${prefix}`, promotionScopes);
+    const outside = await createBusinessWorkspace(`runtime-promotion-outside-${prefix}`, promotionScopes);
+    foreignMeeting = (await meeting(outside)).id;
+    member = await addBusinessMember(workspaceId, `runtime-promotion-reviewer-${prefix}@example.test`, WorkspaceRole.REVIEWER, now);
+    const approver = await addBusinessMember(workspaceId, `runtime-promotion-admin-${prefix}@example.test`, WorkspaceRole.ADMIN, now);
+    const other = await addBusinessMember(workspaceId, `runtime-promotion-other-${prefix}@example.test`, WorkspaceRole.OPERATOR, now);
+    ({ accessToken: token } = await claimBusinessAccessToken(member, approver, promotionScopes, now));
+    ({ accessToken: readOnlyToken } = await claimBusinessAccessToken(member, approver, [promotionScopes[1]], now));
+    ({ accessToken: otherToken } = await claimBusinessAccessToken(other, approver, promotionScopes, now));
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await db.$disconnect();
+  });
+
+  it("resumes exact objects and repairs the original UTC snapshot after separate item and metric failures", async () => {
+    const selected = await meeting();
+    const sameWorkspaceOther = await meeting();
+    const now = await databaseNow();
+    const captured = new Date(now.getTime() - 86_400_000);
+    captured.setUTCHours(23, 59, 59, 0);
+    const date = new Date(captured);
+    date.setUTCHours(0, 0, 0, 0);
+    const original = await session(selected.id, captured);
+    const applied = await candidate(original.id, "01", { status: "PROMOTED" });
+    const changed = await candidate(original.id, "02", { status: "REJECTED" });
+    const refused = await candidate(original.id, "03", { meetingId: sameWorkspaceOther.id });
+    const rest = await candidate(original.id, "04", { status: "REJECTED" });
+    const key = randomUUID();
+    expect((await post(selected.id, key, readOnlyToken)).status).toBe(403);
+    expect((await post(foreignMeeting, key)).status).toBe(404);
+    expect((await get(selected.id, key)).status).toBe(404);
+
+    const audit = vi.mocked(writeAuditLog);
+    const originalAudit = audit.getMockImplementation()!;
+    const clock = vi.mocked(aiDeviceNow);
+    const realClock = clock.getMockImplementation()!;
+    clock.mockImplementationOnce(realClock).mockResolvedValueOnce(captured);
+    audit.mockImplementation(async (data, options) => {
+      if (data.actionType === "MEETING_MEMORY_PROMOTION_RECORDED" && (data.payload as { candidateId?: string } | undefined)?.candidateId === changed.id) throw new Error("Fixture interruption");
+      return originalAudit(data, options);
+    });
+    try {
+      expect(await parse(await post(selected.id, key))).toMatchObject({ operationKey: key, runtimeSessionId: original.id,
+        metricDate: date.toISOString(), metricsState: "PENDING", totalCandidates: 4, pending: 3, createdPromotions: 1,
+        items: [{ candidateId: applied.id, state: "RECORDED", disposition: "PROMOTED" }, { state: "PENDING" },
+          { state: "PENDING" }, { state: "PENDING" }] });
+    } finally {
+      audit.mockImplementation(originalAudit);
+      clock.mockImplementation(realClock);
+    }
+    expect(await db.memoryPromotion.count({ where: { workspaceId, runtimeSessionId: original.id } })).toBe(1);
+    expect((await get(selected.id, key, otherToken)).status).toBe(404);
+    expect((await post(sameWorkspaceOther.id, key)).status).toBe(409);
+    await db.memoryCandidate.update({ where: { id: changed.id }, data: { status: "PROMOTED" } });
+    const newer = await session(selected.id, now);
+    await candidate(newer.id, "newer", { status: "PROMOTED" });
+
+    audit.mockImplementation(async (data, options) => {
+      if (data.actionType === "MEETING_MEMORY_PROMOTION_METRICS_FINALIZED") throw new Error("Fixture metric interruption");
+      return originalAudit(data, options);
+    });
+    try {
+      expect(await parse(await post(selected.id, key))).toMatchObject({ runtimeSessionId: original.id,
+        metricDate: date.toISOString(), metricsState: "PENDING", pending: 0, createdPromotions: 2,
+        items: [{ candidateId: applied.id, state: "RECORDED" }, { candidateId: changed.id, state: "CANDIDATE_CHANGED", promotionId: null },
+          { candidateId: refused.id, state: "SCOPE_CONFLICT", promotionId: null }, { candidateId: rest.id, state: "RECORDED", disposition: "REJECTED" }] });
+    } finally {
+      audit.mockImplementation(originalAudit);
+    }
+    expect(await db.coordinationMetricsDaily.count({ where: { workspaceId } })).toBe(0);
+    expect(await parse(await get(selected.id, key))).toMatchObject({ pending: 0, metricsState: "PENDING" });
+    expect(await db.coordinationMetricsDaily.count({ where: { workspaceId } })).toBe(0);
+    expect(await parse(await post(selected.id, key))).toMatchObject({ metricDate: date.toISOString(), metricsState: "RECORDED" });
+    expect(await db.coordinationMetricsDaily.findMany({ where: { workspaceId }, select: { metricDate: true, activeSessions: true } }))
+      .toEqual([{ metricDate: date, activeSessions: 1 }]);
+    expect(await db.memoryPromotion.findMany({ where: { workspaceId }, select: { memoryCandidateId: true } }))
+      .toEqual(expect.arrayContaining([{ memoryCandidateId: applied.id }, { memoryCandidateId: rest.id }]));
+    expect(await db.memoryPromotion.count({ where: { workspaceId } })).toBe(2);
+    expect(await db.runtimeEvent.count({ where: { workspaceId, eventType: "memory-promotion.approved" } })).toBe(1);
+    expect(await db.auditLog.count({ where: { workspaceId, actionType: "MEETING_MEMORY_PROMOTION_METRICS_FINALIZED" } })).toBe(1);
+    audit.mockImplementation(async (data, options) => {
+      if (data.actionType === "BUSINESS_ACTION_READ_SUCCEEDED") throw new Error("Fixture read-audit interruption");
+      return originalAudit(data, options);
+    });
+    try {
+      const reply = await get(selected.id, key);
+      expect([reply.status, await reply.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+    } finally {
+      audit.mockImplementation(originalAudit);
+    }
+    expect(await db.auditLog.count({ where: { workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" } })).toBe(1);
+  });
+
+  it("paginates fixed candidates, retains a newer daily snapshot, and rejects both reads and writes after role loss", async () => {
+    const selected = await meeting(workspaceId, "meeting-import-a");
+    const noSession = await meeting();
+    const key = randomUUID();
+    expect((await post(noSession.id, key)).status).toBe(404);
+    const now = await databaseNow();
+    const snapshotDate = new Date(now);
+    snapshotDate.setUTCHours(0, 0, 0, 0);
+    await db.coordinationMetricsDaily.create({ data: { workspaceId, metricDate: snapshotDate, activeSessions: 111,
+      updatedAt: new Date(now.getTime() + 600_000) } });
+    const runtime = await session(selected.id, now, "Runtime_import_a");
+    const candidateIds = [...Array.from({ length: 19 }, (_, index) => `a-import-${String(index).padStart(2, "0")}`), "B_import_19", "c-import-20"];
+    for (const id of candidateIds.toReversed()) await candidate(runtime.id, id, { id });
+    const first = await parse(await post(selected.id, key));
+    expect(first).toMatchObject({ meetingId: selected.id, runtimeSessionId: runtime.id, pending: 1, totalCandidates: 21,
+      metricsState: "PENDING", nextCursor: "B_import_19" });
+    expect(first.items.map((item: { candidateId: string }) => item.candidateId)).toEqual(candidateIds.slice(0, 20));
+    const second = await parse(await get(selected.id, key, token, first.nextCursor));
+    expect(second).toMatchObject({ nextCursor: null, items: [{ candidateId: "c-import-20", state: "PENDING" }] });
+    expect(await parse(await post(selected.id, key))).toMatchObject({ pending: 0, metricsState: "NEWER_SNAPSHOT_KEPT", createdPromotions: 21 });
+    expect((await db.coordinationMetricsDaily.findUniqueOrThrow({ where: { workspaceId_metricDate: { workspaceId, metricDate: snapshotDate } } })).activeSessions).toBe(111);
+    await db.membership.update({ where: { id: member.membershipId }, data: { role: "MEMBER" } });
+    expect((await get(selected.id, key)).status).toBe(403);
+    expect((await post(selected.id, key)).status).toBe(403);
+    expect(await db.auditLog.count({ where: { workspaceId, actionType: "BUSINESS_ACTION_CALL_REFUSED" } })).toBe(3);
+    await db.membership.update({ where: { id: member.membershipId }, data: { role: "REVIEWER" } });
+  });
+
+  it("keeps the original outcome open when the role is lost after a durable item", async () => {
+    const selected = await meeting();
+    const runtime = await session(selected.id, await databaseNow());
+    await candidate(runtime.id, "loss-01", { status: "PROMOTED" });
+    await candidate(runtime.id, "loss-02", { status: "PROMOTED" });
+    const key = randomUUID();
+    const resolver = vi.mocked(resolveBusinessActionCaller);
+    const realResolver = resolver.getMockImplementation()!;
+    let calls = 0;
+    resolver.mockImplementation(async (request, route, options) => {
+      if (++calls === 3) await db.membership.update({ where: { id: member.membershipId }, data: { role: "MEMBER" } });
+      return realResolver(request, route, options);
+    });
+    try {
+      const lost = await post(selected.id, key);
+      expect([lost.status, await lost.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      expect(await db.memoryPromotion.count({ where: { workspaceId, runtimeSessionId: runtime.id } })).toBe(1);
+      expect((await get(selected.id, key)).status).toBe(403);
+    } finally {
+      resolver.mockImplementation(realResolver);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: "REVIEWER" } });
+    }
+    expect(await parse(await get(selected.id, key))).toMatchObject({ pending: 1, totalCandidates: 2, metricsState: "PENDING" });
+    expect(await parse(await post(selected.id, key))).toMatchObject({ pending: 0, totalCandidates: 2, createdPromotions: 2 });
+    expect(await db.memoryPromotion.count({ where: { workspaceId, runtimeSessionId: runtime.id } })).toBe(2);
   });
 });

@@ -26,6 +26,10 @@ export default async function MeetingDetailPage({
     runtimeGovernance,
   } =
     detail;
+  const relatedLinks = runtimeGovernance.canReview ? [...chainModel.actions, {
+    href: `/meetings/${meeting.id}/promote-memory`,
+    label: english ? "Runtime memory promotion" : "运行时记忆提升",
+  }] : chainModel.actions;
   const meetingRouteIdentity = { sourcePage: `/meetings/${meeting.id}` as const };
 
   // Object first: the meeting client owns the page header; the chain shell and
@@ -41,7 +45,7 @@ export default async function MeetingDetailPage({
           memberships={memberships}
           auditLogs={auditLogs}
           recommendations={recommendations}
-          relatedLinks={chainModel.actions}
+          relatedLinks={relatedLinks}
           supplementary={
             <>
               <ConversationChainExtensionDetailView model={chainModel} english={english} />
