@@ -161,4 +161,22 @@ describe("pack business capability catalog", () => {
       business: [{ id: "platform.blocker.references", label: "查看阻碍引用", state: "unapproved" }], shared: [],
     });
   });
+
+  it("offers shared read capabilities only as the workspace policy lists them", async () => {
+    findMany.mockResolvedValue([{
+      resourceType: "shared_business_read", clientType: "codex", destinationPolicyRef: "fixture.managed.v1",
+      scopesJson: JSON.stringify(["identity.read", "diag.production.read"]), claimDeadlineAt: new Date("2026-12-17T00:00:00Z"),
+      expiresAt: null, status: "shared_approved",
+    }]);
+    const destinations = { codex: "fixture.managed.v1" };
+    const { shared } = await listMyCapabilityCatalog(member, [], destinations, now,
+      ["identity.read", "principal.read", "diag.production.read", "unregistered.scope.read"]);
+    expect(shared).toEqual([
+      { id: "identity.read", label: "查看接入身份", state: "approved" },
+      { id: "principal.read", label: "查询本金", state: "unapproved" },
+      { id: "diag.production.read", label: "生产诊断读取（绑定时必须输入登录密码）", state: "approved" },
+    ]);
+    expect((await listMyCapabilityCatalog(member, [], destinations, now)).shared).toEqual([]);
+  });
 });
+
