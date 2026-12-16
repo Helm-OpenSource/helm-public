@@ -216,17 +216,19 @@ mysql("personal access keys", () => {
   });
 
   it("ends the key when its approval is revoked on the website", async () => {
-    const source = await approvedSource();
-    const generated = await generate(self(), source);
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const generated = await generate(member, source);
     const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
-    await revokeMemberAgentConnection({ workspaceId, connectionId: source, actor, now });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: source, actor: member.actor, now });
     expect(await readAiDeviceIdentity(answer!.accessToken, now)).toBeNull();
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).toBeNull();
-    await revokeAll(self());
+    await revokeAll(member);
   });
 
   it("refuses and revokes a key presented from a different host", async () => {
-    const generated = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
     const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostB, now })).toBeNull();
     const row = await db.personalAccessKey.findUniqueOrThrow({ where: { id: generated.id } });
@@ -236,16 +238,18 @@ mysql("personal access keys", () => {
   });
 
   it("is refused as a bearer credential everywhere but the exchange", async () => {
-    const generated = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
     expect((await introspect(generated.key)).status).toBe(400);
     expect(await readAiDeviceIdentity(generated.key, now)).toBeNull();
     expect(await classifyBusinessActionAccessToken(generated.key, { now })).toMatchObject({ ok: false, code: "token_invalid" });
     await expect(authenticateMemberMcpToken(generated.key, now)).rejects.toThrow();
-    await revokeAll(self());
+    await revokeAll(member);
   });
 
   it("stops honouring exchanged credentials as soon as the switch is off", async () => {
-    const generated = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
     const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
     vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "false");
     try {
@@ -254,25 +258,27 @@ mysql("personal access keys", () => {
     } finally {
       vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "true");
     }
-    await revokeAll(self());
+    await revokeAll(member);
   });
 
   it("bounds live exchanged credentials per key", async () => {
-    const generated = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
     for (let i = 0; i < 4; i += 1) expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).not.toBeNull();
     await expect(exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).rejects.toMatchObject({ code: "rate_limited" });
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now: new Date(now.getTime() + 901_000) })).not.toBeNull();
-    await revokeAll(self());
+    await revokeAll(member);
   });
 
   it("never returns or records the key outside the one generation answer", async () => {
-    const generated = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
     await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
-    const listed = await listPersonalKeys({ authSessionId: sessionId, userId: actor.userId, workspaceId, now });
+    const listed = await listPersonalKeys({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, now });
     expect(listed.keys.find((key) => key.id === generated.id)).toMatchObject({ prefix: generated.prefix, state: "active", hostBound: true });
     expect(JSON.stringify(listed)).not.toContain(generated.key);
     expect(JSON.stringify(listed)).not.toContain(digestAiDeviceSecret(generated.key));
-    await revokeAll(self());
+    await revokeAll(member);
     const audits = await db.auditLog.findMany({ where: { workspaceId, targetType: "PersonalAccessKey" } });
     expect(audits.length).toBeGreaterThan(0);
     expect(JSON.stringify(audits)).not.toContain(generated.key);
