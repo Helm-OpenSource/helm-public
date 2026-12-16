@@ -64,12 +64,16 @@ test("member changes own password at narrow width and must sign in again", async
   await page.goto("/account/security");
   await page.getByRole("button", { name: "修改密码", exact: true }).click();
 });
-test("admin sees only permitted members and resets selected member", async ({ page, context, baseURL }) => {
+test("admin sees refusal on click and resets selected member", async ({ page, context, baseURL }) => {
   const admin = await identity("ADMIN"), target = await identity("MEMBER"), owner = await identity("OWNER");
   await context.addCookies([{ name: "helm-auth-session", value: admin.key, url: baseURL! }, { name: "helm-active-workspace", value: ws, url: baseURL! }]);
   await page.goto("/settings?tab=permissions");
   await expect(page.getByRole("tab", { name: "团队管理" })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("row", { name: new RegExp(owner.user.email) }).getByRole("button", { name: "重置密码" })).toHaveCount(0);
+  const ownerRow = page.getByRole("row", { name: new RegExp(owner.user.email) });
+  await expect(ownerRow.getByRole("button", { name: "编辑成员" })).toBeVisible();
+  await ownerRow.getByRole("button", { name: "重置密码" }).click();
+  await expect(page.getByRole("dialog")).toContainText("管理员无法重置所有者");
+  await page.keyboard.press("Escape");
   await page.getByRole("row", { name: new RegExp(target.user.email) }).getByRole("button", { name: "重置密码" }).click();
   await page.getByLabel("我的当前密码", { exact: true }).fill(old);
   await page.getByLabel("新密码（8–256 位，包含字母和数字）", { exact: true }).fill(next);
