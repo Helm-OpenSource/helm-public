@@ -385,6 +385,38 @@ mysql("business action device pairing and claim", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
+  it("leaves the read-only family without an idle limit: it still refreshes after a day unused", async () => {
+    const shared = await approved("shared_business_read");
+    const theirs = await claimAiDevice((await bound(shared, now, sharedPairAt)).pollSecret, now);
+    if (theirs.status !== "claimed") throw new Error(`Missing read-only fixture session: ${theirs.status}`);
+    expect(await refreshAiDevice(theirs.refreshToken, at(IDLE + 60))).toMatchObject({ status: "claimed" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: shared.id, actor: member, now });
+  });
+
+  it("applies a shortened absolute limit to sessions already issued, at refresh, classification and on the settings list", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    // Issued 2,000 seconds ago and refreshed 30 seconds ago; the expiry written at the claim is days away.
+    await db.aiDeviceGrant.update({ where: { connectionId: connection.id }, data: { issuedAt: at(-2000), lastRefreshAt: at(-30) } });
+    const grant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } });
+    expect(grant.expiresAt.getTime()).toBeGreaterThan(at(SESSION - 3600).getTime());
+    vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "1800");
+    vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "900");
+    try {
+      expect(await classify(first.accessToken, at(0))).toEqual({ ok: false, code: "token_expired" });
+      expect(await refreshBusinessActionDevice(first.refreshToken, at(0))).toBeNull();
+      expect(await readLiveBusinessSessions([connection.id], at(0))).toEqual({});
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "");
+    }
+    // Under the default limits the same session stands, and the list shows its idle cut-off.
+    expect(await readLiveBusinessSessions([connection.id], at(0))).toEqual({ [connection.id]: at(-30 + IDLE).toISOString() });
+    expect(await classify(first.accessToken, at(0))).toMatchObject({ ok: true, connectionId: connection.id });
+    expect(await refreshBusinessActionDevice(first.refreshToken, at(0))).toMatchObject({ status: "claimed" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
   it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
     const connection = await approved();
     const first = await claimed(connection);
@@ -502,7 +534,7 @@ mysql("business action device pairing and claim", () => {
     const connection = await approved();
     const shared = await approved("shared_business_read");
     const session = await claimed(connection);
-    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(SESSION).toISOString() });
+    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(IDLE).toISOString() });
     const bystanderUser = await db.user.create({ data: { name: "Fixture bystander", email: `business-bystander-${suffix}@example.test` } });
     await db.membership.create({ data: { workspaceId, userId: bystanderUser.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR } });
     const bystander: MemberMcpActor = { userId: bystanderUser.id, name: bystanderUser.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
@@ -583,13 +615,14 @@ mysql("business action device pairing and claim", () => {
     // The settings list can still have a connection ID looked up before revocation.
     expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: gone.id } })).toMatchObject({ revokedAt: null });
     expect(await readLiveBusinessSessions([live.id, gone.id], at(120))).toEqual({
-      [live.id]: at(100 + SESSION).toISOString(),
+      // The idle cut-off comes before the absolute limit.
+      [live.id]: at(100 + IDLE).toISOString(),
     });
 
     for (const actor of [member, approver]) {
       await signedIn(actor);
       const body = await atClock(at(200), async () => (await settingsRoute.GET()).json());
-      expect(body.businessSessions[live.id]).toBe(at(100 + SESSION).toISOString());
+      expect(body.businessSessions[live.id]).toBe(at(100 + IDLE).toISOString());
       expect(body.businessSessions).not.toHaveProperty(gone.id);
     }
     vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");

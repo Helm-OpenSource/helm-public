@@ -147,9 +147,11 @@ export function readBusinessActionConfig(env: Readonly<Record<string, string | u
 // earlier of its absolute limit, counted from when its pairing began, and its
 // idle limit, counted from its last refresh (or its issue when never
 // refreshed); then the member pairs again with their password. Defaults:
-// 7 days absolute, 24 hours idle. A deployment may shorten either; the
+// 7 days absolute, 24 hours idle. A deployment may only shorten either: the
 // absolute limit never exceeds 7 days, and the idle limit never drops below
-// one access lifetime nor exceeds the absolute limit.
+// one access lifetime nor exceeds the absolute limit or 24 hours. Both are
+// applied when a session is used, not only when it is issued, so shortening
+// them takes effect at once for sessions already issued.
 export const BUSINESS_ACTION_ACCESS_TTL = 900;
 export const BUSINESS_ACTION_SESSION_TTL_DEFAULT = 7 * 86400;
 export const BUSINESS_ACTION_IDLE_TTL_DEFAULT = 86400;
@@ -168,15 +170,31 @@ export function readBusinessActionSessionLimits(
   const idleSeconds = read(env.HELM_BUSINESS_ACTION_IDLE_SECONDS, BUSINESS_ACTION_IDLE_TTL_DEFAULT);
   if (sessionSeconds === null || idleSeconds === null) return null;
   if (sessionSeconds < BUSINESS_ACTION_ACCESS_TTL || sessionSeconds > BUSINESS_ACTION_SESSION_TTL_DEFAULT) return null;
-  if (idleSeconds < BUSINESS_ACTION_ACCESS_TTL || idleSeconds > sessionSeconds) return null;
+  if (idleSeconds < BUSINESS_ACTION_ACCESS_TTL || idleSeconds > Math.min(sessionSeconds, BUSINESS_ACTION_IDLE_TTL_DEFAULT)) return null;
   return { sessionSeconds, idleSeconds };
 }
 
+type SessionTimes = { lastRefreshAt: Date | null; issuedAt: Date; expiresAt: Date };
+
 // When a session last showed activity: its last refresh, else its issue.
 export function businessSessionIdle(
-  grant: { lastRefreshAt: Date | null; issuedAt: Date }, now: Date, limits: BusinessActionSessionLimits,
+  grant: Omit<SessionTimes, "expiresAt">, now: Date, limits: BusinessActionSessionLimits,
 ) {
   return now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= limits.idleSeconds * 1000;
+}
+
+// The absolute end under the current configuration: the expiry written at the
+// claim, cut to the issue time plus today's absolute limit. The pairing began
+// at most one pairing lifetime before the issue; its own time is not kept.
+export function businessSessionAbsoluteEnd(grant: Pick<SessionTimes, "issuedAt" | "expiresAt">, limits: BusinessActionSessionLimits) {
+  return new Date(Math.min(grant.expiresAt.getTime(), grant.issuedAt.getTime() + limits.sessionSeconds * 1000));
+}
+
+// When a session ends if nothing else happens: the earlier of its absolute
+// end and its idle cut-off.
+export function businessSessionEnd(grant: SessionTimes, limits: BusinessActionSessionLimits) {
+  const idleEnd = (grant.lastRefreshAt ?? grant.issuedAt).getTime() + limits.idleSeconds * 1000;
+  return new Date(Math.min(businessSessionAbsoluteEnd(grant, limits).getTime(), idleEnd));
 }
 
 // A credential family of its own: no shared-read, member or seat credential

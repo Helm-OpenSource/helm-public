@@ -13,6 +13,8 @@ import {
   businessSessionIdle,
   readBusinessActionConfig,
   readBusinessActionSessionLimits,
+  businessSessionAbsoluteEnd,
+  businessSessionEnd,
   readBusinessActionPolicy,
   readStoredBusinessActionScopes,
   readStoredBusinessActionApproval,
@@ -147,10 +149,25 @@ describe("business action deployment switch", () => {
       { HELM_BUSINESS_ACTION_IDLE_SECONDS: "86400.5" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: "0x3c" },
       { HELM_BUSINESS_ACTION_IDLE_SECONDS: "-1" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: " 3600" },
       { HELM_BUSINESS_ACTION_SESSION_SECONDS: "3600", HELM_BUSINESS_ACTION_IDLE_SECONDS: "7200" },
+      // The idle limit can only be shortened from 24 hours, even under the 7-day absolute limit.
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "86401" },
     ]) {
       expect(readBusinessActionSessionLimits(bad)).toBeNull();
       expect(readBusinessActionConfig({ ...env, ...bad })).toBeNull();
     }
+  });
+
+  it("ends a session at the earlier of today's absolute limit from its issue and its idle cut-off", () => {
+    const t = (seconds: number) => new Date(Date.UTC(2026, 0, 1) + seconds * 1000);
+    const limits = { sessionSeconds: 7 * 86400, idleSeconds: 86400 };
+    // Never refreshed: idle counts from the issue.
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: null, expiresAt: t(7 * 86400) }, limits)).toEqual(t(86400));
+    // Refreshed: idle counts from the refresh, capped by the expiry written at the claim.
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: t(7 * 86400 - 60), expiresAt: t(7 * 86400) }, limits)).toEqual(t(7 * 86400));
+    // A shortened absolute limit cuts an expiry written under the longer one.
+    const shortened = { sessionSeconds: 3600, idleSeconds: 900 };
+    expect(businessSessionAbsoluteEnd({ issuedAt: t(0), expiresAt: t(7 * 86400) }, shortened)).toEqual(t(3600));
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: t(3000), expiresAt: t(7 * 86400) }, shortened)).toEqual(t(3600));
   });
 
   it("ends a session idle for the whole idle limit, counted from its last refresh or else its issue", () => {
