@@ -1,0 +1,38 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261216120000_personal_access_key",
+  "summary": {
+    "zh": "新增个人访问密钥表和由密钥换出的短期访问凭据表，只存摘要和显示前缀；不改已有表，不读取或迁移既有凭据。",
+    "en": "Adds the personal access key table and the table of short access credentials exchanged from keys, storing digests and display prefixes only. Existing tables and credentials are untouched."
+  },
+  "ddl": [
+    { "table": "PersonalAccessKey", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false },
+    { "table": "PersonalAccessKeyToken", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "先关闭 HELM_PERSONAL_KEY_ENABLED，已换出的访问凭据在下一次核验即被拒；之后可回退应用代码，保留两张表作吊销和审计证据。旧应用不读这两张表。",
+      "en": "Turn HELM_PERSONAL_KEY_ENABLED off first; exchanged access credentials are refused at their next introspection. Application code can then roll back while both tables stay as revocation and audit evidence. The previous app never reads them."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_PERSONAL_KEY_ENABLED", "codeDefault": "false",
+      "enablePrerequisites": [
+        {
+          "zh": "迁移已应用；运行身份对两张新表有读写授权；共享 AI 设备通道和网关核验凭据已就绪。",
+          "en": "The migration is applied, the runtime identity can read and write both new tables, and the shared AI device channel with its gateway introspection credential is ready."
+        },
+        {
+          "zh": "网关已拒收 hpk_ 前缀的 Bearer 凭据，密钥不能直接用于网关。",
+          "en": "The gateway refuses bearer credentials with the hpk_ prefix, so a key cannot be used against it directly."
+        }
+      ]
+    }
+  ],
+  "verification": [
+    { "zh": "在隔离库验证：吊销后已换出的凭据下一次核验即被拒；每人活跃密钥不超过 2 把（含并发生成）；改口令和成员停用后密钥失效。", "en": "Against an isolated database, verify that exchanged credentials are refused at the next introspection after revocation, that a member holds at most two active keys under concurrent generation, and that a password change or membership deactivation ends the keys." }
+  ]
+}
