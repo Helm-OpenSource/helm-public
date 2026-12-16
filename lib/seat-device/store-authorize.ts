@@ -810,6 +810,11 @@ export async function verifyDeviceConfirmationPassword(input: {
   password: string;
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
+  // The stamp below is matched by session id; without one there is no session
+  // to stamp, so a caller that lost it must fail rather than prove nothing.
+  if (typeof input.authSessionId !== "string" || input.authSessionId.length === 0) {
+    throw new TypeError("A password re-check needs the website session it stamps.");
+  }
   const now = input.now ?? new Date();
   const user = await db.user.findUnique({ where: { id: input.userId }, select: { email: true, passwordHash: true, passwordSetAt: true } });
   if (!user) throw new SeatDeviceAuthError("reauthentication_required");

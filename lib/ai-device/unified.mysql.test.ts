@@ -17,6 +17,21 @@ import {
   requestUnifiedPairing, type UnifiedClaim,
 } from "./unified";
 import { handleUnifiedPairRequest, handleUnifiedWebsiteRequest } from "./unified-routes";
+import { AiDeviceError } from "./pairing";
+
+// One audit action may be made to fail, to prove a family that already wrote
+// cannot be answered on its own: the whole claim rolls back.
+const auditFault = vi.hoisted(() => ({ action: null as string | null }));
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@/lib/audit")>();
+  return {
+    ...original,
+    writeAuditLog: (async (...args: Parameters<typeof original.writeAuditLog>) => {
+      if (auditFault.action !== null && args[0].actionType === auditFault.action) throw new AiDeviceError("unavailable", 1);
+      return original.writeAuditLog(...args);
+    }) as typeof original.writeAuditLog,
+  };
+});
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 if (process.env.HELM_UNIFIED_LOGIN_MYSQL_REQUIRED === "1" && !databaseUrl) {
@@ -229,7 +244,7 @@ mysql("unified terminal sign-in", () => {
       const p = await pair();
       const lookup = await lookupUnifiedPairing(web(s.id, p.userCode));
       const bound = await bindUnifiedPairing({ ...web(s.id, p.userCode), pairingId: lookup.pairingId, businessConnectionId: business.id });
-      return { p, receipt: receiptOf(bound.redirectUri) };
+      return { p, id: lookup.pairingId, receipt: receiptOf(bound.redirectUri) };
     }
     const expired = await oneClick();
     // 30 seconds: past it the receipt is void, with or without it in hand.
@@ -250,6 +265,100 @@ mysql("unified terminal sign-in", () => {
     expect(await claimUnifiedPairing({ pollSecret: early.pollSecret, receipt: second.receipt, codeVerifier: verifier }, at(1))).toEqual({ status: "cancelled" });
     // Nothing was issued by any of these.
     expect(await db.aiDeviceGrant.count({ where: { connectionId: business.id, revokedAt: null } })).toBe(0);
+    // Each void of a confirmed pairing is recorded with its reason; the early one had no member yet.
+    const voided = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "AI_DEVICE_UNIFIED_VOIDED", targetId: { in: [expired, unattended, first, second].map(({ id }) => id) } },
+      select: { targetId: true, payload: true },
+    });
+    const reasons = Object.fromEntries(voided.map((row) => [row.targetId, JSON.parse(row.payload ?? "{}").reason]));
+    expect(reasons).toEqual({
+      [expired.id]: "receipt_expired", [unattended.id]: "receipt_expired",
+      [first.id]: "receipt_mismatch", [second.id]: "verifier_mismatch",
+    });
+    expect(JSON.stringify(voided)).not.toMatch(/hur_|hup_/);
+  });
+
+  it("voids a password confirmation that is offered a receipt, and refuses a bind from a non-password session", async () => {
+    const business = await approved("business_action");
+    const s = await session();
+    const p = await pair();
+    const lookup = await lookupUnifiedPairing(web(s.id, p.userCode));
+    // Looked up in a password session, then submitted from a session that never had one.
+    const phone = await session({ provider: "PHONE_CODE" });
+    expect(await outcome(bindUnifiedPairing({ ...web(phone.id, p.userCode), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword })))
+      .toBe("reauthentication_required");
+    expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: lookup.pairingId } })).status).toBe("pending");
+    expect(await bindUnifiedPairing({ ...web(s.id, p.userCode), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword }))
+      .toEqual({ status: "bound", oneClick: false });
+    // A password confirmation issues no receipt: one offered anyway cannot be genuine.
+    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret, receipt: `hur_${"R".repeat(43)}`, codeVerifier: verifier }, at(6))).toEqual({ status: "cancelled" });
+    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12))).toEqual({ status: "cancelled" });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: lookup.pairingId, actionType: "AI_DEVICE_UNIFIED_VOIDED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({ reason: "receipt_on_password_confirmation" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: business.id, revokedAt: null } })).toBe(0);
+  });
+
+  it("never skips the password for a capability that is not a read, whatever the allowlist holds", async () => {
+    const business = await approved("business_action", { scopes: offered });
+    const s = await session();
+    // The allowlist even names the write capability; the floor still holds.
+    await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({ ...flags, oneClickConfirmScopes: offered }) } });
+    try {
+      await confirmWithPassword(s.id, business);
+      const p = await pair();
+      const lookup = await lookupUnifiedPairing(web(s.id, p.userCode));
+      expect(lookup.business.find((row) => row.connectionId === business.id)).toMatchObject({ scopes: expect.arrayContaining(["fixture.record-change.submit"]), oneClick: false });
+      expect(await outcome(bindUnifiedPairing({ ...web(s.id, p.userCode), pairingId: lookup.pairingId, businessConnectionId: business.id })))
+        .toBe("password_required");
+    } finally {
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify(flags) } });
+    }
+  });
+
+  it("rolls the whole claim back when a family fails after it wrote, leaving the other family unclaimed too", async () => {
+    const shared = await approved("shared_business_read");
+    const business = await approved("business_action");
+    const s = await session();
+    const p = await pair(false);
+    const lookup = await lookupUnifiedPairing(web(s.id, p.userCode));
+    await bindUnifiedPairing({
+      ...web(s.id, p.userCode), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
+    });
+    // The business family fails on its last write, after its pairing and grant writes.
+    auditFault.action = "BUSINESS_ACTION_DEVICE_CLAIMED";
+    try {
+      expect(await outcome(claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)))).toBe("unavailable");
+    } finally {
+      auditFault.action = null;
+    }
+    const row = await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: lookup.pairingId } });
+    expect(row.status).toBe("bound");
+    for (const id of [row.sharedPairingId, row.businessPairingId]) {
+      expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { id: id ?? "" } })).status).toBe("bound");
+    }
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: { in: [shared.id, business.id] } } })).toBe(0);
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: shared.id } })).status).toBe("approved");
+    // The fault gone, the same pairing claims both.
+    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12)));
+    expect(answer.shared).toMatchObject({ status: "claimed" });
+    expect(answer.business).toMatchObject({ status: "claimed" });
+    if (answer.business?.status === "claimed") await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
+  });
+
+  it("leaves the existing pairing path untouched by the unified table while unified sign-in is off", async () => {
+    const hidden = `AiDeviceUnifiedPairing_hidden_${process.pid}`;
+    const source = "192.0.2.91";
+    await db.$executeRawUnsafe(`RENAME TABLE AiDeviceUnifiedPairing TO ${hidden}`);
+    try {
+      // Positive control: with the switch on, the shared budget reads the table and fails without it.
+      await expect(requestAiDevicePairing({ clientType: "codex", deviceLabel: "Fixture AI client", source, now })).rejects.toThrow();
+      vi.stubEnv("HELM_AI_UNIFIED_LOGIN_ENABLED", "false");
+      const legacy = await requestAiDevicePairing({ clientType: "codex", deviceLabel: "Fixture AI client", source, now });
+      expect(legacy.pollSecret).toMatch(/^hap_/);
+    } finally {
+      vi.stubEnv("HELM_AI_UNIFIED_LOGIN_ENABLED", "true");
+      await db.$executeRawUnsafe(`RENAME TABLE ${hidden} TO AiDeviceUnifiedPairing`);
+    }
   });
 
   it("asks for the password when the window has passed, the scopes grew, the allowlist is empty or the record is missing", async () => {

@@ -194,6 +194,19 @@ export async function claimUnifiedPairing(
       : !offered;
     if (!verified) {
       await voidUnified(tx, row);
+      // A bound pairing knows its member: record why the terminal's claim was
+      // refused. The terminal is told only that the pairing ended.
+      if (row.workspaceId && row.userId) {
+        const reason = !row.oneClick ? "receipt_on_password_confirmation"
+          : !receiptLive ? "receipt_expired"
+          : input.receipt === undefined || row.receiptDigest === null || digestUnifiedSecret(input.receipt) !== row.receiptDigest ? "receipt_mismatch"
+          : "verifier_mismatch";
+        await writeAuditLog({
+          workspaceId: row.workspaceId, userId: row.userId, actor: "Unified terminal sign-in", actorType: "USER",
+          actionType: "AI_DEVICE_UNIFIED_VOIDED", targetType: "AiDeviceUnifiedPairing", targetId: row.id,
+          summary: "终端统一登录配对因回执校验失败作废", payload: { reason, clientType: row.sharedClientType },
+        }, { client: tx });
+      }
       return { status: "cancelled" };
     }
     const spent = await tx.aiDeviceUnifiedPairing.updateMany({

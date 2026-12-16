@@ -92,8 +92,8 @@ export async function claimBoundAiDevicePairInTx(
     const claimDeadline = Math.min(connection.claimDeadlineAt.getTime(), pair.expiresAt.getTime(), notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    // One atomic statement carrying the pre-state: the caller's transaction is
-    // not visible here, so the write itself must prove the row was unchanged.
+    // The conditional-update guard cannot see the caller's transaction, so this
+    // is one statement whose own WHERE carries the pre-state.
     const paired = await tx.$executeRaw`UPDATE AiDevicePairing
       SET status = 'claimed', lastPollAt = ${now}, version = version + 1
       WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;

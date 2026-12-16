@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { normalizeDeviceLabel, type MemberMcpClientType } from "@/lib/member-mcp/contract";
+import { readUnifiedLoginConfig } from "./unified-contract";
 import {
   formatSeatDevicePairingCode,
   generateSeatDevicePairingCode,
@@ -38,21 +39,24 @@ type PairingInput = { deviceLabel: string; source: string | null; now?: Date };
 export const UNIFIED_CHILD_SOURCE = digestAiDeviceSecret("ai-device-unified-child");
 
 // One request budget for both pairing tables: a unified pairing counts once.
-// Expired rows are retained until here so cancellation cannot evade it.
+// Expired rows are retained until here so cancellation cannot evade it. With
+// unified sign-in switched off the unified table is never touched, so the
+// existing pairing paths run exactly as before it existed.
 export async function enforcePairingBudgetInTx(tx: Prisma.TransactionClient, sourceDigest: string, now: Date, expiresAt: Date) {
+  const unified = readUnifiedLoginConfig() !== null;
   await tx.aiDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
-  await tx.aiDeviceUnifiedPairing.deleteMany({ where: { expiresAt: { lte: now } } });
+  if (unified) await tx.aiDeviceUnifiedPairing.deleteMany({ where: { expiresAt: { lte: now } } });
   const own = { sourceDigest: { not: UNIFIED_CHILD_SOURCE } };
   const sourceCount = await tx.aiDevicePairing.count({ where: { sourceDigest } })
-    + await tx.aiDeviceUnifiedPairing.count({ where: { sourceDigest } });
-  const totalCount = await tx.aiDevicePairing.count({ where: own }) + await tx.aiDeviceUnifiedPairing.count();
+    + (unified ? await tx.aiDeviceUnifiedPairing.count({ where: { sourceDigest } }) : 0);
+  const totalCount = await tx.aiDevicePairing.count({ where: own }) + (unified ? await tx.aiDeviceUnifiedPairing.count() : 0);
   if (sourceCount < MAX_REQUESTS_PER_BUCKET && totalCount < MAX_REQUESTS_GLOBAL) return;
   const where = sourceCount >= MAX_REQUESTS_PER_BUCKET ? { sourceDigest } : own;
   const oldest = [
     await tx.aiDevicePairing.findFirst({ where, orderBy: { expiresAt: "asc" }, select: { expiresAt: true } }),
-    await tx.aiDeviceUnifiedPairing.findFirst({
+    unified ? await tx.aiDeviceUnifiedPairing.findFirst({
       where: sourceCount >= MAX_REQUESTS_PER_BUCKET ? { sourceDigest } : {}, orderBy: { expiresAt: "asc" }, select: { expiresAt: true },
-    }),
+    }) : null,
   ].reduce((first, row) => (row && row.expiresAt < first ? row.expiresAt : first), expiresAt);
   throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((oldest.getTime() - now.getTime()) / 1000)));
 }

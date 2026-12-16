@@ -257,6 +257,14 @@ run("transactional password management on MySQL", () => {
   const stampOf = async (id: string) => db.authSession.findUniqueOrThrow({ where: { id }, select: { passwordVerifiedAt: true, passwordSetAt: true } });
   const reverify = (userId: string, authSessionId: string, password = old, now = new Date()) =>
     verifyDeviceConfirmationPassword({ userId, authSessionId, password, now });
+  it("refuses a password re-check without the website session it stamps, before counting an attempt", async () => {
+    const counted = () => db.failedLoginAttempt.count();
+    const before = await counted();
+    for (const authSessionId of ["", undefined, null, 7]) {
+      await expect(reverify(target.user.id, authSessionId as unknown as string, "wrong-password-placeholder")).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(await counted()).toBe(before);
+  });
   it("a session created without a password login carries no stamp", async () => {
     expect(await stampOf(target.context.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
     for (const providerType of ["PHONE_CODE", "EMAIL_ENTRY", "PASSWORD"] as const) {
