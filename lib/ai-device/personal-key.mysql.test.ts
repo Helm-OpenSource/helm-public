@@ -288,8 +288,9 @@ mysql("personal access keys", () => {
 
   // Unified access U11: the terminal lists and revokes with a shared read access credential.
   it("lets the terminal list its own keys by prefix only, marking the key its credential came from", async () => {
-    const first = await generate(self(), await approvedSource());
-    const second = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const first = await generate(member, await approvedSource(member));
+    const second = await generate(member, await approvedSource(member));
     const fromKey = await exchangePersonalKey({ key: first.key, hostDigest: hostA, now });
     const other = await newMember();
     const othersKey = await generate(other, await approvedSource(other));
@@ -303,12 +304,13 @@ mysql("personal access keys", () => {
       expect(JSON.stringify(listed)).not.toContain(secret);
     }
     await expect(listPersonalKeysForTerminal({ accessToken: first.key, now })).rejects.toMatchObject({ code: "reauthentication_required" });
-    await revokeAll(self());
+    await revokeAll(member);
     await revokeAll(other);
   });
 
   it("lets the terminal revoke only the member's own active key, ending its credentials at once", async () => {
-    const mine = await generate(self(), await approvedSource());
+    const member = await newMember();
+    const mine = await generate(member, await approvedSource(member));
     const access = (await exchangePersonalKey({ key: mine.key, hostDigest: hostA, now }))!.accessToken;
     const other = await newMember();
     const othersKey = await generate(other, await approvedSource(other));
