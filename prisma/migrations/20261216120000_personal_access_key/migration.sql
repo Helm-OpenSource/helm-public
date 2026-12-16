@@ -32,9 +32,12 @@ CREATE TABLE `PersonalAccessKeyToken` (
   `keyId` VARCHAR(191) NOT NULL,
   `keyVersion` INTEGER NOT NULL,
   `audience` VARCHAR(191) NOT NULL,
+  `sourceDigest` CHAR(64) NOT NULL,
   `issuedAt` DATETIME(3) NOT NULL,
   `expiresAt` DATETIME(3) NOT NULL,
+  `evictedAt` DATETIME(3) NULL,
   INDEX `PersonalAccessKeyToken_keyId_expiresAt_idx` (`keyId`, `expiresAt`),
+  INDEX `PersonalAccessKeyToken_keyId_sourceDigest_expiresAt_idx` (`keyId`, `sourceDigest`, `expiresAt`),
   PRIMARY KEY (`accessDigest`),
   CONSTRAINT `PersonalAccessKeyToken_keyId_fkey` FOREIGN KEY (`keyId`) REFERENCES `PersonalAccessKey`(`id`) ON DELETE CASCADE ON UPDATE CASCADE
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

@@ -71,3 +71,19 @@ it("gives every unusable key the same answer and never echoes the key", async ()
   expect(malformed.status).toBe(400);
   expect(await malformed.text()).not.toContain(key);
 });
+
+it("logs an unexpected failure by its class name only and answers a plain 503", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const key = mintPersonalKey().value;
+  const fault = Object.assign(new Error(`SELECT ... WHERE keyDigest = '${key}'`), { name: "PrismaClientKnownRequestError", code: "P2024" });
+  vi.mocked(exchangePersonalKey).mockRejectedValueOnce(fault);
+  const answer = await handlePersonalKeyExchangeRequest(exchange({ key, hostDigest: "a".repeat(64) }));
+  expect(answer.status).toBe(503);
+  expect(await answer.json()).toEqual({ error: { code: "unavailable" } });
+  expect(log).toHaveBeenCalledTimes(1);
+  const line = log.mock.calls.flat().join(" ");
+  expect(line).toContain("PrismaClientKnownRequestError:P2024");
+  expect(line).not.toContain(key);
+  expect(line).not.toContain("SELECT");
+  log.mockRestore();
+});

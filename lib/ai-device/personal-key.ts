@@ -8,13 +8,15 @@ import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import {
   SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
+import { seatDeviceSourceBucket } from "@/lib/seat-device/contract";
 import { SHARED_ACTIVE, SHARED_APPROVED, SHARED_BUSINESS_READ_RESOURCE } from "./access-contract";
 import {
   digestAiDeviceSecret, mintAiDeviceSecret, readAiDeviceIntrospectionCredential, type AiDeviceIdentity,
 } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import {
-  PERSONAL_KEY_ACCESS_TTL, PERSONAL_KEY_ACTIVE, PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_MAX_TTL_DAYS,
+  PERSONAL_KEY_ACCESS_TTL, PERSONAL_KEY_ACTIVE, PERSONAL_KEY_EXCHANGES_PER_KEY, PERSONAL_KEY_EXCHANGES_PER_SOURCE,
+  PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_MAX_TTL_DAYS,
   PERSONAL_KEY_REVOKED, assertReadOnlyKeyScopes, mintPersonalKey, readPersonalKeyConfig, readStoredPersonalKeyScopes,
 } from "./personal-key-contract";
 import { readSharedDeviceStanding, sharedDeviceStandingSelect } from "./shared-device-standing";
@@ -65,12 +67,22 @@ function sameGenerations(stored: Generations, live: Generations) {
 // very next request.
 // ---------------------------------------------------------------------------
 
-// The approval keeps the key alive while it is approved or held by a device.
-// Its own claim window does not bound the key: the key has its own expiry.
-// Any other phase (revoked, rejected, unknown) ends the key at once.
+// The approval keeps the key alive while it is approved or held by a device,
+// and never past the approval's own effective end. Any other phase (revoked,
+// rejected, unknown) ends the key at once.
 const SOURCE_LIVE_PHASES: ReadonlySet<string> = new Set([SHARED_APPROVED, SHARED_ACTIVE]);
 const sourceSelect = { ...sharedDeviceStandingSelect, status: true, claimDeadlineAt: true, expiresAt: true } as const;
 type SourceRow = Prisma.MemberAgentConnectionGetPayload<{ select: typeof sourceSelect }>;
+
+// The approval's effective end, in the phase semantics the connection already
+// uses: an approval not yet claimed lives until its claim deadline; one held by
+// a device lives until the device's absolute expiry (the claim window no longer
+// applies once claimed). Missing means the approval cannot carry a key.
+function sourceEndpoint(source: Pick<SourceRow, "status" | "claimDeadlineAt" | "expiresAt">): number | null {
+  const end = source.status === SHARED_APPROVED ? source.claimDeadlineAt
+    : source.status === SHARED_ACTIVE ? source.expiresAt : null;
+  return end ? end.getTime() : null;
+}
 
 async function readKeyStanding(tx: Prisma.TransactionClient, key: KeyRow, audience: string, now: Date) {
   if (key.family !== SHARED_BUSINESS_READ_RESOURCE || key.status !== PERSONAL_KEY_ACTIVE || key.revokedAt || key.expiresAt <= now) return null;
@@ -78,27 +90,29 @@ async function readKeyStanding(tx: Prisma.TransactionClient, key: KeyRow, audien
   if (!source || !SOURCE_LIVE_PHASES.has(source.status) || source.resourceType !== key.family
     || source.userId !== key.userId || source.workspaceId !== key.workspaceId || source.membershipId !== key.membershipId
     || source.clientType !== key.clientType || source.destinationPolicyRef !== key.destinationPolicyRef) return null;
+  const endpoint = sourceEndpoint(source);
+  if (endpoint === null || endpoint <= now.getTime()) return null;
   const standing = await readSharedDeviceStanding(tx, source, audience, now);
   if (!standing || !sameGenerations(key, standing.generations)) return null;
   const scopes = readStoredPersonalKeyScopes(key.scopesJson).filter((scope) => standing.identity.scopes.includes(scope));
   if (scopes.length === 0) return null;
   const identity: AiDeviceIdentity = { ...standing.identity, connectionId: key.id, scopes };
-  return { identity, notAfter: Math.min(standing.notAfter, key.expiresAt.getTime()), generations: standing.generations };
+  return { identity, notAfter: Math.min(standing.notAfter, key.expiresAt.getTime(), endpoint), generations: standing.generations };
 }
 
 // A key may be generated only from an approval that is itself live now.
 async function readGenerationSource(tx: Prisma.TransactionClient, source: SourceRow, audience: string, now: Date) {
-  const windowOpen = (source.status === SHARED_APPROVED && source.claimDeadlineAt && source.claimDeadlineAt > now)
-    || (source.status === SHARED_ACTIVE && source.expiresAt && source.expiresAt > now);
-  if (source.resourceType !== SHARED_BUSINESS_READ_RESOURCE || !windowOpen) return null;
-  return readSharedDeviceStanding(tx, source, audience, now);
+  const endpoint = sourceEndpoint(source);
+  if (source.resourceType !== SHARED_BUSINESS_READ_RESOURCE || endpoint === null || endpoint <= now.getTime()) return null;
+  const standing = await readSharedDeviceStanding(tx, source, audience, now);
+  return standing && { ...standing, notAfter: Math.min(standing.notAfter, endpoint) };
 }
 
 // For the gateway's introspection: a key's exchanged access credential, or null.
 export async function readPersonalKeyAccessIdentity(tx: Prisma.TransactionClient, accessDigest: string, audience: string, now: Date) {
   if (!readPersonalKeyConfig()) return null;
   const token = await tx.personalAccessKeyToken.findUnique({ where: { accessDigest }, include: { key: true } });
-  if (!token || token.audience !== audience || token.expiresAt <= now || token.key.version !== token.keyVersion) return null;
+  if (!token || token.evictedAt || token.audience !== audience || token.expiresAt <= now || token.key.version !== token.keyVersion) return null;
   const standing = await readKeyStanding(tx, token.key, audience, now);
   if (!standing) return null;
   return { identity: standing.identity, exp: Math.floor(Math.min(token.expiresAt.getTime(), standing.notAfter) / 1000) };
@@ -194,7 +208,10 @@ export async function generatePersonalKey(input: GenerateInput) {
   return { key: minted.value, ...serializePersonalKey(row, "active") };
 }
 
-export type PersonalKeyState = "active" | "suspended" | "expired" | "revoked";
+// "source_ended": the approval the key came from was revoked, rejected or ran
+// out, so the key can never work again; "suspended": anything else in its
+// standing (member, password, policy) currently refuses it.
+export type PersonalKeyState = "active" | "suspended" | "source_ended" | "expired" | "revoked";
 
 export function serializePersonalKey(row: KeyRow, state: PersonalKeyState) {
   return {
@@ -208,6 +225,17 @@ export function serializePersonalKey(row: KeyRow, state: PersonalKeyState) {
 
 const LIST_LIMIT = 50;
 
+async function readKeyState(tx: Prisma.TransactionClient, row: KeyRow, audience: string, now: Date): Promise<PersonalKeyState> {
+  if (row.status === PERSONAL_KEY_REVOKED) return "revoked";
+  if (row.expiresAt <= now) return "expired";
+  if (await readKeyStanding(tx, row, audience, now)) return "active";
+  const source = await tx.memberAgentConnection.findUnique({
+    where: { id: row.sourceConnectionId }, select: { status: true, claimDeadlineAt: true, expiresAt: true },
+  });
+  const endpoint = source && SOURCE_LIVE_PHASES.has(source.status) ? sourceEndpoint(source) : null;
+  return endpoint === null || endpoint <= now.getTime() ? "source_ended" : "suspended";
+}
+
 // The member's own keys in their current workspace, and the approvals they may
 // generate a key from now. Never a digest, never a key.
 export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date }) {
@@ -218,15 +246,11 @@ export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date })
     await loadSession(tx, input, now, false);
     const rows = await tx.personalAccessKey.findMany({
       where: { workspaceId: input.workspaceId, userId: input.userId },
-      orderBy: [{ issuedAt: "desc" }, { id: "desc" }], take: LIST_LIMIT,
+      // Active rows first, so revoked history never pushes a usable key out of the page.
+      orderBy: [{ status: "asc" }, { issuedAt: "desc" }, { id: "desc" }], take: LIST_LIMIT,
     });
     const keys = [];
-    for (const row of rows) {
-      const state: PersonalKeyState = row.status === PERSONAL_KEY_REVOKED ? "revoked"
-        : row.expiresAt <= now ? "expired"
-          : await readKeyStanding(tx, row, config.audience, now) ? "active" : "suspended";
-      keys.push(serializePersonalKey(row, state));
-    }
+    for (const row of rows) keys.push(serializePersonalKey(row, await readKeyState(tx, row, config.audience, now)));
     const candidates = await tx.memberAgentConnection.findMany({
       where: { workspaceId: input.workspaceId, userId: input.userId, resourceType: SHARED_BUSINESS_READ_RESOURCE,
         status: { in: [SHARED_APPROVED, SHARED_ACTIVE] } },
@@ -285,11 +309,15 @@ export type PersonalKeyExchangeAnswer = {
   identity: AiDeviceIdentity;
 };
 
-export async function exchangePersonalKey(input: { key: string; hostDigest: string; now?: Date }): Promise<PersonalKeyExchangeAnswer | null> {
+export async function exchangePersonalKey(
+  input: { key: string; hostDigest: string; source?: string | null; now?: Date },
+): Promise<PersonalKeyExchangeAnswer | null> {
   const config = readPersonalKeyConfig();
   if (!config) throw new PersonalKeyError("disabled");
   if (!readAiDeviceIntrospectionCredential()) throw new PersonalKeyError("unavailable", 1);
   const keyDigest = digestAiDeviceSecret(input.key);
+  const bucket = (input.source && seatDeviceSourceBucket(input.source)) || "unknown";
+  const sourceDigest = digestAiDeviceSecret(`personal-key-source:${bucket}`);
   return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<PersonalKeyExchangeAnswer | null> => {
     const row = await tx.personalAccessKey.findUnique({ where: { keyDigest } });
     const now = await aiDeviceNow(tx, input.now);
@@ -309,26 +337,47 @@ export async function exchangePersonalKey(input: { key: string; hostDigest: stri
     }
     const standing = await readKeyStanding(tx, row, config.audience, now);
     if (!standing) return null;
+    // Retained rows (evicted ones included) until expiry are the exchange budget,
+    // the same way pairing keeps spent rows so cancelling cannot evade its budget.
     await tx.personalAccessKeyToken.deleteMany({ where: { keyId: row.id, expiresAt: { lte: now } } });
+    const fromSource = await tx.personalAccessKeyToken.count({ where: { keyId: row.id, sourceDigest } });
+    const fromKey = await tx.personalAccessKeyToken.count({ where: { keyId: row.id } });
+    if (fromSource >= PERSONAL_KEY_EXCHANGES_PER_SOURCE || fromKey >= PERSONAL_KEY_EXCHANGES_PER_KEY) {
+      const oldest = await tx.personalAccessKeyToken.findFirst({
+        where: fromSource >= PERSONAL_KEY_EXCHANGES_PER_SOURCE ? { keyId: row.id, sourceDigest } : { keyId: row.id },
+        orderBy: { expiresAt: "asc" }, select: { expiresAt: true },
+      });
+      throw new PersonalKeyError("rate_limited", Math.max(1, Math.ceil(((oldest?.expiresAt ?? now).getTime() - now.getTime()) / 1000)));
+    }
+    // Every command line is a new process with no cached credential: a full key
+    // evicts its oldest live credential instead of refusing, so live access
+    // stays bounded at four.
     const live = await tx.personalAccessKeyToken.findMany({
-      where: { keyId: row.id }, select: { expiresAt: true }, orderBy: { expiresAt: "asc" },
+      where: { keyId: row.id, evictedAt: null }, select: { accessDigest: true }, orderBy: [{ issuedAt: "asc" }, { accessDigest: "asc" }],
     });
-    if (live.length >= PERSONAL_KEY_MAX_LIVE_TOKENS) {
-      throw new PersonalKeyError("rate_limited", Math.max(1, Math.ceil((live[0].expiresAt.getTime() - now.getTime()) / 1000)));
+    for (const stale of live.slice(0, Math.max(0, live.length - PERSONAL_KEY_MAX_LIVE_TOKENS + 1))) {
+      await tx.$executeRaw`
+        UPDATE \`PersonalAccessKeyToken\` SET evictedAt = ${now}
+         WHERE accessDigest = ${stale.accessDigest} AND evictedAt IS NULL`;
     }
     const writeTime = await aiDeviceNow(tx, input.now);
     const expiresIn = Math.min(PERSONAL_KEY_ACCESS_TTL, Math.floor((standing.notAfter - writeTime.getTime()) / 1000));
     if (expiresIn < 1) return null;
     const access = mintAiDeviceSecret("access");
     await tx.personalAccessKeyToken.create({ data: {
-      accessDigest: access.digest, keyId: row.id, keyVersion: row.version, audience: config.audience,
+      accessDigest: access.digest, keyId: row.id, keyVersion: row.version, audience: config.audience, sourceDigest,
       issuedAt: writeTime, expiresAt: new Date(writeTime.getTime() + expiresIn * 1000),
     } });
-    const touched = await tx.personalAccessKey.updateMany({
-      where: { id: row.id, version: row.version, status: PERSONAL_KEY_ACTIVE },
-      data: { lastUsedAt: writeTime, ...(row.hostDigest === null && { hostDigest: input.hostDigest }) },
-    });
-    if (touched.count !== 1) throw new PersonalKeyError("state_conflict");
+    // Native UPDATEs carrying the pre-state (see revokeKeyInTx). The first
+    // exchange binds the host only while no host is bound yet.
+    const touched = row.hostDigest === null
+      ? await tx.$executeRaw`
+        UPDATE \`PersonalAccessKey\` SET lastUsedAt = ${writeTime}, hostDigest = ${input.hostDigest}
+         WHERE id = ${row.id} AND version = ${row.version} AND status = ${PERSONAL_KEY_ACTIVE} AND hostDigest IS NULL`
+      : await tx.$executeRaw`
+        UPDATE \`PersonalAccessKey\` SET lastUsedAt = ${writeTime}
+         WHERE id = ${row.id} AND version = ${row.version} AND status = ${PERSONAL_KEY_ACTIVE} AND hostDigest = ${row.hostDigest}`;
+    if (touched !== 1) throw new PersonalKeyError("state_conflict");
     if (row.hostDigest === null) {
       await writeAuditLog({
         workspaceId: row.workspaceId, userId: row.userId, actor: "Personal access key", actorType: "USER",
