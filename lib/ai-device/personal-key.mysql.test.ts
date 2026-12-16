@@ -7,10 +7,12 @@ import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { authenticateMemberMcpToken, decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import { digestAiDeviceSecret } from "./device-contract";
-import { readAiDeviceIdentity } from "./grants";
+import { claimAiDevice, readAiDeviceIdentity } from "./grants";
+import { requestAiDevicePairing } from "./pairing";
 import { introspectAiDeviceRequest } from "./introspection";
 import { exchangePersonalKey, generatePersonalKey, listPersonalKeys, revokePersonalKey, PersonalKeyError } from "./personal-key";
 import { PERSONAL_KEY_EXCHANGES_PER_SOURCE, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_PREFIX } from "./personal-key-contract";
+import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -354,5 +356,96 @@ mysql("personal access keys", () => {
     expect(audits.length).toBeGreaterThan(0);
     expect(JSON.stringify(audits)).not.toContain(generated.key);
     expect(JSON.stringify(audits)).not.toContain(digestAiDeviceSecret(generated.key));
+  });
+
+  // Unified access U11: the terminal lists and revokes with a shared read access credential.
+  // A device paired with the member's password: Core's own claim path, with the website binding step stood in by
+  // the bound row it writes (the website step has its own tests).
+  let deviceNetwork = 0;
+  async function pairedDevice(member: Member) {
+    const source = await approvedSource(member);
+    const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: source } });
+    const pair = await requestAiDevicePairing({ clientType: "codex", source: `198.18.${++deviceNetwork}.7`, deviceLabel: "Fixture device", now });
+    const user = await db.user.findUniqueOrThrow({ where: { id: member.actor.userId } });
+    const membership = await db.membership.findUniqueOrThrow({ where: { id: member.membershipId } });
+    await db.aiDevicePairing.update({
+      where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) },
+      data: { status: "bound", boundConnectionId: connection.id, boundVersion: connection.version, codeDigest: null,
+        passwordSetAt: user.passwordSetAt, membershipJoinedAt: membership.joinedAt },
+    });
+    const claimed = await claimAiDevice(pair.pollSecret, now);
+    if (claimed.status !== "claimed") throw new Error("Fixture device was not claimed");
+    return { connectionId: source, accessToken: claimed.accessToken };
+  }
+
+  it("lets a key's credential list only that key, and a paired device list all of the member's keys", async () => {
+    const member = await newMember();
+    const first = await generate(member, await approvedSource(member));
+    const second = await generate(member, await approvedSource(member));
+    const fromKey = await exchangePersonalKey({ key: first.key, hostDigest: hostA, now });
+    const other = await newMember();
+    const othersKey = await generate(other, await approvedSource(other));
+
+    const viaKey = await listPersonalKeysForTerminal({ accessToken: fromKey!.accessToken, now });
+    expect(viaKey.keys.map((key) => [key.id, key.current])).toEqual([[first.id, true]]);
+    expect(viaKey.keys[0]).toMatchObject({ prefix: first.prefix, state: "active" });
+
+    const device = await pairedDevice(member);
+    const viaDevice = await listPersonalKeysForTerminal({ accessToken: device.accessToken, now });
+    const ids = viaDevice.keys.map((key) => key.id);
+    expect(ids).toEqual(expect.arrayContaining([first.id, second.id]));
+    expect(ids).not.toContain(othersKey.id);
+    expect(viaDevice.keys.every((key) => key.current === false)).toBe(true);
+
+    for (const secret of [first.key, second.key, digestAiDeviceSecret(first.key), fromKey!.accessToken, device.accessToken]) {
+      expect(JSON.stringify([viaKey, viaDevice])).not.toContain(secret);
+    }
+    await expect(listPersonalKeysForTerminal({ accessToken: first.key, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    await revokeAll(member);
+    await revokeAll(other);
+  });
+
+  it("lets a key's credential revoke only its own key, and records who acted by reference", async () => {
+    const member = await newMember();
+    const mine = await generate(member, await approvedSource(member));
+    const sibling = await generate(member, await approvedSource(member));
+    const access = (await exchangePersonalKey({ key: mine.key, hostDigest: hostA, now }))!.accessToken;
+    const other = await newMember();
+    const othersKey = await generate(other, await approvedSource(other));
+    for (const keyId of [othersKey.id, sibling.id]) {
+      await expect(revokePersonalKeyForTerminal({ accessToken: access, keyId, now })).rejects.toMatchObject({ code: "not_found" });
+    }
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: othersKey.id } })).status).toBe("active");
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: sibling.id } })).status).toBe("active");
+
+    const answer = await revokePersonalKeyForTerminal({ accessToken: access, keyId: mine.id, now });
+    expect(answer.key).toMatchObject({ id: mine.id, state: "revoked", current: true });
+    expect(await readAiDeviceIdentity(access, now)).toBeNull();
+    await expect(listPersonalKeysForTerminal({ accessToken: access, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: mine.id, actionType: "PERSONAL_ACCESS_KEY_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({
+      reason: "member_revoked", channel: "terminal", actorCredential: "personal_key", actorConnectionId: mine.id,
+    });
+    expect(audit.payload).not.toContain(access);
+    expect(audit.payload).not.toContain(digestAiDeviceSecret(access));
+    await revokeAll(member);
+    await revokeAll(other);
+  });
+
+  it("lets a paired device revoke any of the member's own keys, never twice and never after the member left", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const first = await generate(member, source);
+    const second = await generate(member, source);
+    const device = await pairedDevice(member);
+    await revokePersonalKeyForTerminal({ accessToken: device.accessToken, keyId: second.id, now });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: second.id, actionType: "PERSONAL_ACCESS_KEY_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({ actorCredential: "device", actorConnectionId: device.connectionId });
+    await expect(revokePersonalKeyForTerminal({ accessToken: device.accessToken, keyId: second.id, now })).rejects.toMatchObject({ code: "state_conflict" });
+    const access = (await exchangePersonalKey({ key: first.key, hostDigest: hostA, now }))!.accessToken;
+    await db.membership.update({ where: { id: member.membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    await expect(revokePersonalKeyForTerminal({ accessToken: access, keyId: first.id, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    await expect(revokePersonalKeyForTerminal({ accessToken: device.accessToken, keyId: first.id, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("active");
   });
 });
