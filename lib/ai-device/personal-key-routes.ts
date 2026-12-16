@@ -81,6 +81,6 @@ export async function handlePersonalKeyTerminalRequest(request: Request) {
     if (body.data.action === "list") return Response.json(await listPersonalKeysForTerminal({ accessToken }), { headers });
     return Response.json(await revokePersonalKeyForTerminal({ accessToken, keyId: body.data.keyId }), { headers });
   } catch (error) {
-    return failure(error, headers);
+    return failure(error, headers, "terminal");
   }
 }
