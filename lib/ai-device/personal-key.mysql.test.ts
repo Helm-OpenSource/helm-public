@@ -11,6 +11,7 @@ import { readAiDeviceIdentity } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
 import { exchangePersonalKey, generatePersonalKey, listPersonalKeys, revokePersonalKey, PersonalKeyError } from "./personal-key";
 import { PERSONAL_KEY_PREFIX } from "./personal-key-contract";
+import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -277,5 +278,56 @@ mysql("personal access keys", () => {
     expect(audits.length).toBeGreaterThan(0);
     expect(JSON.stringify(audits)).not.toContain(generated.key);
     expect(JSON.stringify(audits)).not.toContain(digestAiDeviceSecret(generated.key));
+  });
+
+  // Unified access U11: the terminal lists and revokes with a shared read access credential.
+  it("lets the terminal list its own keys by prefix only, marking the key its credential came from", async () => {
+    const first = await generate(self(), await approvedSource());
+    const second = await generate(self(), await approvedSource());
+    const fromKey = await exchangePersonalKey({ key: first.key, hostDigest: hostA, now });
+    const other = await newMember();
+    const othersKey = await generate(other, await approvedSource(other));
+    const listed = await listPersonalKeysForTerminal({ accessToken: fromKey!.accessToken, now });
+    const ids = listed.keys.map((key) => key.id);
+    expect(ids).toEqual(expect.arrayContaining([first.id, second.id]));
+    expect(ids).not.toContain(othersKey.id);
+    expect(listed.keys.find((key) => key.id === first.id)).toMatchObject({ prefix: first.prefix, state: "active", current: true });
+    expect(listed.keys.find((key) => key.id === second.id)).toMatchObject({ current: false });
+    for (const secret of [first.key, second.key, digestAiDeviceSecret(first.key), fromKey!.accessToken]) {
+      expect(JSON.stringify(listed)).not.toContain(secret);
+    }
+    await expect(listPersonalKeysForTerminal({ accessToken: first.key, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    await revokeAll(self());
+    await revokeAll(other);
+  });
+
+  it("lets the terminal revoke only the member's own active key, ending its credentials at once", async () => {
+    const mine = await generate(self(), await approvedSource());
+    const access = (await exchangePersonalKey({ key: mine.key, hostDigest: hostA, now }))!.accessToken;
+    const other = await newMember();
+    const othersKey = await generate(other, await approvedSource(other));
+    await expect(revokePersonalKeyForTerminal({ accessToken: access, keyId: othersKey.id, now })).rejects.toMatchObject({ code: "not_found" });
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: othersKey.id } })).status).toBe("active");
+
+    const answer = await revokePersonalKeyForTerminal({ accessToken: access, keyId: mine.id, now });
+    expect(answer.key).toMatchObject({ id: mine.id, state: "revoked", current: true });
+    expect(await readAiDeviceIdentity(access, now)).toBeNull();
+    await expect(listPersonalKeysForTerminal({ accessToken: access, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: mine.id, actionType: "PERSONAL_ACCESS_KEY_REVOKED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({ reason: "member_revoked", channel: "terminal" });
+    await revokeAll(other);
+  });
+
+  it("refuses the terminal once the member has left, and refuses a revoked key twice", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const first = await generate(member, source);
+    const second = await generate(member, source);
+    const access = (await exchangePersonalKey({ key: first.key, hostDigest: hostA, now }))!.accessToken;
+    await revokePersonalKeyForTerminal({ accessToken: access, keyId: second.id, now });
+    await expect(revokePersonalKeyForTerminal({ accessToken: access, keyId: second.id, now })).rejects.toMatchObject({ code: "state_conflict" });
+    await db.membership.update({ where: { id: member.membershipId }, data: { status: MembershipStatus.INACTIVE } });
+    await expect(revokePersonalKeyForTerminal({ accessToken: access, keyId: first.id, now })).rejects.toMatchObject({ code: "reauthentication_required" });
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("active");
   });
 });

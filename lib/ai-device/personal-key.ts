@@ -208,6 +208,22 @@ export function serializePersonalKey(row: KeyRow, state: PersonalKeyState) {
 
 const LIST_LIMIT = 50;
 
+// The member's newest keys in one workspace with their current state; shared by the website and the terminal.
+export async function readOwnKeys(tx: Prisma.TransactionClient, owner: { workspaceId: string; userId: string }, audience: string, now: Date) {
+  const rows = await tx.personalAccessKey.findMany({
+    where: { workspaceId: owner.workspaceId, userId: owner.userId },
+    orderBy: [{ issuedAt: "desc" }, { id: "desc" }], take: LIST_LIMIT,
+  });
+  const keys = [];
+  for (const row of rows) {
+    const state: PersonalKeyState = row.status === PERSONAL_KEY_REVOKED ? "revoked"
+      : row.expiresAt <= now ? "expired"
+        : await readKeyStanding(tx, row, audience, now) ? "active" : "suspended";
+    keys.push(serializePersonalKey(row, state));
+  }
+  return keys;
+}
+
 // The member's own keys in their current workspace, and the approvals they may
 // generate a key from now. Never a digest, never a key.
 export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date }) {
@@ -216,17 +232,7 @@ export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date })
   return db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     await loadSession(tx, input, now, false);
-    const rows = await tx.personalAccessKey.findMany({
-      where: { workspaceId: input.workspaceId, userId: input.userId },
-      orderBy: [{ issuedAt: "desc" }, { id: "desc" }], take: LIST_LIMIT,
-    });
-    const keys = [];
-    for (const row of rows) {
-      const state: PersonalKeyState = row.status === PERSONAL_KEY_REVOKED ? "revoked"
-        : row.expiresAt <= now ? "expired"
-          : await readKeyStanding(tx, row, config.audience, now) ? "active" : "suspended";
-      keys.push(serializePersonalKey(row, state));
-    }
+    const keys = await readOwnKeys(tx, input, config.audience, now);
     const candidates = await tx.memberAgentConnection.findMany({
       where: { workspaceId: input.workspaceId, userId: input.userId, resourceType: SHARED_BUSINESS_READ_RESOURCE,
         status: { in: [SHARED_APPROVED, SHARED_ACTIVE] } },
@@ -261,7 +267,7 @@ export async function revokePersonalKey(input: PersonalKeyActor & { keyId: strin
   }, TX), retries);
 }
 
-async function revokeKeyInTx(tx: Prisma.TransactionClient, row: KeyRow, now: Date, by: string) {
+export async function revokeKeyInTx(tx: Prisma.TransactionClient, row: KeyRow, now: Date, by: string) {
   // One atomic UPDATE carrying the pre-state: Prisma's updateMany on MySQL drops the predicate from the write, so
   // its count could not prove the key was still active at this version.
   const changed = await tx.$executeRaw`

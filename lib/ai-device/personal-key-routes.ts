@@ -2,6 +2,7 @@ import "server-only";
 
 import { InvalidBody, readJson } from "@/lib/seat-device/device-routes";
 import { personalKeySchemas, readPersonalKeyConfig } from "./personal-key-contract";
+import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 import {
   PersonalKeyError, exchangePersonalKey, generatePersonalKey, listPersonalKeys, personalKeyErrorStatus, revokePersonalKey,
   type PersonalKeyActor,
@@ -49,6 +50,24 @@ export async function handlePersonalKeyExchangeRequest(request: Request) {
     if (!input.success) throw new PersonalKeyError("invalid_input");
     const answer = await exchangePersonalKey(input.data);
     return answer ? Response.json(answer, { headers }) : Response.json({ error: { code: "unauthenticated" } }, { status: 401, headers });
+  } catch (error) {
+    return failure(error, headers);
+  }
+}
+
+// Terminal: list and revoke one's own keys with a shared read access credential (unified access U11). The terminal
+// confirms a revocation itself before it calls; this route still revokes only the caller's own key.
+export async function handlePersonalKeyTerminalRequest(request: Request) {
+  if (!readPersonalKeyConfig()) return notFound();
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  try {
+    const bearer = personalKeySchemas.terminalBearer.safeParse(request.headers.get("authorization") ?? "");
+    if (!bearer.success) throw new PersonalKeyError("reauthentication_required");
+    const accessToken = bearer.data.slice("Bearer ".length);
+    const body = personalKeySchemas.terminal.safeParse(await readJson(request));
+    if (!body.success) throw new PersonalKeyError("invalid_input");
+    if (body.data.action === "list") return Response.json(await listPersonalKeysForTerminal({ accessToken }), { headers });
+    return Response.json(await revokePersonalKeyForTerminal({ accessToken, keyId: body.data.keyId }), { headers });
   } catch (error) {
     return failure(error, headers);
   }
