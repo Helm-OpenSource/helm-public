@@ -1,0 +1,52 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261216100000_ai_device_unified_pairing",
+  "summary": {
+    "zh": "新增两张表：统一终端登录的配对记录，以及每条连接上次输口令绑定时的范围快照。两项开关默认关闭。关闭时新路由答 404，现有两条配对路径不读也不写这两张表；现有两类领取的条件更新改成了单条带前置状态的语句，写入条件与结果不变。",
+    "en": "Adds two tables: unified terminal sign-in pairings, and the scopes each connection was last bound with after a password. Both switches default off. While off the new routes answer 404 and the two existing pairing paths neither read nor write these tables; the existing claims now make their conditional update as one statement carrying the pre-state, with the same conditions and results."
+  },
+  "ddl": [
+    { "table": "AiDeviceUnifiedPairing", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false },
+    { "table": "AiDeviceOneClickBaseline", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "回滚只回退代码或关掉开关，保留两张表；旧代码不读也不写它们。未领取的统一配对在十分钟内过期。",
+      "en": "Roll back the code or turn the switches off and keep both tables; earlier code neither reads nor writes them. Unclaimed unified pairings expire within ten minutes."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_AI_UNIFIED_LOGIN_ENABLED",
+      "codeDefault": "false",
+      "enablePrerequisites": [
+        {
+          "zh": "迁移已应用；网页数据库身份能读写两张新表；共享只读设备通道已开启并验收。",
+          "en": "Apply the migration; the website database role can read and write both new tables; the shared-read device channel is on and accepted."
+        }
+      ]
+    },
+    {
+      "key": "HELM_AI_ONE_CLICK_CONFIRM_ENABLED",
+      "codeDefault": "false",
+      "enablePrerequisites": [
+        {
+          "zh": "统一登录已开启；确认页禁止被嵌入的响应头已部署并验收；Chrome、Firefox、Safari 三种浏览器的回环交回已验收；工作区白名单只含只读范围，由部署写入，且部署写白名单须留审计；管理员在设置页保存工作区设置会把白名单清空，届时全部回到要口令，须由部署重新写入。",
+          "en": "Unified sign-in is on; the confirmation page's anti-framing headers are deployed and accepted; the loopback hand-back is accepted in Chrome, Firefox and Safari; the workspace allowlist holds read-only scopes only, is written by the deployment, and every deployment write is audited. An administrator saving workspace settings clears the allowlist, which returns every confirmation to the password until the deployment writes it again."
+        }
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "开关关闭时，统一配对和领取路由答 404；现有两条配对不读不写新表，配对和领取照旧。",
+      "en": "With the switches off the unified pairing and claim routes answer 404; the existing two pairing paths do not touch the new tables, and pairing and claiming work as before."
+    },
+    {
+      "zh": "开启统一登录后，一次配对只确认一次即可分别领取只读和业务两份凭据；未开免口令时确认必须输口令。",
+      "en": "With unified sign-in on, one pairing confirmed once claims the shared-read and business credentials separately; without one-click the confirmation requires the password."
+    }
+  ]
+}

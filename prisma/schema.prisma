@@ -1402,6 +1402,47 @@ model AiDevicePairing {
   @@index([sourceDigest, expiresAt])
 }
 
+/// One terminal sign-in that binds the member's approved shared-read and
+/// business connections in a single website confirmation. Each family keeps
+/// its own AiDevicePairing child (own audience, client type and claim rules);
+/// the children's poll secrets are never issued, so only this row claims them.
+model AiDeviceUnifiedPairing {
+  id                String    @id @default(cuid())
+  pollDigest        String    @unique @db.Char(64)
+  codeDigest        String?   @unique @db.Char(64)
+  deviceLabel       String    @db.VarChar(80)
+  sharedClientType  String    @db.VarChar(32)
+  sharedPairingId   String?   @unique
+  businessPairingId String?   @unique
+  sourceDigest      String    @db.Char(64)
+  /// Loopback address the terminal bound before pairing; the only redirect target.
+  callbackUri       String?   @db.VarChar(64)
+  /// PKCE S256 challenge sent with the pairing request.
+  codeChallenge     String?   @db.Char(43)
+  status            String    @db.VarChar(16)
+  /// Decided by the server at binding: confirmed without retyping the password.
+  oneClick          Boolean   @default(false)
+  receiptDigest     String?   @unique @db.Char(64)
+  receiptExpiresAt  DateTime?
+  userId            String?
+  workspaceId       String?
+  lastPollAt        DateTime?
+  version           Int       @default(0)
+  createdAt         DateTime
+  expiresAt         DateTime
+
+  @@index([expiresAt])
+  @@index([sourceDigest, expiresAt])
+}
+
+/// The scopes a connection was last bound with after the member typed their
+/// password. A one-click confirmation may bind at most these scopes again.
+model AiDeviceOneClickBaseline {
+  connectionId String   @id
+  scopesJson   String   @db.Text
+  recordedAt   DateTime
+}
+
 /// One operation awaiting the terminal operator's website confirmation.
 model BusinessActionConfirmation {
   id                  String    @id @default(cuid())

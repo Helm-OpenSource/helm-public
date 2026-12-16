@@ -36,7 +36,7 @@ export function sameGenerations(stored: Generations, live: Generations) {
     (stored.passwordSetAt?.getTime() ?? null) === (live.passwordSetAt?.getTime() ?? null);
 }
 
-type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };
+export type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
   const config = readAiDeviceConfig();
@@ -56,6 +56,17 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
       if (changed.count !== 1) throw new AiDeviceError("state_conflict");
       return { status: "pending" };
     }
+    return claimBoundAiDevicePairInTx(tx, pair, config, now, fixtureTime);
+  }, TX), retries);
+}
+
+type Pairing = Prisma.AiDevicePairingGetPayload<object>;
+
+// Issues the credential for a pairing already bound on the website. Callers
+// hold a Serializable transaction and have already checked the poll.
+export async function claimBoundAiDevicePairInTx(
+  tx: Prisma.TransactionClient, pair: Pairing, config: { audience: string }, now: Date, fixtureTime?: Date,
+): Promise<Claim> {
     if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
     if (!connection || connection.status !== SHARED_APPROVED || connection.version !== pair.boundVersion
@@ -81,19 +92,17 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
     const claimDeadline = Math.min(connection.claimDeadlineAt.getTime(), pair.expiresAt.getTime(), notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    const paired = await tx.aiDevicePairing.updateMany({
-      where: { id: pair.id, status: "bound", version: pair.version, expiresAt: { gt: writeTime } },
-      data: { status: "claimed", lastPollAt: now, version: { increment: 1 } },
-    });
-    if (paired.count !== 1) throw new AiDeviceError("state_conflict");
-    const activated = await tx.memberAgentConnection.updateMany({
-      where: {
-        id: connection.id, status: SHARED_APPROVED, resourceType: SHARED_BUSINESS_READ_RESOURCE,
-        version: connection.version, claimDeadlineAt: { gt: writeTime },
-      },
-      data: { status: SHARED_ACTIVE, expiresAt, issuedAt: now, version: { increment: 1 } },
-    });
-    if (activated.count !== 1) throw new AiDeviceError("state_conflict");
+    // The conditional-update guard cannot see the caller's transaction, so this
+    // is one statement whose own WHERE carries the pre-state.
+    const paired = await tx.$executeRaw`UPDATE AiDevicePairing
+      SET status = 'claimed', lastPollAt = ${now}, version = version + 1
+      WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
+    if (paired !== 1) throw new AiDeviceError("state_conflict");
+    const activated = await tx.$executeRaw`UPDATE MemberAgentConnection
+      SET status = ${SHARED_ACTIVE}, expiresAt = ${expiresAt}, issuedAt = ${now}, version = version + 1, updatedAt = ${new Date()}
+      WHERE id = ${connection.id} AND status = ${SHARED_APPROVED} AND resourceType = ${SHARED_BUSINESS_READ_RESOURCE}
+        AND version = ${connection.version} AND claimDeadlineAt > ${writeTime}`;
+    if (activated !== 1) throw new AiDeviceError("state_conflict");
     const access = mintAiDeviceSecret("access");
     const refresh = mintAiDeviceSecret("refresh");
     await tx.aiDeviceGrant.create({ data: {
@@ -111,7 +120,6 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
     return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
-  }, TX), retries);
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
