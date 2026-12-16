@@ -39,6 +39,7 @@ describe("shared AI device boundary", () => {
   it("accepts only the closed storage class and derives the 24-hour cap in Core", () => {
     const base = { clientType: "codex", deviceLabel: "Fixture computer" };
     expect(aiDeviceSchemas.pair.safeParse({ ...base, storageClass: "linux-file" }).success).toBe(true);
+    expect(aiDeviceSchemas.pair.safeParse({ ...base, storageClass: "linux-secret-service" }).success).toBe(true);
     for (const storageClass of ["LINUX-FILE", "linux_file", "keychain", "", 24, null, { ttl: 86400 }]) {
       expect(aiDeviceSchemas.pair.safeParse({ ...base, storageClass }).success, String(storageClass)).toBe(false);
     }
@@ -47,6 +48,7 @@ describe("shared AI device boundary", () => {
     const paired = new Date("2026-12-16T00:00:00.000Z");
     expect(AI_DEVICE_LINUX_FILE_TTL).toBe(86400);
     expect(storageClassNotAfter("linux-file", paired)).toBe(paired.getTime() + 86400_000);
+    expect(storageClassNotAfter("linux-secret-service", paired)).toBe(paired.getTime() + 86400_000);
     expect(storageClassNotAfter(null, paired)).toBe(Number.POSITIVE_INFINITY);
     expect(storageClassNotAfter("keychain", paired)).toBe(Number.POSITIVE_INFINITY);
     expect(storageAnswer(null, paired)).toEqual({});

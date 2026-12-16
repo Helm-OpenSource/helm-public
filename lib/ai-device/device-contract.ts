@@ -10,18 +10,21 @@ export const AI_DEVICE_ACCESS_TTL = 900;
 export const AI_DEVICE_ABSOLUTE_TTL = 30 * 86400;
 export const AI_DEVICE_MAX_ACTIVE_PER_MEMBER = 3;
 
-// Where a terminal keeps its refresh credential, declared when it pairs. A
-// plain file on Linux is the weakest store, so Core caps that grant's absolute
-// lifetime at 24 hours from pairing; refreshes never extend it. The value is
-// Core's own, never taken from the request.
-export const AI_DEVICE_STORAGE_CLASSES = ["linux-file"] as const;
+// Where a terminal keeps its refresh credential, declared when it pairs. On
+// Linux (a plain file, or the desktop Secret Service when the deployment opts
+// in) Core caps that grant's absolute lifetime at 24 hours from pairing;
+// refreshes never extend it. The value is Core's own, never taken from the request.
+export const AI_DEVICE_STORAGE_CLASSES = ["linux-file", "linux-secret-service"] as const;
 export type AiDeviceStorageClass = (typeof AI_DEVICE_STORAGE_CLASSES)[number];
 export const AI_DEVICE_LINUX_FILE_TTL = 24 * 3600;
 
 // The latest absolute end a grant may have for its declared storage, in epoch
 // milliseconds; unbounded when nothing (or an unknown value) was declared.
+const isStorageClass = (value: string | null): value is AiDeviceStorageClass =>
+  (AI_DEVICE_STORAGE_CLASSES as readonly (string | null)[]).includes(value);
+
 export function storageClassNotAfter(storageClass: string | null, pairedAt: Date) {
-  return storageClass === "linux-file" ? pairedAt.getTime() + AI_DEVICE_LINUX_FILE_TTL * 1000 : Number.POSITIVE_INFINITY;
+  return isStorageClass(storageClass) ? pairedAt.getTime() + AI_DEVICE_LINUX_FILE_TTL * 1000 : Number.POSITIVE_INFINITY;
 }
 
 // Separate opaque credential families; none is accepted by D1 or member MCP.
@@ -81,7 +84,7 @@ export type AiDeviceGrantAnswer = {
 } & AiDeviceStorageAnswer;
 
 export function storageAnswer(storageClass: string | null, expiresAt: Date): AiDeviceStorageAnswer {
-  return storageClass === "linux-file" ? { storageClass, refreshExpiresAt: expiresAt.toISOString() } : {};
+  return isStorageClass(storageClass) ? { storageClass, refreshExpiresAt: expiresAt.toISOString() } : {};
 }
 
 export function readAiDeviceConfig(env: Readonly<Record<string, string | undefined>> = process.env) {
