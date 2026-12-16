@@ -376,7 +376,7 @@ export function SettingsClient({
   showSeatDevices = false,
   showMailboxEntry = false,
   showAiAccess = false,
-  passwordResetMemberIds = [],
+  managedReset = false,
   activationMemberIds = [],
 }: SettingsClientProps) {
   const [selfPasswordOpen, setSelfPasswordOpen] = useState(false);
@@ -2711,7 +2711,7 @@ export function SettingsClient({
         { key: "permissions", label: english ? "Team management" : "团队管理", children: (
           <div className="flex min-w-0 flex-col gap-4">
             <TeamPermissionsCard
-              passwordResetMemberIds={passwordResetMemberIds}
+              managedReset={managedReset}
               activationMemberIds={activationMemberIds}
               activeMembershipRole={data.organizationSummary.activeMembershipRole}
               activeOwnerCount={activeOwnerCount}

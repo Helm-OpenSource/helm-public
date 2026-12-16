@@ -24,10 +24,10 @@ Open **Settings → Workspace → Login password** to change your own password. 
 本人改密位于「设置 → 工作区 → 登录密码」。旧书签 `/account/security` 会跳转到该区块。修改成功后请重新登录。
 
 - Self change requires an active, unscoped membership, active workspace and live PASSWORD session, plus the current password.
-- Owner can reset another active member of the same workspace. Admin can reset non-Owner/non-Admin members. Open Reset password on the eligible member’s row in **Settings → Team management** and enter your own current password to confirm. The same list offers First activation on eligible invited member rows when first activation is enabled.
-- Global identities with any non-inactive membership in another workspace are excluded from administrative reset. Use self change for these identities. Invited/passwordless users continue through first activation.
+- Owner can reset another active member of the same workspace. Admin can reset non-Owner/non-Admin members. Open Reset password on the member’s row to see eligibility or the reason for refusal in **Settings → Team management** and enter your own current password to confirm. The same list offers First activation on eligible invited member rows when first activation is enabled.
+- Shared accounts default to self change. A deployment may register a managed reset policy at server bootstrap. Only the designated workspace’s Owner/Admin can look up a seat by exact sign-in email. Every non-inactive membership must be active, unrestricted, a Member or Operator, and covered by the policy. Submission checks the policy again in the write transaction. Invited/passwordless users continue through first activation.
 - New passwords follow the existing 8–256 character policy with letters and digits. Unchanged passwords are refused. There is no automatic delivery, forced-change flag, recovery link or external message. Direct administrator-set passwords are intentional: members decide whether to change them again. Private delivery does not attest that the member has taken control.
-- 管理员在「设置 → 团队管理」的对应成员行重置密码，或为符合条件的受邀成员发放首次激活凭证。重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。管理员不能重置其他组织的账号；Admin 不能重置 Owner 或其他 Admin。
+- 管理员在「设置 → 团队管理」的对应成员行重置密码，或为符合条件的受邀成员发放首次激活凭证。重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。点击「重置密码」后才显示不可操作的原因。「编辑成员」直接在列表操作。Admin 不能重置 Owner 或其他 Admin。仅配置了统一管理策略的指定工作区管理员或所有者可通过完整登录邮箱查找授权范围内的跨工作区坐席。
 
 ## Atomicity and failure behavior / 原子性与失败行为
 

@@ -10,6 +10,9 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamPermissionsCard } from "@/features/settings/components/permissions-settings";
 
+const check = vi.hoisted(() => vi.fn());
+vi.mock("@/features/auth/password-actions", () => ({ checkResetAction: check, changePasswordAction: vi.fn() }));
+
 function render(element: ReactElement) {
   return testRender(element, {
     wrapper: ({ children }: PropsWithChildren) =>
@@ -126,6 +129,7 @@ beforeEach(() => {
 });
 
 beforeEach(() => {
+  check.mockResolvedValue({ ok: true, membershipId: "m-1", email: "target@example.test" });
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
     unobserve() {}
@@ -154,7 +158,6 @@ describe("team permissions member goal profile", () => {
         {...baseProps}
         canManageMembers
         english
-        passwordResetMemberIds={["m-1"]}
       />,
     );
 
@@ -164,6 +167,26 @@ describe("team permissions member goal profile", () => {
     await waitFor(() =>
       expect(within(dialog).getByLabelText("My current password", { exact: true })).toBeVisible(),
     );
+  });
+
+  it("only explains refusal inside the dialog", async () => {
+    check.mockResolvedValue({ ok: false, reason: "shared" });
+    render(<TeamPermissionsCard {...baseProps} canManageMembers />);
+    expect(screen.queryByText(/账号关联多个工作区/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "重置密码" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByText(/账号关联多个工作区/)).toBeVisible());
+    expect(dialog.querySelector("input")).toBeNull();
+  });
+
+  it("uses exact email lookup from the managed workspace", async () => {
+    render(<TeamPermissionsCard {...baseProps} canManageMembers managedReset />);
+    await userEvent.click(screen.getByRole("button", { name: "跨工作区重置密码" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText("登录邮箱"), "target@example.test");
+    await userEvent.click(within(dialog).getByRole("button", { name: /查\s*找/ }));
+    expect(check).toHaveBeenCalledWith({ email: "target@example.test" });
+    expect(await within(dialog).findByLabelText("我的当前密码")).toBeInTheDocument();
   });
 
   it("opens the selected member from a read-only table", async () => {
@@ -180,8 +203,8 @@ describe("team permissions member goal profile", () => {
       ["成员", "职位", "角色", "分组", "状态", "操作"],
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await userEvent.click(within(table).getByRole("button", { name: "更多操作" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "编辑成员" }));
+    expect(within(table).queryByRole("button", { name: "更多操作" })).toBeNull();
+    await userEvent.click(within(table).getByRole("button", { name: "编辑成员" }));
     await waitFor(() => expect(within(screen.getByRole("dialog")).getByText("编辑成员 · 管理员")).toBeVisible());
     expect(screen.getByText("目标与职责")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "保存目标与职责" })).toBeInTheDocument();
