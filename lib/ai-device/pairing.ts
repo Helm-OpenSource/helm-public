@@ -20,7 +20,8 @@ import {
 
 export class AiDeviceError extends Error {
   constructor(readonly code: "disabled" | "invalid_input" | "rate_limited" | "state_conflict" | "unavailable"
-    | "forbidden" | "pairing_code_invalid" | "password_invalid" | "reauthentication_required", readonly retryAfter?: number) {
+    | "forbidden" | "pairing_code_invalid" | "password_invalid" | "reauthentication_required" | "password_required",
+    readonly retryAfter?: number) {
     super(code);
   }
 }
@@ -31,6 +32,30 @@ const MAX_REQUESTS_PER_BUCKET = 10;
 const MAX_REQUESTS_GLOBAL = 300;
 
 type PairingInput = { deviceLabel: string; source: string | null; now?: Date };
+
+// Children of a unified pairing are written already bound, under this source
+// digest; the unified row itself carries the request budget, so they never count.
+export const UNIFIED_CHILD_SOURCE = digestAiDeviceSecret("ai-device-unified-child");
+
+// One request budget for both pairing tables: a unified pairing counts once.
+// Expired rows are retained until here so cancellation cannot evade it.
+export async function enforcePairingBudgetInTx(tx: Prisma.TransactionClient, sourceDigest: string, now: Date, expiresAt: Date) {
+  await tx.aiDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
+  await tx.aiDeviceUnifiedPairing.deleteMany({ where: { expiresAt: { lte: now } } });
+  const own = { sourceDigest: { not: UNIFIED_CHILD_SOURCE } };
+  const sourceCount = await tx.aiDevicePairing.count({ where: { sourceDigest } })
+    + await tx.aiDeviceUnifiedPairing.count({ where: { sourceDigest } });
+  const totalCount = await tx.aiDevicePairing.count({ where: own }) + await tx.aiDeviceUnifiedPairing.count();
+  if (sourceCount < MAX_REQUESTS_PER_BUCKET && totalCount < MAX_REQUESTS_GLOBAL) return;
+  const where = sourceCount >= MAX_REQUESTS_PER_BUCKET ? { sourceDigest } : own;
+  const oldest = [
+    await tx.aiDevicePairing.findFirst({ where, orderBy: { expiresAt: "asc" }, select: { expiresAt: true } }),
+    await tx.aiDeviceUnifiedPairing.findFirst({
+      where: sourceCount >= MAX_REQUESTS_PER_BUCKET ? { sourceDigest } : {}, orderBy: { expiresAt: "asc" }, select: { expiresAt: true },
+    }),
+  ].reduce((first, row) => (row && row.expiresAt < first ? row.expiresAt : first), expiresAt);
+  throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((oldest.getTime() - now.getTime()) / 1000)));
+}
 
 export async function requestAiDevicePairing(input: PairingInput & { clientType: MemberMcpClientType }) {
   const config = readAiDeviceConfig();
@@ -57,19 +82,7 @@ export async function createDevicePairing(
     const polling = mintPoll();
     try {
       await runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
-        // Retain spent rows until expiry so cancellation cannot evade the
-        // budget. The indexed expiry window also bounds retained rows.
-        await tx.aiDevicePairing.deleteMany({ where: { expiresAt: { lte: now } } });
-        const sourceCount = await tx.aiDevicePairing.count({ where: { sourceDigest } });
-        const totalCount = await tx.aiDevicePairing.count();
-        if (sourceCount >= MAX_REQUESTS_PER_BUCKET || totalCount >= MAX_REQUESTS_GLOBAL) {
-          const oldest = await tx.aiDevicePairing.findFirst({
-            where: sourceCount >= MAX_REQUESTS_PER_BUCKET ? { sourceDigest } : {},
-            orderBy: { expiresAt: "asc" },
-            select: { expiresAt: true },
-          });
-          throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil(((oldest?.expiresAt ?? expiresAt).getTime() - now.getTime()) / 1000)));
-        }
+        await enforcePairingBudgetInTx(tx, sourceDigest, now, expiresAt);
         await tx.aiDevicePairing.create({
           data: {
             pollDigest: polling.digest,

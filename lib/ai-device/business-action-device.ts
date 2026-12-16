@@ -112,7 +112,7 @@ export async function requestBusinessActionPairing(input: { deviceLabel: string;
   return createDevicePairing(config, () => mintBusinessActionSecret("poll"), { ...input, clientType: OPERATOR_CLI_CLIENT_TYPE });
 }
 
-const BUSINESS_ACTION: PairingFamily = {
+export const BUSINESS_ACTION: PairingFamily = {
   config: readBusinessActionConfig,
   async approved(tx, row, audience, now) {
     const standing = await readBusinessActionCredentialStanding(tx, row, audience, now);
@@ -148,16 +148,16 @@ export type BusinessActionGrantAnswer = {
   identity: BusinessActionIdentity;
 };
 
-type Claim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
+export type BusinessClaim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 // One live session per approval. The approval is not consumed: once a session
 // has ended (expired, logged out, or invalidated by a password change or
 // membership re-entry) a new password-confirmed pairing replaces its grant row,
 // and the ended session's tokens can never match again.
-export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
+export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<BusinessClaim> {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
-  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<Claim> => {
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<BusinessClaim> => {
     const pair = await tx.aiDevicePairing.findUnique({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } });
     const now = await aiDeviceNow(tx, fixtureTime);
     if (!pair || pair.expiresAt <= now || pair.audience !== config.audience || pair.status === "claimed") return { status: "expired" };
@@ -172,6 +172,16 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       if (changed.count !== 1) throw new AiDeviceError("state_conflict");
       return { status: "pending" };
     }
+    return claimBoundBusinessActionPairInTx(tx, pair, config, now, fixtureTime);
+  }, TX), retries);
+}
+
+// Issues the session for a pairing already bound on the website. Callers hold
+// a Serializable transaction and have already checked the poll.
+export async function claimBoundBusinessActionPairInTx(
+  tx: Prisma.TransactionClient, pair: Prisma.AiDevicePairingGetPayload<object>,
+  config: { audience: string }, now: Date, fixtureTime?: Date,
+): Promise<BusinessClaim> {
     if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
     const standing = connection && connection.version === pair.boundVersion && connection.clientType === pair.clientType
@@ -186,11 +196,12 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    const paired = await tx.aiDevicePairing.updateMany({
-      where: { id: pair.id, status: "bound", version: pair.version, expiresAt: { gt: writeTime } },
-      data: { status: "claimed", lastPollAt: now, version: { increment: 1 } },
-    });
-    if (paired.count !== 1) throw new AiDeviceError("state_conflict");
+    // One atomic statement carrying the pre-state: the caller's transaction is
+    // not visible here, so the write itself must prove the row was unchanged.
+    const paired = await tx.$executeRaw`UPDATE AiDevicePairing
+      SET status = 'claimed', lastPollAt = ${now}, version = version + 1
+      WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
+    if (paired !== 1) throw new AiDeviceError("state_conflict");
     // Its retired refresh digests go with it (cascade).
     if (previous) await tx.aiDeviceGrant.delete({ where: { id: previous.id, version: previous.version } });
     const access = mintBusinessActionSecret("access");
@@ -210,7 +221,6 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
     return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
-  }, TX), retries);
 }
 
 type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";
