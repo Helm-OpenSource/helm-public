@@ -861,6 +861,16 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-ai-access-list.mysql.test.ts
 
+      - name: Verify own terminal session end receipts against MySQL
+        env:
+          HELM_SESSION_RECEIPT_MYSQL_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-session-receipt.mysql.test.ts
+
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 
@@ -868,7 +878,31 @@ jobs:
         env:
           MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
           HELM_CONFIRMATION_MYSQL_TEST: '1'
-        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts --config vitest.public.config.ts
+        run: npx vitest run lib/ai-device/business-action-confirmation.mysql.test.ts lib/ai-device/business-action-confirmation-website.mysql.test.ts --config vitest.public.config.ts
+
+      - name: Verify confirmed blocker and commitment status changes against MySQL
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+          LLM_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          IFS= read -r root_password <"${RUNNER_TEMP}/helm-delta-events-root"
+          fixture_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${fixture_password}"
+          printf '%s\n' "${fixture_password}" |
+            bash scripts/core-memory-status-fixture-grants.sh "${HELM_CI_MYSQL_DATABASE}" % with-commitment |
+            MYSQL_PWD="${root_password}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          fixture_identity="helm_memory_status_fixture:${fixture_password}"
+          export HELM_MEMORY_STATUS_DATABASE_URL="mysql://${fixture_identity}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          unset root_password fixture_password fixture_identity
+          export MEMBER_MCP_DATABASE_URL="$DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false \
+            lib/ai-device/business-action-blocker-status.mysql.test.ts \
+            lib/ai-device/business-action-blocker-evolution.mysql.test.ts \
+            lib/ai-device/business-action-commitment-status.mysql.test.ts
 
       - name: Verify terminal workspace reads against MySQL
         env:
@@ -913,6 +947,12 @@ jobs:
         run: |
           export MEMORY_CORRECTION_DATABASE_URL="${DATABASE_URL:?}"
           npx vitest run lib/memory/correction.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
+
+      - name: Verify external member business action standing and connection decisions against MySQL
+        env:
+          MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
+          HELM_EXTERNAL_STANDING_MYSQL_TEST: '1'
+        run: npx vitest run lib/ai-device/business-action-external-standing.mysql.test.ts lib/ai-device/business-action-external-connections.mysql.test.ts --config vitest.public.config.ts
 
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
@@ -1710,6 +1750,7 @@ jobs:
             mysql --host=127.0.0.1 --protocol=tcp --user=root --batch \
             <"${bootstrap_sql}"
           rm -f "${bootstrap_sql}"
+          (umask 077; printf '%s\n' "${root_password}" > "${RUNNER_TEMP}/helm-member-fixture-root")
           credential="${HELM_CI_MYSQL_USER}:${app_password}"
           url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
           [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
@@ -1742,7 +1783,21 @@ jobs:
         run: npm run test:member-gateway:mysql
 
       - name: Verify the member MCP access chain against MySQL
-        run: npm run test:member-mcp:mysql
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          IFS= read -r fixture_root < "${RUNNER_TEMP}/helm-member-fixture-root"
+          rm -f "${RUNNER_TEMP}/helm-member-fixture-root"
+          fixture_credential="$(openssl rand -hex 24)"
+          echo "::add-mask::${fixture_credential}"
+          printf '%s\n' "${fixture_credential}" |
+            bash scripts/core-memory-status-fixture-grants.sh "${HELM_CI_MYSQL_DATABASE}" % with-commitment |
+            MYSQL_PWD="${fixture_root}" docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" \
+              mysql --host=127.0.0.1 --protocol=tcp --user=root --batch
+          fixture_identity="helm_memory_status_fixture:${fixture_credential}"
+          HELM_MEMORY_STATUS_DATABASE_URL="mysql://${fixture_identity}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4" \
+            npm run test:member-mcp:mysql
 
       - name: Roll back, re-apply and replay the seat device migration
         env:
@@ -2021,6 +2076,16 @@ jobs:
           HELM_AUTH_MEMBER_ACTIVATION_ENABLED: 'true'
           HELM_SEAT_DEVICE_AUTH_ENABLED: 'true'
         run: npx playwright test tests/e2e/password-management.spec.ts
+      - name: Member access catalog browser regression
+        env:
+          PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'
+          APP_URL: https://issuer.example.test
+          HELM_MEMBER_MCP_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_ENABLED: 'true'
+          HELM_BUSINESS_ACTION_RESOURCE: https://terminal.example.test/business-actions
+          HELM_SHARED_AI_DEVICE_ENABLED: 'true'
+          HELM_SHARED_AI_DEVICE_RESOURCE: https://gateway.example.test:8743/mcp
+        run: npx playwright test tests/e2e/member-access-catalog.spec.ts
       - name: Password management browser regression (default configuration)
         env:
           PLAYWRIGHT_WEBSERVER_TIMEOUT_MS: '600000'

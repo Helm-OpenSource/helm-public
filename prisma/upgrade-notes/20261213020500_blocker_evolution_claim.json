@@ -1,0 +1,47 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261213020500_blocker_evolution_claim",
+  "summary": {
+    "zh": "在阻碍状态回执上增加可空的演进处理认领时间。现有回执保持原值，新列初始为 NULL。",
+    "en": "Adds a nullable evolution-claim timestamp to blocker status receipts. Existing receipt values are preserved and the new column starts as NULL."
+  },
+  "ddl": [
+    {
+      "table": "BlockerStatusWriteReceipt",
+      "existingTable": true,
+      "algorithm": "INSTANT",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "停止依赖该列的演进进程后可回退应用。保留认领和完成时间，以便核对已开始但未完成的处理。",
+      "en": "Stop the evolution process that uses the column before rolling back the application. Retain claim and completion timestamps to reconcile work that started without completing."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "HELM_MEMORY_EVOLUTION_DATABASE_URL",
+      "codeDefault": "",
+      "enablePrerequisites": [
+        {
+          "zh": "仅在独立派生进程中配置。先应用回执迁移并核实派生账号与网站和状态办理账号均不同。刷新结果未明时保留待核，勿重放原业务。",
+          "en": "Configure only in the separate evolution worker. Apply the receipt migrations first and verify that its database identity differs from the website and status service identities. Keep uncertain refreshes pending for reconciliation without replaying the original action."
+        }
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "在同版本 MySQL 的隔离库确认 ALTER 实际算法及元数据锁，并核对现有回执的新列为 NULL、既有内容保持原值。",
+      "en": "Rehearse the ALTER on an isolated database running the same MySQL version. Confirm the chosen algorithm and metadata locking, then verify that existing receipts retain their values and have NULL in the new column."
+    },
+    {
+      "zh": "验证同一回执只有一个并发处理者可以认领，并且只有持久化完成时间后才报告完成。",
+      "en": "Verify that only one concurrent worker claims a receipt and that completion is reported only after the completion timestamp is durable."
+    }
+  ]
+}

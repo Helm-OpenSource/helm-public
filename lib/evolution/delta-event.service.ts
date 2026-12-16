@@ -26,21 +26,23 @@ function asActorType(value?: ActorType | string | null) {
   return String(value);
 }
 
+function deltaData(input: CreateDeltaEventInput): Prisma.DeltaEventUncheckedCreateInput {
+  return {
+    workspaceId: input.workspaceId,
+    actorType: asActorType(input.actorType),
+    actorId: input.actorId ?? undefined,
+    eventType: input.eventType,
+    objectType: input.objectType,
+    objectId: input.objectId,
+    sourceType: input.sourceType ?? undefined,
+    sourceId: input.sourceId ?? undefined,
+    payload: input.payload ? jsonStringify(input.payload) : undefined,
+    importance: input.importance ?? 50,
+  };
+}
+
 export async function createDeltaEvent(input: CreateDeltaEventInput, client?: Prisma.TransactionClient) {
-  const created = await (client ?? db).deltaEvent.create({
-    data: {
-      workspaceId: input.workspaceId,
-      actorType: asActorType(input.actorType),
-      actorId: input.actorId ?? undefined,
-      eventType: input.eventType,
-      objectType: input.objectType,
-      objectId: input.objectId,
-      sourceType: input.sourceType ?? undefined,
-      sourceId: input.sourceId ?? undefined,
-      payload: input.payload ? jsonStringify(input.payload) : undefined,
-      importance: input.importance ?? 50,
-    },
-  });
+  const created = await (client ?? db).deltaEvent.create({ data: deltaData(input) });
 
   // Callers composing a durable transaction already record their primary audit.
   // The separate best-effort analytics client must stay outside that transaction.
@@ -131,8 +133,8 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
   previousStatus?: string | null;
   nextStatus: string;
   title: string;
-}, client?: Prisma.TransactionClient) {
-  return createDeltaEvent({
+}, client?: Prisma.TransactionClient, receiptOnly = false) {
+  const data = {
     workspaceId: input.workspaceId,
     actorId: input.actorId,
     actorType: input.actorType,
@@ -149,7 +151,10 @@ export async function recordCommitmentDelta(input: DeltaActorContext & {
       nextStatus: input.nextStatus,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  }, client);
+  };
+  return client && receiptOnly
+    ? client.deltaEvent.create({ data: deltaData(data), select: { id: true } })
+    : createDeltaEvent(data, client);
 }
 
 export async function recordBlockerDelta(input: DeltaActorContext & {
@@ -160,8 +165,8 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
   title: string;
   severity?: number;
   resolutionNote?: string | null;
-}, client?: Prisma.TransactionClient) {
-  return createDeltaEvent({
+}, client?: Prisma.TransactionClient, receiptOnly = false) {
+  const data = {
     workspaceId: input.workspaceId,
     actorId: input.actorId,
     actorType: input.actorType,
@@ -184,7 +189,10 @@ export async function recordBlockerDelta(input: DeltaActorContext & {
       resolutionNote: input.resolutionNote ?? null,
       relatedOpportunityId: input.relatedOpportunityId ?? null,
     },
-  }, client);
+  };
+  return client && receiptOnly
+    ? client.deltaEvent.create({ data: deltaData(data), select: { id: true } })
+    : createDeltaEvent(data, client);
 }
 
 export async function recordMemoryCorrectionDelta(input: DeltaActorContext & {

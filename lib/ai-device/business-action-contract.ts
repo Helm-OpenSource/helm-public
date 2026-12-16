@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
+import { isExternalMemberScopeKey } from "@/lib/auth/external-member-scope-key";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { BUSINESS_ACTION_RESOURCE } from "./access-contract";
 import { digestAiDeviceSecret } from "./device-contract";
@@ -46,6 +47,17 @@ const capabilityIds = (max: number) => z.array(z.string().refine(isCapabilityId)
   .refine((ids) => new Set(ids).size === ids.length);
 
 export const requestedCapabilitiesSchema = capabilityIds(MAX_REQUESTED_CAPABILITIES);
+export const offeredBusinessActionCapabilitiesSchema = capabilityIds(MAX_OFFERED_CAPABILITIES);
+
+// Legacy arrays belong to internal members. The external form binds a
+// request to its member surface. Approval retains the same capabilities and
+// surface, and the connection status determines when they can be used.
+export const BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA = "helm.business-action-external-approval/v1";
+const externalApprovalSchema = z.object({
+  schema: z.literal(BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA),
+  externalScope: z.string().refine(isExternalMemberScopeKey),
+  capabilities: requestedCapabilitiesSchema,
+}).strict();
 
 export const businessActionRequestSchema = z.object({
   action: z.literal("request"),
@@ -59,7 +71,7 @@ export const businessActionRequestSchema = z.object({
 // checks the format. The policy is written by the deployment, never by members.
 const policySchema = z.object({
   businessActionAccess: z.literal(true),
-  businessActionCapabilities: capabilityIds(MAX_OFFERED_CAPABILITIES),
+  businessActionCapabilities: offeredBusinessActionCapabilitiesSchema,
 });
 
 export type BusinessActionPolicy = { capabilities: readonly string[] };
@@ -73,13 +85,22 @@ export function readBusinessActionPolicy(raw: string | null | undefined): Busine
   }
 }
 
-export function readStoredBusinessActionScopes(raw: string) {
+export function readStoredBusinessActionApproval(raw: string) {
   try {
-    const scopes = requestedCapabilitiesSchema.safeParse(JSON.parse(raw));
-    return scopes.success ? scopes.data : [];
+    const stored: unknown = JSON.parse(raw);
+    if (Array.isArray(stored)) {
+      const internal = requestedCapabilitiesSchema.safeParse(stored);
+      return internal.success ? { capabilities: internal.data, externalScope: null } : null;
+    }
+    const external = externalApprovalSchema.safeParse(stored);
+    return external.success ? { capabilities: external.data.capabilities, externalScope: external.data.externalScope } : null;
   } catch {
-    return [];
+    return null;
   }
+}
+
+export function readStoredBusinessActionScopes(raw: string) {
+  return readStoredBusinessActionApproval(raw)?.capabilities ?? [];
 }
 
 // What a connection may do right now: approved for it and still offered by the
@@ -93,19 +114,28 @@ export function grantedBusinessCapabilities(stored: readonly string[], policy: B
 export const BUSINESS_ACTION_AUDIENCE_PATH = "/business-actions";
 export const BUSINESS_ACTION_VERIFICATION_PATH = "/operator-device";
 
+export function readBusinessActionAudience(raw: string | undefined): string | null {
+  if (!raw || raw.length > 191) return null;
+  try {
+    const resource = new URL(raw);
+    if (resource.href !== raw || resource.protocol !== "https:" || resource.username || resource.password ||
+      resource.pathname !== BUSINESS_ACTION_AUDIENCE_PATH || resource.search || resource.hash) return null;
+    return resource.href;
+  } catch {
+    return null;
+  }
+}
+
 // Off unless both deployment switches are on and the audience is one canonical
 // HTTPS URL. The member connection management surface sits behind
 // HELM_MEMBER_MCP_ENABLED, so this channel cannot be on without it.
 export function readBusinessActionConfig(env: Readonly<Record<string, string | undefined>> = process.env) {
   if (env.HELM_MEMBER_MCP_ENABLED !== "true" || env.HELM_BUSINESS_ACTION_ENABLED !== "true") return null;
+  const audience = readBusinessActionAudience(env.HELM_BUSINESS_ACTION_RESOURCE);
+  if (!audience) return null;
   try {
     const issuer = resolveTrustedPublicOrigin(env);
-    const raw = env.HELM_BUSINESS_ACTION_RESOURCE;
-    if (!raw || raw.length > 191) return null;
-    const resource = new URL(raw);
-    if (resource.href !== raw || resource.protocol !== "https:" || resource.username || resource.password ||
-      resource.pathname !== BUSINESS_ACTION_AUDIENCE_PATH || resource.search || resource.hash) return null;
-    return { issuer, audience: resource.href, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
+    return { issuer, audience, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
   } catch {
     return null;
   }

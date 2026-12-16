@@ -466,6 +466,11 @@ enum EdgeBriefAudience {
   PLAYER_COACH
 }
 
+enum EdgeBriefGenerationAction {
+  GENERATE
+  REFRESH
+}
+
 enum CompositionFailureClass {
   CONTEXT_MISS
   TOOL_MISS
@@ -1753,6 +1758,8 @@ model Workspace {
   memoryDistillationCandidates             MemoryDistillationCandidate[]
   commitments                              Commitment[]
   blockers                                 Blocker[]
+  commitmentStatusWriteReceipts CommitmentStatusWriteReceipt[]
+  blockerStatusWriteReceipts BlockerStatusWriteReceipt[]
   meetingMemoryWriteReceipts                MeetingMemoryWriteReceipt[]
   briefingSnapshots                        BriefingSnapshot[]
   recommendationLogs                       RecommendationLog[]
@@ -1827,6 +1834,7 @@ model Workspace {
   problemSpaces                            ProblemSpace[]
   driAssignments                           DriAssignment[]
   edgeBriefs                               EdgeBrief[]
+  edgeBriefGenerationReceipts              EdgeBriefGenerationReceipt[]
   compositionFailures                      CompositionFailure[]
   capabilityCatalogEntries                 CapabilityCatalogEntry[]
   promptCacheTelemetryItems                PromptCacheTelemetry[]
@@ -3686,6 +3694,7 @@ model EdgeBrief {
   title            String
   summary          String            @db.LongText
   markdown         String            @db.LongText
+  projectionJson   String?           @db.Text
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   workspace        Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -3694,6 +3703,29 @@ model EdgeBrief {
 
   @@index([workspaceId, runtimeSessionId, createdAt])
   @@index([workspaceId, audience, createdAt])
+}
+
+// Immutable operation receipts remain readable for their original actor and connection.
+model EdgeBriefGenerationReceipt {
+  id              String                    @id @default(cuid())
+  workspaceId     String
+  actorUserId     String
+  actorBinding    String
+  operationDigest String                    @db.Char(64)
+  requestDigest   String                    @db.Char(64)
+  problemSpaceId  String
+  briefId         String
+  audience        EdgeBriefAudience
+  action          EdgeBriefGenerationAction
+  briefCreatedAt  DateTime
+  briefUpdatedAt  DateTime
+  revision        String                    @db.Char(64)
+  projection      String                    @db.Text
+  createdAt       DateTime                  @default(now())
+  workspace       Workspace                 @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "EdgeBriefGeneration_workspace_fkey")
+
+  @@unique([workspaceId, actorBinding, operationDigest], map: "EdgeBriefGeneration_workspace_actor_op_key")
+  @@index([workspaceId, problemSpaceId, createdAt], map: "EdgeBriefGeneration_workspace_problem_time_idx")
 }
 
 model CompositionFailure {
@@ -6446,6 +6478,44 @@ model Blocker {
   @@index([workspaceId, relatedMeetingId, createdAt, id], map: "Blocker_workspace_meeting_created_idx")
   @@index([workspaceId, relatedOpportunityId])
   @@index([workspaceId, severity])
+}
+
+model BlockerStatusWriteReceipt {
+  id                   String        @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  connectionId         String
+  operationDigest      String        @db.Char(64)
+  payloadDigest        String        @db.Char(64)
+  blockerId            String
+  status               BlockerStatus
+  revision             String        @db.Char(64)
+  resolvedAt           DateTime?
+  createdAt            DateTime      @default(now())
+  evolutionStartedAt   DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "BlockerStatusWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "BlockerStatusWrite_workspace_actor_op_key")
+}
+
+model CommitmentStatusWriteReceipt {
+  id                   String        @id @default(cuid())
+  workspaceId          String
+  actorUserId          String
+  connectionId         String
+  operationDigest      String        @db.Char(64)
+  payloadDigest        String        @db.Char(64)
+  commitmentId            String
+  status               CommitmentStatus
+  revision             String        @db.Char(64)
+  fulfilledAt           DateTime?
+  createdAt            DateTime      @default(now())
+  evolutionStartedAt   DateTime?
+  evolutionRefreshedAt DateTime?
+  workspace            Workspace     @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "CommitmentStatusWrite_workspace_fkey")
+
+  @@unique([workspaceId, actorUserId, operationDigest], map: "CommitmentStatusWrite_workspace_actor_op_key")
 }
 
 enum MeetingMemoryRecordKind {

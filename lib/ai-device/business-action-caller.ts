@@ -36,6 +36,17 @@ export const OPPORTUNITY_CSV_ROUTES = {
   result: "imports/csv/opportunities:GET",
 } as const;
 
+export const MEETING_CSV_CAPABILITIES = {
+  preview: "platform.meeting-csv.preview",
+  import: "platform.meeting-csv.run",
+  result: "platform.meeting-csv.result",
+} as const;
+export const MEETING_CSV_ROUTES = {
+  preview: "imports/csv/meetings/preview:POST",
+  import: "imports/csv/meetings:POST",
+  result: "imports/csv/meetings:GET",
+} as const;
+
 export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.freeze({
   "evolution/delta-events:GET": "platform.evolution-delta-events.list",
   [CONTACT_CSV_ROUTES.preview]: CONTACT_CSV_CAPABILITIES.preview,
@@ -44,12 +55,22 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   [OPPORTUNITY_CSV_ROUTES.preview]: OPPORTUNITY_CSV_CAPABILITIES.preview,
   [OPPORTUNITY_CSV_ROUTES.import]: OPPORTUNITY_CSV_CAPABILITIES.import,
   [OPPORTUNITY_CSV_ROUTES.result]: OPPORTUNITY_CSV_CAPABILITIES.result,
+  [MEETING_CSV_ROUTES.preview]: MEETING_CSV_CAPABILITIES.preview,
+  [MEETING_CSV_ROUTES.import]: MEETING_CSV_CAPABILITIES.import,
+  [MEETING_CSV_ROUTES.result]: MEETING_CSV_CAPABILITIES.result,
   "evolution/insights:GET": "platform.evolution-insights.list",
   "evolution/patterns:GET": "platform.evolution-patterns.list",
   "evolution/skill-suggestions:GET": "platform.skill-suggestion.list",
   "evolution/strategy-suggestions:GET": "platform.strategy-suggestion.list",
   "blockers:GET": "platform.blocker.list",
   "commitments:GET": "platform.commitment.list",
+  "blockers/[id]/terminal-status:GET": "platform.blocker.status-read",
+  "blockers/[id]/terminal-status:POST": "platform.blocker.change-status",
+  "blockers/[id]/terminal-resolve:POST": "platform.blocker.resolve",
+  "blockers/references:GET": "platform.blocker.references",
+  "commitments/[id]/terminal-status:GET": "platform.commitment.status-read",
+  "commitments/[id]/terminal-status:POST": "platform.commitment.change-status",
+  "commitments/references:GET": "platform.commitment.references",
   "meetings/[id]/blockers:POST": "platform.meeting-blocker.create",
   "meetings/[id]/commitments:POST": "platform.meeting-commitment.create",
   "meetings/[id]/memory-result:GET": "platform.meeting-memory.result",
@@ -62,12 +83,15 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "helm-v2/runtime/player-coach/queue:GET": "platform.runtime-player-coach.queue",
   "helm-v2/runtime/problem-spaces:GET": "platform.runtime-problem-space.list",
   "helm-v2/runtime/problem-spaces/[id]/brief:GET": "platform.runtime-problem-space.brief",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:POST": "platform.runtime-problem-space.brief-generate",
+  "helm-v2/runtime/problem-spaces/[id]/brief/generate:GET": "platform.runtime-problem-space.brief-generation-result",
   "helm-v2/runtime/reflection/jobs:GET": "platform.runtime-reflection-job.list",
   "helm-v2/runtime/session-trace:GET": "platform.runtime-session.trace",
   "llm/logs:GET": "platform.llm-log.list",
   "memory/facts:GET": "platform.memory-fact.list",
   "memory/timeline:GET": "platform.memory.timeline",
   "settings/member-agent-connections/mine:GET": "platform.ai-access.list",
+  "settings/member-agent-connections/session-receipt:GET": "platform.ai-access.session-receipt",
   "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
   "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",

@@ -19,10 +19,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type { BusinessLoopGapSummary } from "@/lib/operating-system/operating-gap";
 import { buildBusinessFirstSummaryItems } from "@/lib/presentation/business-first-surface-contract";
 import { buildBusinessLoopGapReadout } from "@/lib/presentation/business-loop-gap-readout";
-import { previewCsvImportAction, runCsvImportAction, workspaceCsvBrowserStateAction } from "@/features/imports/actions";
+import { previewCsvImportAction, runCsvImportAction, workspaceCsvBrowserStateAction, type CsvWebResult } from "@/features/imports/actions";
+import type { MeetingCsvImportReceipt } from "@/lib/imports/workspace-csv.service";
 
 type ImportType = "contacts" | "opportunities" | "meetings";
-type DurableImportType = Exclude<ImportType, "meetings">;
+
 
 type ImportsClientProps = {
   crmSummary: {
@@ -83,10 +84,13 @@ type ImportsSummaryConnection = {
 const isDefined = <T,>(value: T | undefined): value is T => value !== undefined;
 type CsvRecovery = { contentHash: string; operationKey: string };
 type CsvRecoveryState = CsvRecovery & { state: "in_progress" | "partial" | "complete" | null };
-const csvPrefixes = { contacts: "contact-csv", opportunities: "opportunity-csv" } as const;
-const csvRecoveryKey = (type: DurableImportType, scope: string, entry: string) => `helm:${csvPrefixes[type]}:v2:${scope}:${entry}`;
+const csvPrefixes = { contacts: "contact-csv", opportunities: "opportunity-csv", meetings: "meeting-csv" } as const;
+function csvOperationFinished(type: ImportType, state: CsvRecoveryState["state"]) {
+  return state === "complete" || (type === "meetings" && state === "partial");
+}
+const csvRecoveryKey = (type: ImportType, scope: string, entry: string) => `helm:${csvPrefixes[type]}:v2:${scope}:${entry}`;
 
-function readRecoveryEntry(type: DurableImportType, key: string): CsvRecovery | null {
+function readRecoveryEntry(type: ImportType, key: string): CsvRecovery | null {
   const stored = localStorage.getItem(key);
   if (!stored) return null;
   const value: unknown = JSON.parse(stored);
@@ -101,13 +105,13 @@ function readRecoveryEntry(type: DurableImportType, key: string): CsvRecovery | 
   return { contentHash: value.contentHash, operationKey: value.operationKey };
 }
 
-function readCsvRecovery(type: DurableImportType, scope: string, contentHash?: string) {
+function readCsvRecovery(type: ImportType, scope: string, contentHash?: string) {
   const current = readRecoveryEntry(type, csvRecoveryKey(type, scope, contentHash ?? "latest"));
   const recovery = current ?? (type === "contacts" ? readRecoveryEntry(type, `helm:contact-csv:v1:${scope}`) : null);
   return !contentHash || recovery?.contentHash === contentHash ? recovery : null;
 }
 
-function saveCsvRecovery(type: DurableImportType, scope: string, recovery: CsvRecovery) {
+function saveCsvRecovery(type: ImportType, scope: string, recovery: CsvRecovery) {
   const data = JSON.stringify(recovery);
   localStorage.setItem(csvRecoveryKey(type, scope, recovery.contentHash), data);
   localStorage.setItem(csvRecoveryKey(type, scope, "latest"), data);
@@ -133,25 +137,12 @@ export function ImportsClient({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [csvRecovery, setCsvRecovery] = useState<CsvRecoveryState | null>(null);
   const [preview, setPreview] = useState<PreviewState | null>(null);
-  const [result, setResult] = useState<{
-    importedCount: number;
-    failedCount: number;
-    errors: Array<{ rowNumber: number; message: string }>;
-    stats: {
-      createdCount: number;
-      updatedCount: number;
-      autoCreatedCompanies: number;
-      linkedContacts: number;
-      linkedCompanies: number;
-      linkedOpportunities: number;
-      generatedMeetingActions: number;
-      hydratedMeetings: number;
-    };
-  } | null>(null);
+  const [meetingReceipt, setMeetingReceipt] = useState<MeetingCsvImportReceipt | null>(null);
+  const [result, setResult] = useState<CsvWebResult | null>(null);
   const [pending, startTransition] = useTransition();
 
   useEffect(() => {
-    if (activeType === "meetings" || !capability.canManageImports) return;
+    if (!capability.canManageImports) return;
     let cancelled = false;
     const recover = async () => {
       const binding = await workspaceCsvBrowserStateAction(activeType);
@@ -162,6 +153,7 @@ export function ImportsClient({
       if (cancelled || !receipt.ok || !receipt.enabled || receipt.scope !== binding.scope) return;
       setCsvRecovery({ ...saved, state: receipt.state });
       setResult(receipt.result);
+      setMeetingReceipt("meetingReceipt" in receipt ? receipt.meetingReceipt ?? null : null);
     };
     void recover().catch(() => {
       if (!cancelled) toast.error(english ? "Could not look up the last CSV import" : "无法查询上次 CSV 导入");
@@ -178,6 +170,7 @@ export function ImportsClient({
     setFileName(file.name);
     setPreview(null);
     setResult(null);
+    setMeetingReceipt(null);
   };
 
   const runPreview = () => {
@@ -197,7 +190,7 @@ export function ImportsClient({
 
       const checked: PreviewState = response.preview;
       setPreview(checked);
-      if (activeType !== "meetings" && checked.contentHash && checked.recoveryScope) {
+      if (checked.contentHash && checked.recoveryScope) {
         try {
           const saved = readCsvRecovery(activeType, checked.recoveryScope, checked.contentHash);
           if (!saved) setCsvRecovery(null);
@@ -206,6 +199,7 @@ export function ImportsClient({
             if (receipt.ok && receipt.enabled && receipt.scope === checked.recoveryScope) {
               setCsvRecovery({ ...saved, state: receipt.state });
               setResult(receipt.result);
+              setMeetingReceipt("meetingReceipt" in receipt ? receipt.meetingReceipt ?? null : null);
             }
           }
         } catch {
@@ -220,7 +214,7 @@ export function ImportsClient({
     startTransition(async () => {
       const resolvedCsvText = await selectedFile?.text() ?? "";
       let recovery: { operationKey: string; expectedHash: string; expectedScope: string } | undefined;
-      if (activeType !== "meetings" && preview?.recoveryScope) {
+      if (preview?.recoveryScope) {
         const { contentHash, recoveryScope } = preview;
         if (!contentHash) return;
         try {
@@ -232,14 +226,15 @@ export function ImportsClient({
               if (!receipt.ok || !receipt.enabled || receipt.scope !== recoveryScope) {
                 throw new Error("Contact import scope changed");
               }
-              if (receipt.state === "complete" && saved.operationKey !== startAfter) {
+              if (csvOperationFinished(activeType, receipt.state) && saved.operationKey !== startAfter) {
                 setCsvRecovery({ ...saved, state: receipt.state });
                 setResult(receipt.result);
+                setMeetingReceipt("meetingReceipt" in receipt ? receipt.meetingReceipt ?? null : null);
                 toast.info(english ? "This import is complete. Choose Start a new import to run it again."
                   : "这次导入已完成。需要再次导入时，请选择开始新的导入。");
                 return undefined;
               }
-              if (receipt.state !== "complete") {
+              if (!csvOperationFinished(activeType, receipt.state)) {
                 saveCsvRecovery(activeType, recoveryScope, saved);
                 return { operationKey: saved.operationKey, expectedHash: contentHash, expectedScope: recoveryScope };
               }
@@ -255,6 +250,7 @@ export function ImportsClient({
         if (!recovery) return;
         setCsvRecovery({ operationKey: recovery.operationKey, contentHash, state: "in_progress" });
         setResult(null);
+        setMeetingReceipt(null);
       }
 
       let response;
@@ -266,7 +262,8 @@ export function ImportsClient({
         return;
       }
 
-      if (!response.ok || !response.result) {
+      setMeetingReceipt(response.meetingReceipt ?? null);
+      if (!response.ok) {
         toast.error(response.error ?? (english ? "Import failed" : "导入失败"));
         return;
       }
@@ -286,13 +283,14 @@ export function ImportsClient({
     setSelectedFile(null);
     setPreview(null);
     setResult(null);
+    setMeetingReceipt(null);
   };
 
   const canPreview = isHydrated && Boolean(selectedFile);
   const canImport = isHydrated && capability.canManageImports && !!preview && !!selectedFile
     && (!preview.recoveryScope || !!preview.contentHash);
   const completedCsvOperation = preview?.contentHash === csvRecovery?.contentHash &&
-    csvRecovery?.state === "complete" ? csvRecovery.operationKey : undefined;
+    csvRecovery && csvOperationFinished(activeType, csvRecovery.state) ? csvRecovery.operationKey : undefined;
   const headerOptions = preview?.headers ?? [];
 
   const statusSummary = useMemo(() => {
@@ -678,13 +676,15 @@ export function ImportsClient({
       </LazyDisclosure>
 
       <Tabs value={activeType} onValueChange={(value) => {
+        // Preview and import responses belong to the current file and import type.
+        if (pending) return;
         setActiveType(value as ImportType);
         resetCurrent();
       }}>
         <TabsList>
-          <TabsTrigger value="contacts">{english ? "Contacts" : "联系人"}</TabsTrigger>
-          <TabsTrigger value="opportunities">{english ? "Opportunities" : "机会"}</TabsTrigger>
-          <TabsTrigger value="meetings">{english ? "Meeting notes" : "会议纪要"}</TabsTrigger>
+          <TabsTrigger value="contacts" disabled={pending}>{english ? "Contacts" : "联系人"}</TabsTrigger>
+          <TabsTrigger value="opportunities" disabled={pending}>{english ? "Opportunities" : "机会"}</TabsTrigger>
+          <TabsTrigger value="meetings" disabled={pending}>{english ? "Meeting notes" : "会议纪要"}</TabsTrigger>
         </TabsList>
 
         {(["contacts", "opportunities", "meetings"] as ImportType[]).map((type) => (
@@ -711,6 +711,7 @@ export function ImportsClient({
                         className="hidden"
                         type="file"
                         accept=".csv,text/csv"
+                        disabled={pending}
                         onChange={(event) => handleFileChange(event.target.files?.[0])}
                       />
                     ) : null}
@@ -779,7 +780,7 @@ export function ImportsClient({
                             : current,
                         )
                       }
-                      disabled={!preview}
+                      disabled={!preview || pending}
                     >
                       <SelectTrigger
                         aria-label={
@@ -878,10 +879,10 @@ export function ImportsClient({
                         {capability.importManagementDeniedMessage}
                       </p>
                     ) : null}
-                    {type !== "meetings" && csvRecovery ? (
+                    {csvRecovery ? (
                       <p role="status" data-testid={`${csvPrefixes[type]}-operation`} className="break-all text-xs text-[color:var(--muted-foreground)]">
                         {english ? "Import reference" : "导入操作号"} {csvRecovery.operationKey}
-                        {csvRecovery.state !== "complete" ? (
+                        {!csvOperationFinished(type, csvRecovery.state) ? (
                           <span className="block">
                             {english ? "To resume this import, select the same CSV and column mappings." : "选择同一 CSV 文件和列映射可继续这次导入。"}
                           </span>
@@ -905,6 +906,7 @@ export function ImportsClient({
                       : english ? "Each failed row keeps its reason — fix and re-import." : "失败行保留原因，修了重导即可。"}</CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-3">
+                    {meetingReceipt ? <MeetingImportReceipt receipt={meetingReceipt} english={english} /> : null}
                     {result ? (
                       <>
                         <div className="grid gap-3 md:grid-cols-2">
@@ -916,11 +918,13 @@ export function ImportsClient({
                         <div className="workspace-panel-muted rounded-2xl px-4 py-4">
                           <p className="text-sm font-medium text-[color:var(--foreground)]">{english ? "The value to inspect right after import" : "导入后最值得立刻去看的价值"}</p>
                           <div className="mt-3 grid gap-3 md:grid-cols-2">
+                            {"linkedContacts" in result.stats ? <>
                             <ResultHint label={english ? "Auto-created companies" : "自动补建公司"} value={result.stats.autoCreatedCompanies} />
                             <ResultHint label={english ? "Linked contacts" : "成功绑定联系人"} value={result.stats.linkedContacts} />
                             <ResultHint label={english ? "Linked companies" : "成功绑定公司"} value={result.stats.linkedCompanies} />
                             <ResultHint label={english ? "Linked opportunities" : "成功绑定机会"} value={result.stats.linkedOpportunities} />
                             {activeType === "meetings" ? <ResultHint label={english ? "Generated post-meeting actions" : "生成会后动作"} value={result.stats.generatedMeetingActions} /> : null}
+                            </> : null}
                             {activeType === "meetings" ? <ResultHint label={english ? "Triggered meeting memory processing" : "触发会议记忆处理"} value={result.stats.hydratedMeetings} /> : null}
                           </div>
                           <div className="mt-4 flex flex-wrap gap-2">
@@ -948,7 +952,7 @@ export function ImportsClient({
                         )}
                       </>
                     ) : (
-                      <EmptyState title={english ? "No import result yet" : "还没有导入结果"} description={english ? "After import finishes, this area will show successful rows, failed rows and exact reasons." : "完成导入后，这里会显示成功数量、失败行和错误原因。"} />
+                      !meetingReceipt && <EmptyState title={english ? "No import result yet" : "还没有导入结果"} description={english ? "After import finishes, this area will show successful rows, failed rows and exact reasons." : "完成导入后，这里会显示成功数量、失败行和错误原因。"} />
                     )}
                   </CardContent>
                 </Card>
@@ -957,6 +961,33 @@ export function ImportsClient({
           </TabsContent>
         ))}
       </Tabs>
+    </div>
+  );
+}
+
+function MeetingImportReceipt({ receipt, english }: { receipt: MeetingCsvImportReceipt; english: boolean }) {
+  return (
+    <div data-testid="meeting-csv-receipt" className="space-y-2">
+      {receipt.state === "in_progress" ? (
+        <p role="status" className="text-sm">
+          {english ? "Meeting import is still processing." : "会议导入仍在处理。"}
+        </p>
+      ) : null}
+      <ul className="space-y-1 text-sm">
+        {receipt.rows.flatMap(row => {
+          if (row.status !== "created") return [];
+          const review = [row.commitments, row.timeline, row.suggestions, row.summary, row.factLinks, row.distillation, row.briefing]
+            .some(stage => stage && "nextAction" in stage);
+          return [(
+            <li key={row.rowNumber} className="flex items-center gap-2">
+              <Link className="underline" href={`/meetings/${row.meetingRef}`}>
+                {english ? `Meeting from row ${row.rowNumber}` : `第 ${row.rowNumber} 行的会议`}
+              </Link>
+              {review ? <span>{english ? "Needs review" : "待复核"}</span> : null}
+            </li>
+          )];
+        })}
+      </ul>
     </div>
   );
 }

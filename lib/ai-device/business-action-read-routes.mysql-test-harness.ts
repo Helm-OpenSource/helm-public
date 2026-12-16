@@ -48,6 +48,7 @@ const write = "fixture.record-change.submit";
 // Another read, offered but behind no route, so a one-route suite still has a read that is not the route's.
 const spareRead = "fixture.record.read";
 const site = "https://site.example.test";
+let fixtureSequence = 0;
 
 export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   routes: OperatorReadRoute<Seeded>[];
@@ -61,7 +62,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
   readerRole?: WorkspaceRole;
 }) {
   const { routes, website, readerRole = WorkspaceRole.OPERATOR } = options;
-  const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
+  const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}-${++fixtureSequence}`;
   // Several routes may share one capability.
   const reads = [...new Set(routes.map((route) => route.capability))];
   const offer = (capabilities: string[]) => JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: capabilities });

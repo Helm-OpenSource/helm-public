@@ -1,10 +1,15 @@
-import { refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { auditedBusinessActionRead, refuseBusinessActionRole, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import {
   canManageWorkspaceInsights,
   getInsightGovernanceDeniedMessage,
 } from "@/lib/auth/insight-governance";
 import { getEvolutionInsights } from "@/lib/evolution/evolution-insights.service";
+import {
+  invalidTerminalEvolutionQuery,
+  parseTerminalEvolutionLimit,
+  readTerminalEvolutionPatterns,
+} from "@/lib/evolution/terminal-evolution-read";
 import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
 
@@ -24,6 +29,13 @@ export async function GET(request: Request) {
   }
 
   const { searchParams } = new URL(request.url);
+  if (caller.kind === "business_action") {
+    const limit = parseTerminalEvolutionLimit(searchParams, 4);
+    if (limit === null) return invalidTerminalEvolutionQuery();
+    return auditedBusinessActionRead(caller, async () => ({
+      insights: await readTerminalEvolutionPatterns(workspace.id, limit, user.id),
+    }));
+  }
   const limit = Number(searchParams.get("limit") ?? "4");
 
   const insights = await getEvolutionInsights({

@@ -1,10 +1,17 @@
 import "server-only";
 
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ActorType, MembershipStatus, Prisma, type WorkspaceRole } from "@prisma/client";
+import { ActorType, MembershipStatus, Prisma, type AiDeviceGrant, type MemberAgentConnection, type Workspace, type WorkspaceRole } from "@prisma/client";
+import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
+import { jsonStringify } from "@/lib/utils";
+import {
+  getRegisteredExternalMemberSurface,
+  readRegisteredBusinessCapabilityLabel,
+  type BusinessCapabilityLabelMember,
+} from "@/lib/extensions/registry-contract";
 import type { MemberObjectClassification } from "@/lib/member-gateway/types";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import {
@@ -12,22 +19,36 @@ import {
   SHARED_ACTIVE,
   SHARED_APPROVED,
   SHARED_BUSINESS_READ_RESOURCE,
+  SHARED_BUSINESS_SCOPES,
   SHARED_REQUESTED,
   readSharedBusinessDestinationPolicies,
   readStoredSharedBusinessScopes,
+  sharedApprovalInMembership,
   sharedScopesSchema,
 } from "@/lib/ai-device/access-contract";
 import {
   ACTION_APPROVED,
   ACTION_REQUESTED,
   BUSINESS_ACTION_APPROVAL_DAYS,
+  BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
   BUSINESS_ACTION_RESOURCE,
+  readBusinessActionAudience,
   readBusinessActionConfig,
   readBusinessActionPolicy,
+  readStoredBusinessActionApproval,
   readStoredBusinessActionScopes,
   requestedCapabilitiesSchema,
 } from "@/lib/ai-device/business-action-contract";
-import { endBusinessActionInTx } from "@/lib/ai-device/business-action-device";
+import {
+  endBusinessActionInTx,
+  readBusinessActionApprovalStanding,
+  readLiveBusinessActionApprovalScopes,
+  resolveBusinessActionApprovalStanding,
+} from "@/lib/ai-device/business-action-device";
+import { sameGenerations } from "@/lib/ai-device/grants";
+import { aiDeviceNow } from "@/lib/ai-device/device-clock";
+import { projectDeviceMemberStanding } from "@/lib/ai-device/shared-device-standing";
+import { BUSINESS_CAPABILITY_LABELS, SHARED_CAPABILITY_LABELS, type CapabilityCatalogEntry } from "@/lib/member-mcp/capability-catalog";
 import { OPERATOR_CLI_CLIENT_TYPE, type OperatorCliClientType } from "@/lib/member-mcp/client-types";
 import {
   MEMBER_MCP_CLAIM_WINDOW_DAYS,
@@ -150,13 +171,34 @@ export type SerializedMemberAgentConnection = ReturnType<typeof serializeMemberA
 async function loadWorkspaceFlags(workspaceId: string, reader: Prisma.TransactionClient = db) {
   const workspace = await reader.workspace.findUnique({
     where: { id: workspaceId },
-    select: { featureFlagsJson: true },
+    select: { featureFlagsJson: true, status: true, slug: true, systemKey: true },
   });
   return {
+    workspace,
     ...readMemberMcpWorkspaceFlags(workspace?.featureFlagsJson),
     sharedDestinationPolicies: readSharedBusinessDestinationPolicies(workspace?.featureFlagsJson),
     businessActionPolicy: readBusinessActionPolicy(workspace?.featureFlagsJson),
   };
+}
+
+function requireOfferedBusinessCapabilities(
+  flags: Awaited<ReturnType<typeof loadWorkspaceFlags>>, capabilities: readonly string[], externalScope: string | null,
+) {
+  const offered = flags.businessActionPolicy?.capabilities;
+  if (!readBusinessActionConfig() || !offered) {
+    throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Business actions are disabled");
+  }
+  if (!capabilities.length || capabilities.some((id) => !offered.includes(id))) {
+    throw new MemberAgentConnectionError("FORBIDDEN", "The workspace does not offer every requested capability");
+  }
+  if (externalScope !== null) {
+    const surface = externalScope === "unknown" ? null : getRegisteredExternalMemberSurface(externalScope);
+    const surfaceCapabilities = surface?.businessActionCapabilities;
+    if (flags.workspace?.status !== "ACTIVE" || !isWorkspaceAllowedForDeployment(flags.workspace)
+      || !surfaceCapabilities || capabilities.some((id) => !surfaceCapabilities.includes(id))) {
+      throw new MemberAgentConnectionError("FORBIDDEN", "The external member surface does not offer every requested capability");
+    }
+  }
 }
 
 async function activeGrantTags(workspaceId: string, userId: string, reader: Prisma.TransactionClient = db) {
@@ -170,29 +212,36 @@ async function activeGrantTags(workspaceId: string, userId: string, reader: Pris
 async function loadTargetMembership(workspaceId: string, userId: string, reader: Prisma.TransactionClient) {
   const membership = await reader.membership.findUnique({
     where: { workspaceId_userId: { workspaceId, userId } },
-    select: { status: true, groupTag: true, role: true },
+    select: { id: true, status: true, groupTag: true, role: true, accessScope: true, joinedAt: true },
   });
   return {
     userId,
     groupTag: membership?.groupTag ?? null,
     membershipActive: membership?.status === MembershipStatus.ACTIVE,
     role: membership?.role ?? null,
+    membershipId: membership?.id,
+    joinedAt: membership?.joinedAt,
+    externalScope: externalScopeOf(membership),
   };
+}
+
+function requestedExternalScope(row: Pick<ConnectionRow, "resourceType" | "scopesJson">) {
+  return row.resourceType === BUSINESS_ACTION_RESOURCE ? readStoredBusinessActionApproval(row.scopesJson)?.externalScope ?? null : null;
 }
 
 async function judgeApproval(
   workspaceId: string,
   actor: MemberMcpActor,
-  targetUserId: string,
+  row: Pick<ConnectionRow, "userId" | "resourceType" | "scopesJson">,
   purpose: "approve" | "close",
   reader: Prisma.TransactionClient = db,
   ownRequest: "owner_exception" | "refused" = "owner_exception",
 ) {
-  const [grantedGroupTags, target] = await Promise.all([
-    activeGrantTags(workspaceId, actor.userId, reader),
-    loadTargetMembership(workspaceId, targetUserId, reader),
-  ]);
-  return decideMemberConnectionApproval(
+  const target = await loadTargetMembership(workspaceId, row.userId, reader);
+  // Keep workspace-only authority even if an external applicant later changes standing.
+  const grantedGroupTags = target.externalScope !== null || requestedExternalScope(row) !== null
+    ? [] : await activeGrantTags(workspaceId, actor.userId, reader);
+  const approval = decideMemberConnectionApproval(
     {
       userId: actor.userId,
       role: actor.role,
@@ -203,6 +252,7 @@ async function judgeApproval(
     purpose,
     ownRequest,
   );
+  return { approval, target };
 }
 
 // Lifecycle writes are version-checked updates inside a Serializable
@@ -264,58 +314,60 @@ export async function requestMemberAgentConnection(input: {
   includeTasks?: boolean;
   resourceType?: string;
   scopeIds?: readonly string[];
+  // Trusted server input from a surface that has already authenticated the member.
+  externalMemberSurface?: string;
   now?: Date;
 }) {
   const now = input.now ?? new Date();
-  const flags = await loadWorkspaceFlags(input.workspaceId);
   const resourceType = input.resourceType ?? MEMBER_COLLABORATION_RESOURCE;
   const business = resourceType === BUSINESS_ACTION_RESOURCE;
-  // Business actions have their own switch and workspace policy; the AI
-  // client allowlist never names the operator terminal, so it gates the rest.
-  if (business) {
-    if (!readBusinessActionConfig() || !flags.businessActionPolicy) {
-      throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Business actions are disabled");
-    }
-    if (input.clientType !== OPERATOR_CLI_CLIENT_TYPE) {
-      throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Only the operator terminal can request business actions");
-    }
-  } else {
-    if (!flags.enabled) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Member MCP is disabled");
-    if (!(flags.approvedClients as readonly string[]).includes(input.clientType)) {
-      throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Client type is not approved for this workspace");
-    }
-  }
-  if (!input.actor.membershipActive) throw new MemberAgentConnectionError("FORBIDDEN", "Membership is not active");
+  const shared = resourceType === SHARED_BUSINESS_READ_RESOURCE;
   const deviceLabel = normalizeDeviceLabel(input.deviceLabel);
   if (!deviceLabel) throw new MemberAgentConnectionError("INVALID_INPUT", "Device label must be 2-80 printable characters");
-
-  const shared = resourceType === SHARED_BUSINESS_READ_RESOURCE;
-  let destinationPolicyRef: string | null = null;
-  let scopes: readonly string[];
   if ((shared || business) && (input.includeWrite !== undefined || input.includeTasks !== undefined)) {
     throw new MemberAgentConnectionError("INVALID_INPUT", "Capability requests cannot include collaboration options");
   }
-  if (business) {
-    const parsed = requestedCapabilitiesSchema.safeParse(input.scopeIds);
-    if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid business capabilities");
-    const offered = flags.businessActionPolicy?.capabilities ?? [];
-    if (parsed.data.some((id) => !offered.includes(id))) {
-      throw new MemberAgentConnectionError("FORBIDDEN", "A capability is not offered in this workspace");
-    }
-    scopes = parsed.data;
-  } else if (shared) {
-    const parsed = sharedScopesSchema.safeParse(input.scopeIds);
-    if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid read-only capabilities");
-    destinationPolicyRef = flags.sharedDestinationPolicies[input.clientType as MemberMcpClientType] ?? null;
-    if (!destinationPolicyRef) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Shared access is not enabled for this client");
-    scopes = parsed.data;
-  } else {
-    if (resourceType !== MEMBER_COLLABORATION_RESOURCE || input.scopeIds !== undefined) {
-      throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid collaboration request");
-    }
-    scopes = memberMcpScopesForRequest(input.includeWrite === true, input.includeTasks === true);
-  }
   return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const [flags, applicant] = await Promise.all([
+      loadWorkspaceFlags(input.workspaceId, tx), loadTargetMembership(input.workspaceId, input.actor.userId, tx),
+    ]);
+    if (!input.actor.membershipActive || !applicant.membershipActive || applicant.membershipId !== input.membershipId) {
+      throw new MemberAgentConnectionError("FORBIDDEN", "Membership is not active");
+    }
+    const externalScope = applicant.externalScope;
+    if (externalScope !== (input.externalMemberSurface ?? null)
+      || (externalScope !== null && (!business || externalScope === "unknown"))) {
+      throw new MemberAgentConnectionError("FORBIDDEN", "The connection must be requested on the member's registered surface");
+    }
+    let destinationPolicyRef: string | null = null;
+    let scopes: readonly string[];
+    if (business) {
+      if (input.clientType !== OPERATOR_CLI_CLIENT_TYPE) {
+        throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Only the operator terminal can request business actions");
+      }
+      const parsed = requestedCapabilitiesSchema.safeParse(input.scopeIds);
+      if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid business capabilities");
+      requireOfferedBusinessCapabilities(flags, parsed.data, externalScope);
+      scopes = parsed.data;
+    } else {
+      if (!flags.enabled) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Member MCP is disabled");
+      const client = input.clientType as MemberMcpClientType;
+      if (!flags.approvedClients.includes(client)) {
+        throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Client type is not approved for this workspace");
+      }
+      if (shared) {
+        const parsed = sharedScopesSchema.safeParse(input.scopeIds);
+        if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid read-only capabilities");
+        destinationPolicyRef = flags.sharedDestinationPolicies[client] ?? null;
+        if (!destinationPolicyRef) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Shared access is not enabled for this client");
+        scopes = parsed.data;
+      } else {
+        if (resourceType !== MEMBER_COLLABORATION_RESOURCE || input.scopeIds !== undefined) {
+          throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid collaboration request");
+        }
+        scopes = memberMcpScopesForRequest(input.includeWrite === true, input.includeTasks === true);
+      }
+    }
     // Counted inside the Serializable transaction so concurrent requests from
     // the same member cannot each see room under the cap.
     const existing = await tx.memberAgentConnection.findMany({
@@ -342,7 +394,9 @@ export async function requestMemberAgentConnection(input: {
         deviceRef: `device:${randomUUID()}`,
         resourceType,
         destinationPolicyRef,
-        scopesJson: JSON.stringify(scopes),
+        scopesJson: JSON.stringify(externalScope === null ? scopes : {
+          schema: BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA, externalScope, capabilities: scopes,
+        }),
         status: business ? ACTION_REQUESTED : shared ? SHARED_REQUESTED : "requested",
         requestedAt: now,
       },
@@ -352,7 +406,8 @@ export async function requestMemberAgentConnection(input: {
       actor: input.actor,
       actionType: "MEMBER_AGENT_CONNECTION_REQUESTED",
       connection: row,
-      summary: `申请${accessLabel(resourceType)}：${deviceLabel}`,
+      summary: externalScope === null ? `申请${accessLabel(resourceType)}：${deviceLabel}` : "Requested external operator terminal access",
+      ...(externalScope === null ? {} : { payload: { externalMemberScope: externalScope } }),
     });
     return serializeMemberAgentConnection(row, now);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
@@ -383,8 +438,8 @@ export async function decideMemberAgentConnection(input: {
       throw new MemberAgentConnectionError("FORBIDDEN", "Approver is not active");
     }
     const business = row.resourceType === BUSINESS_ACTION_RESOURCE;
-    const approval = await judgeApproval(
-      input.workspaceId, { ...input.actor, role: standing.role }, row.userId,
+    const { approval, target } = await judgeApproval(
+      input.workspaceId, { ...input.actor, role: standing.role }, row,
       input.decision === "approve" ? "approve" : "close", tx, business ? "refused" : "owner_exception",
     );
     if (!approval.allowed) throw new MemberAgentConnectionError("FORBIDDEN", approval.reason);
@@ -394,14 +449,15 @@ export async function decideMemberAgentConnection(input: {
       // Rejecting stays possible so a switched-off workspace can clean up.
       const flags = await loadWorkspaceFlags(input.workspaceId, tx);
       if (business) {
-        const offered = flags.businessActionPolicy?.capabilities;
-        if (!readBusinessActionConfig() || !offered) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Business actions are disabled");
         if (row.clientType !== OPERATOR_CLI_CLIENT_TYPE) throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Only the operator terminal can hold business actions");
-        const requested = connectionScopes(row);
-        if (!requested.length || requested.some((id) => !offered.includes(id))) {
-          throw new MemberAgentConnectionError("FORBIDDEN", "The workspace no longer offers every requested capability");
+        const requested = readStoredBusinessActionApproval(row.scopesJson);
+        if (!requested || target.membershipId !== row.membershipId || requested.externalScope !== target.externalScope
+          || (target.externalScope !== null && (!target.joinedAt || row.requestedAt < target.joinedAt))) {
+          throw new MemberAgentConnectionError("FORBIDDEN", "The applicant's membership no longer matches the request");
         }
+        requireOfferedBusinessCapabilities(flags, requested.capabilities, target.externalScope);
       } else {
+        if (target.externalScope !== null) throw new MemberAgentConnectionError("FORBIDDEN", "The connection family is internal only");
         const client = row.clientType as MemberMcpClientType;
         if (!flags.enabled) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Member MCP is disabled");
         if (!flags.approvedClients.includes(client)) throw new MemberAgentConnectionError("CLIENT_NOT_APPROVED", "Client type is no longer approved");
@@ -425,13 +481,16 @@ export async function decideMemberAgentConnection(input: {
     });
     if (result.count !== 1) conflict();
     const updated = await tx.memberAgentConnection.findUniqueOrThrow({ where: { id: row.id } });
+    const externalMemberScope = requestedExternalScope(row) ?? target.externalScope;
     await audit(tx, {
       workspaceId: input.workspaceId,
       actor: input.actor,
       actionType: input.decision === "approve" ? "MEMBER_AGENT_CONNECTION_APPROVED" : "MEMBER_AGENT_CONNECTION_REJECTED",
       connection: updated,
-      summary: `${input.decision === "approve" ? "批准" : "驳回"}${accessLabel(row.resourceType)}：${row.deviceLabel}`,
-      payload: { basis: approval.basis, reasonPresent: Boolean(reason) },
+      summary: externalMemberScope === null
+        ? `${input.decision === "approve" ? "批准" : "驳回"}${accessLabel(row.resourceType)}：${row.deviceLabel}`
+        : input.decision === "approve" ? "Approved external operator terminal access" : "Rejected external member access",
+      payload: { basis: approval.basis, reasonPresent: Boolean(reason), ...(externalMemberScope === null ? {} : { externalMemberScope }) },
     });
     return serializeMemberAgentConnection(updated, now);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
@@ -510,7 +569,7 @@ export async function revokeMemberAgentConnection(input: {
   if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
   const own = row.userId === input.actor.userId;
   if (!own) {
-    const approval = await judgeApproval(input.workspaceId, input.actor, row.userId, "close");
+    const { approval } = await judgeApproval(input.workspaceId, input.actor, row, "close");
     if (!approval.allowed) throw new MemberAgentConnectionError("FORBIDDEN", approval.reason);
   }
   if (!["requested", "approved", "active", SHARED_REQUESTED, SHARED_APPROVED, SHARED_ACTIVE, ACTION_REQUESTED, ACTION_APPROVED].includes(row.status)) {
@@ -545,14 +604,16 @@ export async function endBusinessActionSession(input: {
   connectionId: string;
   actor: MemberMcpActor;
   now?: Date;
+  managementOnly?: boolean;
 }) {
   const now = input.now ?? new Date();
   const row = await db.memberAgentConnection.findFirst({
     where: { id: input.connectionId, workspaceId: input.workspaceId, resourceType: BUSINESS_ACTION_RESOURCE },
   });
   if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
+  if (input.managementOnly && row.userId === input.actor.userId) conflict();
   if (row.userId !== input.actor.userId) {
-    const approval = await judgeApproval(input.workspaceId, input.actor, row.userId, "close");
+    const { approval } = await judgeApproval(input.workspaceId, input.actor, row, "close");
     if (!approval.allowed) throw new MemberAgentConnectionError("FORBIDDEN", approval.reason);
   }
   return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
@@ -566,49 +627,268 @@ export async function endBusinessActionSession(input: {
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
 }
 
+const selfSessionAudit = { actionType: "BUSINESS_ACTION_DEVICE_REVOKED", targetType: "MemberAgentConnection" } as const;
+
+function selfSessionRef(connectionId: string, grantId: string) {
+  return createHash("sha256").update(JSON.stringify(["self-session/v1", connectionId, grantId])).digest("hex");
+}
+
+function projectSelfSessionReceipt(row: { id: string; createdAt: Date }) {
+  return { receiptRef: row.id, state: "ended", endedAt: row.createdAt.toISOString(), approvalRetained: true } as const;
+}
+
+function selfSessionReceiptPayload(sessionRef: string) {
+  return { reason: "session_ended", approvalRevoked: false, selfSessionRef: sessionRef };
+}
+
+function ownSessionEndConfig() {
+  const configuredResource = process.env.HELM_BUSINESS_ACTION_RESOURCE;
+  const audience = readBusinessActionAudience(configuredResource);
+  if (configuredResource && !audience) return null;
+  return { audience, channelEnabled: audience !== null && process.env.HELM_BUSINESS_ACTION_ENABLED === "true" };
+}
+
+type OwnSessionGrant = Pick<AiDeviceGrant, "audience" | "connectionVersion" | "passwordSetAt" | "membershipJoinedAt">;
+
+function matchesOwnSessionGrant(
+  standing: Awaited<ReturnType<typeof resolveBusinessActionApprovalStanding>>,
+  version: number, grant: OwnSessionGrant, config: NonNullable<ReturnType<typeof ownSessionEndConfig>>,
+) {
+  if (!standing || grant.connectionVersion !== version || (config.audience !== null && grant.audience !== config.audience) ||
+      !sameGenerations(grant, standing.member.generations)) return false;
+  const policy = config.channelEnabled ? readBusinessActionPolicy(standing.member.featureFlagsJson) : null;
+  return !policy || readLiveBusinessActionApprovalScopes(standing, policy).length > 0;
+}
+
+type OwnSessionCandidate = Pick<MemberAgentConnection, "id" | "userId" | "membershipId" | "workspaceId" |
+  "clientType" | "resourceType" | "scopesJson" | "status" | "claimDeadlineAt" | "decidedAt" | "version"> &
+  OwnSessionGrant & { grantId: string };
+
+type CurrentMemberRecords = Parameters<typeof projectDeviceMemberStanding>;
+
+export async function listOwnBusinessSessionRefs(
+  workspace: NonNullable<CurrentMemberRecords[2]> & { id: string },
+  membership: NonNullable<CurrentMemberRecords[3]> & { id: string },
+  user: NonNullable<CurrentMemberRecords[4]> & { id: string },
+  now: Date,
+) {
+  const config = ownSessionEndConfig();
+  if (!config) return {};
+  const candidates = await db.$queryRaw<OwnSessionCandidate[]>`
+    SELECT connection.id, connection.userId, connection.membershipId, connection.workspaceId, connection.clientType,
+      connection.resourceType, connection.scopesJson, connection.status, connection.claimDeadlineAt,
+      connection.decidedAt, connection.version, deviceGrant.id AS grantId, deviceGrant.connectionVersion,
+      deviceGrant.audience, deviceGrant.passwordSetAt, deviceGrant.membershipJoinedAt
+    FROM AiDeviceGrant AS deviceGrant
+    JOIN MemberAgentConnection AS connection ON connection.id=deviceGrant.connectionId
+    WHERE connection.workspaceId=${workspace.id} AND connection.userId=${user.id} AND connection.membershipId=${membership.id}
+      AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
+      AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.status=${ACTION_APPROVED}
+      AND connection.version=deviceGrant.connectionVersion AND connection.claimDeadlineAt>${now}
+      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}
+    ORDER BY connection.requestedAt DESC, connection.id
+    LIMIT 50
+  `;
+  const refs = await Promise.all(candidates.map(async (row) => {
+    const standing = await resolveBusinessActionApprovalStanding(row, now,
+      (scope) => projectDeviceMemberStanding(row, scope, workspace, membership, user));
+    return matchesOwnSessionGrant(standing, row.version, row, config) ? [row.id, selfSessionRef(row.id, row.grantId)] as const : null;
+  }));
+  return Object.fromEntries(refs.filter((ref) => ref !== null));
+}
+
+async function readOwnBusinessSessionReceipts(client: Prisma.TransactionClient, workspaceId: string, userId: string, receiptRef?: string) {
+  const rows = await client.$queryRaw<{ id: string; createdAt: Date }[]>`
+    SELECT audit.id,audit.createdAt
+    FROM AuditLog audit
+    JOIN MemberAgentConnection connection ON connection.id=audit.targetId AND connection.userId=audit.userId
+      AND connection.workspaceId=audit.workspaceId
+    WHERE audit.workspaceId=${workspaceId} AND audit.userId=${userId}
+      ${receiptRef === undefined ? Prisma.empty : Prisma.sql`AND audit.id=${receiptRef}`}
+      AND audit.actionType=${selfSessionAudit.actionType} AND audit.targetType=${selfSessionAudit.targetType}
+      AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
+      AND CASE WHEN JSON_VALID(audit.payload) THEN
+        JSON_UNQUOTE(JSON_EXTRACT(audit.payload,'$.reason'))='session_ended'
+        AND JSON_EXTRACT(audit.payload,'$.approvalRevoked')=CAST('false' AS JSON)
+        AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(audit.payload,'$.selfSessionRef')),'^[a-f0-9]{64}$','c')
+      ELSE FALSE END
+    ORDER BY audit.createdAt DESC,audit.id DESC LIMIT 20
+  `;
+  return rows.map(projectSelfSessionReceipt);
+}
+
+export function listOwnBusinessSessionReceipts(workspaceId: string, userId: string) {
+  return readOwnBusinessSessionReceipts(db, workspaceId, userId);
+}
+
+export async function readOwnBusinessSessionReceipt(
+  client: Prisma.TransactionClient, workspaceId: string, userId: string, receiptRef: string,
+) {
+  const [receipt] = await readOwnBusinessSessionReceipts(client, workspaceId, userId, receiptRef);
+  return receipt ?? null;
+}
+
+export async function endOwnBusinessActionSession(input: {
+  workspaceId: string;
+  connectionId: string;
+  actor: MemberMcpActor;
+  sessionRef: string;
+  authSessionId: string;
+  now?: Date;
+}) {
+  const config = ownSessionEndConfig();
+  if (!input.actor.membershipActive || !config) conflict();
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+    const now = await aiDeviceNow(tx, input.now);
+    const session = await tx.authSession.findFirst({ where: {
+      id: input.authSessionId, userId: input.actor.userId, activeWorkspaceId: input.workspaceId,
+      revokedAt: null, expiresAt: { gt: now },
+    }, select: { id: true } });
+    if (!session) throw new MemberAgentConnectionError("FORBIDDEN", "The active website session is required");
+    const row = await tx.memberAgentConnection.findFirst({ where: {
+      id: input.connectionId, userId: input.actor.userId, workspaceId: input.workspaceId,
+      resourceType: BUSINESS_ACTION_RESOURCE, clientType: OPERATOR_CLI_CLIENT_TYPE,
+    } });
+    if (!row) throw new MemberAgentConnectionError("NOT_FOUND", "Connection not found");
+    const standing = await readBusinessActionApprovalStanding(tx, row, now);
+    const grant = await tx.aiDeviceGrant.findUnique({ where: { connectionId: row.id } });
+    if (!grant || !matchesOwnSessionGrant(standing, row.version, grant, config) ||
+        input.sessionRef !== selfSessionRef(row.id, grant.id)) conflict();
+    if (grant.revokedAt) {
+      const saved = await tx.auditLog.findFirst({
+        where: { ...selfSessionAudit, targetId: row.id, workspaceId: row.workspaceId, userId: row.userId,
+          payload: jsonStringify(selfSessionReceiptPayload(input.sessionRef)) },
+        select: { id: true, createdAt: true },
+      });
+      if (!saved) conflict();
+      return projectSelfSessionReceipt(saved);
+    }
+    if (grant.expiresAt <= now) conflict();
+    const audit = await endBusinessActionInTx(tx, row, {
+      now, reason: "session_ended", by: { userId: row.userId, name: input.actor.name }, grant, selfSessionRef: input.sessionRef,
+    });
+    return projectSelfSessionReceipt(audit);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }), WRITE_RETRY_OPTIONS);
+}
+
 export async function listMyMemberAgentConnections(workspaceId: string, userId: string, now = new Date()) {
-  const rows = await db.memberAgentConnection.findMany({
-    where: { workspaceId, userId },
-    orderBy: { requestedAt: "desc" },
-    take: 50,
+  const [rows, member] = await Promise.all([
+    db.memberAgentConnection.findMany({
+      where: { workspaceId, userId },
+      orderBy: { requestedAt: "desc" },
+      take: 50,
+    }),
+    db.membership.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId } },
+      select: { id: true, status: true, accessScope: true, joinedAt: true },
+    }),
+  ]);
+  return rows.map((row) => {
+    const connection = serializeMemberAgentConnection(row, now);
+    if (row.resourceType === SHARED_BUSINESS_READ_RESOURCE &&
+        (connection.status === "approved" || connection.status === "active") &&
+        (member?.status !== MembershipStatus.ACTIVE || member.id !== row.membershipId ||
+         externalScopeOf(member) !== null || !sharedApprovalInMembership(row.decidedAt, member.joinedAt))) {
+      return { ...connection, status: "membership_changed" };
+    }
+    return connection;
   });
-  return rows.map((row) => serializeMemberAgentConnection(row, now));
+}
+
+export async function listMyCapabilityCatalog(
+  member: BusinessCapabilityLabelMember & { joinedAt: Date; workspace: Pick<Workspace, "id" | "status"> },
+  offeredBusiness: readonly string[],
+  sharedDestinations: ReturnType<typeof readSharedBusinessDestinationPolicies>,
+  now: Date,
+) {
+  const business = (await Promise.all(offeredBusiness.map(async (id): Promise<CapabilityCatalogEntry | null> => {
+    const label = Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id)
+      ? BUSINESS_CAPABILITY_LABELS[id]
+      : await readRegisteredBusinessCapabilityLabel(member, member.workspace, id);
+    return label === undefined ? null : { id, label, state: "unapproved" };
+  }))).filter((entry) => entry !== null);
+  const shared = Object.keys(sharedDestinations).length
+    ? SHARED_BUSINESS_SCOPES.map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }))
+    : [];
+  if (business.length === 0 && shared.length === 0) return { business, shared };
+
+  const rows = await db.memberAgentConnection.findMany({
+    where: {
+      workspaceId: member.workspaceId, userId: member.userId, membershipId: member.id,
+      OR: [
+        { status: { in: [ACTION_REQUESTED, SHARED_REQUESTED] }, requestedAt: { gte: member.joinedAt } },
+        { status: { in: [ACTION_APPROVED, SHARED_APPROVED, SHARED_ACTIVE] }, decidedAt: { gte: member.joinedAt } },
+      ],
+    },
+    select: { resourceType: true, clientType: true, destinationPolicyRef: true, scopesJson: true,
+      status: true, claimDeadlineAt: true, expiresAt: true },
+  });
+
+  const businessById = new Map(business.map((entry) => [entry.id, entry] as const));
+  const sharedById = new Map<string, CapabilityCatalogEntry>(shared.map((entry) => [entry.id, entry]));
+  for (const row of rows) {
+    const status = resourceStatus(row, now);
+    if (status !== "requested" && status !== "approved" && status !== "active") continue;
+    const state = status === "requested" ? "pending" : "approved";
+    if (row.resourceType === BUSINESS_ACTION_RESOURCE && row.clientType === OPERATOR_CLI_CLIENT_TYPE) {
+      const approval = readStoredBusinessActionApproval(row.scopesJson);
+      if (!approval || approval.externalScope !== null) continue;
+      for (const id of approval.capabilities) {
+        const entry = businessById.get(id);
+        if (entry && entry.state !== "approved") entry.state = state;
+      }
+    } else if (row.resourceType === SHARED_BUSINESS_READ_RESOURCE && row.destinationPolicyRef &&
+        sharedDestinations[row.clientType as MemberMcpClientType] === row.destinationPolicyRef) {
+      for (const id of readStoredSharedBusinessScopes(row.scopesJson)) {
+        const entry = sharedById.get(id);
+        if (entry && entry.state !== "approved") entry.state = state;
+      }
+    }
+  }
+  return { business, shared };
 }
 
 // What an approver may see: everything for workspace-capability holders,
-// otherwise only members whose groupTag the approver holds a grant for.
+// otherwise only internal members whose groupTag the approver holds a grant for.
 export async function listApprovableMemberAgentConnections(
   workspaceId: string,
   actor: MemberMcpActor,
   now = new Date(),
 ) {
-  if (!actor.membershipActive) return { scope: "none" as const, connections: [] };
+  const standing = await loadTargetMembership(workspaceId, actor.userId, db);
+  if (!actor.membershipActive || !standing.membershipActive || standing.externalScope !== null || !standing.role) {
+    return { scope: "none" as const, connections: [] };
+  }
   let userFilter: string[] | null = null;
-  if (!canManageMemberApproverGrants(actor.role)) {
+  if (!canManageMemberApproverGrants(standing.role)) {
     const tags = await activeGrantTags(workspaceId, actor.userId);
     if (tags.length === 0) return { scope: "none" as const, connections: [] };
     const members = await db.membership.findMany({
-      where: { workspaceId, groupTag: { in: tags } },
+      where: { workspaceId, groupTag: { in: tags }, OR: [{ accessScope: null }, { accessScope: "" }] },
       select: { userId: true },
     });
     userFilter = members.map((member) => member.userId).filter((id) => id !== actor.userId);
   }
-  const rows = await db.memberAgentConnection.findMany({
+  const listed = await db.memberAgentConnection.findMany({
     where: { workspaceId, ...(userFilter ? { userId: { in: userFilter } } : {}) },
     orderBy: { requestedAt: "desc" },
     take: 200,
   });
-  const users = await db.user.findMany({
-    where: { id: { in: [...new Set(rows.map((row) => row.userId))] } },
-    select: { id: true, name: true, email: true },
-  });
+  const userIds = [...new Set(listed.map((row) => row.userId))];
+  const [users, memberships] = await Promise.all([
+    db.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, email: true } }),
+    db.membership.findMany({ where: { workspaceId, userId: { in: userIds } }, select: { userId: true, accessScope: true } }),
+  ]);
   const byId = new Map(users.map((user) => [user.id, user]));
+  const scopeByUser = new Map(memberships.map((member) => [member.userId, externalScopeOf(member)]));
+  const rows = listed.map((row) => ({ row, externalMemberScope: requestedExternalScope(row) ?? scopeByUser.get(row.userId) ?? null }));
   return {
     scope: userFilter ? ("group" as const) : ("workspace" as const),
-    connections: rows.map((row) => ({
+    connections: rows.filter(({ externalMemberScope }) => !userFilter || externalMemberScope === null).map(({ row, externalMemberScope }) => ({
       ...serializeMemberAgentConnection(row, now),
       memberName: byId.get(row.userId)?.name ?? null,
       memberEmail: byId.get(row.userId)?.email ?? null,
+      externalMemberScope,
     })),
   };
 }
