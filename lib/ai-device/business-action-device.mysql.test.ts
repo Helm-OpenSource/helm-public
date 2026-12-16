@@ -46,6 +46,9 @@ const mysql = databaseUrl ? describe.sequential : describe.skip;
 // judge the website session against the database clock.
 const now = new Date();
 const at = (seconds: number) => new Date(now.getTime() + seconds * 1000);
+// Default limits: 7 days absolute, 24 hours idle.
+const SESSION = 7 * 86400;
+const IDLE = 86400;
 const issuer = "https://issuer.example.test";
 const audience = "https://site.example.test/business-actions";
 const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
@@ -176,7 +179,7 @@ mysql("business action device pairing and claim", () => {
     const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
     expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).toMatchObject({
       audience, accessDigest: digestAiDeviceSecret(claimed.accessToken), refreshDigest: digestAiDeviceSecret(claimed.refreshToken),
-      expiresAt: new Date(pairing.createdAt.getTime() + 12 * 3600_000), accessExpiresAt: at(6 + 900),
+      expiresAt: new Date(pairing.createdAt.getTime() + SESSION * 1000), accessExpiresAt: at(6 + 900),
     });
     const audits = await db.auditLog.findMany({ where: { targetId: connection.id }, orderBy: { createdAt: "asc" }, select: { actionType: true } });
     expect(audits.map((entry) => entry.actionType)).toEqual(expect.arrayContaining(["BUSINESS_ACTION_DEVICE_BOUND", "BUSINESS_ACTION_DEVICE_CLAIMED"]));
@@ -220,7 +223,8 @@ mysql("business action device pairing and claim", () => {
     expect(await outcome(claimBusinessActionDevice(busy.pollSecret, at(61)))).toBe("state_conflict");
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).accessDigest)
       .toBe(digestAiDeviceSecret(first.accessToken));
-    const later = at(12 * 3600 + 60);
+    // Never refreshed since its issue, the first session has ended once idle for the idle limit.
+    const later = at(IDLE + 60);
     const second = await claimBusinessActionDevice((await bound(connection, later)).pollSecret, new Date(later.getTime() + 1000));
     if (second.status !== "claimed") throw new Error(`Missing second session: ${second.status}`);
     const grants = await db.aiDeviceGrant.findMany({ where: { connectionId: connection.id } });
@@ -363,6 +367,24 @@ mysql("business action device pairing and claim", () => {
     for (const id of ids) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });
 
+  it("ends a session idle for 24 hours: no refresh, not listed as live, and a new pairing replaces it", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const issuedAt = (await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).issuedAt;
+    const since = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    const kept = await refreshBusinessActionDevice(first.refreshToken, since(IDLE - 60));
+    if (!kept) throw new Error("A refresh inside the idle limit must rotate");
+    expect(await readLiveBusinessSessions([connection.id], since(IDLE - 60 + IDLE - 1))).toEqual({ [connection.id]: expect.any(String) });
+    // Idle for the whole limit since that refresh: ended, though the absolute limit is days away.
+    expect(await readLiveBusinessSessions([connection.id], since(IDLE - 60 + IDLE))).toEqual({});
+    expect(await refreshBusinessActionDevice(kept.refreshToken, since(IDLE - 60 + IDLE))).toBeNull();
+    expect(await claimBusinessActionDevice((await bound(connection, since(IDLE - 60 + IDLE))).pollSecret,
+      since(IDLE - 60 + IDLE + 1))).toMatchObject({ status: "claimed" });
+    // Ending a session by idleness keeps the approval.
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
   it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
     const connection = await approved();
     const first = await claimed(connection);
@@ -374,11 +396,18 @@ mysql("business action device pairing and claim", () => {
     expect(await classify(first.accessToken, at(61))).toEqual({ ok: false, code: "token_invalid" });
     expect(await classify(second.accessToken, at(61))).toMatchObject({ ok: true, expiresAt: at(960) });
     expect(await outcome(refreshBusinessActionDevice(second.refreshToken, at(65)))).toBe("rate_limited");
-    const sessionEnd = 12 * 3600;
-    const late = await refreshBusinessActionDevice(second.refreshToken, at(sessionEnd - 100));
+    const sessionEnd = SESSION;
+    // Kept active by a refresh every 20 hours, the session still ends at its absolute limit.
+    let current = second;
+    for (let t = 20 * 3600; t < sessionEnd - 100; t += 20 * 3600) {
+      const next = await refreshBusinessActionDevice(current.refreshToken, at(t));
+      if (!next) throw new Error(`Missing rotation at ${t}`);
+      current = next;
+    }
+    const late = await refreshBusinessActionDevice(current.refreshToken, at(sessionEnd - 100));
     if (!late) throw new Error("Missing late rotation");
     expect(late).toMatchObject({ status: "claimed", expiresIn: 100 });
-    // The 12-hour session is absolute: nothing outlives it.
+    // The 7-day session is absolute: nothing outlives it.
     expect(await classify(late.accessToken, at(sessionEnd))).toEqual({ ok: false, code: "token_expired" });
     expect(await refreshBusinessActionDevice(late.refreshToken, at(sessionEnd))).toBeNull();
 
@@ -473,7 +502,7 @@ mysql("business action device pairing and claim", () => {
     const connection = await approved();
     const shared = await approved("shared_business_read");
     const session = await claimed(connection);
-    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(12 * 3600).toISOString() });
+    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(SESSION).toISOString() });
     const bystanderUser = await db.user.create({ data: { name: "Fixture bystander", email: `business-bystander-${suffix}@example.test` } });
     await db.membership.create({ data: { workspaceId, userId: bystanderUser.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR } });
     const bystander: MemberMcpActor = { userId: bystanderUser.id, name: bystanderUser.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
@@ -554,13 +583,13 @@ mysql("business action device pairing and claim", () => {
     // The settings list can still have a connection ID looked up before revocation.
     expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: gone.id } })).toMatchObject({ revokedAt: null });
     expect(await readLiveBusinessSessions([live.id, gone.id], at(120))).toEqual({
-      [live.id]: at(100 + 12 * 3600).toISOString(),
+      [live.id]: at(100 + SESSION).toISOString(),
     });
 
     for (const actor of [member, approver]) {
       await signedIn(actor);
       const body = await atClock(at(200), async () => (await settingsRoute.GET()).json());
-      expect(body.businessSessions[live.id]).toBe(at(100 + 12 * 3600).toISOString());
+      expect(body.businessSessions[live.id]).toBe(at(100 + SESSION).toISOString());
       expect(body.businessSessions).not.toHaveProperty(gone.id);
     }
     vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");

@@ -10,7 +10,9 @@ import {
   grantedBusinessCapabilities,
   isCapabilityId,
   mintBusinessActionSecret,
+  businessSessionIdle,
   readBusinessActionConfig,
+  readBusinessActionSessionLimits,
   readBusinessActionPolicy,
   readStoredBusinessActionScopes,
   readStoredBusinessActionApproval,
@@ -130,12 +132,45 @@ describe("business action deployment switch", () => {
     HELM_BUSINESS_ACTION_RESOURCE: "https://site.example.test/business-actions",
   };
 
+  it("reads the session limits: 7 days absolute and 24 hours idle unless a deployment shortens them", () => {
+    expect(readBusinessActionSessionLimits({})).toEqual({ sessionSeconds: 604800, idleSeconds: 86400 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "43200", HELM_BUSINESS_ACTION_IDLE_SECONDS: "3600" }))
+      .toEqual({ sessionSeconds: 43200, idleSeconds: 3600 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_IDLE_SECONDS: "900" })).toEqual({ sessionSeconds: 604800, idleSeconds: 900 });
+    // Empty, as copied from the example file, is unset.
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "", HELM_BUSINESS_ACTION_IDLE_SECONDS: "" }))
+      .toEqual({ sessionSeconds: 604800, idleSeconds: 86400 });
+    // Set but malformed or out of range: refused, never a longer fallback.
+    for (const bad of [
+      { HELM_BUSINESS_ACTION_SESSION_SECONDS: "604801" }, { HELM_BUSINESS_ACTION_SESSION_SECONDS: "899" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "899" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: "1e5" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "86400.5" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: "0x3c" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "-1" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: " 3600" },
+      { HELM_BUSINESS_ACTION_SESSION_SECONDS: "3600", HELM_BUSINESS_ACTION_IDLE_SECONDS: "7200" },
+    ]) {
+      expect(readBusinessActionSessionLimits(bad)).toBeNull();
+      expect(readBusinessActionConfig({ ...env, ...bad })).toBeNull();
+    }
+  });
+
+  it("ends a session idle for the whole idle limit, counted from its last refresh or else its issue", () => {
+    const limits = { sessionSeconds: 604800, idleSeconds: 86400 };
+    const issuedAt = new Date("2026-01-01T00:00:00.000Z");
+    const at = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    expect(businessSessionIdle({ issuedAt, lastRefreshAt: null }, at(86399), limits)).toBe(false);
+    expect(businessSessionIdle({ issuedAt, lastRefreshAt: null }, at(86400), limits)).toBe(true);
+    expect(businessSessionIdle({ issuedAt, lastRefreshAt: at(80000) }, at(86400), limits)).toBe(false);
+    expect(businessSessionIdle({ issuedAt, lastRefreshAt: at(80000) }, at(80000 + 86400), limits)).toBe(true);
+  });
+
   it("is off by default and needs both switches and one canonical HTTPS audience", () => {
     expect(readBusinessActionConfig({})).toBeNull();
     expect(readBusinessActionConfig(env)).toEqual({
       issuer: "https://issuer.example.test",
       audience: "https://site.example.test/business-actions",
       verificationUri: "https://issuer.example.test/operator-device",
+      sessionSeconds: 7 * 86400,
+      idleSeconds: 86400,
     });
     expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_ENABLED: undefined })).toBeNull();
     expect(readBusinessActionConfig({ ...env, HELM_MEMBER_MCP_ENABLED: "false" })).toBeNull();

@@ -133,18 +133,51 @@ export function readBusinessActionConfig(env: Readonly<Record<string, string | u
   if (env.HELM_MEMBER_MCP_ENABLED !== "true" || env.HELM_BUSINESS_ACTION_ENABLED !== "true") return null;
   const audience = readBusinessActionAudience(env.HELM_BUSINESS_ACTION_RESOURCE);
   if (!audience) return null;
+  const limits = readBusinessActionSessionLimits(env);
+  if (!limits) return null;
   try {
     const issuer = resolveTrustedPublicOrigin(env);
-    return { issuer, audience, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}` };
+    return { issuer, audience, verificationUri: `${issuer}${BUSINESS_ACTION_VERIFICATION_PATH}`, ...limits };
   } catch {
     return null;
   }
 }
 
-// Device credentials. Access 900 seconds; a device session ends 12 hours after
-// its pairing began, and the member pairs again with their password.
+// Device credentials. Access 900 seconds. A device session ends at the
+// earlier of its absolute limit, counted from when its pairing began, and its
+// idle limit, counted from its last refresh (or its issue when never
+// refreshed); then the member pairs again with their password. Defaults:
+// 7 days absolute, 24 hours idle. A deployment may shorten either; the
+// absolute limit never exceeds 7 days, and the idle limit never drops below
+// one access lifetime nor exceeds the absolute limit.
 export const BUSINESS_ACTION_ACCESS_TTL = 900;
-export const BUSINESS_ACTION_SESSION_TTL = 12 * 3600;
+export const BUSINESS_ACTION_SESSION_TTL_DEFAULT = 7 * 86400;
+export const BUSINESS_ACTION_IDLE_TTL_DEFAULT = 86400;
+const SESSION_SECONDS = /^[1-9][0-9]{0,6}$/;
+
+export type BusinessActionSessionLimits = { sessionSeconds: number; idleSeconds: number };
+
+// Unset or empty means the default. A value that is set but malformed or out
+// of range turns the channel off rather than falling back to a longer default.
+export function readBusinessActionSessionLimits(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): BusinessActionSessionLimits | null {
+  const read = (raw: string | undefined, fallback: number) =>
+    raw === undefined || raw === "" ? fallback : SESSION_SECONDS.test(raw) ? Number(raw) : null;
+  const sessionSeconds = read(env.HELM_BUSINESS_ACTION_SESSION_SECONDS, BUSINESS_ACTION_SESSION_TTL_DEFAULT);
+  const idleSeconds = read(env.HELM_BUSINESS_ACTION_IDLE_SECONDS, BUSINESS_ACTION_IDLE_TTL_DEFAULT);
+  if (sessionSeconds === null || idleSeconds === null) return null;
+  if (sessionSeconds < BUSINESS_ACTION_ACCESS_TTL || sessionSeconds > BUSINESS_ACTION_SESSION_TTL_DEFAULT) return null;
+  if (idleSeconds < BUSINESS_ACTION_ACCESS_TTL || idleSeconds > sessionSeconds) return null;
+  return { sessionSeconds, idleSeconds };
+}
+
+// When a session last showed activity: its last refresh, else its issue.
+export function businessSessionIdle(
+  grant: { lastRefreshAt: Date | null; issuedAt: Date }, now: Date, limits: BusinessActionSessionLimits,
+) {
+  return now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= limits.idleSeconds * 1000;
+}
 
 // A credential family of its own: no shared-read, member or seat credential
 // parses as one of these, and none of these parses as theirs.

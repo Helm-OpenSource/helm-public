@@ -170,6 +170,9 @@ export type RotatingFamily<Identity> = {
   ready: () => boolean;
   mint: (kind: "access" | "refresh") => { value: string; digest: string };
   accessTtl: number;
+  // When set, a grant not refreshed (or, if never refreshed, not issued) within
+  // this many seconds has ended: it refreshes no more and the member pairs again.
+  idleSeconds?: number;
   revoke: (tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "refresh_reuse") => Promise<void>;
 };
 
@@ -188,6 +191,8 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
       return null;
     }
     const grant = hit.grant;
+    if (family.idleSeconds !== undefined &&
+      now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= family.idleSeconds * 1000) return null;
     if (grant.lastRefreshAt && now.getTime() - grant.lastRefreshAt.getTime() < 10_000) {
       throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
     }

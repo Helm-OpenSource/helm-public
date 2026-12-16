@@ -33,6 +33,8 @@ import {
   BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
   BUSINESS_ACTION_RESOURCE,
   readBusinessActionAudience,
+  readBusinessActionSessionLimits,
+  BUSINESS_ACTION_IDLE_TTL_DEFAULT,
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionApproval,
@@ -674,6 +676,9 @@ export async function listOwnBusinessSessionRefs(
 ) {
   const config = ownSessionEndConfig();
   if (!config) return {};
+  // An idle session has ended; it is not offered as a live session to end.
+  const idleSeconds = readBusinessActionSessionLimits()?.idleSeconds ?? BUSINESS_ACTION_IDLE_TTL_DEFAULT;
+  const activeSince = new Date(now.getTime() - idleSeconds * 1000);
   const candidates = await db.$queryRaw<OwnSessionCandidate[]>`
     SELECT connection.id, connection.userId, connection.membershipId, connection.workspaceId, connection.clientType,
       connection.resourceType, connection.scopesJson, connection.status, connection.claimDeadlineAt,
@@ -686,6 +691,7 @@ export async function listOwnBusinessSessionRefs(
       AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.status=${ACTION_APPROVED}
       AND connection.version=deviceGrant.connectionVersion AND connection.claimDeadlineAt>${now}
       AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt)>${activeSince}
     ORDER BY connection.requestedAt DESC, connection.id
     LIMIT 50
   `;

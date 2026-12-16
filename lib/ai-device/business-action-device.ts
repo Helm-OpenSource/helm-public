@@ -12,7 +12,8 @@ import {
   ACTION_REQUESTED,
   BUSINESS_ACTION_ACCESS_TTL,
   BUSINESS_ACTION_RESOURCE,
-  BUSINESS_ACTION_SESSION_TTL,
+  businessSessionIdle,
+  readBusinessActionSessionLimits,
   businessActionDeviceSchemas,
   grantedBusinessCapabilities,
   mintBusinessActionSecret,
@@ -178,9 +179,11 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       ? await readBusinessActionCredentialStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
-    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
+    // An idle session has ended even though its absolute limit is still ahead.
+    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now &&
+      !businessSessionIdle(previous, now, config) && sameGenerations(previous, standing.generations);
     if (previousLive) throw new AiDeviceError("state_conflict");
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + config.sessionSeconds * 1000, standing.notAfter));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
@@ -274,7 +277,9 @@ export async function revokeBusinessActionsOfDepartedMemberInTx(
 
 // Live device sessions by connection, for the connection list.
 export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
-  if (connectionIds.length === 0) return {};
+  const limits = readBusinessActionSessionLimits();
+  if (connectionIds.length === 0 || !limits) return {};
+  const activeSince = new Date(now.getTime() - limits.idleSeconds * 1000);
   // The settings list can predate a connection revocation. Read both states together.
   const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt">[]>`
     SELECT deviceGrant.connectionId, deviceGrant.expiresAt
@@ -282,6 +287,7 @@ export async function readLiveBusinessSessions(connectionIds: readonly string[],
     JOIN MemberAgentConnection AS connection ON connection.id = deviceGrant.connectionId
     WHERE deviceGrant.connectionId IN (${Prisma.join(connectionIds)})
       AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt > ${now}
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt) > ${activeSince}
       AND connection.resourceType = ${BUSINESS_ACTION_RESOURCE} AND connection.status = ${ACTION_APPROVED}
   `;
   return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
@@ -296,6 +302,7 @@ export async function refreshBusinessActionDevice(token: string, fixtureTime?: D
     ready: () => true,
     mint: mintBusinessActionSecret,
     accessTtl: BUSINESS_ACTION_ACCESS_TTL,
+    idleSeconds: config.idleSeconds,
     revoke: revokeBusinessGrantInTx,
   }, token, fixtureTime);
 }
