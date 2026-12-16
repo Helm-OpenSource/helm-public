@@ -66,7 +66,25 @@ describe("personal access key contract", () => {
   it("is off unless its own switch and the shared-read channel are both on", () => {
     expect(readPersonalKeyConfig(env)).toMatchObject({ audience: env.HELM_SHARED_AI_DEVICE_RESOURCE });
     expect(readPersonalKeyConfig({ ...env, HELM_PERSONAL_KEY_ENABLED: undefined })).toBeNull();
-    expect(readPersonalKeyConfig({ ...env, HELM_PERSONAL_KEY_ENABLED: "1" })).toBeNull();
     expect(readPersonalKeyConfig({ ...env, HELM_SHARED_AI_DEVICE_ENABLED: "false" })).toBeNull();
+  });
+
+  it("opens only on the literal string true", () => {
+    for (const value of ["TRUE", "1", " true", "true ", "True", "yes", ""]) {
+      expect(readPersonalKeyConfig({ ...env, HELM_PERSONAL_KEY_ENABLED: value })).toBeNull();
+    }
+    expect(readPersonalKeyConfig({ ...env, HELM_PERSONAL_KEY_ENABLED: "true" })).not.toBeNull();
+  });
+
+  // Cross-repository contract: the gateway refuses bearer credentials by the case-sensitive literal prefix "hpk_"
+  // (gateway #23). Every key Core generates must therefore start with exactly that lowercase prefix.
+  it("generates keys that start with the literal lowercase hpk_ the gateway refuses", () => {
+    expect(PERSONAL_KEY_PREFIX).toBe("hpk_");
+    for (let i = 0; i < 64; i += 1) {
+      const minted = mintPersonalKey();
+      expect(minted.value.slice(0, 4)).toBe("hpk_");
+      expect(minted.prefix.slice(0, 4)).toBe("hpk_");
+      expect(isPersonalKeyShaped(minted.value.replace(/^hpk_/, "HPK_"))).toBe(false);
+    }
   });
 });
