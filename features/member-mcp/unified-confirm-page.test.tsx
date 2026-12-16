@@ -45,8 +45,13 @@ async function render(answers: Array<{ status: number; body: unknown }>, initial
   await act(async () => root.render(<UnifiedConfirmClient workspaceId="work" workspaceName="Fixture workspace" initialCode={initialCode} />));
   const button = (label: string) => [...container.querySelectorAll("button")].find((b) => b.textContent?.startsWith(label))!;
   const click = async (label: string) => { await act(async () => button(label).click()); await settle(); };
+  // Picks the radio whose label shows this scope.
+  const choose = async (scope: string) => {
+    const radio = [...container.querySelectorAll("label")].find((label) => label.textContent?.startsWith(scope))!.querySelector("input")!;
+    await act(async () => radio.click());
+  };
   const bodies = () => fetch.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, RequestInit])[1].body)));
-  return { container, fetch, click, button, bodies, done: async () => { await act(async () => root.unmount()); container.remove(); } };
+  return { container, fetch, click, choose, button, bodies, done: async () => { await act(async () => root.unmount()); container.remove(); } };
 }
 
 describe("unified terminal sign-in confirmation page", () => {
@@ -83,11 +88,14 @@ describe("unified terminal sign-in confirmation page", () => {
     expect(text).toContain("业务操作");
     expect(text).toContain("identity.read");
     expect(text).toContain("fixture.record.read");
+    // Business access may write: it starts unbound, and only the shared-read choice is made.
+    const skips = [...view.container.querySelectorAll("label")].filter((label) => label.textContent === "这次不绑定");
+    expect(skips[1]!.querySelector("input")!.checked).toBe(true);
     // The shared-read choice is not one-click eligible: the password is needed.
     expect(view.container.querySelector("input[type=password]")).not.toBeNull();
-    // Leaving shared-read unbound, the business choice alone may skip it.
-    const skip = [...view.container.querySelectorAll("label")].filter((label) => label.textContent === "这次不绑定")[0]!.querySelector("input")!;
-    await act(async () => skip.click());
+    // Leaving shared-read unbound and choosing business, which alone may skip it.
+    await act(async () => skips[0]!.querySelector("input")!.click());
+    await view.choose("fixture.record.read");
     expect(view.container.querySelector("input[type=password]")).toBeNull();
     expect(view.button("确认登录").textContent).toBe("确认登录（无需密码）");
     await view.done();
@@ -102,6 +110,7 @@ describe("unified terminal sign-in confirmation page", () => {
       { status: 200, body: { status: "bound", oneClick: true, redirectUri } },
     ]);
     await view.click("核对设备");
+    await view.choose("fixture.record.read");
     await view.click("确认登录");
     expect(view.bodies()[1]).toEqual({ workspaceId: "work", userCode: "ABCD-EFGH", action: "bind", pairingId: "pairing-1", businessConnectionId: "business-1" });
     expect(assign).toHaveBeenCalledWith(redirectUri);
@@ -114,15 +123,18 @@ describe("unified terminal sign-in confirmation page", () => {
   it("follows no address other than a loopback receipt", async () => {
     const assign = vi.fn();
     vi.stubGlobal("location", { ...window.location, assign });
-    for (const redirectUri of ["https://elsewhere.example.test/callback?receipt=hur_" + "R".repeat(43),
-      "http://127.0.0.1:53682/callback?receipt=hur_" + "R".repeat(43) + "&next=x", "http://localhost:53682/callback?receipt=hur_" + "R".repeat(43)]) {
+    const receipt = "hur_" + "R".repeat(43);
+    for (const redirectUri of [`https://elsewhere.example.test/callback?receipt=${receipt}`,
+      `http://127.0.0.1:53682/callback?receipt=${receipt}&next=x`, `http://localhost:53682/callback?receipt=${receipt}`,
+      `http://127.0.0.1:1023/callback?receipt=${receipt}`, `http://127.0.0.1:70000/callback?receipt=${receipt}`]) {
       const view = await render([
         { status: 200, body: { ...lookup(true), shared: [] } },
         { status: 200, body: { status: "bound", oneClick: true, redirectUri } },
       ]);
       await view.click("核对设备");
+      await view.choose("fixture.record.read");
       await view.click("确认登录");
-      expect(view.container.textContent).toContain("请回到终端完成登录");
+      expect(view.container.textContent).toContain("请在终端重新登录，改用配对码加密码");
       await view.done();
     }
     expect(assign).not.toHaveBeenCalled();
@@ -135,6 +147,7 @@ describe("unified terminal sign-in confirmation page", () => {
       { status: 200, body: { status: "bound", oneClick: false } },
     ]);
     await view.click("核对设备");
+    await view.choose("fixture.record.read");
     await view.click("确认登录");
     expect(view.container.textContent).toContain("需要重新输入登录密码");
     const password = view.container.querySelector<HTMLInputElement>("input[type=password]")!;

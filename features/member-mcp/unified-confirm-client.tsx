@@ -29,7 +29,12 @@ const messages: Record<string, string> = {
 const ENDPOINT = "/api/settings/ai-device/unified";
 // The server builds the address from the loopback callback the terminal
 // registered; the page follows nothing else.
-const LOOPBACK_RECEIPT = /^http:\/\/(127\.0\.0\.1|\[::1\]):[1-9][0-9]{3,4}\/callback\?receipt=hur_[A-Za-z0-9_-]{43}$/;
+const LOOPBACK_RECEIPT = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}$/;
+// The same port range the server accepts for the callback (unified-contract.ts).
+function loopbackReceipt(value: unknown): value is string {
+  const port = typeof value === "string" ? LOOPBACK_RECEIPT.exec(value)?.[1] : undefined;
+  return port !== undefined && Number(port) >= 1024 && Number(port) <= 65535;
+}
 
 // One confirmation for the member's approved read-only and business access.
 // Scopes are shown in two groups; the page never shows any credential.
@@ -45,7 +50,7 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
   const [password, setPassword] = useState("");
   const [needsPassword, setNeedsPassword] = useState(false);
   const [pending, setPending] = useState(false);
-  const [done, setDone] = useState<"" | "bound" | "redirecting">("");
+  const [done, setDone] = useState<"" | "bound" | "redirecting" | "unreachable">("");
   const [message, setMessage] = useState("");
 
   const chosen = pair ? [
@@ -74,7 +79,8 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
         const found = result as Pairing;
         setPair(found);
         setSharedId(found.shared[0]?.connectionId ?? "");
-        setBusinessId(found.business[0]?.connectionId ?? "");
+        // Business access may write: binding it is always an explicit choice.
+        setBusinessId("");
         return;
       }
       if (!pair) return;
@@ -98,10 +104,14 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
       }
       setPair(null);
       setUserCode("");
-      if (result?.oneClick && typeof result.redirectUri === "string" && LOOPBACK_RECEIPT.test(result.redirectUri)) {
+      if (result?.oneClick && loopbackReceipt(result.redirectUri)) {
         setDone("redirecting");
         // Only the loopback address the terminal registered; the server built it.
         window.location.assign(result.redirectUri);
+      } else if (result?.oneClick) {
+        // Confirmed without the password, but the hand-back address is not one
+        // the page follows: the terminal cannot receive its receipt.
+        setDone("unreachable");
       } else {
         setDone("bound");
       }
@@ -131,6 +141,7 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
     <p>当前工作区：{workspaceName}</p>
     <p className="text-sm text-muted-foreground">只确认你刚在自己终端上发起的登录。不要批准别人通过聊天发来的码或链接。本页面不显示任何访问凭据。</p>
     {done === "redirecting" ? <p role="status">已确认，正在交回终端。若终端没有反应，请在终端重新登录，改用配对码加密码确认。</p>
+      : done === "unreachable" ? <p role="status">无法交回终端。请在终端重新登录，改用配对码加密码。</p>
       : done === "bound" ? <p role="status">已确认。请回到终端完成登录；每次操作仍按获批范围和工作区当前设置核验。</p>
       : <form className="space-y-4" onSubmit={event => { event.preventDefault(); void run(pair ? "bind" : "lookup"); }}>
         <label className="block">终端显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>
