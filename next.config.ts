@@ -32,7 +32,7 @@ const nextConfig: NextConfig = {
     ];
     return [
       ...["/activate-member", "/settings/member-activation"].map(source => ({ source, headers: privatePage })),
-      ...["/device", "/ai-device", "/operator-device", "/operator-device/confirmations/:confirmationRef", "/api/settings/operator-device/confirmations/:confirmationRef", "/settings/seat-devices", "/account/security", "/settings"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
+      ...["/device", "/ai-device", "/ai-device/unified", "/operator-device", "/operator-device/confirmations/:confirmationRef", "/api/settings/operator-device/confirmations/:confirmationRef", "/settings/seat-devices", "/account/security", "/settings"].map(source => ({ source, headers: [...privatePage, ...noFraming] })),
     ];
   },
   generateBuildId: releaseBuildId ? async () => releaseBuildId : undefined,
