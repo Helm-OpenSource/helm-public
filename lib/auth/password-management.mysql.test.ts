@@ -13,6 +13,7 @@ import { isWorkspacePagePathname, shouldRedirectMissingWorkspaceSession } from "
 import * as audit from "@/lib/audit";
 import { hashPassword, verifyPassword } from "./formal-auth";
 import * as credentials from "./formal-auth";
+import { registerManagedReset, resolveReset } from "./managed-reset";
 import { changeMemberPassword } from "./password-management";
 import { hashLoginIdentifier } from "./login-rate-limit";
 import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
@@ -111,6 +112,36 @@ run("transactional password management on MySQL", () => {
   it("ordinary members cannot reset others", async () => {
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
     await expect(changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id })).rejects.toThrow(); await unchanged();
+  });
+  it("checks the managed seat again on submit and denies a privileged or unbound identity", async () => {
+    const managing = workspaceId;
+    const other = await db.workspace.create({ data: { name: "Synthetic seat", slug: `seat-${randomUUID()}` } });
+    workspaces.push(other.id);
+    await db.membership.update({ where: { id: target.m.id }, data: { workspaceId: other.id } });
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });
+    let bound = true;
+    registerManagedReset({
+      manages: id => id === managing,
+      authorize: async (tx, input) => bound && input.userId === target.user.id &&
+        !!await tx.membership.findUnique({ where: { id: input.memberships[0].id } }),
+    });
+    const lookup = () => db.$transaction(tx => resolveReset(tx, actor.context, { email: target.user.email }));
+    const submit = () => changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id });
+    expect(await lookup()).toMatchObject({ ok: true, cross: true });
+    bound = false;
+    await expect(submit()).rejects.toThrow();
+    await unchanged();
+    bound = true;
+    const elevated = await db.membership.create({ data: { userId: target.user.id, workspaceId, role: "ADMIN" } });
+    await expect(submit()).rejects.toThrow();
+    await unchanged();
+    await db.membership.update({ where: { id: elevated.id }, data: { role: "MEMBER" } });
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
+    await expect(submit()).rejects.toThrow();
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });
+    expect(await submit()).toEqual({ ok: true, signInRequired: false });
+    expect((await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } })).revokedAt).not.toBeNull();
+    expect(verifyPassword(next, (await db.user.findUniqueOrThrow({ where: { id: target.user.id } })).passwordHash)).toBe(true);
   });
   it("refuses cross-workspace targets and shared identities", async () => {
     const w = await db.workspace.create({ data: { name: "Other synthetic workspace", slug: `password-${randomUUID()}` } }); workspaces.push(w.id);
