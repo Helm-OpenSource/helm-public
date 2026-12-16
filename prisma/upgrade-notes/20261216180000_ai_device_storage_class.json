@@ -1,0 +1,43 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261216180000_ai_device_storage_class",
+  "summary": {
+    "zh": "给两张配对表各加一个可空列，记录终端声明的凭据存放类别；声明为 Linux 存放（文件，或部署开启的桌面密钥服务）的配对，其凭据的绝对有效期由 Core 压到配对后 24 小时。",
+    "en": "Adds one nullable column to each pairing table recording where the terminal declared it keeps its credential; for a pairing declared as Linux storage (a file, or the desktop Secret Service where the deployment enables it), Core caps the credential's absolute lifetime at 24 hours from pairing."
+  },
+  "ddl": [
+    {
+      "table": "AiDevicePairing",
+      "existingTable": true,
+      "algorithm": "INSTANT",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "AiDeviceUnifiedPairing",
+      "existingTable": true,
+      "algorithm": "INSTANT",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "回滚只回退代码，保留两列；旧代码不读也不写它们。回退后旧代码会拒绝带存放类别的配对请求（请求结构是封闭的），终端照旧不能用 Linux 存放登录。",
+      "en": "Roll back the code only and keep both columns; earlier code neither reads nor writes them. Earlier code refuses a pairing request that declares a storage class (the request shape is closed), so a terminal still cannot sign in with Linux storage after a rollback."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "对两张配对表做列级授权的部署，在迁移之后、切代码之前补授权：运行配对、网页绑定和领取的身份要能读写新列。表级授权无需改动。",
+      "en": "Deployments that grant the pairing tables column by column add grants after the migration and before the code switch: the identities running pairing, website binding and claim must read and write the new column. Table-level grants need no change."
+    },
+    {
+      "zh": "用声明 linux-file 的终端配对并领取，确认凭据在配对后 24 小时到期、到期前刷新不能延长；不声明的配对仍按原 30 天。",
+      "en": "Pair and claim with a terminal declaring linux-file and check the credential ends 24 hours after pairing and a refresh before then cannot extend it; a pairing without the declaration keeps the existing 30 days."
+    }
+  ]
+}

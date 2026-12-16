@@ -10,6 +10,7 @@ import {
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import { revokeBusinessActionDevice } from "./business-action-device";
+import { revokeAiDevice } from "./grants";
 import { digestAiDeviceSecret } from "./device-contract";
 import { requestAiDevicePairing } from "./pairing";
 import {
@@ -116,8 +117,8 @@ mysql("unified terminal sign-in", () => {
     return db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
   }
 
-  const pair = (withCallback = true) => requestUnifiedPairing({
-    clientType: "codex", deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now,
+  const pair = (withCallback = true, storageClass?: "linux-file") => requestUnifiedPairing({
+    clientType: "codex", deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now, storageClass,
     ...(withCallback && { callbackUri: callback, codeChallenge: challenge }),
   });
 
@@ -194,6 +195,27 @@ mysql("unified terminal sign-in", () => {
     await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).revokedAt).not.toBeNull();
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: shared.id } })).revokedAt).toBeNull();
+  });
+
+  it("carries a declared Linux file store to both families and caps each at the stricter of its own end and 24 hours", async () => {
+    const shared = await approved("shared_business_read");
+    const business = await approved("business_action");
+    const s = await session();
+    const p = await pair(false, "linux-file");
+    const lookup = await lookupUnifiedPairing(web(s.id, p.userCode));
+    await bindUnifiedPairing({
+      ...web(s.id, p.userCode), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id,
+      password: fixturePassword,
+    });
+    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+    if (answer.shared?.status !== "claimed" || answer.business?.status !== "claimed") throw new Error("Missing credentials");
+    // Shared read would last 30 days: capped at 24 hours. The business session is already shorter and keeps its end.
+    expect(answer.shared).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: at(24 * 3600).toISOString() });
+    expect(answer.business).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: at(12 * 3600).toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: shared.id } })).expiresAt).toEqual(at(24 * 3600));
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).expiresAt).toEqual(at(12 * 3600));
+    await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
+    await revokeAiDevice(answer.shared.refreshToken, at(20));
   });
 
   it("confirms in one click only inside the window, within the baseline and the allowlist, and only with the receipt", async () => {
