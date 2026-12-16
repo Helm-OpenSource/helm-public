@@ -18,6 +18,8 @@ import {
   mintAiDeviceSecret,
   readAiDeviceConfig,
   readAiDeviceIntrospectionCredential,
+  storageAnswer,
+  storageClassNotAfter,
   type AiDeviceGrantAnswer,
   type AiDeviceIdentity,
 } from "./device-contract";
@@ -74,7 +76,9 @@ export async function claimBoundAiDevicePairInTx(
     const standing = await readSharedDeviceStanding(tx, connection, config.audience, now);
     if (!standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const { identity, notAfter, generations } = standing;
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + AI_DEVICE_ABSOLUTE_TTL * 1000, notAfter));
+    // A declared Linux file store caps the grant at 24 hours from pairing; refreshes never extend expiresAt.
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + AI_DEVICE_ABSOLUTE_TTL * 1000, notAfter,
+      storageClassNotAfter(pair.storageClass, pair.createdAt)));
     const expiresIn = Math.min(AI_DEVICE_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const activeConnections = await tx.memberAgentConnection.findMany({ where: {
@@ -119,7 +123,11 @@ export async function claimBoundAiDevicePairInTx(
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
-    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
+    return {
+      status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity,
+      // Only a terminal that declared its storage gets the end back, so it can check the cap; others see no new field.
+      ...storageAnswer(pair.storageClass, expiresAt),
+    };
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {

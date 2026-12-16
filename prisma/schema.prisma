@@ -1395,6 +1395,9 @@ model AiDevicePairing {
   membershipJoinedAt DateTime?
   lastPollAt        DateTime?
   version           Int       @default(0)
+  /// Where the terminal declared it keeps the refresh credential. "linux-file"
+  /// caps the grant's absolute lifetime at 24 hours from pairing, in Core.
+  storageClass      String?   @db.VarChar(16)
   createdAt         DateTime
   expiresAt         DateTime
 
@@ -1428,6 +1431,8 @@ model AiDeviceUnifiedPairing {
   workspaceId       String?
   lastPollAt        DateTime?
   version           Int       @default(0)
+  /// Declared credential storage, copied onto both children at binding.
+  storageClass      String?   @db.VarChar(16)
   createdAt         DateTime
   expiresAt         DateTime
 

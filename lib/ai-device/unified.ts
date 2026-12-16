@@ -20,7 +20,10 @@ import {
 } from "@/lib/seat-device/store-authorize";
 import { SHARED_READ, fromSeatSecurity, type PairingFamily } from "./binding";
 import { BUSINESS_ACTION, claimBoundBusinessActionPairInTx } from "./business-action-device";
-import { AI_DEVICE_PAIR_TTL, AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import {
+  AI_DEVICE_PAIR_TTL, AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret, type AiDeviceStorageAnswer,
+  type AiDeviceStorageClass,
+} from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import { claimBoundAiDevicePairInTx } from "./grants";
 import { AiDeviceError, UNIFIED_CHILD_SOURCE, enforcePairingBudgetInTx } from "./pairing";
@@ -44,7 +47,7 @@ function requireConfig(): UnifiedConfig {
 
 export async function requestUnifiedPairing(input: {
   clientType: MemberMcpClientType; deviceLabel: string; callbackUri?: string; codeChallenge?: string;
-  source: string | null; now?: Date;
+  storageClass?: AiDeviceStorageClass; source: string | null; now?: Date;
 }) {
   const config = requireConfig();
   const label = normalizeDeviceLabel(input.deviceLabel);
@@ -67,7 +70,7 @@ export async function requestUnifiedPairing(input: {
           data: {
             pollDigest: polling.digest, codeDigest: hashSeatDevicePairingCode(code), deviceLabel: label,
             sharedClientType: input.clientType, sourceDigest, callbackUri, codeChallenge: input.codeChallenge ?? null,
-            status: "pending", createdAt: now, expiresAt,
+            storageClass: input.storageClass ?? null, status: "pending", createdAt: now, expiresAt,
           },
         });
       }, TX), retries);
@@ -87,7 +90,7 @@ export async function requestUnifiedPairing(input: {
 }
 
 type FamilyAnswer =
-  | { status: "claimed"; accessToken: string; refreshToken: string; expiresIn: number; identity: unknown }
+  | ({ status: "claimed"; accessToken: string; refreshToken: string; expiresIn: number; identity: unknown } & AiDeviceStorageAnswer)
   | { status: "expired" }
   | { status: "refused"; code: AiDeviceError["code"] };
 export type UnifiedClaim =
@@ -143,7 +146,11 @@ async function claimChild(
   try {
     const answer = await claim(watched.client, pair, { audience }, now, fixtureTime);
     return answer.status === "claimed" && answer.accessToken && answer.refreshToken && answer.expiresIn !== undefined
-      ? { status: "claimed", accessToken: answer.accessToken, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn, identity: answer.identity }
+      ? {
+        status: "claimed", accessToken: answer.accessToken, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn,
+        identity: answer.identity,
+        ...(answer.storageClass && answer.refreshExpiresAt && { storageClass: answer.storageClass, refreshExpiresAt: answer.refreshExpiresAt }),
+      }
       : { status: "expired" };
   } catch (error) {
     if (!(error instanceof AiDeviceError) || watched.state.wrote) throw error;
@@ -372,7 +379,7 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
           pollDigest: mintAiDeviceSecret("poll").digest, codeDigest: null, clientType: slot.clientType,
           deviceLabel: row.deviceLabel, sourceDigest: UNIFIED_CHILD_SOURCE, audience: slot.audience, status: "bound",
           boundConnectionId: connection.id, boundVersion: connection.version, ...generations,
-          createdAt: row.createdAt, expiresAt: row.expiresAt,
+          storageClass: row.storageClass, createdAt: row.createdAt, expiresAt: row.expiresAt,
         },
         select: { id: true },
       });

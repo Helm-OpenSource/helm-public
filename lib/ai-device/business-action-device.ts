@@ -21,7 +21,9 @@ import {
   readStoredBusinessActionApproval,
   type BusinessActionPolicy,
 } from "./business-action-contract";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
+import {
+  AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, storageAnswer, storageClassNotAfter, type AiDeviceStorageAnswer,
+} from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import { findRefreshGrant, rotateDeviceGrant, sameGenerations } from "./grants";
 import { AiDeviceError, createDevicePairing } from "./pairing";
@@ -146,7 +148,7 @@ export type BusinessActionGrantAnswer = {
   refreshToken: string;
   expiresIn: number;
   identity: BusinessActionIdentity;
-};
+} & AiDeviceStorageAnswer;
 
 export type BusinessClaim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
@@ -190,7 +192,8 @@ export async function claimBoundBusinessActionPairInTx(
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
     const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
     if (previousLive) throw new AiDeviceError("state_conflict");
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter,
+      storageClassNotAfter(pair.storageClass, pair.createdAt)));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
@@ -220,7 +223,10 @@ export async function claimBoundBusinessActionPairInTx(
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
-    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
+    return {
+      status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity,
+      ...storageAnswer(pair.storageClass, expiresAt),
+    };
 }
 
 type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";
