@@ -8,13 +8,13 @@ import { memberMcpClientLabel, type MemberMcpClientType } from "@/lib/member-mcp
 
 type Key = {
   id: string; label: string; prefix: string; clientType: string; scopes: string[];
-  state: "active" | "suspended" | "expired" | "revoked";
+  state: "active" | "suspended" | "source_ended" | "expired" | "revoked";
   issuedAt: string; expiresAt: string; lastUsedAt: string | null; revokedAt: string | null; hostBound: boolean;
 };
 type Source = { id: string; clientType: string; deviceLabel: string; scopes: string[] };
 type Listing = { keys: Key[]; sources: Source[]; maxActive: number };
 
-const STATE_LABELS: Record<Key["state"], string> = { active: "可用", suspended: "暂停（批准或成员状态已变）", expired: "已过期", revoked: "已吊销" };
+const STATE_LABELS: Record<Key["state"], string> = { active: "可用", suspended: "暂停（成员或口令状态已变）", source_ended: "来源已失效（请重新生成）", expired: "已过期", revoked: "已吊销" };
 const ERROR_LABELS: Record<string, string> = {
   key_limit: "每人最多 2 把可用密钥，请先吊销不用的。",
   password_invalid: "密码不正确。",

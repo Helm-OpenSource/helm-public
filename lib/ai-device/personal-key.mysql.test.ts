@@ -10,7 +10,7 @@ import { digestAiDeviceSecret } from "./device-contract";
 import { readAiDeviceIdentity } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
 import { exchangePersonalKey, generatePersonalKey, listPersonalKeys, revokePersonalKey, PersonalKeyError } from "./personal-key";
-import { PERSONAL_KEY_PREFIX } from "./personal-key-contract";
+import { PERSONAL_KEY_EXCHANGES_PER_SOURCE, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_PREFIX } from "./personal-key-contract";
 import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -113,7 +113,8 @@ mysql("personal access keys", () => {
     const generated = await generate(self(), source);
     expect(generated.key.startsWith(PERSONAL_KEY_PREFIX)).toBe(true);
     expect(generated).toMatchObject({ prefix: generated.key.slice(0, 12), scopes: ["identity.read"], state: "active" });
-    expect(new Date(generated.expiresAt).getTime()).toBe(now.getTime() + 30 * DAY);
+    // 30 days asked, but an unclaimed approval ends at its 7-day claim deadline.
+    expect(new Date(generated.expiresAt).getTime()).toBe(now.getTime() + 7 * DAY);
     const row = await db.personalAccessKey.findUniqueOrThrow({ where: { id: generated.id } });
     expect(row.keyDigest).toBe(digestAiDeviceSecret(generated.key));
     expect(JSON.stringify(row)).not.toContain(generated.key);
@@ -196,6 +197,10 @@ mysql("personal access keys", () => {
     const [first] = await db.personalAccessKey.findMany({ where: { userId: member.actor.userId, status: "active" } });
     await revokePersonalKey({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, keyId: first.id, now });
     await expect(generate(member, source)).resolves.toMatchObject({ state: "active" });
+    // The two usable keys head the list, ahead of revoked history.
+    const listed = await listPersonalKeys({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, now });
+    expect(listed.keys.slice(0, 2).map((key) => key.state)).toEqual(["active", "active"]);
+    expect(listed.keys.at(-1)?.state).toBe("revoked");
   });
 
   it("ends the key when the member leaves, and a re-joined membership does not revive it", async () => {
@@ -224,7 +229,25 @@ mysql("personal access keys", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: source, actor: member.actor, now });
     expect(await readAiDeviceIdentity(answer!.accessToken, now)).toBeNull();
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).toBeNull();
+    const listed = await listPersonalKeys({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, now });
+    expect(listed.keys.find((key) => key.id === generated.id)).toMatchObject({ state: "source_ended" });
     await revokeAll(member);
+  });
+
+  it("never outlives the approval it came from, at generation and at every later use", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const generated = await generate(member, source, { ttlDays: 90 });
+    expect(new Date(generated.expiresAt).getTime()).toBe(now.getTime() + 7 * DAY);
+    // The approval's end moves earlier after generation: the key follows it.
+    await db.memberAgentConnection.update({ where: { id: source }, data: { claimDeadlineAt: new Date(now.getTime() + 2 * DAY) } });
+    const before = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now: new Date(now.getTime() + DAY) });
+    expect(before).not.toBeNull();
+    const later = new Date(now.getTime() + 2 * DAY + 1000);
+    expect(await readAiDeviceIdentity(before!.accessToken, later)).toBeNull();
+    expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now: later })).toBeNull();
+    const listed = await listPersonalKeys({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, now: later });
+    expect(listed.keys.find((key) => key.id === generated.id)).toMatchObject({ state: "source_ended" });
   });
 
   it("refuses and revokes a key presented from a different host", async () => {
@@ -269,12 +292,38 @@ mysql("personal access keys", () => {
     await revokeAll(member);
   });
 
-  it("bounds live exchanged credentials per key", async () => {
+  it("serves every new process while at most four exchanged credentials stay live", async () => {
     const member = await newMember();
     const generated = await generate(member, await approvedSource(member));
-    for (let i = 0; i < 4; i += 1) expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).not.toBeNull();
-    await expect(exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).rejects.toMatchObject({ code: "rate_limited" });
-    expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now: new Date(now.getTime() + 901_000) })).not.toBeNull();
+    // Ten command lines in a row, each a new process with nothing cached.
+    const tokens: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const at = new Date(now.getTime() + i * 1000);
+      const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "192.0.2.10", now: at });
+      expect(answer).not.toBeNull();
+      tokens.push(answer!.accessToken);
+      const live = await db.personalAccessKeyToken.count({ where: { keyId: generated.id, evictedAt: null, expiresAt: { gt: at } } });
+      expect(live).toBeLessThanOrEqual(PERSONAL_KEY_MAX_LIVE_TOKENS);
+    }
+    const at = new Date(now.getTime() + 10_000);
+    // The oldest were evicted and stop at once; the newest four still work.
+    for (const token of tokens.slice(0, 6)) expect(await readAiDeviceIdentity(token, at)).toBeNull();
+    for (const token of tokens.slice(6)) expect(await readAiDeviceIdentity(token, at)).not.toBeNull();
+    await revokeAll(member);
+  });
+
+  it("keeps an exchange budget per key and requesting source that eviction cannot reset", async () => {
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
+    for (let i = 0; i < PERSONAL_KEY_EXCHANGES_PER_SOURCE; i += 1) {
+      expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "192.0.2.10", now })).not.toBeNull();
+    }
+    const refused = exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "192.0.2.10", now });
+    await expect(refused).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(refused).rejects.toBeInstanceOf(PersonalKeyError);
+    // Another source still has its own budget, and the first recovers once its rows expire.
+    expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "198.51.100.20", now })).not.toBeNull();
+    expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "192.0.2.10", now: new Date(now.getTime() + 901_000) })).not.toBeNull();
     await revokeAll(member);
   });
 

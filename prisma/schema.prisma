@@ -1488,17 +1488,21 @@ model PersonalAccessKey {
 }
 
 // One short access credential exchanged from a key. It is honoured only while
-// the key is still at the version it was minted under.
+// the key is still at the version it was minted under and it was not evicted.
+// Rows stay until expiry, evicted ones too, because they are the exchange budget.
 model PersonalAccessKeyToken {
   accessDigest String            @id @db.Char(64)
   keyId        String
   keyVersion   Int
   audience     String            @db.VarChar(191)
+  sourceDigest String            @db.Char(64)
   issuedAt     DateTime
   expiresAt    DateTime
+  evictedAt    DateTime?
   key          PersonalAccessKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
 
   @@index([keyId, expiresAt])
+  @@index([keyId, sourceDigest, expiresAt])
 }
 
 /// Seat desktop device authorization (D1): a device-initiated request that a

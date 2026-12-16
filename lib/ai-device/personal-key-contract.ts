@@ -16,9 +16,15 @@ export const PERSONAL_KEY_DEFAULT_TTL_DAYS = 30;
 export const PERSONAL_KEY_MAX_TTL_DAYS = 90;
 export const PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER = 2;
 export const PERSONAL_KEY_ACCESS_TTL = 900;
-// Live exchanged credentials per key. Each lasts 900 seconds, so this bounds
-// how many processes can hold one key's access at once.
+// Live exchanged credentials per key. Each lasts 900 seconds. A full key
+// evicts its oldest live credential on the next exchange, so every new process
+// still gets one while no more than four stay usable at once.
 export const PERSONAL_KEY_MAX_LIVE_TOKENS = 4;
+// Exchange budget over one access lifetime (900 seconds), counted on retained
+// rows (evicted ones included) so eviction cannot be used to evade it: per key
+// and requesting source, and per key overall.
+export const PERSONAL_KEY_EXCHANGES_PER_SOURCE = 60;
+export const PERSONAL_KEY_EXCHANGES_PER_KEY = 120;
 // Characters kept for display: the family prefix and eight random characters.
 export const PERSONAL_KEY_DISPLAY_LENGTH = 12;
 
