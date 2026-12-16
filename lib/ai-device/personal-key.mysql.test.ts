@@ -169,8 +169,9 @@ mysql("personal access keys", () => {
     await expect(generate(self(), source, { ttlDays: 0 })).rejects.toMatchObject({ code: "invalid_input" });
     const lapsed = new Date(now.getTime() + 8 * DAY);
     await expect(generate(self(), source, { now: lapsed })).rejects.toMatchObject({ code: "forbidden" });
+    // 90 days is accepted as input; the key still ends with its approval (an unclaimed one at its 7-day deadline).
     const ninety = await generate(self(), source, { ttlDays: 90 });
-    expect(new Date(ninety.expiresAt).getTime()).toBe(now.getTime() + 90 * DAY);
+    expect(new Date(ninety.expiresAt).getTime()).toBe(now.getTime() + 7 * DAY);
     await revokeAll(self());
     expect(await db.personalAccessKey.count({ where: { userId: actor.userId, scopesJson: { contains: "write" } } })).toBe(0);
   });
@@ -233,6 +234,20 @@ mysql("personal access keys", () => {
     const listed = await listPersonalKeys({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, now });
     expect(listed.keys.find((key) => key.id === generated.id)).toMatchObject({ state: "source_ended" });
     await revokeAll(member);
+  });
+
+  it("does not count keys whose approval ended toward the two-key limit", async () => {
+    const member = await newMember();
+    const ended = await approvedSource(member);
+    await generate(member, ended);
+    await generate(member, ended);
+    await expect(generate(member, await approvedSource(member))).rejects.toMatchObject({ code: "key_limit" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: ended, actor: member.actor, now });
+    // Both keys now read "source_ended" and can never work again: the member can generate replacements.
+    const fresh = await approvedSource(member);
+    await expect(generate(member, fresh)).resolves.toMatchObject({ state: "active" });
+    await expect(generate(member, fresh)).resolves.toMatchObject({ state: "active" });
+    await expect(generate(member, fresh)).rejects.toMatchObject({ code: "key_limit" });
   });
 
   it("never outlives the approval it came from, at generation and at every later use", async () => {

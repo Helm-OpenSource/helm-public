@@ -175,13 +175,17 @@ export async function generatePersonalKey(input: GenerateInput) {
     await tx.$queryRaw`SELECT id FROM PersonalAccessKey WHERE workspaceId = ${input.workspaceId} AND userId = ${input.userId} FOR UPDATE`;
     const held = await tx.personalAccessKey.findMany({
       where: { workspaceId: input.workspaceId, userId: input.userId, status: PERSONAL_KEY_ACTIVE, expiresAt: { gt: now } },
-      select: { passwordSetAt: true, membershipJoinedAt: true },
+      select: { passwordSetAt: true, membershipJoinedAt: true, sourceConnectionId: true },
     });
-    // Keys of an earlier password or membership generation no longer work and
-    // must not reserve the member's slots.
-    if (held.filter((key) => sameGenerations(key, standing.generations)).length >= PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER) {
-      throw new PersonalKeyError("key_limit");
-    }
+    // Keys that can never work again must not reserve the member's slots: those
+    // of an earlier password or membership generation, and those whose approval
+    // ended (listed as "source_ended", where the member is told to regenerate).
+    const sourceIds = [...new Set(held.map((key) => key.sourceConnectionId))];
+    const liveSources = new Set((await tx.memberAgentConnection.findMany({
+      where: { id: { in: sourceIds } }, select: { id: true, status: true, claimDeadlineAt: true, expiresAt: true },
+    })).filter((row) => SOURCE_LIVE_PHASES.has(row.status) && (sourceEndpoint(row) ?? 0) > now.getTime()).map((row) => row.id));
+    const counted = held.filter((key) => sameGenerations(key, standing.generations) && liveSources.has(key.sourceConnectionId));
+    if (counted.length >= PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER) throw new PersonalKeyError("key_limit");
     const expiresAt = new Date(Math.min(now.getTime() + input.ttlDays * DAY_MS, standing.notAfter));
     if (expiresAt.getTime() - now.getTime() < DAY_MS) throw new PersonalKeyError("state_conflict");
     if (!devicePasswordProofMatches(proof, input.userId, session.user.passwordSetAt, now)) {
