@@ -324,6 +324,9 @@ mysql("unified terminal sign-in", () => {
     await bindUnifiedPairing({
       ...web(s.id, p.userCode), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
     });
+    const connectionsBefore = await db.memberAgentConnection.findMany({
+      where: { id: { in: [shared.id, business.id] } }, select: { id: true, status: true, version: true }, orderBy: { id: "asc" },
+    });
     // The business family fails on its last write, after its pairing and grant writes.
     auditFault.action = "BUSINESS_ACTION_DEVICE_CLAIMED";
     try {
@@ -337,7 +340,10 @@ mysql("unified terminal sign-in", () => {
       expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { id: id ?? "" } })).status).toBe("bound");
     }
     expect(await db.aiDeviceGrant.count({ where: { connectionId: { in: [shared.id, business.id] } } })).toBe(0);
-    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: shared.id } })).status).toBe("approved");
+    // Neither connection moved: the shared family's writes were rolled back with the business family's.
+    expect(await db.memberAgentConnection.findMany({
+      where: { id: { in: [shared.id, business.id] } }, select: { id: true, status: true, version: true }, orderBy: { id: "asc" },
+    })).toEqual(connectionsBefore);
     // The fault gone, the same pairing claims both.
     const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12)));
     expect(answer.shared).toMatchObject({ status: "claimed" });
@@ -347,7 +353,7 @@ mysql("unified terminal sign-in", () => {
 
   it("leaves the existing pairing path untouched by the unified table while unified sign-in is off", async () => {
     const hidden = `AiDeviceUnifiedPairing_hidden_${process.pid}`;
-    const source = "192.0.2.91";
+    const source = "2001:db8:91::1"; // its own /48 budget bucket, apart from the other cases
     await db.$executeRawUnsafe(`RENAME TABLE AiDeviceUnifiedPairing TO ${hidden}`);
     try {
       // Positive control: with the switch on, the shared budget reads the table and fails without it.
