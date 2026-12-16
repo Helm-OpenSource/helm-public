@@ -1,0 +1,56 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mintAiDeviceSecret } from "./device-contract";
+import { mintPersonalKey } from "./personal-key-contract";
+import { handlePersonalKeyTerminalRequest } from "./personal-key-routes";
+import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
+
+vi.mock("./personal-key-terminal", () => ({ listPersonalKeysForTerminal: vi.fn(), revokePersonalKeyForTerminal: vi.fn() }));
+const issuer = "https://issuer.example.test";
+const terminal = (body: unknown, authorization?: string) => new Request(`${issuer}/api/public-auth/personal-key/terminal`, {
+  method: "POST", body: JSON.stringify(body),
+  headers: { "Content-Type": "application/json", ...(authorization !== undefined && { Authorization: authorization }) },
+});
+
+beforeEach(() => {
+  vi.stubEnv("APP_URL", issuer);
+  vi.stubEnv("HELM_MEMBER_MCP_ENABLED", "true");
+  vi.stubEnv("HELM_SHARED_AI_DEVICE_ENABLED", "true");
+  vi.stubEnv("HELM_SHARED_AI_DEVICE_RESOURCE", "https://gateway.example.test/mcp");
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "true");
+});
+afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
+
+it("is a bodiless 404 while the switch is off", async () => {
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "false");
+  const answer = await handlePersonalKeyTerminalRequest(terminal({ action: "list" }, `Bearer ${mintAiDeviceSecret("access").value}`));
+  expect(answer.status).toBe(404);
+  expect(await answer.text()).toBe("");
+});
+
+it("accepts only a shared read access credential, never a key, a refresh token or nothing", async () => {
+  const key = mintPersonalKey().value;
+  for (const authorization of [undefined, "", `Bearer ${key}`, `Bearer ${mintAiDeviceSecret("refresh").value}`, `Basic ${key}`]) {
+    const answer = await handlePersonalKeyTerminalRequest(terminal({ action: "list" }, authorization));
+    expect(answer.status).toBe(401);
+    expect(await answer.text()).not.toContain(key);
+  }
+  expect(listPersonalKeysForTerminal).not.toHaveBeenCalled();
+});
+
+it("lists and revokes with closed input and never generates", async () => {
+  const access = mintAiDeviceSecret("access").value;
+  for (const body of [{ action: "generate", label: "x" }, { action: "list", userId: "other" }, { action: "revoke" },
+    { action: "revoke", keyId: "key-fixture", workspaceId: "other" }]) {
+    expect((await handlePersonalKeyTerminalRequest(terminal(body, `Bearer ${access}`))).status).toBe(400);
+  }
+  expect(listPersonalKeysForTerminal).not.toHaveBeenCalled();
+  expect(revokePersonalKeyForTerminal).not.toHaveBeenCalled();
+  vi.mocked(listPersonalKeysForTerminal).mockResolvedValue({ keys: [] });
+  const listed = await handlePersonalKeyTerminalRequest(terminal({ action: "list" }, `Bearer ${access}`));
+  expect(listed.headers.get("Cache-Control")).toBe("no-store");
+  expect(await listed.json()).toEqual({ keys: [] });
+  expect(listPersonalKeysForTerminal).toHaveBeenCalledWith({ accessToken: access });
+  vi.mocked(revokePersonalKeyForTerminal).mockResolvedValue({} as Awaited<ReturnType<typeof revokePersonalKeyForTerminal>>);
+  await handlePersonalKeyTerminalRequest(terminal({ action: "revoke", keyId: "key-fixture" }, `Bearer ${access}`));
+  expect(revokePersonalKeyForTerminal).toHaveBeenCalledWith({ accessToken: access, keyId: "key-fixture" });
+});
