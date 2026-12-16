@@ -123,6 +123,14 @@ export type OneClickInput = {
   connections: readonly { scopes: readonly string[]; baseline: readonly string[] | null }[];
 };
 
+// A floor under the allowlist: only a capability named as a read can skip the
+// password, whatever the allowlist holds. Until the capability registry records
+// a read or write mark per capability (U0/U7), the naming convention is the
+// mark; this then checks the registry instead.
+export function isReadOnlyCapability(scope: string) {
+  return scope.endsWith(".read");
+}
+
 // All must hold, otherwise the member types the password. Escalation is any
 // scope beyond the last password-confirmed binding, so a connection's first
 // unified binding always asks for the password.
@@ -130,5 +138,6 @@ export function oneClickAllowed(input: OneClickInput) {
   if (!input.switchOn || !input.callbackRegistered || !input.passwordFresh || input.connections.length === 0) return false;
   return input.connections.every(({ scopes, baseline }) =>
     scopes.length > 0 && baseline !== null && scopes.every((scope) =>
-      input.allowlist.includes(scope) && !scope.startsWith(ALWAYS_PASSWORD_SCOPE_PREFIX) && baseline.includes(scope)));
+      isReadOnlyCapability(scope) && input.allowlist.includes(scope) && !scope.startsWith(ALWAYS_PASSWORD_SCOPE_PREFIX)
+      && baseline.includes(scope)));
 }
