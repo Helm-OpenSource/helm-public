@@ -242,7 +242,7 @@ export async function decideBusinessActionConfirmation(website: WebsiteSession, 
   const preview = await readBusinessActionConfirmationForWebsite(website, ref, surface);
   if (preview.state !== "pending") throw new BusinessActionConfirmationError(`confirmation_${preview.state}`);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
-  const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
+  const proof = verifiedAt ? await verifyWebsitePassword(website, decision, verifiedAt) : null;
   return runWithWriteConflictRetry(() => db.$transaction(async tx => {
     const row = await findTicket(tx, website, ref, true);
     const now = await aiDeviceNow(tx);
@@ -267,10 +267,12 @@ export async function decideBusinessActionConfirmation(website: WebsiteSession, 
   }, TX));
 }
 
-async function verifyWebsitePassword(userId: string, decision: Decision, now: Date) {
+async function verifyWebsitePassword(website: WebsiteSession, decision: Decision, now: Date) {
   if (decision.kind !== "confirm" || !decision.password) throw new BusinessActionConfirmationError("reauthentication_required");
   try {
-    return await verifyDeviceConfirmationPassword({ userId, password: decision.password, now });
+    return await verifyDeviceConfirmationPassword({
+      userId: website.userId, authSessionId: website.authSessionId, password: decision.password, now,
+    });
   } catch (error) {
     if (error instanceof SeatDeviceAuthError
       && (error.code === "password_invalid" || error.code === "rate_limited" || error.code === "reauthentication_required")) {

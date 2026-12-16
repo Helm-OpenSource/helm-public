@@ -790,6 +790,7 @@ const issuedPasswordProofs = new WeakMap<object, PasswordProofFacts>();
 // anyway never becomes a password oracle or spends login attempts.
 export async function verifySeatDeviceApprovalPassword(input: {
   userId: string;
+  authSessionId: string;
   password: string;
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
@@ -799,8 +800,13 @@ export async function verifySeatDeviceApprovalPassword(input: {
 
 // Shared password confirmation primitive. Callers independently require a
 // password-backed session and validate the proof against its current subject.
+// A match also stamps the caller's session (authSessionId, required so no
+// re-check goes unrecorded) with the same time and password generation as the
+// proof. Only a live PASSWORD session of this user is stamped; a session ended
+// in between keeps its old stamp, which can only be stricter.
 export async function verifyDeviceConfirmationPassword(input: {
   userId: string;
+  authSessionId: string;
   password: string;
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
@@ -819,6 +825,13 @@ export async function verifyDeviceConfirmationPassword(input: {
     return false;
   }, TX), "rate_limited", isCodeEntryConflict);
   if (!accepted) throw new SeatDeviceAuthError("password_invalid");
+  await db.authSession.updateMany({
+    where: {
+      id: input.authSessionId, userId: input.userId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+      revokedAt: null, expiresAt: { gt: now },
+    },
+    data: { passwordVerifiedAt: now, passwordSetAt: user.passwordSetAt },
+  });
   const proof = Object.freeze({}) as SeatDevicePasswordProof;
   issuedPasswordProofs.set(proof, { userId: input.userId, passwordSetAt: user.passwordSetAt?.getTime() ?? null, verifiedAt: now.getTime() });
   return proof;
