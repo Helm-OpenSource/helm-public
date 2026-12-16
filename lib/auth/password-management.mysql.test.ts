@@ -113,13 +113,16 @@ run("transactional password management on MySQL", () => {
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
     await expect(changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id })).rejects.toThrow(); await unchanged();
   });
-  it("checks the managed seat again on submit and denies a privileged or unbound identity", async () => {
+  it("checks the managed seat again on submit and denies a privileged or unbound identity", async ({ onTestFinished }) => {
     const managing = workspaceId;
     const other = await db.workspace.create({ data: { name: "Synthetic seat", slug: `seat-${randomUUID()}` } });
     workspaces.push(other.id);
     await db.membership.update({ where: { id: target.m.id }, data: { workspaceId: other.id } });
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });
     let bound = true;
+    const policyKey = Symbol.for("helm.managed-reset");
+    expect(Reflect.has(globalThis, policyKey)).toBe(false);
+    onTestFinished(() => { Reflect.deleteProperty(globalThis, policyKey); });
     registerManagedReset({
       manages: id => id === managing,
       authorize: async (tx, input) => bound && input.userId === target.user.id &&
@@ -136,6 +139,7 @@ run("transactional password management on MySQL", () => {
     await expect(submit()).rejects.toThrow();
     await unchanged();
     await db.membership.update({ where: { id: elevated.id }, data: { role: "MEMBER" } });
+    expect(await lookup()).toMatchObject({ ok: true, target: { id: elevated.id, workspaceId } });
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
     await expect(submit()).rejects.toThrow();
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });

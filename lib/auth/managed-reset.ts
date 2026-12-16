@@ -43,10 +43,21 @@ export async function resolveReset(tx: Prisma.TransactionClient, context: Contex
   const managed = managesResets(workspaceId);
   const byEmail = "email" in lookup;
   if (byEmail && !managed) return refuse("permission");
-  const target = byEmail
-    ? await tx.membership.findFirst({ where: { user: { email: lookup.email }, status: "ACTIVE" }, orderBy: { id: "asc" }, include: { user: true } })
-    : await tx.membership.findUnique({ where: { id: lookup.membershipId }, include: { user: true } });
-  if (!target || (byEmail ? target.user.email.toLowerCase() !== lookup.email.toLowerCase() : target.id !== lookup.membershipId))
+  // Email identifies one global user. Prefer the local audit anchor when present.
+  // A foreign anchor grants nothing on its own: the policy must cover every live membership.
+  const account = byEmail ? await tx.user.findUnique({
+    where: { email: lookup.email },
+    select: {
+      id: true, email: true,
+      memberships: { where: { status: "ACTIVE" }, select: { id: true, workspaceId: true }, orderBy: { id: "asc" } },
+    },
+  }) : null;
+  const anchor = account?.memberships.find(m => m.workspaceId === workspaceId) ?? account?.memberships[0];
+  const membershipId = byEmail ? anchor?.id : lookup.membershipId;
+  if (!membershipId) return refuse("outside");
+  const target = await tx.membership.findUnique({ where: { id: membershipId }, include: { user: true } });
+  if (!target || target.id !== membershipId || (byEmail &&
+      (account?.id !== target.userId || target.user.email.toLowerCase() !== lookup.email.toLowerCase())))
     return refuse(byEmail ? "outside" : "missing");
   const local = target.workspaceId === workspaceId;
   if (!local && !managed) return refuse("missing");
