@@ -243,7 +243,14 @@ mysql("personal access keys", () => {
     const generated = await generate(member, await approvedSource(member));
     expect((await introspect(generated.key)).status).toBe(400);
     expect(await readAiDeviceIdentity(generated.key, now)).toBeNull();
-    expect(await classifyBusinessActionAccessToken(generated.key, { now })).toMatchObject({ ok: false, code: "token_invalid" });
+    // Open the business channel so the key reaches its token check instead of the switch.
+    vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "true");
+    vi.stubEnv("HELM_BUSINESS_ACTION_RESOURCE", "https://gateway.example.test/business-actions");
+    try {
+      expect(await classifyBusinessActionAccessToken(generated.key, { now })).toMatchObject({ ok: false, code: "token_invalid" });
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
+    }
     await expect(authenticateMemberMcpToken(generated.key, now)).rejects.toThrow();
     await revokeAll(member);
   });
