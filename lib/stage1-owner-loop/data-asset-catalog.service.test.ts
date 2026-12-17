@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+
 import { ActorType } from "@prisma/client";
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jsonStringify } from "@/lib/utils";
 
@@ -173,6 +176,13 @@ describe("CAIO Pro data asset catalog persistence", () => {
   });
 
   describe("owner inventory confirmation", () => {
+    const databaseNow = new Date("2026-12-17T08:00:00.000Z");
+    beforeEach(() => {
+      // The row lock returns the locked id; the clock read returns database time.
+      dbMock.$queryRaw.mockImplementation((strings: TemplateStringsArray) =>
+        Promise.resolve(strings.join("?").includes("UTC_TIMESTAMP(3)") ? [{ now: databaseNow }] : [{ id: "asset-1" }]),
+      );
+    });
     const confirmation = (overrides: Record<string, unknown> = {}) => ({
       workspaceId: "workspace-1",
       assetId: "asset-1",
@@ -181,7 +191,6 @@ describe("CAIO Pro data asset catalog persistence", () => {
       evidenceRefs: ["evidence:inventory-review", "evidence:inventory-review"],
       actorName: "Owner",
       actorUserId: "owner-1",
-      now: new Date("2026-12-17T08:00:00.000Z"),
       ...overrides,
     });
     const expectNoWrite = () => {
@@ -208,8 +217,13 @@ describe("CAIO Pro data asset catalog persistence", () => {
           dbMock.dataAssetCatalogEntry.findFirst.mock.invocationCallOrder[0],
         );
         // Stage receipts chain on the version, so the transition must not touch it.
+        // The clock is read under the lock, before the state is read.
+        expect(dbMock.$queryRaw.mock.calls[1][0].join("?")).toContain("UTC_TIMESTAMP(3)");
+        expect(dbMock.$queryRaw.mock.invocationCallOrder[1]).toBeLessThan(
+          dbMock.dataAssetCatalogEntry.findFirst.mock.invocationCallOrder[0],
+        );
         expect(dbMock.dataAssetCatalogEntry.update).toHaveBeenCalledWith({
-          where: { id: "asset-1" },
+          where: { id: "asset-1", workspaceId: "workspace-1" },
           data: { inventoryStatus: to },
         });
         expect(dbMock.dataAssetCatalogEntry.updateMany).not.toHaveBeenCalled();
@@ -222,7 +236,9 @@ describe("CAIO Pro data asset catalog persistence", () => {
             targetType: "DataAssetCatalogEntry",
             targetId: "asset-1",
             payload: {
-              reason: "Owner reviewed the inventory",
+              // The free-form reason may carry personal data: only its digest and length are audited.
+              reasonSha256: createHash("sha256").update("Owner reviewed the inventory", "utf8").digest("hex"),
+              reasonLength: 28,
               evidenceRefs: ["evidence:inventory-review"],
               previousInventoryStatus: from,
               inventoryStatus: to,
@@ -254,12 +270,14 @@ describe("CAIO Pro data asset catalog persistence", () => {
     it("refuses a stale version, a missing asset and any state other than the transition's source", async () => {
       const cases: Array<[() => Promise<unknown>, Record<string, unknown> | null, string]> = [
         [() => confirmDataAssetInventory(confirmation()), { version: 5 }, "asset_version_conflict"],
-        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "CONFIRMED" }, "asset_not_inventoried"],
         [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "EXCLUDED" }, "asset_not_inventoried"],
         [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "INVENTORIED" }, "asset_not_confirmed"],
         [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "EXCLUDED" }, "asset_not_confirmed"],
-        // A retry after the transition landed finds the target state: refused, not replayed.
-        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "CONFIRMED" }, "asset_not_inventoried"],
+        // A retry after the transition landed finds the target state at the same version: refused with the
+        // idempotent code and nothing is written.
+        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "CONFIRMED" }, "asset_already_confirmed"],
+        // A stale version wins over the state, so a confirmed asset at another version is a conflict.
+        [() => confirmDataAssetInventory(confirmation()), { version: 5, inventoryStatus: "CONFIRMED" }, "asset_version_conflict"],
         [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "INVENTORIED" }, "asset_not_confirmed"],
         [() => confirmDataAssetInventory(confirmation()), null, "asset_not_found"],
       ];

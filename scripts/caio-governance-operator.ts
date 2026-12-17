@@ -2,19 +2,23 @@
 
 /**
  * Controlled CLI for CAIO governance records (principal bindings, mandate lifecycle, guardian stop,
- * CEO resume). Validates only by default; pass --apply to write.
+ * CEO resume) and OWNER read-only queries. Write operations validate only by default; pass --apply
+ * to write. Read-only operations run without --apply and refuse it.
  *
- *   npm run caio:governance-operator -- --template=<operation>
+ *   npm run caio:governance-operator -- --help
+ *   npm run caio:governance-operator -- --template=<operation> [--json]
  *   npm run caio:governance-operator -- --operation=<operation> --workspace-id=<id> \
- *     --actor-user-id=<id> --input-file=<path.json> [--apply]
+ *     --actor-user-id=<id> --input-file=<path.json> [--apply] [--json]
  *
- * Output is one JSON line with a closed result code or a whitelisted summary; exit code 1 on refusal.
+ * --help is offline: it prints usage before anything touches the database. Output is one JSON line
+ * with a closed result code or a whitelisted summary; exit code 1 on refusal, 2 on a usage error.
  */
 
 import { readFileSync } from "node:fs";
 
 import {
   CAIO_GOVERNANCE_OPERATIONS,
+  caioGovernanceCliUsage,
   parseCaioGovernanceCliArgs,
   runCaioGovernanceOperation,
 } from "@/lib/caio-operator/governance-operator";
@@ -26,9 +30,15 @@ async function main(): Promise<number> {
     console.error(JSON.stringify({ ok: false, code: "usage", reason: args.reason }));
     return 2;
   }
+  if (args.mode === "help") {
+    console.log(caioGovernanceCliUsage());
+    return 0;
+  }
   if (args.mode === "template") {
     const { access, actor, template } = CAIO_GOVERNANCE_OPERATIONS[args.operation];
-    console.log(JSON.stringify({ operation: args.operation, access, actor, template }, null, 2));
+    const readOnly = "readOnly" in CAIO_GOVERNANCE_OPERATIONS[args.operation];
+    const body = { operation: args.operation, access, actor, readOnly, template };
+    console.log(args.json ? JSON.stringify(body) : JSON.stringify(body, null, 2));
     return 0;
   }
   let rawInput: unknown;

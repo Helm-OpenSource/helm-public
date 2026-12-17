@@ -12,11 +12,14 @@ import {
   ObservationContractError,
 } from "@/lib/stage1-owner-loop/observation.service";
 
+import { WorkspaceServiceGovernanceError } from "@/lib/auth/service-governance";
+
 import {
   CAIO_OPERATOR_ERROR_CODES,
   CaioOperatorPreconditionError,
   caioOperatorErrorMessage,
   mapCaioOperatorError,
+  mapInventoryConfirmationError,
 } from "./operator-error-codes";
 
 describe("mapCaioOperatorError", () => {
@@ -45,5 +48,27 @@ describe("mapCaioOperatorError", () => {
         expect(message.toLowerCase()).not.toMatch(/private|sql|stack/);
       }
     }
+  });
+});
+
+describe("mapInventoryConfirmationError", () => {
+  it.each([
+    [new DataAssetCatalogTransitionError(["asset_already_confirmed"]), "already_confirmed"],
+    [new DataAssetCatalogTransitionError(["asset_not_confirmed"]), "not_confirmed"],
+    [new DataAssetCatalogTransitionError(["asset_not_inventoried"]), "not_inventoried"],
+    [new DataAssetCatalogTransitionError(["asset_not_found"]), "not_found"],
+    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "version_conflict"],
+    [new DataAssetCatalogTransitionError(["workspace_owner_required"]), "forbidden"],
+    [new DataAssetCatalogTransitionError(["workspace_policy_access_lost"]), "forbidden"],
+    [new DataAssetCatalogTransitionError(["signed_in_human_actor_required"]), "forbidden"],
+    [new WorkspaceServiceGovernanceError("private policy detail"), "forbidden"],
+    // Anything without exactly one known reason keeps the catalog-wide codes.
+    [new DataAssetCatalogContractError(["inventory_confirmation_reason_required"]), "catalog_rejected"],
+    [new DataAssetCatalogTransitionError(["asset_not_found", "asset_not_confirmed"]), "catalog_rejected"],
+    [new DataAssetCatalogTransitionError(["private_reason"]), "catalog_rejected"],
+    [new DataAssetCatalogConflictError(["private_reason"]), "catalog_conflict"],
+    [new Error("private sql detail"), "unavailable"],
+  ] as const)("maps %s to %s", (error, code) => {
+    expect(mapInventoryConfirmationError(error)).toBe(code);
   });
 });

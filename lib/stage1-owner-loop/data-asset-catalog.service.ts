@@ -1,5 +1,7 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
+
 import {
   ActorType,
   type DataAssetCatalogEntry as StoredDataAssetCatalogEntry,
@@ -515,7 +517,6 @@ type InventoryConfirmationInput = {
   evidenceRefs: string[];
   actorName: string;
   actorUserId: string;
-  now?: Date;
   english?: boolean;
 };
 
@@ -530,10 +531,15 @@ type InventoryConfirmationInput = {
  * the row lock the caller's `expectedVersion` must equal the stored version
  * (no stage change since its read) and the asset must be in the transition's
  * source state; of two concurrent identical transitions one lands and the
- * other is refused. What this cannot detect is confirm -> withdraw ->
- * confirm between a caller's read and its write (ABA); every transition is
- * audited with actor, both states, the version and the time, so the sequence
- * can be reconstructed.
+ * other is refused. A repeat of a transition that already landed (same
+ * asset, same version) writes nothing and is refused with
+ * `asset_already_confirmed` or `asset_not_confirmed`, so a retry after a lost
+ * response is safe. What this cannot detect is confirm -> withdraw -> confirm
+ * between a caller's read and its write (ABA); every transition is audited
+ * with actor, both states, the version and the database time taken under the
+ * lock, so the sequence can be reconstructed. The audit keeps only the
+ * reason's SHA-256 and length: the text is free-form and may carry personal
+ * data, and no business record keeps it.
  *
  * Model egress needs no version change to notice a withdrawal: a claim
  * recomputes the asset's binding, which carries `inventoryStatus: confirmed`,
@@ -548,7 +554,6 @@ async function transitionInventoryConfirmation(
   },
 ): Promise<StoredDataAssetCatalogEntry> {
   const actorUserId = await assertPolicyAccess(input);
-  const transitionedAt = input.now ?? new Date();
   const reason = input.reason.trim();
   const evidenceRefs = uniqueNonEmpty(input.evidenceRefs);
   const errors: string[] = [];
@@ -571,6 +576,9 @@ async function transitionInventoryConfirmation(
         workspaceId: input.workspaceId,
         actorUserId,
       });
+      // Database time, read under the lock, so the audit order matches the
+      // order in which transitions on this row were serialized.
+      const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
       const stored = await tx.dataAssetCatalogEntry.findFirst({
         where: { id: input.assetId, workspaceId: input.workspaceId },
       });
@@ -583,7 +591,9 @@ async function transitionInventoryConfirmation(
       if (stored.inventoryStatus !== input.from) {
         throw new DataAssetCatalogTransitionError([
           input.to === "CONFIRMED"
-            ? "asset_not_inventoried"
+            ? stored.inventoryStatus === "CONFIRMED"
+              ? "asset_already_confirmed"
+              : "asset_not_inventoried"
             : "asset_not_confirmed",
         ]);
       }
@@ -591,10 +601,10 @@ async function transitionInventoryConfirmation(
         ...toContract(stored),
         inventoryStatus: input.to === "CONFIRMED" ? "confirmed" : "inventoried",
       });
-      // The row lock is held and version and state were checked under it,
-      // so a plain update by id cannot race another transition.
+      // The row lock is held and version and state were checked under it;
+      // the workspace stays in the write condition as well.
       const entry = await tx.dataAssetCatalogEntry.update({
-        where: { id: stored.id },
+        where: { id: stored.id, workspaceId: input.workspaceId },
         data: { inventoryStatus: input.to },
       });
       const confirming = input.to === "CONFIRMED";
@@ -617,12 +627,13 @@ async function transitionInventoryConfirmation(
               ? "一把手已确认该数据资产的盘点"
               : "一把手已撤回该数据资产的盘点确认",
           payload: {
-            reason,
+            reasonSha256: createHash("sha256").update(reason, "utf8").digest("hex"),
+            reasonLength: reason.length,
             evidenceRefs,
             previousInventoryStatus: input.from,
             inventoryStatus: input.to,
             version: stored.version,
-            transitionedAt: transitionedAt.toISOString(),
+            transitionedAt: clock.now.toISOString(),
           },
         },
         { client: tx },
@@ -649,6 +660,39 @@ export function withdrawDataAssetInventoryConfirmation(
     ...input,
     from: "CONFIRMED",
     to: "INVENTORIED",
+  });
+}
+
+/**
+ * Read-only: one asset's inventory status and version, for the controlled
+ * CLI. Same authority as the operator console: an ACTIVE workspace OWNER,
+ * re-checked in the read transaction. An asset of another workspace reads
+ * exactly like a missing one.
+ */
+export async function readDataAssetInventoryConfirmation(input: {
+  workspaceId: string;
+  assetId: string;
+  actorUserId: string;
+  english?: boolean;
+}): Promise<{ assetId: string; inventoryStatus: string; version: number }> {
+  const actorUserId = await assertPolicyAccess(input);
+  return db.$transaction(async (tx) => {
+    await assertActiveOwnerInTransaction(tx, {
+      workspaceId: input.workspaceId,
+      actorUserId,
+    });
+    const entry = await tx.dataAssetCatalogEntry.findFirst({
+      where: { id: input.assetId, workspaceId: input.workspaceId },
+      select: { id: true, inventoryStatus: true, version: true },
+    });
+    if (!entry) {
+      throw new DataAssetCatalogTransitionError(["asset_not_found"]);
+    }
+    return {
+      assetId: entry.id,
+      inventoryStatus: entry.inventoryStatus.toLowerCase(),
+      version: entry.version,
+    };
   });
 }
 

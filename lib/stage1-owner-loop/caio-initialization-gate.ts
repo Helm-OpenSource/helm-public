@@ -8,7 +8,6 @@ import type {
   DataAssetProcessingDisposition,
   DataAssetTechnicalFeasibility,
 } from "./data-asset-catalog.types";
-import { isInScopeInventoryStatus } from "./data-asset-catalog.types";
 import type {
   ObservationAccessMode,
   EvidenceFreshnessState,
@@ -346,7 +345,7 @@ function completeAssetState(
   evaluatedAt: string,
 ): boolean {
   if (
-    !isInScopeInventoryStatus(asset.inventoryStatus) &&
+    asset.inventoryStatus !== "inventoried" &&
     asset.inventoryStatus !== "excluded"
   ) {
     return false;
@@ -543,7 +542,7 @@ export function computeCaioInitializationAssessment(
   );
   const authorizedFeasible = assets.filter(
     (asset) =>
-      isInScopeInventoryStatus(asset.inventoryStatus) &&
+      asset.inventoryStatus === "inventoried" &&
       asset.authorizationStatus === "authorized" &&
       asset.technicalFeasibility === "feasible" &&
       asset.processingDisposition !== "prohibited",

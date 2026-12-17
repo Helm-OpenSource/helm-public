@@ -22,6 +22,8 @@ import {
   validateObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.contract";
 import {
+  DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES,
+  isInScopeStoredInventoryStatus,
   OBSERVATION_SOURCE_COMPATIBILITY_RESTRICTIONS,
   type ObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.types";
@@ -200,10 +202,7 @@ function assertCatalogEntryAllowsRegistration(input: {
       "catalog_asset_workspace_mismatch",
     ]);
   }
-  if (
-    entry.inventoryStatus !== "INVENTORIED" &&
-    entry.inventoryStatus !== "CONFIRMED"
-  ) {
+  if (!isInScopeStoredInventoryStatus(entry.inventoryStatus)) {
     throw new ObservationAuthorizationDeniedError([
       "catalog_asset_excluded",
     ]);
@@ -347,8 +346,7 @@ async function assertSourceCatalogGate(
       ]);
     }
     if (
-      (entry.inventoryStatus !== "INVENTORIED" &&
-        entry.inventoryStatus !== "CONFIRMED") ||
+      !isInScopeStoredInventoryStatus(entry.inventoryStatus) ||
       (entry.processingDisposition !== "LOCAL_ONLY" &&
         entry.processingDisposition !== "REMOTE_PROJECTED") ||
       entry.classificationStatus !== "CLASSIFIED" ||
@@ -481,7 +479,7 @@ async function claimCatalogAssetForObservation(input: {
       id: input.entry.id,
       workspaceId: input.entry.workspaceId,
       version: input.entry.version,
-      inventoryStatus: { in: ["INVENTORIED", "CONFIRMED"] },
+      inventoryStatus: { in: [...DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES] },
       classificationStatus: "CLASSIFIED",
       authorizationStatus: "AUTHORIZED",
       processingDisposition: { in: ["LOCAL_ONLY", "REMOTE_PROJECTED"] },

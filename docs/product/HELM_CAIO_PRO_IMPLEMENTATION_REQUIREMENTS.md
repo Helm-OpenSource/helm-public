@@ -205,13 +205,15 @@ CEO 电脑上的控制面至少提供：
 读方都接受 `confirmed`；模型出域只接受 `confirmed`。
 
 - 确认和撤回不改资产 version，阶段回执链不受影响。每次转换写一条审计，记操作人、前后状态、version
-  和时刻，「确认→撤回→再确认」靠审计还原。
+  和锁内取的数据库时间，「确认→撤回→再确认」靠审计还原。原因是自由文本，审计只存它的 SHA-256
+  和长度，原文不落库。同一资产、同一 version 重复确认不写任何东西，返回 `already_confirmed`。
 - 出域认领会重算资产绑定：撤回后，已准备的决策在认领时被拒绝。代价是 ABA：撤回后再确认，
   version 没变，撤回前准备的决策会重新匹配；要区分只能看审计。
-- 初始化评估（G0）的输入把 `confirmed` 归一成 `inventoried`，判断用同一个共用谓词。所以已接受的
-  G0 在确认、撤回之后仍是 accepted，完成门的判断也不变。代价有两项：一是 G0 输入里看不出资产是否
-  已确认，要查确认状态得看资产行和审计；二是如果已有 G0 当初就带着 `confirmed` 资产，它的
-  basisHash 会变，需要重新评估和接受。
+- 初始化评估（G0）的投影把 `confirmed` 归一成 `inventoried`（用共用谓词），评估器本身不变。所以
+  已接受的 G0 在确认、撤回之后仍是 accepted，完成门的判断也不变；已记录的评估按原输入重放，哈希不变。
+  代价有两项：一是 G0 输入里看不出资产是否已确认，要查确认状态得看资产行和审计；二是在本变更之前
+  绕过服务写成 `CONFIRMED` 的资产，原先会让已接受的 G0 读成 stale，升级后按归一后的投影读回
+  accepted，因为 stale 是每次按当前投影算的，不落库。因授权到期、证据过期等原因 stale 的 G0 不受影响。
 - 编排顺序：先确认资产，再建出域路由和投影。
 
 Above `inventoried` sits `confirmed`: an ACTIVE workspace OWNER confirms one asset at a time
@@ -220,16 +222,21 @@ withdraw it (`withdrawDataAssetInventoryConfirmation`, back to `inventoried`). E
 accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`.
 
 - Confirming and withdrawing do not change the asset version, so the stage receipt chain is untouched.
-  Each transition writes one audit record with the actor, both states, the version and the time, so
-  "confirm, withdraw, confirm again" can be reconstructed from the audit trail.
+  Each transition writes one audit record with the actor, both states, the version and the database time
+  taken under the lock, so "confirm, withdraw, confirm again" can be reconstructed from the audit trail.
+  The reason is free text: the audit keeps only its SHA-256 and length, and the text is not stored. A
+  repeated confirmation of the same asset at the same version writes nothing and returns `already_confirmed`.
 - The egress claim recomputes asset bindings: after a withdrawal, a prepared decision is refused at
   claim. The cost is ABA: after withdrawing and confirming again at the same version, a decision
   prepared before the withdrawal matches again; only the audit trail tells them apart.
-- The initialization assessment (G0) input projects `confirmed` as `inventoried`, using the same shared
-  predicate. An accepted G0 therefore stays accepted across confirmation and withdrawal, and the
-  completion gate's verdict does not change. Two costs: the G0 input does not show whether an asset is
-  confirmed (read the asset row and its audit for that); and an existing G0 assessed while an asset was
-  already `confirmed` gets a different basisHash and must be re-assessed and accepted.
+- The initialization assessment (G0) projection maps `confirmed` to `inventoried` with the shared
+  predicate; the evaluator itself is unchanged. An accepted G0 therefore stays accepted across
+  confirmation and withdrawal, the completion gate's verdict does not change, and recorded assessments
+  replay from their stored input with the same hashes. Two costs: the G0 input does not show whether an
+  asset is confirmed (read the asset row and its audit for that); and an asset written as `CONFIRMED`
+  outside the service before this change, which made an accepted G0 read stale, reads accepted again
+  after the upgrade, because staleness is computed from the current projection and is not stored. A G0
+  that is stale for any other reason, such as an expired mandate or stale evidence, stays stale.
 - Order: confirm assets first, then create egress routes and projections.
 
 ### 5.3 来源访问模式

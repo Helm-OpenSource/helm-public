@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -126,19 +128,109 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMED")).toBe(0);
 
     actAs(workspaceId, owner);
-    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: true, value: { id: asset.id, version: asset.version } });
-    // Repeating the confirmation finds the asset already confirmed and is refused; nothing more is written.
-    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: false, code: "catalog_rejected" });
+    expect(await confirmCatalogInventoryAction(request))
+      .toMatchObject({ ok: true, value: { id: asset.id, inventoryStatus: "CONFIRMED", version: asset.version } });
+    // Repeating the confirmation at the same version is idempotent: already_confirmed, nothing more is written.
+    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: false, code: "already_confirmed" });
+    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: false, code: "already_confirmed" });
     expect(await confirmCatalogInventoryAction({ ...request, expectedVersion: asset.version + 1 }))
-      .toMatchObject({ ok: false, code: "catalog_conflict" });
+      .toMatchObject({ ok: false, code: "version_conflict" });
     expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMED")).toBe(1);
+    // The audit keeps the reason's digest and length, never the free-form text, and takes database time.
+    const [confirmedAudit] = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "DATA_ASSET_INVENTORY_CONFIRMED" }, select: { payload: true, createdAt: true },
+    });
+    const payload = JSON.parse(confirmedAudit.payload) as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      reasonSha256: createHash("sha256").update("Owner reviewed the inventory", "utf8").digest("hex"),
+      reasonLength: "Owner reviewed the inventory".length,
+      previousInventoryStatus: "INVENTORIED", inventoryStatus: "CONFIRMED", version: asset.version,
+    });
+    expect(payload).not.toHaveProperty("reason");
+    expect(JSON.stringify(confirmedAudit.payload)).not.toContain("Owner reviewed");
+    expect(Math.abs(Date.parse(String(payload.transitionedAt)) - confirmedAudit.createdAt.getTime())).toBeLessThan(60_000);
     expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
       .toMatchObject({ inventoryStatus: "CONFIRMED", version: asset.version });
 
     expect(await withdrawCatalogInventoryConfirmationAction({ ...request, reason: "Owner withdrew the confirmation" }))
       .toMatchObject({ ok: true });
+    expect(await withdrawCatalogInventoryConfirmationAction(request)).toMatchObject({ ok: false, code: "not_confirmed" });
     expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN")).toBe(1);
     expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
       .toMatchObject({ inventoryStatus: "INVENTORIED", version: asset.version });
+  });
+
+  // Shared by the three refusal cases below, so each guard shows up as its own test result.
+  let guardFixture: Promise<{
+    otherWorkspaceId: string; foreign: { id: string; version: number }; own: { id: string; version: number };
+    adminId: string; invitedId: string;
+  }> | null = null;
+  const guards = () => {
+    guardFixture ??= (async () => {
+      const other = await db.workspace.create({ data: { name: `CAIO operator other ${suffix}`, slug: `caio-operator-other-${suffix}` } });
+      const otherOwnerUser = await db.user.create({ data: { email: `caio-operator-other-owner-${suffix}@example.com`, name: "Other owner" } });
+      await db.membership.create({ data: { workspaceId: other.id, userId: otherOwnerUser.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+      actAs(other.id, { id: otherOwnerUser.id, name: "Other owner", role: WorkspaceRole.OWNER });
+      expect((await createCatalogEntryAction({ ...catalogInput(), assetKey: `foreign-${suffix}` })).ok).toBe(true);
+      const foreign = await db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId: other.id, assetKey: `foreign-${suffix}` } });
+      actAs(workspaceId, owner);
+      expect((await createCatalogEntryAction({ ...catalogInput(), assetKey: `guarded-${suffix}` })).ok).toBe(true);
+      const own = await db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId, assetKey: `guarded-${suffix}` } });
+      const makeMember = async (label: string, role: WorkspaceRole, status: MembershipStatus) => {
+        const user = await db.user.create({ data: { email: `caio-operator-${label}-${suffix}@example.com`, name: label } });
+        await db.membership.create({ data: { workspaceId, userId: user.id, role, status } });
+        return user.id;
+      };
+      return {
+        otherWorkspaceId: other.id, foreign, own,
+        adminId: await makeMember("admin", WorkspaceRole.ADMIN, MembershipStatus.ACTIVE),
+        invitedId: await makeMember("invited", WorkspaceRole.OWNER, MembershipStatus.INVITED),
+      };
+    })();
+    return guardFixture;
+  };
+  const guardRequest = (assetId: string, expectedVersion: number) => ({
+    assetId, expectedVersion, reason: "Owner reviewed the inventory", evidenceRefs: [`evidence:guard-${suffix}`],
+  });
+  const transitionAudits = (workspaceIds: string[]) => db.auditLog.count({
+    where: {
+      workspaceId: { in: workspaceIds },
+      actionType: { in: ["DATA_ASSET_INVENTORY_CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"] },
+    },
+  });
+  const expectUntouched = async (asset: { id: string; version: number }) =>
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
+      .toMatchObject({ inventoryStatus: "INVENTORIED", version: asset.version });
+
+  it("refuses another workspace's asset exactly like a missing one, without naming it or writing", async () => {
+    const { otherWorkspaceId, foreign } = await guards();
+    const before = await transitionAudits([workspaceId, otherWorkspaceId]);
+    actAs(workspaceId, owner);
+    for (const action of [confirmCatalogInventoryAction, withdrawCatalogInventoryConfirmationAction]) {
+      const crossed = await action(guardRequest(foreign.id, foreign.version));
+      expect(crossed).toMatchObject({ ok: false, code: "not_found" });
+      expect(JSON.stringify(crossed)).not.toContain(foreign.id);
+    }
+    expect(await confirmCatalogInventoryAction(guardRequest(`missing-${suffix}`, 1))).toMatchObject({ ok: false, code: "not_found" });
+    await expectUntouched(foreign);
+    expect(await transitionAudits([workspaceId, otherWorkspaceId])).toBe(before);
+  });
+
+  it("refuses an ADMIN the session calls OWNER inside the transaction, with forbidden and no write", async () => {
+    const { own, adminId } = await guards();
+    const before = await transitionAudits([workspaceId]);
+    actAs(workspaceId, { id: adminId, name: "admin", role: WorkspaceRole.OWNER });
+    expect(await confirmCatalogInventoryAction(guardRequest(own.id, own.version))).toMatchObject({ ok: false, code: "forbidden" });
+    await expectUntouched(own);
+    expect(await transitionAudits([workspaceId])).toBe(before);
+  });
+
+  it("refuses an INVITED member the session calls OWNER, with forbidden and no write", async () => {
+    const { own, invitedId } = await guards();
+    const before = await transitionAudits([workspaceId]);
+    actAs(workspaceId, { id: invitedId, name: "invited", role: WorkspaceRole.OWNER });
+    expect(await confirmCatalogInventoryAction(guardRequest(own.id, own.version))).toMatchObject({ ok: false, code: "forbidden" });
+    await expectUntouched(own);
+    expect(await transitionAudits([workspaceId])).toBe(before);
   });
 });

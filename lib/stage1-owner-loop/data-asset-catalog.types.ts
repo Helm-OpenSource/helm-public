@@ -60,10 +60,16 @@ export function isInScopeInventoryStatus(status: string): boolean {
   );
 }
 
+/** The same in-scope states in stored form, for database filters. */
+export const DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES =
+  DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES.map(
+    (status) => status.toUpperCase() as Uppercase<typeof status>,
+  );
+
 /** True for an in-scope inventory status as stored (`INVENTORIED`, `CONFIRMED`). */
 export function isInScopeStoredInventoryStatus(stored: string): boolean {
-  return DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES.some(
-    (status) => status.toUpperCase() === stored,
+  return (DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES as readonly string[]).includes(
+    stored,
   );
 }
 

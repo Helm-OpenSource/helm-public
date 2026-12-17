@@ -11,7 +11,10 @@
  * controlled CLI `npm run caio:governance-operator`. These actions grant no runtime permission and
  * trigger no execution or outbound effect.
  */
-import { CaioOperatorPreconditionError } from "@/lib/caio-operator/operator-error-codes";
+import {
+  CaioOperatorPreconditionError,
+  mapInventoryConfirmationError,
+} from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
   getCaioInitializationGateStatus,
@@ -114,6 +117,7 @@ export async function confirmCatalogInventoryAction(rawInput: unknown) {
     schema: catalogInventoryConfirmationSchema,
     rawInput,
     invoke: (ctx, input) => confirmDataAssetInventory({ ...input, ...actor(ctx) }),
+    mapError: mapInventoryConfirmationError,
   });
 }
 
@@ -123,6 +127,7 @@ export async function withdrawCatalogInventoryConfirmationAction(rawInput: unkno
     schema: catalogInventoryConfirmationSchema,
     rawInput,
     invoke: (ctx, input) => withdrawDataAssetInventoryConfirmation({ ...input, ...actor(ctx) }),
+    mapError: mapInventoryConfirmationError,
   });
 }
 
