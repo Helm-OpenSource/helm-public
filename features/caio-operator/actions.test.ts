@@ -210,6 +210,17 @@ describe("summarizeOperationResult", () => {
     expect(summarizeOperationResult({ programId: "p1", sourceId: "src1", status: "active" }))
       .toEqual({ programId: "p1", sourceId: "src1", status: "active" });
   });
+
+  it("returns a renewed program's expiry as an ISO string, and summarizes each listed row with the same whitelist", () => {
+    expect(summarizeOperationResult({ id: "p1", status: "ACTIVE", expiresAt: new Date("2027-01-01T00:00:00.000Z"), purpose: "private" }))
+      .toEqual({ id: "p1", status: "ACTIVE", expiresAt: "2027-01-01T00:00:00.000Z" });
+    expect(summarizeOperationResult({ expiresAt: new Date(Number.NaN) })).toEqual({});
+    expect(summarizeOperationResult({ items: [{ programId: "p1", state: "expired", reason: "private" }, "skip", null] }))
+      .toEqual({ itemCount: 3, "items.0.programId": "p1", "items.0.state": "expired" });
+    const many = summarizeOperationResult({ items: Array.from({ length: 60 }, (_, index) => ({ programId: `p${index}` })) });
+    expect(many.itemCount).toBe(50);
+    expect(many).not.toHaveProperty("items.50.programId");
+  });
 });
 
 describe.each(allCases)("$name action", ({ action, service, input, access, rejection, dateFields, summary }) => {
@@ -270,12 +281,15 @@ describe.each(allCases)("$name action", ({ action, service, input, access, rejec
 
 describe("session-derived actor name", () => {
   it.each([
-    [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, 5],
-    [registerObservationSourceAction, observationMock.registerObservationSource, 6],
-    [renewObservationProgramAction, observationMock.renewEnterpriseObservationProgram, 7],
-    [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, 0],
-  ] as const)("passes actorName from the session (%#)", async (action, service, index) => {
-    await action(catalogCases[index].input);
+    [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, "createObservationProgram"],
+    [registerObservationSourceAction, observationMock.registerObservationSource, "registerObservationSource"],
+    [renewObservationProgramAction, observationMock.renewEnterpriseObservationProgram, "renewObservationProgram"],
+    [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, "createCatalogEntry"],
+  ] as const)("passes actorName from the session (%#)", async (action, service, name) => {
+    // Looked up by name, not position, so adding cases elsewhere in the list cannot shift them.
+    const entry = catalogCases.find((candidate) => candidate.name === name);
+    if (!entry) throw new Error(`missing case ${name}`);
+    await action(entry.input);
     expect(service.mock.calls[0][0]).toMatchObject({ actorName: "Owner Name" });
   });
 });

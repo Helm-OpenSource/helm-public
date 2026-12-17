@@ -9,14 +9,18 @@ import {
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import {
   ObservationAuthorizationDeniedError,
+  ObservationConflictError,
   ObservationContractError,
 } from "@/lib/stage1-owner-loop/observation.service";
+
+import { WorkspaceServiceGovernanceError } from "@/lib/auth/service-governance";
 
 import {
   CAIO_OPERATOR_ERROR_CODES,
   CaioOperatorPreconditionError,
   caioOperatorErrorMessage,
   mapCaioOperatorError,
+  mapObservationRenewalError,
 } from "./operator-error-codes";
 
 describe("mapCaioOperatorError", () => {
@@ -27,6 +31,7 @@ describe("mapCaioOperatorError", () => {
     [new DataAssetCatalogConflictError(["private_reason"]), "catalog_conflict"],
     [new ObservationContractError(["private_reason"]), "observation_rejected"],
     [new ObservationAuthorizationDeniedError(["private_reason"]), "observation_denied"],
+    [new ObservationConflictError(["private_reason"]), "observation_conflict"],
     [new CaioOperatingQuestionStoreError("private detail", ["private_reason"]), "selection_rejected"],
     [new CaioOperatingQuestionStoreError("private detail", ["question_selection_concurrent_conflict"]), "selection_conflict"],
     [new CaioOperatorPreconditionError("g0_not_accepted"), "g0_not_accepted"],
@@ -45,5 +50,17 @@ describe("mapCaioOperatorError", () => {
         expect(message.toLowerCase()).not.toMatch(/private|sql|stack/);
       }
     }
+  });
+});
+
+describe("mapObservationRenewalError", () => {
+  it.each([
+    [new WorkspaceServiceGovernanceError("private policy detail"), "observation_denied"],
+    [new ObservationConflictError(["program_expiry_changed"]), "observation_conflict"],
+    [new ObservationAuthorizationDeniedError(["program_expired"]), "observation_denied"],
+    [new ObservationContractError(["renewal_expiry_too_far"]), "observation_rejected"],
+    [new Error("private sql detail"), "unavailable"],
+  ] as const)("maps %s to %s", (error, code) => {
+    expect(mapObservationRenewalError(error)).toBe(code);
   });
 });

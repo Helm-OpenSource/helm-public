@@ -40,9 +40,14 @@ const SUMMARY_FIELDS = [
   "status", "state", "version", "outcome", "replayed",
   // Goal ledger writes: seq and digests only.
   "seq", "entryHash", "documentHash", "appended",
+  // Observation program reads and renewal: the expiry the caller must echo back on renewal.
+  "expiresAt",
 ] as const;
 // Service results wrap their records one level deep; only these wrappers are expanded.
 const SUMMARY_WRAPPERS = ["mandate", "stop", "receipt", "assessment", "entry", "program", "source"] as const;
+
+// A read-only listing returns its rows under `items`; each row is summarized with the same whitelist.
+const SUMMARY_ITEMS_LIMIT = 50;
 
 type Scalar = string | number | boolean | null;
 
@@ -51,6 +56,9 @@ function pickScalars(record: Record<string, unknown>, prefix: string, into: Reco
     const value = record[field];
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null) {
       into[`${prefix}${field}`] = value;
+    } else if (field === "expiresAt" && value instanceof Date && Number.isFinite(value.getTime())) {
+      // The only whitelisted timestamp; other Date-valued fields stay out.
+      into[`${prefix}${field}`] = value.toISOString();
     }
   }
 }
@@ -66,6 +74,15 @@ export function summarizeOperationResult(result: unknown): CaioOperationSummary 
     if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) {
       pickScalars(nested as Record<string, unknown>, `${wrapper}.`, summary);
     }
+  }
+  if (Array.isArray(record.items)) {
+    const items = record.items.slice(0, SUMMARY_ITEMS_LIMIT);
+    summary.itemCount = items.length;
+    items.forEach((item, index) => {
+      if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+        pickScalars(item as Record<string, unknown>, `items.${index}.`, summary);
+      }
+    });
   }
   return summary;
 }

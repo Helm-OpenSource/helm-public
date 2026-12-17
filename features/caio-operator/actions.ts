@@ -11,7 +11,10 @@
  * controlled CLI `npm run caio:governance-operator`. These actions grant no runtime permission and
  * trigger no execution or outbound effect.
  */
-import { CaioOperatorPreconditionError } from "@/lib/caio-operator/operator-error-codes";
+import {
+  CaioOperatorPreconditionError,
+  mapObservationRenewalError,
+} from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
   getCaioInitializationGateStatus,
@@ -122,6 +125,7 @@ export async function renewObservationProgramAction(rawInput: unknown) {
     schema: renewObservationProgramSchema,
     rawInput,
     invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
+    mapError: mapObservationRenewalError,
   });
 }
 
