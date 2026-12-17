@@ -610,9 +610,11 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     };
     const distinct = [...new Map(sent.map((statement) => [statement.query, statement])).values()];
     const plans = await Promise.all(distinct.map(async ({ query, params }) => {
-      const [plan] = await a.$queryRawUnsafe<Array<{ table: string; type: string; key: string | null; rows: bigint | number }>>(
-        `EXPLAIN ${query}`, ...params);
-      return { table: plan?.table, type: plan?.type, key: plan?.key, rows: Number(plan?.rows) };
+      // A raw EXPLAIN comes back with positional column names (f0, f1, …), so read the columns by position:
+      // id, select_type, table, partitions, type, possible_keys, key, key_len, ref, rows, filtered, Extra.
+      const [plan] = await a.$queryRawUnsafe<Array<Record<string, unknown>>>(`EXPLAIN ${query}`, ...params);
+      const column = plan === undefined ? [] : Object.values(plan);
+      return { table: column[2] as string | undefined, type: column[4], key: column[6], rows: Number(column[9]) };
     }));
     // One ledger lock (transitions), one fence lock (reservation), and the counter update of reservation, settle,
     // unknown, release and breach.
