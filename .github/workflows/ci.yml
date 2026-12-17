@@ -194,7 +194,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql]
+            member-mail-mysql, caio-operator-mysql]
     steps:
       - name: Require successful upstream checks
         env:
@@ -236,7 +236,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql]
+            member-mail-mysql, caio-operator-mysql]
     steps:
       - name: Require successful upstream checks
         env:
