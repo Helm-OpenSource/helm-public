@@ -105,6 +105,14 @@ fingerprint() {
     my "$1" -N -e "SHOW CREATE TABLE \`${t}\`" | sed -E 's/ AUTO_INCREMENT=[0-9]+//' || fail "show create ${t} in $1"
   done
 }
+# snap <variable> <database>: the fingerprint of <database>, into <variable>. Called in the main shell, never inside
+# $(...) or <(...): there fail would leave only the subshell, and an empty fingerprint would compare equal to another.
+snap() {
+  local out
+  out="$(fingerprint "$2")" || fail "fingerprint $2"
+  [[ -n "${out}" ]] || fail "empty fingerprint of $2"
+  printf -v "$1" '%s' "${out}"
+}
 counter_column() { one "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
   AND TABLE_NAME = 'LLMSpendPeriodCounter' AND COLUMN_NAME = 'budgetCurrency'"; }
 # check_like <constraint> <pattern>: 1 when the constraint clause matches
@@ -185,12 +193,13 @@ expect_forward() {
 # a completed rollback: identical to the baseline, and the old constraints are enforced
 expect_baseline() {
   [[ "$(record)" == 0 ]] || fail "migration record still present"
-  left="$(routines)"
+  left="$(routines)" || fail "read the routines"
   [[ "${left}" == NULL ]] || [[ -z "${left}" ]] || fail "routine left behind: ${left}"
   # The skip predicates of the rollback must not match the narrowed clauses, or a rerun would copy the tables again.
   [[ "$(check_like Workspace_llm_budget_currency_check '%CNY%')" == 0 ]] || fail "Workspace skip predicate matches the narrowed CHECK"
   [[ "$(check_like LLMSpendLedgerEntry_v2_shape_check "${LEDGER_FORWARD}")" == 0 ]] || fail "ledger skip predicate matches the narrowed CHECK"
-  diff <(fingerprint "${CCY_DB_PREFIX}baseline") <(fingerprint "${DB}") >"${WORK}/diff" \
+  local base now; snap base "${CCY_DB_PREFIX}baseline"; snap now "${DB}"
+  diff <(printf '%s\n' "${base}") <(printf '%s\n' "${now}") >"${WORK}/diff" \
     || { cat "${WORK}/diff" >&2; fail "the rolled-back schema differs from the baseline"; }
   workspace w-cny-after CNY 2>/dev/null && fail "Workspace accepts CNY after the rollback"
   ledger l-cny-after w-usd CNY CNY 2>/dev/null && fail "the ledger accepts a CNY budget after the rollback"
@@ -201,13 +210,15 @@ expect_refused() {
   grep -q "$1" <<<"$2" || fail "expected refusal '$1', got: $2"
   [[ "$(routines)" == rollback_llm_spend_budget_currency ]] || fail "the failed run did not leave the procedure as documented"
   drop_procedure
-  [[ "$(fingerprint "${DB}")" == "${BEFORE}" ]] || fail "the refused rollback changed the schema"
+  local now; snap now "${DB}"
+  [[ "${now}" == "${BEFORE}" ]] || fail "the refused rollback changed the schema"
 }
 # the documented path after a late CNY row: re-run the two widening statements of the migration
 fix_forward() {
   sed '/^--/d' "prisma/migrations/${MIGRATION}/migration.sql" | awk 'BEGIN { RS = ";" } NR <= 2 { print $0 ";" }' | q \
     || fail "re-run the widening statements"
-  [[ "$(fingerprint "${DB}")" == "${FORWARD}" ]] || fail "fixing forward did not restore the migrated schema"
+  local now; snap now "${DB}"
+  [[ "${now}" == "${FORWARD}" ]] || fail "fixing forward did not restore the migrated schema"
 }
 # the migration record survives an interrupted run: deploy reports nothing and changes nothing
 # expect_nothing_pending <column|no-column>: deploy after an interruption re-applies nothing of this migration; only
@@ -216,11 +227,11 @@ fix_forward() {
 # trigger migration (1054) and records it as failed. Either way the trigger rollback (whose DELETE also removes a
 # failed record) brings back the interrupted schema.
 expect_nothing_pending() {
-  local before log out; before="$(fingerprint "${DB}")"
+  local before after log out; snap before "${DB}"
   if [[ "$1" == column ]]; then
     log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "migrate deploy after the interruption"; }
     grep -q "${TRIGGERS_MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the trigger migration"; }
-    BEFORE="$(fingerprint "${DB}")"
+    snap BEFORE "${DB}"
     if out="$(rollback)"; then fail "the rollback ran over the re-applied triggers"; fi
     expect_refused 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first' "${out}"
   else
@@ -232,7 +243,8 @@ expect_nothing_pending() {
   q <"${TRIGGERS_ROLLBACK}" || fail "roll back the re-applied triggers"
   [[ "$(one "SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '${TRIGGERS_MIGRATION}'")" == 0 ]] \
     || fail "the trigger migration record survived its rollback"
-  [[ "$(fingerprint "${DB}")" == "${before}" ]] || fail "deploy and the trigger rollback changed the interrupted schema"
+  snap after "${DB}"
+  [[ "${after}" == "${before}" ]] || fail "deploy and the trigger rollback changed the interrupted schema"
 }
 
 # Baseline: the migrations without this one and the trigger migration after it.
@@ -259,13 +271,14 @@ echo "triggers_first: refused while the currency triggers exist, nothing changed
 
 # ok
 fresh ok; seed_usd; expect_forward
-FORWARD="$(fingerprint "${DB}")"; MIGRATED="${FULL}"
+snap FORWARD "${DB}"; MIGRATED="${FULL}"
 out="$(q --default-character-set=latin1 <"${ROLLBACK}" 2>&1)" || fail "rollback through a latin1 client failed: ${out}"
 expect_baseline
 log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "re-apply the migrations"; }
 grep -q "${MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the migration"; }
 grep -q "${TRIGGERS_MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the trigger migration"; }
-[[ "$(fingerprint "${DB}")" == "${MIGRATED}" ]] || fail "the re-applied schema differs from the first application"
+snap REAPPLIED "${DB}"
+[[ "${REAPPLIED}" == "${MIGRATED}" ]] || fail "the re-applied schema differs from the first application"
 echo "ok: completed through a latin1 client, matches the baseline; migrate deploy re-applied both migrations"
 
 # cut_ledger: another session holds the ledger, so the ledger ALTER times out after the Workspace ALTER.
@@ -309,7 +322,7 @@ grep -q "ERROR 3819" <<<"${out}" || fail "expected the ledger copy to refuse the
 [[ "$(check_like Workspace_llm_budget_currency_check '%CNY%')" == 0 ]] || fail "Workspace was not narrowed before the ledger"
 [[ "$(check_like LLMSpendLedgerEntry_v2_shape_check "${LEDGER_FORWARD}")" == 1 ]] || fail "the ledger was narrowed over a CNY row"
 [[ "$(counter_column)" == 1 ]] && [[ "$(record)" == 1 ]] || fail "the counter or the record changed although the ledger failed"
-drop_procedure; BEFORE="$(fingerprint "${DB}")"
+drop_procedure; snap BEFORE "${DB}"
 if out="$(rollback)"; then fail "the rerun completed over a CNY ledger row"; fi
 expect_refused 'rollback refused: LLM spend ledger holds CNY-budget rows' "${out}"
 fix_forward
@@ -333,7 +346,7 @@ grep -q "ERROR 3819" <<<"${out}" || fail "expected the counter copy to refuse th
 [[ "$(one "SELECT CONCAT(budgetCurrency, '/', reservedMicros) FROM LLMSpendPeriodCounter WHERE id = 'c-cny-late'")" == CNY/300 ]] \
   || fail "the CNY counter lost its currency or amount"
 [[ "$(record)" == 1 ]] || fail "the migration record was removed"
-drop_procedure; BEFORE="$(fingerprint "${DB}")"
+drop_procedure; snap BEFORE "${DB}"
 if out="$(rollback)"; then fail "the rerun completed over a CNY counter"; fi
 expect_refused 'rollback refused: an LLM spend period counter is not in USD' "${out}"
 fix_forward
@@ -346,7 +359,7 @@ echo "race_counter: the counter copy refused the late CNY counter (3819), column
 fresh nocheck_counter; seed_usd
 q -e "ALTER TABLE LLMSpendPeriodCounter DROP CHECK LLMSpendPeriodCounter_budget_currency_check" || fail "drop the counter CHECK"
 cny_counter c-cny-nocheck || fail "insert a CNY counter without the CHECK"
-drop_procedure; BEFORE="$(fingerprint "${DB}")"
+drop_procedure; snap BEFORE "${DB}"
 if out="$(rollback)"; then fail "the rollback completed over a CNY counter without the CHECK"; fi
 expect_refused 'rollback refused: an LLM spend period counter is not in USD' "${out}"
 q -e "DELETE FROM LLMSpendPeriodCounter WHERE id = 'c-cny-nocheck'" || fail "remove the synthetic CNY counter"
@@ -379,7 +392,7 @@ for c in workspace ledger counter; do
     counter) cny_counter c-cny || fail "seed"
       msg='rollback refused: an LLM spend period counter is not in USD' ;;
   esac
-  BEFORE="$(fingerprint "${DB}")"
+  snap BEFORE "${DB}"
   if out="$(rollback)"; then fail "the rollback completed over a CNY ${c}"; fi
   expect_refused "${msg}" "${out}"
   echo "ref_${c}: refused with its own message, nothing changed"

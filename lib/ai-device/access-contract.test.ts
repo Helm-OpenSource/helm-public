@@ -38,12 +38,16 @@ describe("AI access request contract", () => {
 
   it("issues the line-count scope everywhere and the three diagnostic and analytics scopes only by workspace policy", () => {
     expect(SHARED_BUSINESS_SCOPES).toContain("ops.lines.read");
-    expect(POLICY_SHARED_SCOPES).toEqual(["diag.production.read", "tenant.analytics.read", "ops.alerts.read"]);
+    expect(POLICY_SHARED_SCOPES).toEqual(["diag.production.read", "tenant.analytics.read", "ops.alerts.read", "cases.material.list"]);
     expect(POLICY_SHARED_SCOPES.some((scope) => (SHARED_BUSINESS_SCOPES as readonly string[]).includes(scope))).toBe(false);
     const policy = { sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" } };
     expect(readOfferedSharedScopes(JSON.stringify(policy))).toEqual([...SHARED_BUSINESS_SCOPES]);
     expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: ["ops.alerts.read", "diag.production.read"] })))
       .toEqual([...SHARED_BUSINESS_SCOPES, "diag.production.read", "ops.alerts.read"]);
+    expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: ["cases.material.list"] })))
+      .toEqual([...SHARED_BUSINESS_SCOPES, "cases.material.list"]);
+    expect(effectiveSharedScopes(["ops.alerts.read"], [...SHARED_BUSINESS_SCOPES, "cases.material.list"]))
+      .toEqual([]);
     // An unregistered or repeated entry makes the policy unreadable: nothing is offered, nothing widens.
     for (const bad of [["ops.alerts.read", "unregistered.scope.read"], ["ops.alerts.read", "ops.alerts.read"], ["identity.read"], "ops.alerts.read"]) {
       expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: bad }))).toEqual([]);
