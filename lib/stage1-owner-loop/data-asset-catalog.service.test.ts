@@ -8,6 +8,7 @@ const { dbMock, auditMock, serviceGovernanceMock } = vi.hoisted(() => {
       create: vi.fn(),
       findFirst: vi.fn(),
       findUniqueOrThrow: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
     },
     dataAssetStageReceipt: {
@@ -46,11 +47,13 @@ vi.mock("@/lib/auth/service-governance", () => ({
 import {
   DataAssetCatalogConflictError,
   DataAssetCatalogTransitionError,
+  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
   recordDataAssetClassificationReceipt,
   recordDataAssetConnectionReceipt,
   recordDataAssetInitializationReceipt,
+  withdrawDataAssetInventoryConfirmation,
 } from "./data-asset-catalog.service";
 
 const recordedAt = new Date("2026-07-23T01:00:00.000Z");
@@ -167,6 +170,127 @@ describe("CAIO Pro data asset catalog persistence", () => {
     auditMock.writeAuditLog.mockResolvedValue({ id: "audit-1" });
     dbMock.dataAssetStageReceipt.findFirst.mockResolvedValue(null);
     dbMock.dataAssetStageReceipt.findUnique.mockResolvedValue(null);
+  });
+
+  describe("owner inventory confirmation", () => {
+    const confirmation = (overrides: Record<string, unknown> = {}) => ({
+      workspaceId: "workspace-1",
+      assetId: "asset-1",
+      expectedVersion: 4,
+      reason: "Owner reviewed the inventory",
+      evidenceRefs: ["evidence:inventory-review", "evidence:inventory-review"],
+      actorName: "Owner",
+      actorUserId: "owner-1",
+      now: new Date("2026-12-17T08:00:00.000Z"),
+      ...overrides,
+    });
+    const expectNoWrite = () => {
+      expect(dbMock.dataAssetCatalogEntry.update).not.toHaveBeenCalled();
+      expect(dbMock.dataAssetCatalogEntry.updateMany).not.toHaveBeenCalled();
+      expect(auditMock.writeAuditLog).not.toHaveBeenCalled();
+    };
+
+    for (const [name, run, from, to, actionType] of [
+      ["confirms", confirmDataAssetInventory, "INVENTORIED", "CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMED"],
+      ["withdraws", withdrawDataAssetInventoryConfirmation, "CONFIRMED", "INVENTORIED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"],
+    ] as const) {
+      it(`${name} one asset under the row lock, keeps the version and audits on the same client`, async () => {
+        dbMock.dataAssetCatalogEntry.findFirst.mockResolvedValue(asset({ inventoryStatus: from, version: 4 }));
+        dbMock.dataAssetCatalogEntry.update.mockResolvedValue(asset({ inventoryStatus: to, version: 4 }));
+
+        const entry = await run(confirmation());
+
+        expect(entry).toMatchObject({ inventoryStatus: to, version: 4 });
+        expect(dbMock.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+          dbMock.membership.findUnique.mock.invocationCallOrder[0],
+        );
+        expect(dbMock.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+          dbMock.dataAssetCatalogEntry.findFirst.mock.invocationCallOrder[0],
+        );
+        // Stage receipts chain on the version, so the transition must not touch it.
+        expect(dbMock.dataAssetCatalogEntry.update).toHaveBeenCalledWith({
+          where: { id: "asset-1" },
+          data: { inventoryStatus: to },
+        });
+        expect(dbMock.dataAssetCatalogEntry.updateMany).not.toHaveBeenCalled();
+        expect(auditMock.writeAuditLog).toHaveBeenCalledTimes(1);
+        expect(auditMock.writeAuditLog).toHaveBeenCalledWith(
+          expect.objectContaining({
+            actorType: ActorType.USER,
+            userId: "owner-1",
+            actionType,
+            targetType: "DataAssetCatalogEntry",
+            targetId: "asset-1",
+            payload: {
+              reason: "Owner reviewed the inventory",
+              evidenceRefs: ["evidence:inventory-review"],
+              previousInventoryStatus: from,
+              inventoryStatus: to,
+              version: 4,
+              transitionedAt: "2026-12-17T08:00:00.000Z",
+            },
+          }),
+          { client: dbMock },
+        );
+      });
+    }
+
+    it("refuses anyone but an ACTIVE workspace owner, re-checked inside the transaction", async () => {
+      dbMock.dataAssetCatalogEntry.findFirst.mockResolvedValue(asset({ version: 4 }));
+      for (const [membership, reason] of [
+        [{ role: "ADMIN", status: "ACTIVE" }, "workspace_owner_required"],
+        [{ role: "OWNER", status: "INACTIVE" }, "workspace_policy_access_lost"],
+        [null, "workspace_policy_access_lost"],
+      ] as const) {
+        dbMock.membership.findUnique.mockResolvedValueOnce(membership as never);
+        await expect(confirmDataAssetInventory(confirmation())).rejects.toMatchObject({ reasons: [reason] });
+      }
+      await expect(confirmDataAssetInventory(confirmation({ actorUserId: " " }))).rejects.toBeInstanceOf(
+        DataAssetCatalogTransitionError,
+      );
+      expectNoWrite();
+    });
+
+    it("refuses a stale version, a missing asset and any state other than the transition's source", async () => {
+      const cases: Array<[() => Promise<unknown>, Record<string, unknown> | null, string]> = [
+        [() => confirmDataAssetInventory(confirmation()), { version: 5 }, "asset_version_conflict"],
+        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "CONFIRMED" }, "asset_not_inventoried"],
+        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "EXCLUDED" }, "asset_not_inventoried"],
+        [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "INVENTORIED" }, "asset_not_confirmed"],
+        [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "EXCLUDED" }, "asset_not_confirmed"],
+        // A retry after the transition landed finds the target state: refused, not replayed.
+        [() => confirmDataAssetInventory(confirmation()), { version: 4, inventoryStatus: "CONFIRMED" }, "asset_not_inventoried"],
+        [() => withdrawDataAssetInventoryConfirmation(confirmation()), { version: 4, inventoryStatus: "INVENTORIED" }, "asset_not_confirmed"],
+        [() => confirmDataAssetInventory(confirmation()), null, "asset_not_found"],
+      ];
+      for (const [run, stored, reason] of cases) {
+        dbMock.dataAssetCatalogEntry.findFirst.mockResolvedValueOnce(stored === null ? null : asset(stored));
+        await expect(run()).rejects.toMatchObject({ reasons: [reason] });
+      }
+      dbMock.$queryRaw.mockResolvedValueOnce([]);
+      await expect(confirmDataAssetInventory(confirmation())).rejects.toMatchObject({ reasons: ["asset_not_found"] });
+      expectNoWrite();
+    });
+
+    it("reports a version mismatch as a conflict and writes nothing", async () => {
+      dbMock.dataAssetCatalogEntry.findFirst.mockResolvedValue(asset({ version: 5 }));
+
+      await expect(confirmDataAssetInventory(confirmation())).rejects.toBeInstanceOf(DataAssetCatalogConflictError);
+      expectNoWrite();
+    });
+
+    it("validates the request before opening a transaction", async () => {
+      for (const [overrides, reasons] of [
+        [{ reason: " " }, ["inventory_confirmation_reason_required"]],
+        [{ evidenceRefs: [" "] }, ["inventory_confirmation_evidence_required"]],
+        [{ expectedVersion: 0 }, ["expected_version_invalid"]],
+        [{ expectedVersion: 1.5 }, ["expected_version_invalid"]],
+      ] as const) {
+        await expect(confirmDataAssetInventory(confirmation(overrides))).rejects.toMatchObject({ reasons });
+      }
+      expect(dbMock.$transaction).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
   });
 
   it("locks the catalog entry before reading stage state", async () => {

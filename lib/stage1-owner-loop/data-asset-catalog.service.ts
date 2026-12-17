@@ -484,6 +484,174 @@ export async function createDataAssetCatalogEntry(input: {
   }
 }
 
+async function assertActiveOwnerInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; actorUserId: string },
+): Promise<void> {
+  const membership = await tx.membership.findUnique({
+    where: {
+      workspaceId_userId: {
+        workspaceId: input.workspaceId,
+        userId: input.actorUserId,
+      },
+    },
+    select: { role: true, status: true },
+  });
+  if (!membership || membership.status !== "ACTIVE") {
+    throw new DataAssetCatalogTransitionError([
+      "workspace_policy_access_lost",
+    ]);
+  }
+  if (membership.role !== "OWNER") {
+    throw new DataAssetCatalogTransitionError(["workspace_owner_required"]);
+  }
+}
+
+type InventoryConfirmationInput = {
+  workspaceId: string;
+  assetId: string;
+  expectedVersion: number;
+  reason: string;
+  evidenceRefs: string[];
+  actorName: string;
+  actorUserId: string;
+  now?: Date;
+  english?: boolean;
+};
+
+/**
+ * Moves ONE asset between `inventoried` and `confirmed`. Only an ACTIVE
+ * workspace OWNER may do it, re-checked inside the transaction after the row
+ * lock. There is deliberately no batch form.
+ *
+ * The asset `version` is NOT incremented. Stage receipts chain on it (the
+ * initialization receipt's resultingVersion must equal the asset version), so
+ * bumping it would make an initialized asset's receipts unresolvable. Under
+ * the row lock the caller's `expectedVersion` must equal the stored version
+ * (no stage change since its read) and the asset must be in the transition's
+ * source state; of two concurrent identical transitions one lands and the
+ * other is refused. What this cannot detect is confirm -> withdraw ->
+ * confirm between a caller's read and its write (ABA); every transition is
+ * audited with actor, both states, the version and the time, so the sequence
+ * can be reconstructed.
+ *
+ * Model egress needs no version change to notice a withdrawal: a claim
+ * recomputes the asset's binding, which carries `inventoryStatus: confirmed`,
+ * and refuses while it no longer matches the decision. The same ABA applies
+ * there: once the asset is confirmed again at the same version, a decision
+ * bound before the withdrawal matches again.
+ */
+async function transitionInventoryConfirmation(
+  input: InventoryConfirmationInput & {
+    from: "INVENTORIED" | "CONFIRMED";
+    to: "INVENTORIED" | "CONFIRMED";
+  },
+): Promise<StoredDataAssetCatalogEntry> {
+  const actorUserId = await assertPolicyAccess(input);
+  const transitionedAt = input.now ?? new Date();
+  const reason = input.reason.trim();
+  const evidenceRefs = uniqueNonEmpty(input.evidenceRefs);
+  const errors: string[] = [];
+  if (!reason) errors.push("inventory_confirmation_reason_required");
+  if (evidenceRefs.length === 0) {
+    errors.push("inventory_confirmation_evidence_required");
+  }
+  if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1) {
+    errors.push("expected_version_invalid");
+  }
+  if (errors.length > 0) throw new DataAssetCatalogContractError(errors);
+
+  return runWithWriteConflictRetry(() =>
+    db.$transaction(async (tx) => {
+      await lockCatalogEntryRow(tx, {
+        workspaceId: input.workspaceId,
+        assetId: input.assetId,
+      });
+      await assertActiveOwnerInTransaction(tx, {
+        workspaceId: input.workspaceId,
+        actorUserId,
+      });
+      const stored = await tx.dataAssetCatalogEntry.findFirst({
+        where: { id: input.assetId, workspaceId: input.workspaceId },
+      });
+      if (!stored) {
+        throw new DataAssetCatalogTransitionError(["asset_not_found"]);
+      }
+      if (stored.version !== input.expectedVersion) {
+        throw new DataAssetCatalogConflictError(["asset_version_conflict"]);
+      }
+      if (stored.inventoryStatus !== input.from) {
+        throw new DataAssetCatalogTransitionError([
+          input.to === "CONFIRMED"
+            ? "asset_not_inventoried"
+            : "asset_not_confirmed",
+        ]);
+      }
+      assertValidEntry({
+        ...toContract(stored),
+        inventoryStatus: input.to === "CONFIRMED" ? "confirmed" : "inventoried",
+      });
+      // The row lock is held and version and state were checked under it,
+      // so a plain update by id cannot race another transition.
+      const entry = await tx.dataAssetCatalogEntry.update({
+        where: { id: stored.id },
+        data: { inventoryStatus: input.to },
+      });
+      const confirming = input.to === "CONFIRMED";
+      await writeAuditLog(
+        {
+          workspaceId: input.workspaceId,
+          userId: actorUserId,
+          actor: input.actorName,
+          actorType: ActorType.USER,
+          actionType: confirming
+            ? "DATA_ASSET_INVENTORY_CONFIRMED"
+            : "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN",
+          targetType: "DataAssetCatalogEntry",
+          targetId: input.assetId,
+          summary: input.english
+            ? confirming
+              ? "Owner confirmed the inventoried data asset"
+              : "Owner withdrew the data asset's inventory confirmation"
+            : confirming
+              ? "一把手已确认该数据资产的盘点"
+              : "一把手已撤回该数据资产的盘点确认",
+          payload: {
+            reason,
+            evidenceRefs,
+            previousInventoryStatus: input.from,
+            inventoryStatus: input.to,
+            version: stored.version,
+            transitionedAt: transitionedAt.toISOString(),
+          },
+        },
+        { client: tx },
+      );
+      return entry;
+    }),
+  );
+}
+
+/** OWNER confirms one inventoried asset (`inventoried` -> `confirmed`). */
+export function confirmDataAssetInventory(input: InventoryConfirmationInput) {
+  return transitionInventoryConfirmation({
+    ...input,
+    from: "INVENTORIED",
+    to: "CONFIRMED",
+  });
+}
+
+/** OWNER withdraws one asset's confirmation (`confirmed` -> `inventoried`). */
+export function withdrawDataAssetInventoryConfirmation(
+  input: InventoryConfirmationInput,
+) {
+  return transitionInventoryConfirmation({
+    ...input,
+    from: "CONFIRMED",
+    to: "INVENTORIED",
+  });
+}
+
 async function persistStageReceipt(input: {
   workspaceId: string;
   assetId: string;

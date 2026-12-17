@@ -381,6 +381,31 @@ describe("CAIO initialization assessment projector", () => {
     expect(assessment.decision).toBe("not_ready");
   });
 
+  it("projects an owner-confirmed asset as inventoried, so confirming or withdrawing keeps the basis", () => {
+    const basisOf = (snapshot: CaioInitializationProjectionSnapshot) =>
+      computeCaioInitializationAssessment(
+        projectCaioInitializationAssessmentInput(snapshot).input,
+      );
+    const baseline = basisOf(readySnapshot());
+    const confirmed = readySnapshot();
+    confirmed.assets[0].inventoryStatus = "CONFIRMED";
+    const projection = projectCaioInitializationAssessmentInput(confirmed);
+    expect(projection.input.assets[0]?.inventoryStatus).toBe("inventoried");
+    const assessment = basisOf(confirmed);
+    expect(assessment.decision).toBe("ready_for_owner_acceptance");
+    expect(assessment.basisHash).toBe(baseline.basisHash);
+
+    // Only the in-scope states are normalized; excluded and unknown states still reach the gate as they are.
+    const excluded = readySnapshot();
+    excluded.assets[0].inventoryStatus = "EXCLUDED";
+    expect(projectCaioInitializationAssessmentInput(excluded).input.assets[0]?.inventoryStatus).toBe("excluded");
+    expect(basisOf(excluded).basisHash).not.toBe(baseline.basisHash);
+    const unknown = readySnapshot();
+    unknown.assets[0].inventoryStatus = "PENDING";
+    expect(projectCaioInitializationAssessmentInput(unknown).input.assets[0]?.inventoryStatus).toBe("pending");
+    expect(basisOf(unknown).decision).toBe("not_ready");
+  });
+
   it("treats unassessed feasibility and unrecognized access as blockers", () => {
     const snapshot = readySnapshot();
     snapshot.assets[0].technicalFeasibility = "UNASSESSED";

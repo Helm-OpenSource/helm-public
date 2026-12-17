@@ -199,6 +199,39 @@ CEO 电脑上的控制面至少提供：
 
 目录登记不需要连接器凭据。资产被盘点不代表被授权或已接入。
 
+盘点状态 `inventoried` 之上还有 `confirmed`：由 ACTIVE 的工作区 OWNER 逐条确认
+（`confirmDataAssetInventory`，带 `expectedVersion` 比对，写审计，不提供批量），也可逐条撤回
+（`withdrawDataAssetInventoryConfirmation`，回到 `inventoried`）。凡是接受 `inventoried` 的
+读方都接受 `confirmed`；模型出域只接受 `confirmed`。
+
+- 确认和撤回不改资产 version，阶段回执链不受影响。每次转换写一条审计，记操作人、前后状态、version
+  和时刻，「确认→撤回→再确认」靠审计还原。
+- 出域认领会重算资产绑定：撤回后，已准备的决策在认领时被拒绝。代价是 ABA：撤回后再确认，
+  version 没变，撤回前准备的决策会重新匹配；要区分只能看审计。
+- 初始化评估（G0）的输入把 `confirmed` 归一成 `inventoried`，判断用同一个共用谓词。所以已接受的
+  G0 在确认、撤回之后仍是 accepted，完成门的判断也不变。代价有两项：一是 G0 输入里看不出资产是否
+  已确认，要查确认状态得看资产行和审计；二是如果已有 G0 当初就带着 `confirmed` 资产，它的
+  basisHash 会变，需要重新评估和接受。
+- 编排顺序：先确认资产，再建出域路由和投影。
+
+Above `inventoried` sits `confirmed`: an ACTIVE workspace OWNER confirms one asset at a time
+(`confirmDataAssetInventory`, compare-and-swap on `expectedVersion`, audited, no batch form) and may
+withdraw it (`withdrawDataAssetInventoryConfirmation`, back to `inventoried`). Every reader that
+accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`.
+
+- Confirming and withdrawing do not change the asset version, so the stage receipt chain is untouched.
+  Each transition writes one audit record with the actor, both states, the version and the time, so
+  "confirm, withdraw, confirm again" can be reconstructed from the audit trail.
+- The egress claim recomputes asset bindings: after a withdrawal, a prepared decision is refused at
+  claim. The cost is ABA: after withdrawing and confirming again at the same version, a decision
+  prepared before the withdrawal matches again; only the audit trail tells them apart.
+- The initialization assessment (G0) input projects `confirmed` as `inventoried`, using the same shared
+  predicate. An accepted G0 therefore stays accepted across confirmation and withdrawal, and the
+  completion gate's verdict does not change. Two costs: the G0 input does not show whether an asset is
+  confirmed (read the asset row and its audit for that); and an existing G0 assessed while an asset was
+  already `confirmed` gets a different basisHash and must be re-assessed and accepted.
+- Order: confirm assets first, then create egress routes and projections.
+
 ### 5.3 来源访问模式
 
 继续复用 Public Core 已存在的四种只读模式：

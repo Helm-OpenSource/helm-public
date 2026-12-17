@@ -19,7 +19,12 @@ vi.mock("@/lib/auth/session", () => ({
 
 import { db } from "@/lib/db";
 
-import { createCatalogEntryAction, createObservationProgramAction } from "./actions";
+import {
+  confirmCatalogInventoryAction,
+  createCatalogEntryAction,
+  createObservationProgramAction,
+  withdrawCatalogInventoryConfirmationAction,
+} from "./actions";
 
 const integrationDatabaseUrl = process.env.CAIO_OPERATOR_DATABASE_URL;
 const describeMysql = integrationDatabaseUrl ? describe.sequential : describe.skip;
@@ -106,5 +111,34 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     const audits = await db.auditLog.findMany({ where: { workspaceId }, select: { actionType: true, userId: true } });
     expect(audits.length).toBeGreaterThan(0);
     expect(audits.every((row) => row.userId === owner.id)).toBe(true);
+  });
+
+  it("confirms and withdraws one asset's inventory through the owner entry point without touching its version", async () => {
+    actAs(workspaceId, owner);
+    const created = await createCatalogEntryAction({ ...catalogInput(), assetKey: `confirm-${suffix}` });
+    expect(created.ok).toBe(true);
+    const asset = await db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId, assetKey: `confirm-${suffix}` } });
+    const request = { assetId: asset.id, expectedVersion: asset.version, reason: "Owner reviewed the inventory",
+      evidenceRefs: [`evidence:inventory-review-${suffix}`] };
+
+    actAs(workspaceId, reviewer);
+    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: false, code: "not_owner" });
+    expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMED")).toBe(0);
+
+    actAs(workspaceId, owner);
+    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: true, value: { id: asset.id, version: asset.version } });
+    // Repeating the confirmation finds the asset already confirmed and is refused; nothing more is written.
+    expect(await confirmCatalogInventoryAction(request)).toMatchObject({ ok: false, code: "catalog_rejected" });
+    expect(await confirmCatalogInventoryAction({ ...request, expectedVersion: asset.version + 1 }))
+      .toMatchObject({ ok: false, code: "catalog_conflict" });
+    expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMED")).toBe(1);
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
+      .toMatchObject({ inventoryStatus: "CONFIRMED", version: asset.version });
+
+    expect(await withdrawCatalogInventoryConfirmationAction({ ...request, reason: "Owner withdrew the confirmation" }))
+      .toMatchObject({ ok: true });
+    expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN")).toBe(1);
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
+      .toMatchObject({ inventoryStatus: "INVENTORIED", version: asset.version });
   });
 });

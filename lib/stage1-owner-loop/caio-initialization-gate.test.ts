@@ -158,6 +158,39 @@ describe("CAIO Pro initialization gate G0", () => {
     });
   });
 
+  it("treats an owner-confirmed asset exactly like an inventoried one", () => {
+    const baseline = computeCaioInitializationAssessment(readyInput());
+    for (const confirmedIndexes of [[0], [0, 1, 2]]) {
+      const input = readyInput();
+      for (const index of confirmedIndexes) {
+        input.assets[index] = { ...input.assets[index], inventoryStatus: "confirmed" };
+      }
+      const assessment = computeCaioInitializationAssessment(input);
+      expect(assessment.decision).toBe("ready_for_owner_acceptance");
+      expect(assessment.failures).toEqual([]);
+      expect(assessment.metrics).toEqual(baseline.metrics);
+    }
+  });
+
+  it("keeps excluded and unknown inventory states out of scope", () => {
+    const excluded = readyInput();
+    excluded.assets[0] = { ...excluded.assets[0], inventoryStatus: "excluded" };
+    // An excluded asset needs a complete exception, as before, and is not
+    // counted as an initialized authorized-feasible asset.
+    const excludedAssessment = computeCaioInitializationAssessment(excluded);
+    expect(excludedAssessment.decision).toBe("not_ready");
+    expect(excludedAssessment.failures).toContain("asset_state_incomplete");
+
+    const unknown = readyInput();
+    unknown.assets[0] = {
+      ...unknown.assets[0],
+      inventoryStatus: "pending" as never,
+    };
+    const unknownAssessment = computeCaioInitializationAssessment(unknown);
+    expect(unknownAssessment.decision).toBe("not_ready");
+    expect(unknownAssessment.failures).toContain("asset_state_incomplete");
+  });
+
   it("fails closed when an initialized projection lacks schema, Memory, or Context bindings", () => {
     const input = readyInput();
     input.assets[0] = {
