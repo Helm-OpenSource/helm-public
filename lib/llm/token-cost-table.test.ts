@@ -64,6 +64,32 @@ describe("token-cost-table · resolveTokenCost", () => {
     expect(max38.source).not.toContain("unknown");
   });
 
+  it("prices qwen4-max from the 2026-12-17 list, rounded up from 10/30 CNY", () => {
+    // Without an entry qwen4-max would cost out at the $15/$60 unknown
+    // fallback, roughly 11x its list price. The figures are 10/30 CNY per 1M
+    // tokens at 7.2 CNY per USD, rounded up so budget enforcement never
+    // under-counts; they must stay at or above the exact conversion.
+    const max4 = resolveTokenCost("qwen", "qwen4-max");
+    expect(max4.inputPerMillion).toBe(1.389);
+    expect(max4.outputPerMillion).toBe(4.167);
+    expect(max4.inputPerMillion).toBeGreaterThanOrEqual(10 / 7.2);
+    expect(max4.outputPerMillion).toBeGreaterThanOrEqual(30 / 7.2);
+    expect(max4.source).toContain("2026-12-17");
+    expect(max4.source).toContain("10/30 CNY");
+    expect(max4.source).not.toContain("unknown");
+
+    // The list price is below qwen3.8-max (12/36 CNY); the entry must say so.
+    const max38 = resolveTokenCost("qwen", "qwen3.8-max");
+    expect(max4.inputPerMillion).toBeLessThan(max38.inputPerMillion);
+    expect(max4.outputPerMillion).toBeLessThan(max38.outputPerMillion);
+  });
+
+  it("keeps the pricing table version at the newest list-price date", () => {
+    // The governed adapter folds this version into its implementation hash, so
+    // adding a price without moving the version would hide the change.
+    expect(PRICING_TABLE_VERSION).toBe("2026-12-17");
+  });
+
   it("returns expensive worst-case fallback for unknown model", () => {
     const cost = resolveTokenCost("openai", "gpt-99-unknown");
     expect(cost.inputPerMillion).toBeGreaterThanOrEqual(15);
@@ -101,6 +127,16 @@ describe("token-cost-table · estimateSpendUSD", () => {
       outputTokens: 1_000_000,
     });
     expect(spend).toBeGreaterThanOrEqual(75); // 15 + 60
+  });
+
+  it("estimates qwen4-max spend from its own entry, not the fallback", () => {
+    const spend = estimateSpendUSD({
+      provider: "qwen",
+      model: "qwen4-max",
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+    });
+    expect(spend).toBeCloseTo(5.556, 6); // 1.389 + 4.167
   });
 });
 
