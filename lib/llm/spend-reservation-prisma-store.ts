@@ -17,6 +17,14 @@ class Refusal extends Error {
   constructor(readonly reason: RefusalReason) { super(reason); }
 }
 
+/** Thrown, before any write, for a budget currency the runtime does not admit yet: on reservation, and on settle,
+ * unknown or release of a ledger row or counter that is not in USD. */
+export const SPEND_BUDGET_CURRENCY_UNSUPPORTED = "spend_budget_currency_unsupported";
+
+function refuseUnsupportedCurrency(): never {
+  throw new Error(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
+}
+
 function amount(value: bigint, name: string): bigint {
   if (value < BigInt(0) || value > MAX_MICROS) throw new RangeError(`${name}_out_of_range`);
   return value;
@@ -54,6 +62,9 @@ export async function reserveSpendInTransaction(
   tx: Prisma.TransactionClient,
   input: ReserveSpendRecord,
 ): Promise<AtomicReservationResult> {
+  // The schema admits CNY budgets, so no CHECK stops a CNY row next to a USD counter any more. Until the runtime
+  // admits CNY with a currency-matched counter, refuse it here, whatever the caller's types say, before any write.
+  if (input.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   amount(input.maximumChargeMicros, "maximum_charge_micros");
   if (input.budgetLimitMicros !== null) amount(input.budgetLimitMicros, "budget_limit_micros");
   if (!Number.isFinite(input.expiresAt.getTime())) throw new RangeError("expires_at_invalid");
@@ -243,6 +254,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
   });
   if (row.state !== "reserved") return "not_reserved";
+  // USD only until the runtime admits CNY; a legacy row has no budget currency and is USD by construction.
+  if (row.budgetCurrency !== null && row.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   const bound = row.maximumChargeMicros ?? row.reservedMicros;
   // Resolve the physical counter identity through its existing unicode_ci
   // unique key, then use the returned canonical bytes for the mutation. A
@@ -254,6 +267,7 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     where: { workspaceId_periodKey: { workspaceId: row.workspaceId, periodKey: row.periodKey } },
   });
   if (!counter) throw new Error("spend_counter_transition_conflict");
+  if (counter.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   if (row.contractVersion === 2 && (counter.workspaceId !== row.workspaceId ||
       counter.periodKey !== row.periodKey || counter.periodPolicyVersion !== row.periodPolicyVersion)) {
     throw new Error("spend_counter_transition_conflict");
