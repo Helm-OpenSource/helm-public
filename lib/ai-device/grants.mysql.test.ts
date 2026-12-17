@@ -2,12 +2,13 @@ import { MembershipStatus, Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
-import { decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
+import { decideMemberAgentConnection, listMyCapabilityCatalog, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 import {
   claimAiDevice, readAiDeviceIdentity, readAiDeviceIdentityInTransaction, refreshAiDevice, revokeAiDevice,
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
-import { digestAiDeviceSecret } from "./device-contract";
+import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import { readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
 import { readApprovalMembership, readApprovalProjection } from "./approval-projection";
 
@@ -307,6 +308,103 @@ mysql("shared AI grant persistence", () => {
     } finally {
       await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
       for (const connectionId of revoke) await revokeMemberAgentConnection({ workspaceId, connectionId, actor, now });
+    }
+  });
+
+  it("requires approval for case material reads and withdraws them immediately from live grants", async () => {
+    const optedInScope = "cases.material.list";
+    const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
+    const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    const user = await db.user.create({ data: {
+      name: "Fixture member", email: `scope-device-${optedInScope}-${suffix}@example.test`,
+      passwordHash: hashPassword(fixturePassword), passwordSetAt: now,
+    } });
+    const member = { userId: user.id, name: user.name, role: WorkspaceRole.MEMBER, membershipActive: true as const };
+    const membership = await db.membership.create({ data: {
+      workspaceId, userId: member.userId, role: member.role, status: MembershipStatus.ACTIVE, joinedAt: now,
+    } });
+    const session = await db.authSession.create({ data: {
+      userId: member.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
+      sessionKeyHash: digestAiDeviceSecret(`scope-fixture-${optedInScope}-${suffix}`), expiresAt: new Date(now.getTime() + 3600_000),
+    } });
+    const request = (scopeIds: string[]) => requestMemberAgentConnection({
+      workspaceId, membershipId: membership.id, actor: member, clientType: "codex", deviceLabel: "Managed test device",
+      resourceType: "shared_business_read", scopeIds, now,
+    });
+    const readCatalog = async () => {
+      const current = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      return listMyCapabilityCatalog(
+        { ...membership, workspace: current }, [], readSharedBusinessDestinationPolicies(current.featureFlagsJson),
+        now, readOfferedSharedScopes(current.featureFlagsJson),
+      );
+    };
+    const restorePolicy = () => db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
+    const revoke = new Set<string>();
+    try {
+      expect(await readAiDeviceIdentity(mintAiDeviceSecret("access").value, now)).toBeNull();
+      await expect(request([optedInScope])).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect((await readCatalog()).shared.some(({ id }) => id === optedInScope)).toBe(false);
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({
+        ...JSON.parse(workspace.featureFlagsJson ?? "{}"),
+        sharedBusinessAiPolicyScopes: [optedInScope],
+      }) } });
+
+      expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)?.state).toBe("unapproved");
+      const unrelated = await request(["identity.read"]);
+      revoke.add(unrelated.id);
+
+      async function approveAndClaim(scopeIds: string[]) {
+        const connection = await request(scopeIds);
+        revoke.add(connection.id);
+        const decision = { workspaceId, connectionId: connection.id, decision: "approve" as const, now };
+        const source = `198.18.${++fixtureNetwork}.42`;
+        const pair = await requestAiDevicePairing({ clientType: "codex", source, deviceLabel: "Managed test device", now });
+        const binding = {
+          authSessionId: session.id, userId: member.userId, workspaceId, connectionId: connection.id,
+          userCode: pair.userCode, source, now,
+        };
+        expect(await claimAiDevice(pair.pollSecret, now)).toMatchObject({ status: "pending" });
+        await expect(lookupAiDevicePairing(binding)).rejects.toMatchObject({ code: "forbidden" });
+        await expect(decideMemberAgentConnection({ ...decision, actor: member })).rejects.toMatchObject({ code: "FORBIDDEN" });
+        await decideMemberAgentConnection({ ...decision, actor });
+        await expect(lookupAiDevicePairing({ ...binding, workspaceId: "unrelated-fixture-workspace" }))
+          .rejects.toMatchObject({ code: "forbidden" });
+        await expect(lookupAiDevicePairing({ ...binding, userId: actor.userId }))
+          .rejects.toMatchObject({ code: "reauthentication_required" });
+        await expect(lookupAiDevicePairing({ ...binding, connectionId: unrelated.id }))
+          .rejects.toMatchObject({ code: "forbidden" });
+        expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(0);
+        const lookup = await lookupAiDevicePairing(binding);
+        await expect(bindAiDevicePairing({ ...binding, pairingId: lookup.pairingId, password: fixturePassword }))
+          .resolves.toEqual({ status: "bound" });
+        const grant = await claimAiDevice(pair.pollSecret, afterPoll);
+        if (grant.status !== "claimed") throw new Error("Missing fixture credentials");
+        expect(await readAiDeviceIdentity(grant.accessToken, afterPoll)).toMatchObject({
+          subjectId: member.userId, workspaceId, connectionId: connection.id, scopes: scopeIds,
+        });
+        return { ...grant, connectionId: connection.id };
+      }
+
+      const mixed = await approveAndClaim(["identity.read", optedInScope]);
+      expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)?.state).toBe("approved");
+      const scopeOnly = await approveAndClaim([optedInScope]);
+      const revoked = await approveAndClaim([optedInScope]);
+      await revokeMemberAgentConnection({ workspaceId, connectionId: revoked.connectionId, actor, now: afterPoll });
+      revoke.delete(revoked.connectionId);
+      expect(await readAiDeviceIdentity(revoked.accessToken, afterPoll)).toBeNull();
+      await restorePolicy();
+      expect((await readCatalog()).shared.some(({ id }) => id === optedInScope)).toBe(false);
+      expect((await readAiDeviceIdentity(mixed.accessToken, afterPoll))?.scopes).toEqual(["identity.read"]);
+      expect(await readAiDeviceIdentity(scopeOnly.accessToken, afterPoll)).toBeNull();
+      await db.$transaction(async (tx) => {
+        expect((await readAiDeviceIdentityInTransaction(tx, mixed.accessToken, afterPoll))?.scopes).toEqual(["identity.read"]);
+        expect(await readAiDeviceIdentityInTransaction(tx, scopeOnly.accessToken, afterPoll)).toBeNull();
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      expect(await refreshAiDevice(mixed.refreshToken, afterPoll)).toMatchObject({ identity: { scopes: ["identity.read"] } });
+      expect(await refreshAiDevice(scopeOnly.refreshToken, afterPoll)).toBeNull();
+    } finally {
+      await restorePolicy();
+      for (const connectionId of revoke) await revokeMemberAgentConnection({ workspaceId, connectionId, actor, now: afterPoll });
     }
   });
 
