@@ -583,7 +583,7 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     await expect(storeA.reserve(cny as unknown as Parameters<typeof storeA.reserve>[0]))
       .rejects.toThrow("budget_currency_unsupported");
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, attemptRef: "currency-guard-cny" } })).toBe(0);
-    expect(await a.lLMSpendPeriodCounter.count({ where: counterKey })).toBe(0);
+    expect(await a.lLMSpendPeriodCounter.count({ where: { workspaceId, periodKey } })).toBe(0);
     expect(await a.lLMSpendPeriodCompatibility.count({ where: { workspaceId, periodKey } })).toBe(0);
 
     // Rows written around the store: settle, unknown and release refuse a CNY ledger row or a CNY counter and
