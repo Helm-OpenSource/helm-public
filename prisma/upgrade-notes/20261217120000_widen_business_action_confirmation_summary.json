@@ -1,0 +1,22 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261217120000_widen_business_action_confirmation_summary",
+  "summary": {
+    "zh": "将操作终端确认单的摘要列扩大到 1024 个字符，保留已有记录。",
+    "en": "Widens the operator terminal confirmation summary column to 1024 characters and preserves existing records."
+  },
+  "ddl": [{ "table": "BusinessActionConfirmation", "existingTable": true, "algorithm": "INPLACE", "lock": "NONE", "rebuild": false }],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "如需回退应用，保留扩容后的列；已有长摘要缩回旧列长度会丢失内容。",
+      "en": "Keep the widened column when rolling back the application because narrowing it could lose existing longer summaries."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [{
+    "zh": "在目标 MySQL 版本上预演，确认旧摘要逐字保留、列长度为 1024，且长摘要在确认页完整展示。",
+    "en": "Rehearse on the target MySQL version and verify old summaries are preserved exactly, the column permits 1024 characters, and longer summaries render in full on the confirmation page."
+  }]
+}

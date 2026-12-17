@@ -18,6 +18,7 @@ import { sameGenerations } from "./grants";
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
 const PENDING_MS = 10 * 60_000;
 const PENDING_LIMIT = 5;
+export const BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS = 1024;
 
 // An actor from the terminal route's in-transaction authentication, combined
 // with the route's registered capability. The website uses its own session.
@@ -54,7 +55,8 @@ export type ConfirmationIntent = {
 };
 type State = "pending" | "confirmed" | "consumed" | "rejected" | "cancelled" | "expired";
 type Code = `confirmation_${State}` | "not_found" | "self_approval" | "reauthentication_required" | "password_invalid"
-  | "rate_limited" | "idempotency_conflict" | "binding_mismatch" | "pending_limit" | "state_conflict" | "approval_requester_required";
+  | "rate_limited" | "idempotency_conflict" | "binding_mismatch" | "pending_limit" | "state_conflict" | "approval_requester_required"
+  | "summary_too_long";
 
 export class BusinessActionConfirmationError extends Error {
   constructor(readonly code: Code, readonly retryAfter?: number) {
@@ -186,6 +188,13 @@ export async function prepareBusinessActionConfirmation(
     where: { connectionId: actor.connectionId, status: "pending", expiresAt: { gt: now } },
   });
   if (pending >= PENDING_LIMIT) throw new BusinessActionConfirmationError("pending_limit");
+  // MySQL utf8mb4 VARCHAR counts characters, including supplementary code points.
+  let summaryChars = 0;
+  for (const _character of summary) {
+    if (++summaryChars > BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS) {
+      throw new BusinessActionConfirmationError("summary_too_long");
+    }
+  }
   const writeTime = await authorizedTime(tx, authorizationExpiresAt);
   const row = await tx.businessActionConfirmation.create({ data: {
     userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,

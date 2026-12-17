@@ -16,6 +16,7 @@ import {
   decideMemberAgentConnection, endBusinessActionSession, requestMemberAgentConnection, type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import {
+  BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
@@ -51,10 +52,10 @@ const issuer = "https://issuer.example.test";
 const summary = "Approve record ••• 1 <sample>";
 const password = `Fixture-${randomUUID()}`;
 
-function prepareTicket(actor: ConfirmationActor, intent: ConfirmationIntent, surface?: ConfirmationSurface) {
+function prepareTicket(actor: ConfirmationActor, intent: ConfirmationIntent, surface?: ConfirmationSurface, ticketSummary = summary) {
   return runWithWriteConflictRetry(
     () => db.$transaction(
-      tx => prepareBusinessActionConfirmation(tx, actor, intent, summary, surface),
+      tx => prepareBusinessActionConfirmation(tx, actor, intent, ticketSummary, surface),
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ),
     { maxAttempts: 8 },
@@ -106,10 +107,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     await db.$disconnect();
   });
 
-  async function ticket(reauth = false) {
+  async function ticket(reauth = false, ticketSummary = summary) {
     const row = await prepareTicket({ userId, workspaceId, connectionId, capability, route }, {
       operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" }, reauth,
-    });
+    }, undefined, ticketSummary);
     cookie.sessionKey = ownerKey;
     return row.confirmationRef;
   }
@@ -289,6 +290,23 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     expect(after).toContain("Action confirmed.");
     expect(after).not.toContain('type="password"');
     expect((await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).name).toBe(before.name);
+  });
+
+  it("renders a full 36-entry summary at the character limit and rejects larger summaries", async () => {
+    const entries = Array.from({ length: 36 }, (_, index) => `Entry ${index + 1}: 12 units`).join("\n");
+    const suffix = "\n<sample>";
+    const padding = "📋".repeat(BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS - entries.length - suffix.length);
+    const longSummary = entries + padding + suffix;
+    const ref = await ticket(false, longSummary);
+    expect((await stored(ref)).summary).toBe(longSummary);
+    const html = renderToStaticMarkup(await Page(routeContext(ref)));
+    expect(html).toContain(entries + padding + "\n&lt;sample&gt;");
+    expect(html).not.toContain("<sample>");
+
+    expect((await decide(ref, { kind: "reject" })).status).toBe(200);
+    const before = await db.businessActionConfirmation.count({ where: { connectionId } });
+    await expect(ticket(false, longSummary + "📋")).rejects.toMatchObject({ code: "summary_too_long" });
+    expect(await db.businessActionConfirmation.count({ where: { connectionId } })).toBe(before);
   });
 
   it("does not ask for a password on a session-only action", async () => {
