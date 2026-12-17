@@ -25,6 +25,11 @@ function overview(businessOn: boolean) {
       row("other-live-terminal", "member", "business_action", "approved"),
     ] },
     canManageApprovers: false, grants: null, groupTags: null, members: null, needsHuman: null,
+    // The shared request form lists only what the workspace offers now (the API's capability catalogue).
+    capabilityCatalog: { business: [], shared: [
+      ["identity.read", "查看接入身份"], ["principal.read", "查询本金"], ["ops.followup.read", "查询案件跟进"],
+      ["management.report.read", "查看管理报告"], ["ops.lines.read", "查询线路外呼提交量"],
+    ].map(([id, label]) => ({ id, label, state: "unapproved" as const })) },
   };
 }
 
@@ -189,6 +194,24 @@ describe("member connection settings", () => {
       expect(scope("查看管理报告").checked).toBe(false);
       expect(scope("查看接入身份").checked).toBe(true);
       expect(device.value).toBe("");
+    } finally {
+      await view.done();
+    }
+  });
+
+  it("offers in the shared request form only the scopes the workspace offers now", async () => {
+    const data = overview(true);
+    data.capabilityCatalog.shared = [
+      ...data.capabilityCatalog.shared,
+      { id: "ops.alerts.read", label: "查看运营告警", state: "unapproved" as const },
+    ];
+    const view = await render(true, data);
+    try {
+      const form = view.container.querySelector("form")!;
+      await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
+      const offered = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent);
+      expect(offered).toEqual(["查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量", "查看运营告警"]);
+      expect(offered).not.toContain("查询租户案件快照");
     } finally {
       await view.done();
     }

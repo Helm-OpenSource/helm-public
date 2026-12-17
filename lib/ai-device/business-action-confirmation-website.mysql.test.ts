@@ -16,6 +16,7 @@ import {
   decideMemberAgentConnection, endBusinessActionSession, requestMemberAgentConnection, type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import {
+  BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
@@ -51,10 +52,10 @@ const issuer = "https://issuer.example.test";
 const summary = "Approve record ••• 1 <sample>";
 const password = `Fixture-${randomUUID()}`;
 
-function prepareTicket(actor: ConfirmationActor, intent: ConfirmationIntent, surface?: ConfirmationSurface) {
+function prepareTicket(actor: ConfirmationActor, intent: ConfirmationIntent, surface?: ConfirmationSurface, ticketSummary = summary) {
   return runWithWriteConflictRetry(
     () => db.$transaction(
-      tx => prepareBusinessActionConfirmation(tx, actor, intent, summary, surface),
+      tx => prepareBusinessActionConfirmation(tx, actor, intent, ticketSummary, surface),
       { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
     ),
     { maxAttempts: 8 },
@@ -106,10 +107,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     await db.$disconnect();
   });
 
-  async function ticket(reauth = false) {
+  async function ticket(reauth = false, ticketSummary = summary) {
     const row = await prepareTicket({ userId, workspaceId, connectionId, capability, route }, {
       operationKey: randomUUID(), body: { reference: "synthetic-record", version: 1 }, approval: { kind: "presence" }, reauth,
-    });
+    }, undefined, ticketSummary);
     cookie.sessionKey = ownerKey;
     return row.confirmationRef;
   }
@@ -291,6 +292,23 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     expect((await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } })).name).toBe(before.name);
   });
 
+  it("renders a full 36-entry summary at the character limit and rejects larger summaries", async () => {
+    const entries = Array.from({ length: 36 }, (_, index) => `Entry ${index + 1}: 12 units`).join("\n");
+    const suffix = "\n<sample>";
+    const padding = "📋".repeat(BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS - entries.length - suffix.length);
+    const longSummary = entries + padding + suffix;
+    const ref = await ticket(false, longSummary);
+    expect((await stored(ref)).summary).toBe(longSummary);
+    const html = renderToStaticMarkup(await Page(routeContext(ref)));
+    expect(html).toContain(entries + padding + "\n&lt;sample&gt;");
+    expect(html).not.toContain("<sample>");
+
+    expect((await decide(ref, { kind: "reject" })).status).toBe(200);
+    const before = await db.businessActionConfirmation.count({ where: { connectionId } });
+    await expect(ticket(false, longSummary + "📋")).rejects.toMatchObject({ code: "summary_too_long" });
+    expect(await db.businessActionConfirmation.count({ where: { connectionId } })).toBe(before);
+  });
+
   it("does not ask for a password on a session-only action", async () => {
     const ref = await ticket();
     const html = renderToStaticMarkup(await Page(routeContext(ref)));
@@ -470,6 +488,77 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       const noPassword = intent(false);
       const signed = await prepareTicket(a.actor, noPassword, first);
       expect((await post(first, signed.confirmationRef, { kind: "confirm" })).status).toBe(200);
+
+      await db.$executeRaw`CREATE TABLE FixtureConfirmationTarget (confirmationRef VARCHAR(191) PRIMARY KEY, version INT NOT NULL)`;
+      try {
+        const boundAction = intent();
+        const onCreated = vi.fn(async (tx: Prisma.TransactionClient, confirmationRef: string) => {
+          await tx.$executeRaw`INSERT INTO FixtureConfirmationTarget VALUES (${confirmationRef}, 1)`;
+        });
+        const makeBound = () => transact(tx => prepareBusinessActionConfirmation(tx, a.actor, boundAction, summary, first, {
+          lock: "pending_tickets", onCreated,
+        }));
+        const bound = await makeBound();
+        expect(await makeBound()).toEqual(bound);
+        expect(onCreated).toHaveBeenCalledTimes(1);
+
+        const qualify: NonNullable<ConfirmationSurface["websiteQualification"]> = async (tx, candidate) => {
+          expect(candidate.authSessionId).toBe(a.sessionId);
+          expect(candidate.workspaceId).toBe(a.actor.workspaceId);
+          expect(candidate.userId).toBe(a.actor.userId);
+          expect(candidate.route).toBe(route);
+          expect(candidate.matchesIntent({ ...boundAction, body: { ...boundAction.body, version: 2 } })).toBe(false);
+          const [target] = await tx.$queryRaw<{ version: number }[]>`SELECT version FROM FixtureConfirmationTarget
+            WHERE confirmationRef = ${candidate.confirmationRef} FOR SHARE`;
+          return target?.version === 1 && candidate.matchesIntent(boundAction);
+        };
+        const guarded = { ...first, websiteQualification: qualify };
+        const unbound = await prepareTicket(a.actor, intent(), first);
+        await expect(readBusinessActionConfirmationForWebsite(website, unbound.confirmationRef, guarded)).rejects.toMatchObject(notFound);
+        expect(await readBusinessActionConfirmationForWebsite(website, bound.confirmationRef, guarded))
+          .toMatchObject({ state: "pending", summary });
+        const auditBefore = await db.auditLog.count({ where: { targetId: bound.confirmationRef } });
+        let checks = 0;
+        const changeBeforeDecision: ConfirmationSurface = { ...first, websiteQualification: async (tx, candidate) => {
+          if (++checks === 2) {
+            await db.$executeRaw`UPDATE FixtureConfirmationTarget SET version = 2 WHERE confirmationRef = ${candidate.confirmationRef}`;
+          }
+          return qualify(tx, candidate);
+        } };
+        const stale = await post(changeBeforeDecision, bound.confirmationRef, { kind: "confirm", password });
+        expect([stale.status, await stale.text(), checks]).toEqual([404, "", 2]);
+        expect((await stored(bound.confirmationRef)).status).toBe("pending");
+        expect(await db.auditLog.count({ where: { targetId: bound.confirmationRef } })).toBe(auditBefore);
+        await expect(readBusinessActionConfirmationForWebsite(website, bound.confirmationRef, guarded)).rejects.toMatchObject(notFound);
+
+        await db.$executeRaw`UPDATE FixtureConfirmationTarget SET version = 1 WHERE confirmationRef = ${bound.confirmationRef}`;
+        expect(await (await post(guarded, bound.confirmationRef, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
+        const refuseConsumption = vi.fn(async () => { throw new Error("binding_not_current"); });
+        await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, bound.confirmationRef,
+          { ...boundAction, body: { ...boundAction.body, version: 2 } }, first, { beforeConsume: refuseConsumption })))
+          .rejects.toMatchObject({ code: "binding_mismatch" });
+        expect(refuseConsumption).not.toHaveBeenCalled();
+        await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, bound.confirmationRef,
+          boundAction, first, { beforeConsume: refuseConsumption }))).rejects.toThrow("binding_not_current");
+        expect(refuseConsumption).toHaveBeenCalledWith(expect.anything(), bound.confirmationRef);
+        expect((await stored(bound.confirmationRef)).status).toBe("confirmed");
+
+        let failedRef: string | undefined;
+        await expect(transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary, first, {
+          lock: "pending_tickets",
+          async onCreated(client, confirmationRef) {
+            failedRef = confirmationRef;
+            await client.$executeRaw`INSERT INTO FixtureConfirmationTarget VALUES (${confirmationRef}, 1)`;
+            throw new Error("binding_fixture_failed");
+          },
+        }))).rejects.toThrow("binding_fixture_failed");
+        expect(failedRef).toBeTruthy();
+        expect(await db.businessActionConfirmation.findUnique({ where: { id: failedRef! } })).toBeNull();
+        expect(await db.$queryRaw`SELECT version FROM FixtureConfirmationTarget WHERE confirmationRef = ${failedRef}`).toEqual([]);
+      } finally {
+        await db.$executeRaw`DROP TABLE FixtureConfirmationTarget`;
+      }
+
       await db.authSession.update({ where: { id: a.sessionId }, data: { revokedAt: await databaseNow() } });
       await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, signed.confirmationRef, noPassword, first))).rejects.toMatchObject({ code: "reauthentication_required" });
       expect((await stored(signed.confirmationRef)).status).toBe("confirmed");
