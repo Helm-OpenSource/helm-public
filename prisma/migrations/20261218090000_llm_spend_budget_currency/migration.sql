@@ -9,11 +9,10 @@
 -- The monthly counter gains `budgetCurrency`, fixed when the row is created, so
 -- a period never adds micro-dollars and micro-yuan together. Existing rows, and
 -- rows a writer that predates this column creates, take the default USD: that
--- writer refuses any workspace whose budget is not USD. Application code that
--- admits CNY sets the column when it creates a row, matches on it in its
--- reservation update, and moves micros on settlement only between a ledger row
--- and a counter of the same currency. No trigger is added: creating one would
--- add a privilege precondition to the release on a binlog-enabled server.
+-- writer refuses any workspace whose budget is not USD, and so does the
+-- runtime shipped with this migration. Currency consistency between a
+-- workspace, its ledger rows and its counters is enforced by the change that
+-- admits CNY at runtime, not by this schema step.
 --
 -- Each CHECK is dropped and re-added in ONE statement, so the table is never
 -- without it. Both widen: every row that satisfied the old definitions
@@ -21,8 +20,9 @@
 -- MySQL 8 validate existing rows with ALGORITHM=COPY, so each of the three
 -- tables is copied once and writes to it wait for the copy.
 --
--- Rollback: prisma/rollback/20261217_rollback_llm_spend_budget_currency.sql
--- (refuses while any CNY budget, CNY ledger row or CNY counter exists).
+-- Rollback: prisma/rollback/20261218_rollback_llm_spend_budget_currency.sql
+-- (refuses while any CNY budget, CNY ledger row or CNY counter exists; safe to
+-- rerun after an interruption).
 
 ALTER TABLE `Workspace`
   DROP CHECK `Workspace_llm_budget_currency_check`,

@@ -575,6 +575,46 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     expect((await storeA.readTotals({ workspaceId, periodKey: "2027-09" })).reservedMicros).toBe(BigInt(1_000));
   });
 
+  it("refuses a non-USD budget at every store entry before writing, whatever the caller's types say", async () => {
+    const periodKey = "2027-12-currency-guard";
+    const counterKey = { workspaceId_periodKey: { workspaceId, periodKey } };
+    const cny = { ...record("currency-guard-cny", BigInt(300), periodKey), budgetCurrency: "CNY", providerCurrency: "CNY" };
+    // The schema would store this as a CNY ledger row next to a USD counter.
+    await expect(storeA.reserve(cny as unknown as Parameters<typeof storeA.reserve>[0]))
+      .rejects.toThrow("budget_currency_unsupported");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, attemptRef: "currency-guard-cny" } })).toBe(0);
+    expect(await a.lLMSpendPeriodCounter.count({ where: counterKey })).toBe(0);
+    expect(await a.lLMSpendPeriodCompatibility.count({ where: { workspaceId, periodKey } })).toBe(0);
+
+    // Rows written around the store: settle, unknown and release refuse a CNY ledger row or a CNY counter and
+    // change neither.
+    expect(await storeA.reserve(record("currency-guard", BigInt(300), periodKey))).toBe("reserved");
+    const where = { workspaceId_attemptRef: { workspaceId, attemptRef: "currency-guard" } };
+    const transitions = [
+      () => storeB.settle({ workspaceId, attemptRef: "currency-guard", settledMicros: BigInt(100) }),
+      () => storeB.markUnknown({ workspaceId, attemptRef: "currency-guard" }),
+      () => storeB.release({ workspaceId, attemptRef: "currency-guard" }),
+    ];
+    const unchanged = async () => {
+      expect(await a.lLMSpendLedgerEntry.findUniqueOrThrow({ where })).toMatchObject({ state: "reserved", settledMicros: null });
+      expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey })).toMatchObject({
+        reservedMicros: BigInt(300), settledMicros: BigInt(0), unknownBoundMicros: BigInt(0), unknownCalls: 0 });
+    };
+    await a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "CNY", providerCurrency: "CNY" } });
+    for (const transition of transitions) {
+      await expect(transition()).rejects.toThrow("spend_budget_currency_unsupported");
+      await unchanged();
+    }
+    await a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "USD", providerCurrency: "USD" } });
+    await a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: "CNY" } });
+    for (const transition of transitions) {
+      await expect(transition()).rejects.toThrow("spend_budget_currency_unsupported");
+      await unchanged();
+    }
+    await a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: "USD" } });
+    expect(await storeB.release({ workspaceId, attemptRef: "currency-guard" })).toBe("released");
+  });
+
   it("rejects out-of-range amounts without writing", async () => {
     await expect(storeA.reserve(record("too-big", BigInt("9223372036854775808"), "2027-10")))
       .rejects.toThrow("maximum_charge_micros_out_of_range");

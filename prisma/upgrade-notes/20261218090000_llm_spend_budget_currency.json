@@ -1,0 +1,59 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261218090000_llm_spend_budget_currency",
+  "summary": {
+    "zh": "放宽两条 CHECK 约束，使 LLM 预算和花费账本可以按 USD 或 CNY 计价：同币种行不得带汇率记录，CNY 价目计入 USD 预算时须带签发时锁定的汇率记录。月度计数表新增 budgetCurrency 列（NOT NULL，默认 USD，带 CHECK），一个月份只用一种币种。不改任何已有数据行；已有计数行取默认值 USD。CHECK 约束自 MySQL 8.0.16 起生效，更早的版本只解析不执行。",
+    "en": "Widens two CHECK constraints so LLM budgets and the spend ledger can be denominated in USD or CNY: same-currency rows carry no FX record, and a CNY price in a USD budget carries the FX record locked at issuance. The monthly counter gains budgetCurrency (NOT NULL, default USD, with a CHECK), so a period uses one currency. No existing row is changed; existing counters take the default USD. CHECK constraints are enforced from MySQL 8.0.16; earlier versions parse and ignore them."
+  },
+  "ddl": [
+    {
+      "table": "Workspace",
+      "existingTable": true,
+      "algorithm": "COPY",
+      "lock": "SHARED",
+      "rebuild": true
+    },
+    {
+      "table": "LLMSpendLedgerEntry",
+      "existingTable": true,
+      "algorithm": "COPY",
+      "lock": "SHARED",
+      "rebuild": true
+    },
+    {
+      "table": "LLMSpendPeriodCounter",
+      "existingTable": true,
+      "algorithm": "COPY",
+      "lock": "SHARED",
+      "rebuild": true
+    }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261218_rollback_llm_spend_budget_currency.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "窗前只读检查，任一项不满足就不开始：（1）三张表的行数和 DATA_LENGTH + INDEX_LENGTH（information_schema.TABLES），剩余磁盘至少再容纳最大一张表的一份完整副本，因为 COPY 期间新旧两份并存；（2）information_schema.INNODB_TRX 和 PROCESSLIST 里没有长事务或长查询，它们持有的元数据锁会让 ALTER 一直等，ALTER 排队期间同表的新读写也跟着排队；（3）有从库时复制延迟接近 0，并预估从库回放三次复制的时间。执行时会话设较小的 lock_wait_timeout（例如 10 秒），报 1205 就中止，查清占锁会话后再试。prisma migrate deploy 不设这个值（服务器默认一年），所以可改用 mysql 客户端先 SET SESSION lock_wait_timeout 再执行迁移 SQL，然后 prisma migrate resolve --applied 登记。回滚适用同样的检查，它最多复制四次。",
+      "en": "Read-only checks before the window; do not start if any fails: (1) row count and DATA_LENGTH + INDEX_LENGTH of the three tables (information_schema.TABLES), and free disk for one more full copy of the largest, since COPY keeps the old and new table side by side; (2) no long transaction or query in information_schema.INNODB_TRX and PROCESSLIST, because the metadata lock it holds makes the ALTER wait and every new read or write of that table queues behind the ALTER; (3) with a replica, replication lag near 0 and time for the replica to replay three copies. Run with a small session lock_wait_timeout (for example 10 seconds) and abort on 1205, then find the session holding the lock before retrying. prisma migrate deploy does not set it (the server default is one year), so the migration SQL can instead be run with the mysql client after SET SESSION lock_wait_timeout, then recorded with prisma migrate resolve --applied. The same checks apply to the rollback, which copies at most four times."
+    },
+    {
+      "zh": "先在同版本 MySQL 的隔离库演练，确认三张表各被复制一次、复制期间写入等待，并在 information_schema.CHECK_CONSTRAINTS 中核对三条约束的定义、在 information_schema.COLUMNS 中核对计数表 budgetCurrency 列为 NOT NULL 默认 USD。",
+      "en": "Rehearse on an isolated database running the same MySQL version, confirm each of the three tables is copied once with writes waiting during the copy, check the three constraint definitions in information_schema.CHECK_CONSTRAINTS, and check in information_schema.COLUMNS that the counter's budgetCurrency is NOT NULL with default USD."
+    },
+    {
+      "zh": "确认迁移前已有的账本行和计数行全部仍满足约束，已有计数行的 budgetCurrency 为 USD；CNY 预算加 CNY 价目且不带汇率记录的账本行可以写入，CNY 预算加 USD 价目或带汇率记录的行被拒绝，计数行写入 USD、CNY 以外的币种被拒绝。",
+      "en": "Confirm every pre-existing ledger and counter row still satisfies the constraints and existing counters read USD; a CNY-budget ledger row with a CNY price and no FX record can be written, a CNY-budget row with a USD price or an FX record is refused, and a counter currency other than USD or CNY is refused."
+    },
+    {
+      "zh": "本迁移单独上线时，运行时仍拒绝 CNY 预算（budget_not_enforceable），不写账本和计数行。",
+      "en": "Deployed alone, this migration leaves the runtime refusing a CNY budget (budget_not_enforceable) with no ledger or counter row written."
+    },
+    {
+      "zh": "回滚前先回退应用，用遇错即停的客户端整份执行回滚脚本（mysql --batch，不加 --force）。存在 CNY 预算、CNY 账本行或 CNY 计数行时脚本拒绝执行。脚本先收窄约束（复制时逐行校验）再删除列，最后删迁移记录；中途中断（锁等待超时、会话被杀、检查后又写入 CNY 行）后可原样重跑。失败的一次会留下存储过程，执行 DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency` 删除。",
+      "en": "Roll the application back first and run the rollback script whole with a stop-on-error client (mysql --batch, never --force). It refuses while any CNY budget, CNY ledger row or CNY counter exists. It narrows the constraints first (each copy validates every row), drops the counter column after that and removes the migration record last; after an interruption (a lock wait timeout, a killed session, a CNY row written after the checks) it is rerun as is. A failed run leaves its procedure behind: remove it with DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency`."
+    }
+  ]
+}
