@@ -54,10 +54,10 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture() {
+  async function requestBoundFixture(scopeIds: readonly string[] = ["identity.read", "principal.read"]) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
-      resourceType: "shared_business_read", scopeIds: ["identity.read", "principal.read"], now,
+      resourceType: "shared_business_read", scopeIds, now,
     });
     await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
     const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
@@ -117,6 +117,19 @@ mysql("shared AI grant persistence", () => {
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject(grant.identity);
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+  });
+
+  it("issues and introspects every read scope the shared gateway registers", async () => {
+    const gatewayScopes = [
+      "identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read",
+      "cases.assigned-counts.read", "finance.wallet-summary.read", "bd.my-opportunities.read", "seat.dial-status.read",
+    ];
+    const { pair, connection } = await requestBoundFixture(gatewayScopes);
+    const claimed = await claimAiDevice(pair.pollSecret, now);
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    expect(claimed.identity.scopes).toEqual(gatewayScopes);
+    expect((await readAiDeviceIdentity(claimed.accessToken, now))?.scopes).toEqual(gatewayScopes);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
   });
 
   it("does not issue after pairing expiry or after a bound application changes", async () => {

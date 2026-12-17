@@ -5,11 +5,18 @@ export const MEMBER_COLLABORATION_RESOURCE = "member_collaboration";
 export const SHARED_BUSINESS_READ_RESOURCE = "shared_business_read";
 // Defined here, with the other resource types, so client components can use it.
 export const BUSINESS_ACTION_RESOURCE = "business_action";
+// Every scope here must be a read registered by the shared gateway; a token
+// carrying a scope the gateway does not recognize is refused as a whole.
 export const SHARED_BUSINESS_SCOPES = [
   "identity.read",
   "principal.read",
   "ops.followup.read",
   "management.report.read",
+  "ops.lines.read",
+  "cases.assigned-counts.read",
+  "finance.wallet-summary.read",
+  "bd.my-opportunities.read",
+  "seat.dial-status.read",
 ] as const;
 
 // These stored phases are intentionally unknown to pre-resource binaries.
