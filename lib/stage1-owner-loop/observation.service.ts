@@ -973,8 +973,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * RENEWAL_MAX_HORIZON_DAYS ahead; a renewal more than a year ahead is marked
  * `longHorizon` in the audit. Because revocation bumps the version and only
  * an ACTIVE program can be renewed, a renewable program always has
- * `authorizationVersion` 1. The audit keeps the reason's SHA-256 and length,
- * never the free-form text.
+ * `authorizationVersion` 1. The audit keeps the reason's length only, never
+ * the free-form text.
  */
 export async function renewEnterpriseObservationProgram(input: {
   workspaceId: string;
@@ -1083,7 +1083,7 @@ export async function renewEnterpriseObservationProgram(input: {
             ? "Owner extended the observation program's expiry; its sources stay bound"
             : "一把手已延长观察计划的到期时间，原有来源保持不变",
           payload: {
-            reasonSha256: createHash("sha256").update(reason, "utf8").digest("hex"),
+            // Free text may carry personal data: only its length (an unkeyed digest of short text can be guessed back).
             reasonLength: reason.length,
             authorizationRef: program.authorizationRef,
             authorizationVersion: program.authorizationVersion,

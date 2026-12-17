@@ -243,7 +243,7 @@ fail closed；已完成回执不重写。
 调用 `renewEnterpriseObservationProgram`，由 ACTIVE 的工作区 OWNER 在计划到期之前原地延长 `expiresAt`。
 调用方带上读到的 `authorizationVersion` 和 `expiresAt` 作比对，不一致即拒绝（`observation_conflict`，
 重新读取后再决定）。新到期时间必须晚于当前值，且不超过续期时刻之后 3660 天；超过一年的续期在审计里
-标 `longHorizon: true`。审计只存原因的 SHA-256 和长度，不存原文，原因里不要填个人信息。
+标 `longHorizon: true`。审计只存原因的长度，不存原文，原因里不要填个人信息。
 计划 id、授权引用、范围和 `authorizationVersion` 都不变，已登记的来源继续挂在原计划下，已完成回执仍然
 有效。撤销会把 `authorizationVersion` 加 1，而只有 ACTIVE 的计划能续期，所以可续的计划 version 恒为 1。
 
@@ -287,7 +287,7 @@ Renewal: an ACTIVE workspace OWNER calls `renewEnterpriseObservationProgram` bef
 to extend `expiresAt` in place. The caller passes the `authorizationVersion` and `expiresAt` it read; a
 mismatch is refused (`observation_conflict`; re-read before deciding). The new expiry must be later than
 the current one and at most 3660 days after the renewal; a renewal more than a year ahead is marked
-`longHorizon: true` in the audit. The audit keeps only the reason's SHA-256 and length, not the text, so
+`longHorizon: true` in the audit. The audit keeps only the reason's length, not the text, so
 the reason must not carry personal information. The program id, authorization ref, scope and
 `authorizationVersion` are unchanged, so registered sources stay bound and completed receipts stay valid.
 Revocation bumps `authorizationVersion` and only an ACTIVE program can be renewed, so a renewable

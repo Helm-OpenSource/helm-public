@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { ActorType } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -857,8 +855,7 @@ describe("Stage 1 observation runtime", () => {
           actionType: "ENTERPRISE_OBSERVATION_RENEWED",
           targetId: "program-1",
           payload: expect.objectContaining({
-            // The free-form reason may carry personal data: only its digest and length are audited.
-            reasonSha256: createHash("sha256").update("Business authorization renewed", "utf8").digest("hex"),
+            // The free-form reason may carry personal data: only its length is audited.
             reasonLength: "Business authorization renewed".length,
             authorizationVersion: 1,
             previousExpiresAt: expiresAt,
@@ -883,7 +880,7 @@ describe("Stage 1 observation runtime", () => {
         await renewEnterpriseObservationProgram(renewal({ expiresAt: target }));
         const payload = auditMock.writeAuditLog.mock.calls[0][0].payload as Record<string, unknown>;
         expect(payload.longHorizon).toBe(longHorizon);
-        expect(payload).not.toHaveProperty("reason");
+        for (const key of ["reason", "reasonSha256"]) expect(payload).not.toHaveProperty(key);
         expect(JSON.stringify(payload)).not.toContain("Business authorization renewed");
       }
     });
