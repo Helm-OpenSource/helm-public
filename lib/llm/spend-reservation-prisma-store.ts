@@ -105,12 +105,19 @@ export async function reserveSpendInTransaction(
   // Prisma findUnique can retain an earlier snapshot and miss the row
   // that a concurrent transaction just committed before our duplicate-
   // key insert resumed.
+  //
+  // Every locking statement below pairs its byte-exact comparison with a plain
+  // equality on the unique key. Bytes that are equal are equal under the
+  // column collation too, so the rows matched do not change; the plain
+  // equality lets MySQL use the key (const or range access) instead of
+  // scanning, and under REPEATABLE READ locking, a whole index.
   const [compatibility] = await tx.$queryRaw<Array<{
     workspaceId: string; periodKey: string; state: string;
   }>>`
     SELECT workspaceId, periodKey, state
     FROM LLMSpendPeriodCompatibility
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
     FOR UPDATE`;
   if (!compatibility || compatibility.workspaceId !== input.workspaceId ||
@@ -134,7 +141,8 @@ export async function reserveSpendInTransaction(
   const changed = await tx.$executeRaw`
     UPDATE LLMSpendPeriodCounter
     SET reservedMicros = reservedMicros + ${input.maximumChargeMicros}, updatedAt = CURRENT_TIMESTAMP(3)
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
       AND contractVersion = 2 AND admissionState = 'open'
       AND CAST(periodPolicyVersion AS BINARY) = CAST(${input.periodPolicyVersion} AS BINARY)
@@ -247,7 +255,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
   if (requestedState === "settled") amount(measured, "settled_micros");
   const locked = await tx.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM LLMSpendLedgerEntry
-    WHERE CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
+    WHERE workspaceId = ${workspaceId} AND attemptRef = ${attemptRef}
+      AND CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
       AND CAST(attemptRef AS BINARY) = CAST(${attemptRef} AS BINARY) FOR UPDATE`;
   if (locked.length === 0) return "not_reserved";
   const row = await tx.lLMSpendLedgerEntry.findUniqueOrThrow({
@@ -285,7 +294,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
           invariantBreachBoundMicros = invariantBreachBoundMicros + ${bound},
           invariantBreachCalls = invariantBreachCalls + 1,
           admissionState = 'invariant_breach', updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -296,7 +306,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, settledMicros = settledMicros + ${measured},
           updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -306,7 +317,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, unknownBoundMicros = unknownBoundMicros + ${bound},
           unknownCalls = unknownCalls + 1, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -316,7 +328,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     changed = await tx.$executeRaw`
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}`;

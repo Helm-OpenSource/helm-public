@@ -3,10 +3,12 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-import { createPrismaSpendReservationStore } from "./spend-reservation-prisma-store";
+import {
+  createPrismaSpendReservationStore, reserveSpendInTransaction, transitionSpendInTransaction,
+} from "./spend-reservation-prisma-store";
 import { recoverExpiredReservations, settleReservation } from "./spend-reservation";
 
 const configuredUrl = process.env.SPEND_RESERVATION_MYSQL_DATABASE_URL;
@@ -573,6 +575,95 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     expect(await storeB.reserve(record("month-a", BigInt(1_000), "2027-09"))).toBe("conflict");
     expect((await storeA.readTotals({ workspaceId, periodKey: "2027-08" })).reservedMicros).toBe(BigInt(1_000));
     expect((await storeA.readTotals({ workspaceId, periodKey: "2027-09" })).reservedMicros).toBe(BigInt(1_000));
+  });
+
+  it("reaches every locked row through its unique key, never by scanning an index", async () => {
+    // Capture the statements the store actually sends, then EXPLAIN each locking one with its own parameters.
+    const traced = new PrismaClient({ datasources: { db: { url } }, log: [{ emit: "event", level: "query" }] });
+    const sent: Array<{ query: string; params: unknown[] }> = [];
+    traced.$on("query", (event: Prisma.QueryEvent) => {
+      if (/FOR UPDATE|^\s*UPDATE LLMSpendPeriodCounter/u.test(event.query)) {
+        sent.push({ query: event.query, params: JSON.parse(event.params) as unknown[] });
+      }
+    });
+    const store = createPrismaSpendReservationStore(traced);
+    try {
+      // Enough other periods that a scan of any of the three indexes reads more than one row.
+      for (let month = 0; month < 12; month++) {
+        expect(await storeA.reserve(record(`explain-fill-${month}`, BigInt(1), `2028-explain-${month}`))).toBe("reserved");
+      }
+      const periodKey = "2028-explain";
+      for (const attemptRef of ["explain-settle", "explain-unknown", "explain-release", "explain-breach"]) {
+        expect(await store.reserve(record(attemptRef, BigInt(100), periodKey))).toBe("reserved");
+      }
+      expect(await store.settle({ workspaceId, attemptRef: "explain-settle", settledMicros: BigInt(50) })).toBe("settled");
+      expect(await store.markUnknown({ workspaceId, attemptRef: "explain-unknown" })).toBe("unknown");
+      expect(await store.release({ workspaceId, attemptRef: "explain-release" })).toBe("released");
+      expect(await store.settle({ workspaceId, attemptRef: "explain-breach", settledMicros: BigInt(101) })).toBe("invariant_breach");
+    } finally {
+      await traced.$disconnect();
+    }
+    const keyOf: Record<string, string> = {
+      LLMSpendLedgerEntry: "LLMSpendLedgerEntry_workspaceId_attemptRef_key",
+      LLMSpendPeriodCompatibility: "LLMSpendPeriodCompatibility_workspaceId_periodKey_key",
+      LLMSpendPeriodCounter: "LLMSpendPeriodCounter_workspaceId_periodKey_key",
+    };
+    const distinct = [...new Map(sent.map((statement) => [statement.query, statement])).values()];
+    const plans = await Promise.all(distinct.map(async ({ query, params }) => {
+      // A raw EXPLAIN comes back with positional column names (f0, f1, …), so read the columns by position:
+      // id, select_type, table, partitions, type, possible_keys, key, key_len, ref, rows, filtered, Extra.
+      const [plan] = await a.$queryRawUnsafe<Array<Record<string, unknown>>>(`EXPLAIN ${query}`, ...params);
+      const column = plan === undefined ? [] : Object.values(plan);
+      return { table: column[2] as string | undefined, type: column[4], key: column[6], rows: Number(column[9]) };
+    }));
+    // One ledger lock (transitions), one fence lock (reservation), and the counter update of reservation, settle,
+    // unknown, release and breach.
+    expect(plans.map((plan) => plan.table).sort()).toEqual([
+      "LLMSpendLedgerEntry", "LLMSpendPeriodCompatibility", ...Array<string>(5).fill("LLMSpendPeriodCounter")]);
+    for (const plan of plans) {
+      expect(plan).toEqual({ table: plan.table, type: expect.stringMatching(/^(const|range)$/u), key: keyOf[plan.table!], rows: 1 });
+    }
+  });
+
+  it("lets two workspaces reserve at the same time without either waiting for the other's locks", async () => {
+    // A lock wait of more than a second fails the second reservation (1205), so any lock the first transaction
+    // still holds on a row or gap of the second workspace shows up as a failure, not as a delay.
+    const other = `synthetic-${randomUUID()}`;
+    const waiting = new PrismaClient({ datasources: { db: { url } } });
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => { finish = resolve; });
+    let reserved!: () => void;
+    const firstReserved = new Promise<void>((resolve) => { reserved = resolve; });
+    try {
+      for (let month = 0; month < 4; month++) {
+        expect(await storeA.reserve({ ...record(`neighbour-${month}`, BigInt(1), `2028-neighbour-${month}`), workspaceId: other }))
+          .toBe("reserved");
+      }
+      const first = a.$transaction(async (tx) => {
+        expect(await reserveSpendInTransaction(tx, record("neighbour-first", BigInt(100), "2028-neighbour"))).toBe("reserved");
+        reserved();
+        await held;
+      }, { timeout: 30_000 });
+      await firstReserved;
+      const second = await waiting.$transaction(async (tx) => {
+        await tx.$executeRaw`SET SESSION innodb_lock_wait_timeout = 1`;
+        const admission = await reserveSpendInTransaction(tx,
+          { ...record("neighbour-second", BigInt(100), "2028-neighbour"), workspaceId: other });
+        // A transition of the second workspace locks its ledger row and updates its counter beside the first's.
+        const released = await transitionSpendInTransaction(tx, other, "neighbour-0", "released");
+        return { admission, released };
+      }).finally(() => finish());
+      await first;
+      expect(second).toEqual({ admission: "reserved", released: "released" });
+      expect(await waiting.lLMSpendPeriodCounter.findUniqueOrThrow({
+        where: { workspaceId_periodKey: { workspaceId: other, periodKey: "2028-neighbour" } } })).toMatchObject({ reservedMicros: BigInt(100) });
+    } finally {
+      finish();
+      await a.lLMSpendLedgerEntry.deleteMany({ where: { workspaceId: other } });
+      await a.lLMSpendPeriodCounter.deleteMany({ where: { workspaceId: other } });
+      await a.lLMSpendPeriodCompatibility.deleteMany({ where: { workspaceId: other } });
+      await waiting.$disconnect();
+    }
   });
 
   it("refuses a non-USD budget at every store entry before writing, whatever the caller's types say", async () => {
