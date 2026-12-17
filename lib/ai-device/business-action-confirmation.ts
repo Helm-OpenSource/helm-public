@@ -354,6 +354,7 @@ export async function cancelBusinessActionConfirmation(
 /** Execute only after business replay and fresh authorization checks, in the SAME transaction as the business write. */
 export async function consumeBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: ConfirmationSurface,
+  options?: { beforeConsume: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void> },
 ) {
   const row = await findTicket(tx, actor, ref, true);
   const inputDigest = bindIntent(actor, intent);
@@ -369,6 +370,7 @@ export async function consumeBusinessActionConfirmation(
   }
   const session = row.reauth || surface ? await loadWebsiteSession(tx, { ...actor, authSessionId: row.confirmedSessionId }, now) : null;
   const deadline = session && session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
+  await options?.beforeConsume(tx, row.id);
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
     WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
   return { confirmationRef: row.id, confirmedAt: row.confirmedAt.toISOString(), method: row.method };

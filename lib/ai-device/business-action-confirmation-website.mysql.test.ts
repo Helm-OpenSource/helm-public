@@ -515,6 +515,15 @@ mysql("operator terminal action confirmation website against MySQL", () => {
 
         await db.$executeRaw`UPDATE FixtureConfirmationTarget SET version = 1 WHERE confirmationRef = ${bound.confirmationRef}`;
         expect(await (await post(guarded, bound.confirmationRef, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
+        const refuseConsumption = vi.fn(async () => { throw new Error("binding_not_current"); });
+        await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, bound.confirmationRef,
+          { ...boundAction, body: { ...boundAction.body, version: 2 } }, first, { beforeConsume: refuseConsumption })))
+          .rejects.toMatchObject({ code: "binding_mismatch" });
+        expect(refuseConsumption).not.toHaveBeenCalled();
+        await expect(transact(tx => consumeBusinessActionConfirmation(tx, a.actor, bound.confirmationRef,
+          boundAction, first, { beforeConsume: refuseConsumption }))).rejects.toThrow("binding_not_current");
+        expect(refuseConsumption).toHaveBeenCalledWith(expect.anything(), bound.confirmationRef);
+        expect((await stored(bound.confirmationRef)).status).toBe("confirmed");
 
         let failedRef: string | undefined;
         await expect(transact(tx => prepareBusinessActionConfirmation(tx, a.actor, intent(), summary, first, {
