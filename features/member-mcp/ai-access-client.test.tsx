@@ -205,13 +205,14 @@ describe("member connection settings", () => {
       ...data.capabilityCatalog.shared,
       { id: "ops.alerts.read", label: "查看运营告警", state: "unapproved" as const },
       { id: "cases.material.list", label: "查看案件材料状态", state: "unapproved" as const },
+      { id: "seat.call-note.list", label: "查看通话记录列表（不含录音和催记正文）", state: "unapproved" as const },
     ];
     const view = await render(true, data);
     try {
       const form = view.container.querySelector("form")!;
       await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
       const offered = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent);
-      expect(offered).toEqual(["查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量", "查看运营告警", "查看案件材料状态"]);
+      expect(offered).toEqual(["查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量", "查看运营告警", "查看案件材料状态", "查看通话记录列表（不含录音和催记正文）"]);
       expect(offered).not.toContain("查询租户案件快照");
     } finally {
       await view.done();
