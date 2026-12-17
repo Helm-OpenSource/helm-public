@@ -311,8 +311,10 @@ mysql("shared AI grant persistence", () => {
     }
   });
 
-  it("requires approval for case material reads and withdraws them immediately from live grants", async () => {
-    const optedInScope = "cases.material.list";
+  it.each([
+    ["cases.material.list", "查看案件材料状态"],
+    ["seat.call-note.list", "查看通话催记"],
+  ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
     const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
     const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
     const user = await db.user.create({ data: {
@@ -349,7 +351,7 @@ mysql("shared AI grant persistence", () => {
         sharedBusinessAiPolicyScopes: [optedInScope],
       }) } });
 
-      expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)?.state).toBe("unapproved");
+      expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)).toMatchObject({ label, state: "unapproved" });
       const unrelated = await request(["identity.read"]);
       revoke.add(unrelated.id);
 
@@ -392,6 +394,7 @@ mysql("shared AI grant persistence", () => {
       await revokeMemberAgentConnection({ workspaceId, connectionId: revoked.connectionId, actor, now: afterPoll });
       revoke.delete(revoked.connectionId);
       expect(await readAiDeviceIdentity(revoked.accessToken, afterPoll)).toBeNull();
+      expect(await refreshAiDevice(revoked.refreshToken, afterPoll)).toBeNull();
       await restorePolicy();
       expect((await readCatalog()).shared.some(({ id }) => id === optedInScope)).toBe(false);
       expect((await readAiDeviceIdentity(mixed.accessToken, afterPoll))?.scopes).toEqual(["identity.read"]);
