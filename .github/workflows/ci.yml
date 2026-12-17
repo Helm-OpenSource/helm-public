@@ -744,7 +744,7 @@ jobs:
           MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
           export MYSQL_PWD
           # Each case migrates its own empty database through the same credential as DATABASE_URL.
-          CCY_URL_PREFIX="${DATABASE_URL%/*}/" CCY_URL_SUFFIX="?${DATABASE_URL#*\?}" CCY_DB_PREFIX=helm_ccy_ \
+          CCY_DATABASE_URL="${DATABASE_URL}" CCY_DB_PREFIX=helm_ccy_ \
             CCY_USER="${HELM_CI_MYSQL_USER}" CCY_CONTAINER="${HELM_CI_MYSQL_CONTAINER}" \
             bash scripts/ci/verify-llm-budget-currency-rollback.sh
 

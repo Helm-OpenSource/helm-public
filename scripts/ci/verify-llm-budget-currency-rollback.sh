@@ -32,17 +32,43 @@
 #   CCY_DB_PREFIX     prefix of the case databases; the user must be allowed to create and drop <prefix><case> for
 #                     every case above and <prefix>baseline
 #   CCY_USER          MySQL user; MYSQL_PWD must be exported by the caller when the user has a password
-#   CCY_URL_PREFIX, CCY_URL_SUFFIX   Prisma URL around the database name, e.g. mysql://user:pass@127.0.0.1:3306/ and
-#                     ?charset=utf8mb4
+#   CCY_DATABASE_URL  a Prisma URL of any database on the server, with or without a query string, e.g.
+#                     mysql://user:pass@127.0.0.1:3306/app?charset=utf8mb4; each case uses it with its own database name
 #   CCY_CONTAINER     run the mysql client inside this container (CI), or
 #   CCY_SOCKET        run the mysql client on PATH over this local socket
+#
+# `--self-test` checks only how case URLs are built from CCY_DATABASE_URL, with no database. Every run checks it first.
 set -uo pipefail
+
+# db_url <base URL> <database>: the base URL with its database replaced, its query string (if any) kept. The query is
+# split off first, so a '/' inside it (a socket path) is not taken for the database separator; with no query there is
+# nothing to append.
+db_url() {
+  local base="${1%%\?*}" query=""
+  [[ "$1" == *\?* ]] && query="?${1#*\?}"
+  printf '%s/%s%s' "${base%/*}" "$2" "${query}"
+}
+# expect_url <base URL> <URL expected for the database helm_ccy_x>
+expect_url() {
+  local got
+  got="$(db_url "$1" helm_ccy_x)"
+  [[ "${got}" == "$2" ]] || { echo "FAIL url: $1 -> ${got}, want $2" >&2; exit 1; }
+}
+url_self_test() {
+  expect_url 'mysql://user:pass@127.0.0.1:3306/app?charset=utf8mb4' 'mysql://user:pass@127.0.0.1:3306/helm_ccy_x?charset=utf8mb4'
+  expect_url 'mysql://user:pass@127.0.0.1:3306/app' 'mysql://user:pass@127.0.0.1:3306/helm_ccy_x'
+  expect_url 'mysql://user:pass@localhost/app?socket=/tmp/a/m.sock&connect_timeout=5' \
+    'mysql://user:pass@localhost/helm_ccy_x?socket=/tmp/a/m.sock&connect_timeout=5'
+  expect_url 'mysql://user:pass@localhost/app?' 'mysql://user:pass@localhost/helm_ccy_x?'
+}
+url_self_test
+if [[ "${1:-}" == --self-test ]]; then echo "url self-test passed"; exit 0; fi
 
 MIGRATION=20261218090000_llm_spend_budget_currency
 ROLLBACK=prisma/rollback/20261218_rollback_llm_spend_budget_currency.sql
 TRIGGERS_MIGRATION=20261218100000_llm_spend_currency_triggers
 TRIGGERS_ROLLBACK=prisma/rollback/20261218_rollback_llm_spend_currency_triggers.sql
-: "${CCY_DB_PREFIX:?}" "${CCY_USER:?}" "${CCY_URL_PREFIX:?}" "${CCY_URL_SUFFIX?}"
+: "${CCY_DB_PREFIX:?}" "${CCY_USER:?}" "${CCY_DATABASE_URL:?}"
 [[ -f "${ROLLBACK}" ]] && [[ -d "prisma/migrations/${MIGRATION}" ]] || { echo "run from the repository root" >&2; exit 2; }
 
 # The client character set is pinned: string literals in DDL sent through it take the connection character set, and
@@ -67,7 +93,7 @@ LEDGER_FORWARD="%\`providerCurrency\`%\`budgetCurrency\`%"
 
 # migrate <database> [schema]: prisma migrate deploy; prints its output
 migrate() {
-  DATABASE_URL="${CCY_URL_PREFIX}$1${CCY_URL_SUFFIX}" npx prisma migrate deploy --schema "${2:-prisma/schema.prisma}" 2>&1
+  DATABASE_URL="$(db_url "${CCY_DATABASE_URL}" "$1")" npx prisma migrate deploy --schema "${2:-prisma/schema.prisma}" 2>&1
 }
 # fresh <case> [keep-triggers]: an empty database migrated to the current schema; FULL holds its schema. Unless
 # asked to keep them, the currency triggers are then rolled back, twice.
