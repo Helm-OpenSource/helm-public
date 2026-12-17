@@ -1,5 +1,15 @@
 -- Rollback of 20261218090000_llm_spend_budget_currency. Run as the migration identity, whole, with a stop-on-error
--- client (`mysql --batch`, never `--force`). Roll the application back first so no new CNY row is admitted meanwhile.
+-- client (`mysql --batch --default-character-set=utf8mb4`, never `--force`). Roll the application back first so no
+-- new CNY row is admitted meanwhile.
+--
+-- Privileges of the identity running it, on this database: SELECT, INSERT, DELETE, CREATE, ALTER, CREATE ROUTINE and
+-- ALTER ROUTINE. It also relies on automatic_sp_privileges=1 (the default), which grants the creator EXECUTE and
+-- ALTER ROUTINE on the procedure; otherwise grant EXECUTE explicitly. Without ALTER ROUTINE the leading
+-- DROP PROCEDURE IF EXISTS fails with 1370 once a failed run has left the procedure behind.
+--
+-- The character set is pinned below: string literals in the re-created CHECK clauses take the connection's
+-- character set, and a latin1 client would leave _latin1 literals where the schema before the migration has
+-- _utf8mb4 ones.
 --
 -- Refuses while the currency triggers of 20261218100000_llm_spend_currency_triggers exist: they read the counter
 -- column this rollback drops, so roll that migration back first.
@@ -16,6 +26,7 @@
 -- is rerun as is. A failed run leaves the procedure behind: remove it with
 --   DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency`;
 -- (the next run also drops it first). The final DELETE lets `prisma migrate deploy` re-apply the migration.
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency`;
 
 DELIMITER $$
@@ -118,22 +129,27 @@ BEGIN
 
   SELECT COUNT(*) INTO counter_check FROM information_schema.CHECK_CONSTRAINTS
     WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'LLMSpendPeriodCounter_budget_currency_check';
-  -- 3. Counter CHECK to USD-only, unless already done: its copy refuses any CNY counter before anything is dropped.
-  IF counter_column > 0 AND EXISTS (SELECT 1 FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()
-      AND CONSTRAINT_NAME = 'LLMSpendPeriodCounter_budget_currency_check' AND CHECK_CLAUSE LIKE '%CNY%') THEN
+  -- 3. While the column is there, its CHECK becomes USD-only (added if it is missing, for instance dropped by hand):
+  --    the copy refuses any CNY counter before anything is dropped.
+  IF counter_column > 0 AND counter_check = 0 THEN
+    ALTER TABLE `LLMSpendPeriodCounter`
+      ADD CONSTRAINT `LLMSpendPeriodCounter_budget_currency_check`
+        CHECK (BINARY `budgetCurrency` = BINARY 'USD');
+    SET counter_check = 1;
+  ELSEIF counter_column > 0 AND EXISTS (SELECT 1 FROM information_schema.CHECK_CONSTRAINTS
+      WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'LLMSpendPeriodCounter_budget_currency_check'
+      AND CHECK_CLAUSE LIKE '%CNY%') THEN
     ALTER TABLE `LLMSpendPeriodCounter`
       DROP CHECK `LLMSpendPeriodCounter_budget_currency_check`,
       ADD CONSTRAINT `LLMSpendPeriodCounter_budget_currency_check`
         CHECK (BINARY `budgetCurrency` = BINARY 'USD');
   END IF;
 
-  -- 4. Drop whichever of the counter CHECK and column is still there.
-  IF counter_column > 0 AND counter_check > 0 THEN
+  -- 4. Drop whichever of the counter CHECK and column is still there (with the column, the CHECK now always is).
+  IF counter_column > 0 THEN
     ALTER TABLE `LLMSpendPeriodCounter`
       DROP CHECK `LLMSpendPeriodCounter_budget_currency_check`,
       DROP COLUMN `budgetCurrency`;
-  ELSEIF counter_column > 0 THEN
-    ALTER TABLE `LLMSpendPeriodCounter` DROP COLUMN `budgetCurrency`;
   ELSEIF counter_check > 0 THEN
     ALTER TABLE `LLMSpendPeriodCounter` DROP CHECK `LLMSpendPeriodCounter_budget_currency_check`;
   END IF;

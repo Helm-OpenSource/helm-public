@@ -1,9 +1,11 @@
-import { MembershipStatus, WorkspaceRole } from "@prisma/client";
+import { MembershipStatus, Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
-import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
+import {
+  claimAiDevice, readAiDeviceIdentity, readAiDeviceIdentityInTransaction, refreshAiDevice, revokeAiDevice,
+} from "./grants";
 import { requestAiDevicePairing } from "./pairing";
 import { digestAiDeviceSecret } from "./device-contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
@@ -117,6 +119,54 @@ mysql("shared AI grant persistence", () => {
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject(grant.identity);
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
+  });
+
+  it("reads shared identity in the caller transaction and rejects other credential families and audiences", async () => {
+    const { pair, connection } = await requestBoundFixture();
+    const issued = await claimAiDevice(pair.pollSecret, now);
+    if (issued.status !== "claimed") throw new Error("Missing fixture credentials");
+    const where = { accessDigest: digestAiDeviceSecret(issued.accessToken) };
+    try {
+      // Resolve the probe target outside the serializable transaction to avoid taking its lock here.
+      const original = await db.aiDeviceGrant.findUniqueOrThrow({ where });
+      await db.$transaction(async (tx) => {
+        const read = (token: string) => readAiDeviceIdentityInTransaction(tx, token, now);
+        expect(await read(issued.accessToken)).toEqual({
+          ...issued.identity, exp: now.getTime() / 1000 + issued.expiresIn,
+        });
+
+        // A concurrent writer cannot lock either authority row until this page finishes.
+        const lockConflict = { code: "P2010", meta: { code: "3572" } };
+        await expect(db.$queryRaw`SELECT id FROM AiDeviceGrant WHERE id = ${original.id} FOR UPDATE NOWAIT`)
+          .rejects.toMatchObject(lockConflict);
+        await expect(db.$queryRaw`SELECT id FROM Membership WHERE id = ${membershipId} FOR UPDATE NOWAIT`)
+          .rejects.toMatchObject(lockConflict);
+
+        // Even a matching digest must not admit credentials from another family.
+        const grantKey = { id: original.id };
+        for (const wrongFamily of [pair.pollSecret, issued.refreshToken, issued.accessToken.replace(/^haa_/, "hba_")]) {
+          await tx.aiDeviceGrant.update({ where: grantKey, data: { accessDigest: digestAiDeviceSecret(wrongFamily) } });
+          expect(await read(wrongFamily)).toBeNull();
+        }
+        await tx.aiDeviceGrant.update({ where: grantKey, data: {
+          accessDigest: original.accessDigest, audience: "https://other.example.test/mcp",
+        } });
+        expect(await read(issued.accessToken)).toBeNull();
+        await tx.aiDeviceGrant.update({ where: grantKey, data: { audience: original.audience } });
+
+        // The identity read and subsequent scoped lookup must see the same local change.
+        await tx.membership.update({ where: { id: membershipId }, data: { joinedAt: new Date(now.getTime() + 1000) } });
+        expect(await read(issued.accessToken)).toBeNull();
+        expect(await tx.membership.findFirst({ where: { id: membershipId, workspaceId, joinedAt: now } })).toBeNull();
+        await tx.membership.update({ where: { id: membershipId }, data: { joinedAt: now } });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      expect(await readAiDeviceIdentity(issued.accessToken, now)).toMatchObject(issued.identity);
+    } finally {
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
+    }
+    expect(await db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, issued.accessToken, now), {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+    })).toBeNull();
   });
 
   it("does not issue after pairing expiry or after a bound application changes", async () => {

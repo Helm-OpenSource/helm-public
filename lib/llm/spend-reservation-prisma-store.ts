@@ -17,6 +17,14 @@ class Refusal extends Error {
   constructor(readonly reason: RefusalReason) { super(reason); }
 }
 
+/** Thrown, before any write, for a budget currency the runtime does not admit yet: on reservation, and on settle,
+ * unknown or release of a ledger row or counter that is not in USD. */
+export const SPEND_BUDGET_CURRENCY_UNSUPPORTED = "spend_budget_currency_unsupported";
+
+function refuseUnsupportedCurrency(): never {
+  throw new Error(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
+}
+
 function amount(value: bigint, name: string): bigint {
   if (value < BigInt(0) || value > MAX_MICROS) throw new RangeError(`${name}_out_of_range`);
   return value;
@@ -55,7 +63,7 @@ export async function reserveSpendInTransaction(
   input: ReserveSpendRecord,
 ): Promise<AtomicReservationResult> {
   // Whatever the caller's types say: the counter is created in, and matched on, this currency below.
-  if (input.budgetCurrency !== "USD" && input.budgetCurrency !== "CNY") throw new RangeError("budget_currency_unsupported");
+  if (input.budgetCurrency !== "USD" && input.budgetCurrency !== "CNY") refuseUnsupportedCurrency();
   amount(input.maximumChargeMicros, "maximum_charge_micros");
   if (input.budgetLimitMicros !== null) amount(input.budgetLimitMicros, "budget_limit_micros");
   if (!Number.isFinite(input.expiresAt.getTime())) throw new RangeError("expires_at_invalid");
