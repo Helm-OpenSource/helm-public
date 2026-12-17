@@ -127,13 +127,14 @@ mysql("shared AI grant persistence", () => {
     if (issued.status !== "claimed") throw new Error("Missing fixture credentials");
     const where = { accessDigest: digestAiDeviceSecret(issued.accessToken) };
     try {
+      // Resolve the probe target outside the serializable transaction to avoid taking its lock here.
+      const original = await db.aiDeviceGrant.findUniqueOrThrow({ where });
       await db.$transaction(async (tx) => {
         const read = (token: string) => readAiDeviceIdentityInTransaction(tx, token, now);
         expect(await read(issued.accessToken)).toEqual({
           ...issued.identity, exp: now.getTime() / 1000 + issued.expiresIn,
         });
 
-        const original = await tx.aiDeviceGrant.findUniqueOrThrow({ where });
         // A concurrent writer cannot lock either authority row until this page finishes.
         const lockConflict = { code: "P2010", meta: { code: "3572" } };
         await expect(db.$queryRaw`SELECT id FROM AiDeviceGrant WHERE id = ${original.id} FOR UPDATE NOWAIT`)
