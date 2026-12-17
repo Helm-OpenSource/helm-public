@@ -27,9 +27,24 @@ export type ConfirmationActor = {
   grantId?: string;
   accessDigest?: string;
 };
-/** Server composition only. The name is never selected from a request or ticket. */
-export type ConfirmationSurface = { readonly externalMemberSurface: string };
 type WebsiteSession = { authSessionId: string; userId: string; workspaceId: string };
+
+type WebsiteQualificationTicket = Readonly<{
+  confirmationRef: string;
+  authSessionId: string;
+  userId: string;
+  workspaceId: string;
+  route: string;
+  capability: string;
+  reauth: boolean;
+  matchesIntent: (intent: ConfirmationIntent) => boolean;
+}>;
+
+/** Server composition only. The surface and its transactional policy are supplied by the host. */
+export type ConfirmationSurface = Readonly<{
+  externalMemberSurface: string;
+  websiteQualification?: (tx: Prisma.TransactionClient, ticket: WebsiteQualificationTicket) => Promise<boolean>;
+}>;
 
 export type ConfirmationIntent = {
   operationKey: string;
@@ -141,7 +156,7 @@ async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmati
 /** Call inside the retried Serializable business transaction, after role, scope, object and version checks. */
 export async function prepareBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string, surface?: ConfirmationSurface,
-  options?: { lock: "pending_tickets" },
+  options?: { lock: "pending_tickets"; onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void> },
 ) {
   const inputDigest = bindIntent(actor, intent);
   const operationKeyDigest = digestAiDeviceSecret(intent.operationKey);
@@ -178,6 +193,7 @@ export async function prepareBusinessActionConfirmation(
     reauth: intent.reauth, status: "pending",
     createdAt: writeTime, expiresAt: new Date(writeTime.getTime() + PENDING_MS),
   } });
+  await options?.onCreated?.(tx, row.id);
   await audit(tx, row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
   return receipt(row, await authorizedTime(tx, authorizationExpiresAt));
@@ -223,11 +239,47 @@ async function loadWebsiteSession(tx: Prisma.TransactionClient, website: Website
   return session;
 }
 
+async function requireWebsiteQualification(
+  tx: Prisma.TransactionClient, website: WebsiteSession, row: BusinessActionConfirmation, surface?: ConfirmationSurface,
+) {
+  if (!surface?.websiteQualification) return;
+  const qualified = await surface.websiteQualification(tx, {
+    confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId, route: row.route,
+    capability: row.capability, reauth: row.reauth, matchesIntent: intent => bindIntent(row, intent) === row.inputDigest,
+  });
+  if (qualified !== true) throw new BusinessActionConfirmationError("not_found");
+}
+
+function requireSameWebsiteTicket(initial: BusinessActionConfirmation, current: BusinessActionConfirmation) {
+  if (initial.id !== current.id || initial.userId !== current.userId || initial.workspaceId !== current.workspaceId ||
+      initial.inputDigest !== current.inputDigest || initial.route !== current.route ||
+      initial.capability !== current.capability || initial.reauth !== current.reauth ||
+      initial.connectionId !== current.connectionId || initial.grantId !== current.grantId) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?: ConfirmationSurface) {
+  const read = async (tx: Prisma.TransactionClient, initial?: BusinessActionConfirmation) => {
+    if (initial) {
+      await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
+      // Acquire host object locks first, in the same order as terminal preparation and consumption.
+      await requireWebsiteQualification(tx, website, initial, surface);
+    }
+    const row = await findTicket(tx, website, ref, false);
+    if (initial) requireSameWebsiteTicket(initial, row);
+    const now = await aiDeviceNow(tx);
+    await loadWebsiteSession(tx, website, now);
+    const { deviceLabel } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
+    return { row, now, deviceLabel };
+  };
+  if (!surface?.websiteQualification) return read(db);
+  const initial = await findTicket(db, website, ref, false);
+  return runWithWriteConflictRetry(() => db.$transaction(tx => read(tx, initial), TX));
+}
+
 export async function readBusinessActionConfirmationForWebsite(website: WebsiteSession, ref: string, surface?: ConfirmationSurface) {
-  const row = await findTicket(db, website, ref, false);
-  const now = await aiDeviceNow(db);
-  await loadWebsiteSession(db, website, now);
-  const { deviceLabel } = await connectionStanding(db, row, now, surface, { grantId: row.grantId });
+  const { row, now, deviceLabel } = await loadWebsiteTicket(website, ref, surface);
   return { ...receipt(row, now), capability: row.capability, summary: row.summary, reauth: row.reauth, deviceLabel, createdAt: row.createdAt.toISOString() };
 }
 
@@ -239,12 +291,17 @@ type Decision = { kind: "confirm"; password?: string } | { kind: "reject" };
 
 /** The session identifiers must come from the website's authenticated session, never the posted form. */
 export async function decideBusinessActionConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: ConfirmationSurface) {
-  const preview = await readBusinessActionConfirmationForWebsite(website, ref, surface);
-  if (preview.state !== "pending") throw new BusinessActionConfirmationError(`confirmation_${preview.state}`);
-  const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
+  const { row: initial, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
+  requireState(initial, "pending", previewedAt);
+  const verifiedAt = decision.kind === "confirm" && initial.reauth ? await aiDeviceNow(db) : null;
   const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
   return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    if (surface?.websiteQualification) {
+      await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
+      await requireWebsiteQualification(tx, website, initial, surface);
+    }
     const row = await findTicket(tx, website, ref, true);
+    if (surface?.websiteQualification) requireSameWebsiteTicket(initial, row);
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
     const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
