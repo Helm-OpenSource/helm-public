@@ -1413,7 +1413,7 @@ model BusinessActionConfirmation {
   route               String    @db.VarChar(191)
   operationKeyDigest  String    @db.Char(64)
   inputDigest         String    @db.Char(64)
-  summary             String    @db.VarChar(300)
+  summary             String    @db.VarChar(1024)
   reauth              Boolean
   status              String    @db.VarChar(16)
   createdAt           DateTime
