@@ -179,4 +179,3 @@ describe("pack business capability catalog", () => {
     expect((await listMyCapabilityCatalog(member, [], destinations, now)).shared).toEqual([]);
   });
 });
-
