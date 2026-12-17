@@ -54,6 +54,10 @@ export const SHARED_CAPABILITY_LABELS = {
   "principal.read": "查询本金",
   "ops.followup.read": "查询案件跟进",
   "management.report.read": "查看管理报告",
+  "ops.lines.read": "查询线路外呼提交量",
+  "diag.production.read": "生产诊断读取（绑定时必须输入登录密码）",
+  "tenant.analytics.read": "查询租户案件快照",
+  "ops.alerts.read": "查看运营告警",
 } as const;
 
 export type CapabilityCatalogEntry = {
