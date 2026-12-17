@@ -11,9 +11,6 @@
 -- character set, and a latin1 client would leave _latin1 literals where the schema before the migration has
 -- _utf8mb4 ones.
 --
--- Refuses while the currency triggers of 20261218100000_llm_spend_currency_triggers exist: they read the counter
--- column this rollback drops, so roll that migration back first.
---
 -- Refuses while any workspace declares a CNY budget, any ledger row is in a CNY budget or any monthly counter is in
 -- CNY: those rows are spend records, not a cache, and the old schema cannot hold them, so a used CNY budget only
 -- fixes forward, by re-running the migration's two widening statements through
@@ -40,11 +37,6 @@ BEGIN
   SELECT COUNT(*) INTO counter_column FROM information_schema.COLUMNS
     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'LLMSpendPeriodCounter' AND COLUMN_NAME = 'budgetCurrency';
 
-  IF EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN
-      ('LLMSpendPeriodCounter_currency_immutable', 'LLMSpendLedgerEntry_currency_matches_counter_insert',
-       'LLMSpendLedgerEntry_currency_matches_counter_update')) THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first';
-  END IF;
   IF (SELECT COUNT(*) FROM `Workspace` WHERE BINARY `llmBudgetCurrency` = BINARY 'CNY') > 0 THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: a workspace declares a CNY LLM budget';
   END IF;
