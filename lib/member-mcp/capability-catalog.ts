@@ -59,6 +59,7 @@ export const SHARED_CAPABILITY_LABELS = {
   "tenant.analytics.read": "查询租户案件快照",
   "ops.alerts.read": "查看运营告警",
   "cases.material.list": "查看案件材料状态",
+  "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
 } as const;
 
 export type CapabilityCatalogEntry = {
