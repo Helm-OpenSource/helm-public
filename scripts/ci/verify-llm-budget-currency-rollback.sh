@@ -75,7 +75,7 @@ fresh() {
   CASE=$1; DB="${CCY_DB_PREFIX}$1"
   my -e "DROP DATABASE IF EXISTS \`${DB}\`; CREATE DATABASE \`${DB}\`" || fail "create ${DB}"
   local log; log="$(migrate "${DB}")" || { echo "${log}" | tail -20 >&2; fail "migrate ${DB}"; }
-  FULL="$(fingerprint "${DB}")"
+  snap FULL "${DB}"
   [[ "${2:-}" == keep-triggers ]] && return 0
   q <"${TRIGGERS_ROLLBACK}" || fail "roll back the currency triggers"
   q <"${TRIGGERS_ROLLBACK}" || fail "rerun the currency trigger rollback"
@@ -264,7 +264,7 @@ echo "baseline: migrated without ${MIGRATION}"
 
 # triggers_first
 fresh triggers_first keep-triggers; seed_usd
-BEFORE="$(fingerprint "${DB}")"
+snap BEFORE "${DB}"
 if out="$(rollback)"; then fail "the rollback completed although the currency triggers exist"; fi
 expect_refused 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first' "${out}"
 echo "triggers_first: refused while the currency triggers exist, nothing changed"
