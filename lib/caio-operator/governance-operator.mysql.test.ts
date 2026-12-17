@@ -128,14 +128,14 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     const auditsBefore = await db.auditLog.count({ where: { workspaceId } });
 
     await expect(read(ownerId, { assetId })).resolves.toEqual({
-      ok: true, value: { assetId, inventoryStatus: "inventoried", version: 1 },
+      ok: true, value: { assetId, inventoryStatus: "INVENTORIED", version: 1 },
     });
     await confirmDataAssetInventory({
       workspaceId, assetId, expectedVersion: 1, reason: "Owner reviewed", evidenceRefs: [`evidence:cli-${suffix}`],
       actorName: "CAIO owner", actorUserId: ownerId,
     });
     await expect(read(ownerId, { assetId })).resolves.toEqual({
-      ok: true, value: { assetId, inventoryStatus: "confirmed", version: 1 },
+      ok: true, value: { assetId, inventoryStatus: "CONFIRMED", version: 1 },
     });
 
     // Not the owner: refused before the read. An ADMIN (the guardian here) is not the owner either.

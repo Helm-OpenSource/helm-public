@@ -236,10 +236,11 @@ describe("CAIO Pro data asset catalog persistence", () => {
             targetType: "DataAssetCatalogEntry",
             targetId: "asset-1",
             payload: {
-              // The free-form reason may carry personal data: only its digest and length are audited.
-              reasonSha256: createHash("sha256").update("Owner reviewed the inventory", "utf8").digest("hex"),
+              // The free-form reason and the evidence refs may carry personal data: only the reason's
+              // length and the deduplicated refs' count and digest are audited.
               reasonLength: 28,
-              evidenceRefs: ["evidence:inventory-review"],
+              evidenceRefCount: 1,
+              evidenceRefsSha256: createHash("sha256").update(JSON.stringify(["evidence:inventory-review"]), "utf8").digest("hex"),
               previousInventoryStatus: from,
               inventoryStatus: to,
               version: 4,

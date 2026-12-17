@@ -136,18 +136,20 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     expect(await confirmCatalogInventoryAction({ ...request, expectedVersion: asset.version + 1 }))
       .toMatchObject({ ok: false, code: "version_conflict" });
     expect(await auditCount("DATA_ASSET_INVENTORY_CONFIRMED")).toBe(1);
-    // The audit keeps the reason's digest and length, never the free-form text, and takes database time.
+    // The audit keeps the reason's length and the evidence refs' count and digest, never the text, and takes database time.
     const [confirmedAudit] = await db.auditLog.findMany({
       where: { workspaceId, actionType: "DATA_ASSET_INVENTORY_CONFIRMED" }, select: { payload: true, createdAt: true },
     });
     const payload = JSON.parse(confirmedAudit.payload) as Record<string, unknown>;
     expect(payload).toMatchObject({
-      reasonSha256: createHash("sha256").update("Owner reviewed the inventory", "utf8").digest("hex"),
       reasonLength: "Owner reviewed the inventory".length,
+      evidenceRefCount: 1,
+      evidenceRefsSha256: createHash("sha256").update(JSON.stringify(request.evidenceRefs), "utf8").digest("hex"),
       previousInventoryStatus: "INVENTORIED", inventoryStatus: "CONFIRMED", version: asset.version,
     });
-    expect(payload).not.toHaveProperty("reason");
-    expect(JSON.stringify(confirmedAudit.payload)).not.toContain("Owner reviewed");
+    for (const key of ["reason", "reasonSha256", "evidenceRefs"]) expect(payload).not.toHaveProperty(key);
+    expect(confirmedAudit.payload).not.toContain("Owner reviewed");
+    expect(confirmedAudit.payload).not.toContain("evidence:inventory-review");
     expect(Math.abs(Date.parse(String(payload.transitionedAt)) - confirmedAudit.createdAt.getTime())).toBeLessThan(60_000);
     expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } }))
       .toMatchObject({ inventoryStatus: "CONFIRMED", version: asset.version });
@@ -162,7 +164,8 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
 
   // Shared by the three refusal cases below, so each guard shows up as its own test result.
   let guardFixture: Promise<{
-    otherWorkspaceId: string; foreign: { id: string; version: number }; own: { id: string; version: number };
+    otherWorkspaceId: string; foreign: { id: string; version: number };
+    forAdmin: { id: string; version: number }; forInvited: { id: string; version: number };
     adminId: string; invitedId: string;
   }> | null = null;
   const guards = () => {
@@ -174,15 +177,20 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
       expect((await createCatalogEntryAction({ ...catalogInput(), assetKey: `foreign-${suffix}` })).ok).toBe(true);
       const foreign = await db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId: other.id, assetKey: `foreign-${suffix}` } });
       actAs(workspaceId, owner);
-      expect((await createCatalogEntryAction({ ...catalogInput(), assetKey: `guarded-${suffix}` })).ok).toBe(true);
-      const own = await db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId, assetKey: `guarded-${suffix}` } });
+      // One asset per refusal case, so a refusal that wrongly lets a write through cannot change another case's input.
+      const ownAsset = async (label: string) => {
+        expect((await createCatalogEntryAction({ ...catalogInput(), assetKey: `guarded-${label}-${suffix}` })).ok).toBe(true);
+        return db.dataAssetCatalogEntry.findFirstOrThrow({ where: { workspaceId, assetKey: `guarded-${label}-${suffix}` } });
+      };
+      const forAdmin = await ownAsset("admin");
+      const forInvited = await ownAsset("invited");
       const makeMember = async (label: string, role: WorkspaceRole, status: MembershipStatus) => {
         const user = await db.user.create({ data: { email: `caio-operator-${label}-${suffix}@example.com`, name: label } });
         await db.membership.create({ data: { workspaceId, userId: user.id, role, status } });
         return user.id;
       };
       return {
-        otherWorkspaceId: other.id, foreign, own,
+        otherWorkspaceId: other.id, foreign, forAdmin, forInvited,
         adminId: await makeMember("admin", WorkspaceRole.ADMIN, MembershipStatus.ACTIVE),
         invitedId: await makeMember("invited", WorkspaceRole.OWNER, MembershipStatus.INVITED),
       };
@@ -217,20 +225,20 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
   });
 
   it("refuses an ADMIN the session calls OWNER inside the transaction, with forbidden and no write", async () => {
-    const { own, adminId } = await guards();
+    const { forAdmin, adminId } = await guards();
     const before = await transitionAudits([workspaceId]);
     actAs(workspaceId, { id: adminId, name: "admin", role: WorkspaceRole.OWNER });
-    expect(await confirmCatalogInventoryAction(guardRequest(own.id, own.version))).toMatchObject({ ok: false, code: "forbidden" });
-    await expectUntouched(own);
+    expect(await confirmCatalogInventoryAction(guardRequest(forAdmin.id, forAdmin.version))).toMatchObject({ ok: false, code: "forbidden" });
+    await expectUntouched(forAdmin);
     expect(await transitionAudits([workspaceId])).toBe(before);
   });
 
   it("refuses an INVITED member the session calls OWNER, with forbidden and no write", async () => {
-    const { own, invitedId } = await guards();
+    const { forInvited, invitedId } = await guards();
     const before = await transitionAudits([workspaceId]);
     actAs(workspaceId, { id: invitedId, name: "invited", role: WorkspaceRole.OWNER });
-    expect(await confirmCatalogInventoryAction(guardRequest(own.id, own.version))).toMatchObject({ ok: false, code: "forbidden" });
-    await expectUntouched(own);
+    expect(await confirmCatalogInventoryAction(guardRequest(forInvited.id, forInvited.version))).toMatchObject({ ok: false, code: "forbidden" });
+    await expectUntouched(forInvited);
     expect(await transitionAudits([workspaceId])).toBe(before);
   });
 });

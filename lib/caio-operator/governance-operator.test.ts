@@ -154,9 +154,9 @@ describe("read-only asset inventory confirmation query", () => {
   });
 
   it("runs without --apply for the OWNER and returns only the whitelisted state", async () => {
-    read.mockResolvedValueOnce({ assetId: "asset_1", inventoryStatus: "confirmed", version: 3, reason: "private" });
+    read.mockResolvedValueOnce({ assetId: "asset_1", inventoryStatus: "CONFIRMED", version: 3, reason: "private" });
     await expect(run("readAssetInventoryConfirmation", false)).resolves.toEqual({
-      ok: true, value: { assetId: "asset_1", inventoryStatus: "confirmed", version: 3 },
+      ok: true, value: { assetId: "asset_1", inventoryStatus: "CONFIRMED", version: 3 },
     });
     expect(read).toHaveBeenCalledWith({ assetId: "asset_1", workspaceId: "workspace_1", actorUserId: "user_actor", english: false });
   });

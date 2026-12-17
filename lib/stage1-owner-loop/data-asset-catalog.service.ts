@@ -626,10 +626,14 @@ async function transitionInventoryConfirmation(
             : confirming
               ? "一把手已确认该数据资产的盘点"
               : "一把手已撤回该数据资产的盘点确认",
+          // Free text and evidence refs may carry personal data. The audit keeps the reason's length
+          // only (an unkeyed digest of short text can be guessed back) and the refs' count and digest.
           payload: {
-            reasonSha256: createHash("sha256").update(reason, "utf8").digest("hex"),
             reasonLength: reason.length,
-            evidenceRefs,
+            evidenceRefCount: evidenceRefs.length,
+            evidenceRefsSha256: createHash("sha256")
+              .update(JSON.stringify([...evidenceRefs].sort()), "utf8")
+              .digest("hex"),
             previousInventoryStatus: input.from,
             inventoryStatus: input.to,
             version: stored.version,
@@ -690,7 +694,8 @@ export async function readDataAssetInventoryConfirmation(input: {
     }
     return {
       assetId: entry.id,
-      inventoryStatus: entry.inventoryStatus.toLowerCase(),
+      // Stored form (`CONFIRMED`), the form the console's confirm and withdraw results carry.
+      inventoryStatus: entry.inventoryStatus,
       version: entry.version,
     };
   });
