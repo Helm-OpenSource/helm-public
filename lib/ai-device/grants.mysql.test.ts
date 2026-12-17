@@ -54,10 +54,10 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture() {
+  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"]) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
-      resourceType: "shared_business_read", scopeIds: ["identity.read", "principal.read"], now,
+      resourceType: "shared_business_read", scopeIds, now,
     });
     await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
     const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
@@ -200,6 +200,63 @@ mysql("shared AI grant persistence", () => {
       await revokeAiDevice(rotated.refreshToken, cutoff);
     } finally {
       await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
+    }
+  });
+
+  it("issues workspace-gated read scopes only while the workspace policy lists them", async () => {
+    const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+    const flags = JSON.parse(workspace.featureFlagsJson ?? "{}");
+    const setPolicy = (extra: Record<string, unknown>) => db.workspace.update({
+      where: { id: workspaceId }, data: { featureFlagsJson: JSON.stringify({ ...flags, ...extra }) },
+    });
+    const request = (scopeIds: string[]) => requestMemberAgentConnection({
+      workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
+      resourceType: "shared_business_read", scopeIds, now,
+    });
+    const revoke: string[] = [];
+    try {
+      // Not offered: the request is refused before anything is stored.
+      await expect(request(["identity.read", "diag.production.read"])).rejects.toMatchObject({ code: "FORBIDDEN" });
+      // The line-count scope is issuable without a workspace entry.
+      const lines = await requestBoundFixture(["identity.read", "ops.lines.read"]);
+      revoke.push(lines.connection.id);
+      const linesGrant = await claimAiDevice(lines.pair.pollSecret, now);
+      expect(linesGrant).toMatchObject({ status: "claimed", identity: { scopes: ["identity.read", "ops.lines.read"] } });
+
+      await setPolicy({ sharedBusinessAiPolicyScopes: ["diag.production.read", "ops.alerts.read"] });
+      const mixed = await requestBoundFixture(["identity.read", "diag.production.read", "ops.alerts.read"]);
+      const gatedOnly = await requestBoundFixture(["tenant.analytics.read"]).catch((error: unknown) => error);
+      expect(gatedOnly).toMatchObject({ code: "FORBIDDEN" });
+      const diagOnly = await requestBoundFixture(["diag.production.read"]);
+      const pendingApproval = await request(["ops.alerts.read"]);
+      revoke.push(mixed.connection.id, diagOnly.connection.id, pendingApproval.id);
+      const grant = await claimAiDevice(mixed.pair.pollSecret, now);
+      const diagGrant = await claimAiDevice(diagOnly.pair.pollSecret, now);
+      if (grant.status !== "claimed" || diagGrant.status !== "claimed") throw new Error("Missing fixture credentials");
+      expect(grant.identity.scopes).toEqual(["identity.read", "diag.production.read", "ops.alerts.read"]);
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject({ scopes: grant.identity.scopes });
+
+      // Withdrawing one entry narrows the next introspection and refresh at once;
+      // a connection left with nothing effective is refused outright.
+      await setPolicy({ sharedBusinessAiPolicyScopes: ["ops.alerts.read"] });
+      expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject({ scopes: ["identity.read", "ops.alerts.read"] });
+      expect(await readAiDeviceIdentity(diagGrant.accessToken, now)).toBeNull();
+      const refreshed = await refreshAiDevice(grant.refreshToken, new Date(now.getTime() + 10_000));
+      expect(refreshed?.identity.scopes).toEqual(["identity.read", "ops.alerts.read"]);
+
+      // Withdrawing the policy entry before approval blocks the approval.
+      await setPolicy({ sharedBusinessAiPolicyScopes: [] });
+      await expect(decideMemberAgentConnection({ workspaceId, connectionId: pendingApproval.id, actor, decision: "approve", now }))
+        .rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(await readAiDeviceIdentity(refreshed?.accessToken ?? "", new Date(now.getTime() + 10_000))).toMatchObject({ scopes: ["identity.read"] });
+
+      // An unregistered name in the policy makes it unreadable: shared access is off, not widened.
+      await setPolicy({ sharedBusinessAiPolicyScopes: ["ops.alerts.read", "unregistered.scope.read"] });
+      expect(await readAiDeviceIdentity(refreshed?.accessToken ?? "", new Date(now.getTime() + 10_000))).toBeNull();
+      expect(linesGrant.status === "claimed" && await readAiDeviceIdentity(linesGrant.accessToken, now)).toBeNull();
+    } finally {
+      await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
+      for (const connectionId of revoke) await revokeMemberAgentConnection({ workspaceId, connectionId, actor, now });
     }
   });
 
