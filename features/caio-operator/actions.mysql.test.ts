@@ -192,7 +192,9 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
       return {
         otherWorkspaceId: other.id, foreign, forAdmin, forInvited,
         adminId: await makeMember("admin", WorkspaceRole.ADMIN, MembershipStatus.ACTIVE),
-        invitedId: await makeMember("invited", WorkspaceRole.OWNER, MembershipStatus.INVITED),
+        // Starts as an ACTIVE OWNER so it passes the check before the transaction; the case below
+        // demotes it to INVITED just before the transaction starts.
+        invitedId: await makeMember("invited", WorkspaceRole.OWNER, MembershipStatus.ACTIVE),
       };
     })();
     return guardFixture;
@@ -233,11 +235,28 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     expect(await transitionAudits([workspaceId])).toBe(before);
   });
 
-  it("refuses an INVITED member the session calls OWNER, with forbidden and no write", async () => {
+  it("refuses an OWNER demoted to INVITED after the pre-check, inside the transaction, with forbidden and no write", async () => {
     const { forInvited, invitedId } = await guards();
     const before = await transitionAudits([workspaceId]);
     actAs(workspaceId, { id: invitedId, name: "invited", role: WorkspaceRole.OWNER });
-    expect(await confirmCatalogInventoryAction(guardRequest(forInvited.id, forInvited.version))).toMatchObject({ ok: false, code: "forbidden" });
+    // The check before the transaction sees an ACTIVE OWNER. The membership turns INVITED between
+    // that check and the transaction, so only the re-check under the row lock can refuse it.
+    const transaction = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(db, "$transaction").mockImplementationOnce((async (...args: unknown[]) => {
+      await db.membership.update({
+        where: { workspaceId_userId: { workspaceId, userId: invitedId } },
+        data: { status: MembershipStatus.INVITED },
+      });
+      return transaction(...args);
+    }) as typeof db.$transaction);
+    try {
+      expect(await confirmCatalogInventoryAction(guardRequest(forInvited.id, forInvited.version))).toMatchObject({ ok: false, code: "forbidden" });
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await db.membership.findUniqueOrThrow({ where: { workspaceId_userId: { workspaceId, userId: invitedId } } }))
+      .toMatchObject({ status: MembershipStatus.INVITED });
     await expectUntouched(forInvited);
     expect(await transitionAudits([workspaceId])).toBe(before);
   });

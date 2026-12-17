@@ -538,8 +538,8 @@ type InventoryConfirmationInput = {
  * between a caller's read and its write (ABA); every transition is audited
  * with actor, both states, the version and the database time taken under the
  * lock, so the sequence can be reconstructed. The audit keeps only the
- * reason's SHA-256 and length: the text is free-form and may carry personal
- * data, and no business record keeps it.
+ * reason's length and the evidence refs' count and SHA-256: both are
+ * free-form and may carry personal data, and no business record keeps them.
  *
  * Model egress needs no version change to notice a withdrawal: a claim
  * recomputes the asset's binding, which carries `inventoryStatus: confirmed`,

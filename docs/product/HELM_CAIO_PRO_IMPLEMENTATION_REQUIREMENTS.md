@@ -205,8 +205,8 @@ CEO 电脑上的控制面至少提供：
 读方都接受 `confirmed`；模型出域只接受 `confirmed`。
 
 - 确认和撤回不改资产 version，阶段回执链不受影响。每次转换写一条审计，记操作人、前后状态、version
-  和锁内取的数据库时间，「确认→撤回→再确认」靠审计还原。原因是自由文本，审计只存它的 SHA-256
-  和长度，原文不落库。同一资产、同一 version 重复确认不写任何东西，返回 `already_confirmed`。
+  和锁内取的数据库时间，「确认→撤回→再确认」靠审计还原。原因和证据引用是自由文本，审计只存原因
+  的长度、证据引用的个数和 SHA-256，原文不落库。同一资产、同一 version 重复确认不写任何东西，返回 `already_confirmed`。
 - 出域认领会重算资产绑定：撤回后，已准备的决策在认领时被拒绝。代价是 ABA：撤回后再确认，
   version 没变，撤回前准备的决策会重新匹配；要区分只能看审计。
 - 初始化评估（G0）的投影把 `confirmed` 归一成 `inventoried`（用共用谓词），评估器本身不变。所以
@@ -224,8 +224,9 @@ accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`
 - Confirming and withdrawing do not change the asset version, so the stage receipt chain is untouched.
   Each transition writes one audit record with the actor, both states, the version and the database time
   taken under the lock, so "confirm, withdraw, confirm again" can be reconstructed from the audit trail.
-  The reason is free text: the audit keeps only its SHA-256 and length, and the text is not stored. A
-  repeated confirmation of the same asset at the same version writes nothing and returns `already_confirmed`.
+  The reason and the evidence refs are free text: the audit keeps only the reason's length and the refs'
+  count and SHA-256, and the text is not stored. A repeated confirmation of the same asset at the same
+  version writes nothing and returns `already_confirmed`.
 - The egress claim recomputes asset bindings: after a withdrawal, a prepared decision is refused at
   claim. The cost is ABA: after withdrawing and confirming again at the same version, a decision
   prepared before the withdrawal matches again; only the audit trail tells them apart.
