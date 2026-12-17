@@ -2497,6 +2497,31 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(await db.lLMSpendLedgerEntry.count({ where: { workspaceId } })).toBe(before);
   });
 
+  it("refuses at the claim a quote in a budget currency other than USD, before reserving", async () => {
+    // The authority refuses a non-USD budget itself; this one returns a CNY quote anyway, so the claim's own check is
+    // what stops it: the route cap is in USD micros and the terminal receipt records USD only.
+    const prepared = await prepareAllowed(`spend-quote-currency-${suffix}`);
+    const counts = async () => [await db.lLMSpendLedgerEntry.count({ where: { workspaceId } }),
+      await db.lLMSpendPeriodCounter.count({ where: { workspaceId } })];
+    const before = await counts();
+    const cnyQuote: GovernedSpendAuthority = {
+      ...syntheticSpendAuthority,
+      resolveDispatch: async (input) => {
+        const resolved = await syntheticSpendAuthority.resolveDispatch(input);
+        return { ...resolved, quote: { ...resolved.quote, budgetCurrency: "CNY", providerCurrency: "CNY",
+          fxSnapshotRef: null, fxSnapshotHash: null } as typeof resolved.quote };
+      },
+    };
+    await expect(actualClaimModelRouteDispatch({
+      authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyQuote, workspaceId,
+      decisionId: prepared.decision.decisionId, gatewayRef: "gateway:quote-currency",
+      runtime: runtimeDescriptor(new Date()),
+    })).rejects.toThrow("spend_quote_route_or_policy_mismatch");
+    expect(await counts()).toEqual(before);
+    const decision = await db.modelRouteDecision.findUniqueOrThrow({ where: { id: prepared.decision.decisionId } });
+    expect(decision.dispatchProviderIdempotencyKey).toBeNull();
+  });
+
   it("persists an unknown provider outcome as a bound without inventing terminal cost", async () => {
     const prepared = await prepareAllowed(`spend-unknown-${suffix}`);
     const now = new Date();
