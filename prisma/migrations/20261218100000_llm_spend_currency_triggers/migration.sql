@@ -7,10 +7,23 @@
 -- identity with table-level write only:
 --   * a counter's budgetCurrency never changes once the row exists;
 --   * a v2 ledger row is written only in the currency of its month's counter,
---     when that counter exists;
---   * a counter is created only in the currency of the v2 ledger rows its month
---     already holds.
+--     when that counter exists.
 -- A v1 ledger row has no budget currency and is not checked.
+--
+-- Known limit: a v2 ledger row written in a month that has no counter yet is
+-- not checked, so an identity that can write both tables directly could write
+-- a CNY ledger row and then a USD counter for that month. The store never
+-- writes in that order (it creates and locks the counter before any ledger
+-- row), and the runtime ACL grants no DELETE. A trigger on counter insert that
+-- read the ledger would close it, but a read in a trigger is a locking read:
+-- it takes shared gap locks on the ledger index and deadlocks concurrent
+-- reservations of neighbouring months.
+--
+-- Release order: application code first, then this migration, in a later
+-- window. The previous store writes the ledger row before it locks the
+-- counter; with these triggers its concurrent reservations of one month
+-- deadlock (each holds a shared lock on the counter from the ledger trigger
+-- and waits for the other's).
 --
 -- Creating a trigger needs the TRIGGER privilege, and on a server with binary
 -- logging either SUPER or log_bin_trust_function_creators: the same
@@ -22,13 +35,6 @@ CREATE TRIGGER `LLMSpendPeriodCounter_currency_immutable` BEFORE UPDATE ON `LLMS
 FOR EACH ROW BEGIN
  IF NOT (BINARY NEW.`budgetCurrency` <=> BINARY OLD.`budgetCurrency`) THEN
  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='llm_spend_counter_currency_immutable'; END IF;
-END;
-CREATE TRIGGER `LLMSpendPeriodCounter_currency_matches_ledger` BEFORE INSERT ON `LLMSpendPeriodCounter`
-FOR EACH ROW BEGIN
- IF EXISTS (SELECT 1 FROM `LLMSpendLedgerEntry` AS l
-   WHERE l.`workspaceId` = NEW.`workspaceId` AND l.`periodKey` = NEW.`periodKey` AND l.`contractVersion` = 2
-     AND NOT (BINARY l.`budgetCurrency` <=> BINARY NEW.`budgetCurrency`)) THEN
- SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='llm_spend_counter_currency_mismatch'; END IF;
 END;
 CREATE TRIGGER `LLMSpendLedgerEntry_currency_matches_counter_insert` BEFORE INSERT ON `LLMSpendLedgerEntry`
 FOR EACH ROW BEGIN

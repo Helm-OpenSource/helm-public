@@ -71,29 +71,13 @@ export async function reserveSpendInTransaction(
     where: { workspaceId_attemptRef: { workspaceId: input.workspaceId, attemptRef: input.attemptRef } },
   });
   if (existing) return identityMatches(existing, input) ? "duplicate" : "conflict";
-  // A month keeps the currency it started in. Refuse before the ledger insert, which the database backstop would
-  // otherwise reject with an error; a counter created concurrently is caught by the CAS below.
-  const period = await tx.lLMSpendPeriodCounter.findUnique({
-    where: { workspaceId_periodKey: { workspaceId: input.workspaceId, periodKey: input.periodKey } },
-    select: { budgetCurrency: true },
-  });
-  if (period && period.budgetCurrency !== input.budgetCurrency) throw new Refusal("period_currency_conflict");
 
-  await tx.lLMSpendLedgerEntry.create({ data: {
-    id: randomUUID(), workspaceId: input.workspaceId, periodKey: input.periodKey,
-    periodPolicyVersion: input.periodPolicyVersion, attemptRef: input.attemptRef,
-    contractVersion: input.contractVersion, operationRef: input.operationRef, state: "reserved",
-    reservedMicros: input.maximumChargeMicros, maximumChargeMicros: input.maximumChargeMicros,
-    provider: input.provider, model: input.model, budgetCurrency: input.budgetCurrency,
-    providerCurrency: input.providerCurrency, budgetConfigVersion: input.budgetConfigVersion,
-    budgetMode: input.budgetMode, budgetLimitMicros: input.budgetLimitMicros,
-    quoteRef: input.quoteRef, quoteHash: input.quoteHash, priceBookRef: input.priceBookRef,
-    priceBookVersion: input.priceBookVersion, priceBookHash: input.priceBookHash,
-    fxSnapshotRef: input.fxSnapshotRef, fxSnapshotHash: input.fxSnapshotHash,
-    policyApprovalRef: input.policyApprovalRef, provenanceState: input.provenanceState,
-    expiresAt: input.expiresAt,
-  } });
-
+  // Lock order, shared by every write path of this store: the period's compatibility fence, then its counter row,
+  // then ledger rows. The currency triggers read the month's counter while a ledger row is written, and a read in a
+  // trigger is a locking (shared) read; holding the counter's exclusive lock before any ledger write means that read
+  // never waits on, nor blocks, another transaction. Every locking statement also names the unique key with a plain
+  // equality, so it locks that key's rows only, not the whole index.
+  //
   // Serialize every v2 admission with the database trigger used by a
   // rolled-back v1 writer. The unique row deliberately shares the old
   // ledger/counter unicode_ci key semantics so old aliases reach the same
@@ -116,7 +100,8 @@ export async function reserveSpendInTransaction(
   }>>`
     SELECT workspaceId, periodKey, state
     FROM LLMSpendPeriodCompatibility
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
     FOR UPDATE`;
   if (!compatibility || compatibility.workspaceId !== input.workspaceId ||
@@ -139,11 +124,35 @@ export async function reserveSpendInTransaction(
       admissionState: "open" },
     update: {},
   });
+  // The counter's exclusive lock, before any ledger write. A month keeps the currency it started in: refuse here,
+  // before the ledger insert that the database backstop would otherwise reject with an error.
+  const [period] = await tx.$queryRaw<Array<{ budgetCurrency: string }>>`
+    SELECT budgetCurrency FROM LLMSpendPeriodCounter
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+    FOR UPDATE`;
+  if (!period) throw new Refusal("conflict");
+  if (period.budgetCurrency !== input.budgetCurrency) throw new Refusal("period_currency_conflict");
+
+  await tx.lLMSpendLedgerEntry.create({ data: {
+    id: randomUUID(), workspaceId: input.workspaceId, periodKey: input.periodKey,
+    periodPolicyVersion: input.periodPolicyVersion, attemptRef: input.attemptRef,
+    contractVersion: input.contractVersion, operationRef: input.operationRef, state: "reserved",
+    reservedMicros: input.maximumChargeMicros, maximumChargeMicros: input.maximumChargeMicros,
+    provider: input.provider, model: input.model, budgetCurrency: input.budgetCurrency,
+    providerCurrency: input.providerCurrency, budgetConfigVersion: input.budgetConfigVersion,
+    budgetMode: input.budgetMode, budgetLimitMicros: input.budgetLimitMicros,
+    quoteRef: input.quoteRef, quoteHash: input.quoteHash, priceBookRef: input.priceBookRef,
+    priceBookVersion: input.priceBookVersion, priceBookHash: input.priceBookHash,
+    fxSnapshotRef: input.fxSnapshotRef, fxSnapshotHash: input.fxSnapshotHash,
+    policyApprovalRef: input.policyApprovalRef, provenanceState: input.provenanceState,
+    expiresAt: input.expiresAt,
+  } });
 
   const changed = await tx.$executeRaw`
     UPDATE LLMSpendPeriodCounter
     SET reservedMicros = reservedMicros + ${input.maximumChargeMicros}, updatedAt = CURRENT_TIMESTAMP(3)
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
       AND contractVersion = 2 AND admissionState = 'open'
       AND CAST(budgetCurrency AS BINARY) = CAST(${input.budgetCurrency} AS BINARY)
@@ -257,14 +266,30 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
   measured = BigInt(0),
 ): Promise<TransitionResult<T>> {
   if (requestedState === "settled") amount(measured, "settled_micros");
+  // Same lock order as reservation: the month's counter row before the ledger row. A plain read finds the month;
+  // the counter is locked through its unique key (the unicode_ci key a v1 alias also reaches); then the ledger row.
+  const located = await tx.lLMSpendLedgerEntry.findUnique({
+    where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
+    select: { workspaceId: true, periodKey: true },
+  });
+  if (located) {
+    await tx.$queryRaw`
+      SELECT id FROM LLMSpendPeriodCounter
+      WHERE workspaceId = ${located.workspaceId} AND periodKey = ${located.periodKey} FOR UPDATE`;
+  }
   const locked = await tx.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM LLMSpendLedgerEntry
-    WHERE CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
+    WHERE workspaceId = ${workspaceId} AND attemptRef = ${attemptRef}
+      AND CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
       AND CAST(attemptRef AS BINARY) = CAST(${attemptRef} AS BINARY) FOR UPDATE`;
   if (locked.length === 0) return "not_reserved";
   const row = await tx.lLMSpendLedgerEntry.findUniqueOrThrow({
     where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
   });
+  // A row committed after the plain read, or moved to another month, was not covered by the counter lock above.
+  if (!located || row.workspaceId !== located.workspaceId || row.periodKey !== located.periodKey) {
+    throw new Error("spend_counter_transition_conflict");
+  }
   if (row.state !== "reserved") return "not_reserved";
   const bound = row.maximumChargeMicros ?? row.reservedMicros;
   // Resolve the physical counter identity through its existing unicode_ci
@@ -299,7 +324,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
           invariantBreachBoundMicros = invariantBreachBoundMicros + ${bound},
           invariantBreachCalls = invariantBreachCalls + 1,
           admissionState = 'invariant_breach', updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -310,7 +336,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, settledMicros = settledMicros + ${measured},
           updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -320,7 +347,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, unknownBoundMicros = unknownBoundMicros + ${bound},
           unknownCalls = unknownCalls + 1, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -330,7 +358,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     changed = await tx.$executeRaw`
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}`;

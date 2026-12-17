@@ -2,8 +2,8 @@
   "schema": "helm.upgrade-note/v1",
   "migration": "20261218100000_llm_spend_currency_triggers",
   "summary": {
-    "zh": "为按币种分开的 LLM 预算加库级兜底：计数行的 budgetCurrency 建行后不可改；v2 账本行只能按所在月份计数行的币种写入；计数行只能按该月已有 v2 账本行的币种创建。只加触发器，不重建表，不改任何数据行。",
-    "en": "Adds the database backstop for per-currency LLM budgets: a counter's budgetCurrency never changes once the row exists, a v2 ledger row is written only in the currency of its month's counter, and a counter is created only in the currency of the v2 ledger rows its month already holds. Triggers only; no table is rebuilt and no row changes."
+    "zh": "为按币种分开的 LLM 预算加库级兜底：计数行的 budgetCurrency 建行后不可改；v2 账本行只能按所在月份已有计数行的币种写入或改动。只加三个触发器，不重建表，不改任何数据行。",
+    "en": "Adds the database backstop for per-currency LLM budgets: a counter's budgetCurrency never changes once the row exists, and a v2 ledger row is written or changed only in the currency of its month's existing counter. Three triggers only; no table is rebuilt and no row changes."
   },
   "ddl": [
     {
@@ -25,24 +25,32 @@
     "kind": "sql",
     "path": "prisma/rollback/20261218_rollback_llm_spend_currency_triggers.sql"
   },
-  "order": "migrate-before-code",
+  "order": "code-before-migrate",
   "env": [],
   "verification": [
+    {
+      "zh": "发布分两步：先在一个窗口发布本变更的应用代码（它先锁计数行、再写账本行），确认已全部替换旧版实例后，再在之后的窗口单独执行本迁移。不要与代码同窗执行：旧版 store 先写账本行、后锁计数行，账本触发器对计数行加共享锁，同月的并发预约会互相等待对方的共享锁而死锁（真库用例逐步复现了这个环）。两步之间受治理出站仍拒绝非 USD 预算，没有 CNY 预约会进入 store；放开出站 CNY 的变更必须在本迁移执行之后发布。",
+      "en": "Release in two steps: first ship this change's application code (it locks the counter before writing a ledger row) in one window, confirm no instance of the previous version is left, then run this migration alone in a later window. Do not run it in the same window as the code: the previous store writes the ledger row before it locks the counter, the ledger trigger takes a shared lock on the counter, and concurrent reservations of one month deadlock, each waiting for the other's shared lock (a real-database case reproduces the cycle step by step). Between the two steps governed egress still refuses a non-USD budget, so no CNY reservation reaches the store; the change that lets egress admit CNY ships only after this migration has run."
+    },
     {
       "zh": "前置：发布身份具备 TRIGGER 权限；开了 binlog 时还需要 SUPER 或 log_bin_trust_function_creators=1，与既有花费迁移相同。CREATE TRIGGER 要短暂取得两张表的元数据锁，窗前同样检查长事务，并给执行会话设较小的 lock_wait_timeout。",
       "en": "Prerequisites: the release identity holds the TRIGGER privilege, and with binary logging on also SUPER or log_bin_trust_function_creators=1, as earlier spend migrations require. CREATE TRIGGER briefly takes the metadata lock of both tables, so check for long transactions before the window and run with a small lock_wait_timeout."
     },
     {
-      "zh": "在 information_schema.TRIGGERS 中核对四个触发器；用只有表级写权限的身份确认：改计数行币种被拒绝（llm_spend_counter_currency_immutable），USD 计数行所在月份写入 CNY v2 账本行被拒绝（llm_spend_ledger_currency_mismatch），同币种写入照常。",
-      "en": "Check the four triggers in information_schema.TRIGGERS; with an identity holding table-level write only, confirm that changing a counter's currency is refused (llm_spend_counter_currency_immutable), that a CNY v2 ledger row in a month whose counter is USD is refused (llm_spend_ledger_currency_mismatch), and that same-currency writes succeed."
+      "zh": "在 information_schema.TRIGGERS 中核对三个触发器；用只有表级写权限的身份确认：改计数行币种被拒绝（llm_spend_counter_currency_immutable），USD 计数行所在月份写入或改成 CNY v2 账本行被拒绝（llm_spend_ledger_currency_mismatch），同币种写入照常。",
+      "en": "Check the three triggers in information_schema.TRIGGERS; with an identity holding table-level write only, confirm that changing a counter's currency is refused (llm_spend_counter_currency_immutable), that writing or changing a v2 ledger row to CNY in a month whose counter is USD is refused (llm_spend_ledger_currency_mismatch), and that same-currency writes succeed."
     },
     {
-      "zh": "回滚前先把应用回退到只接受 USD 预算的版本，再执行回滚脚本；脚本可重复执行。要回滚 20261218090000_llm_spend_budget_currency 时，必须先执行本回滚：那份回滚在这些触发器存在时会拒绝执行，因为触发器读取它要删除的计数列。执行回滚的身份需要 TRIGGER 权限和 _prisma_migrations 的 DELETE 权限。那份回滚中途中断后若有人执行了 prisma migrate deploy，deploy 只会重新应用本迁移（计数列还在时重建触发器；计数列已删时报 1054 并留下失败记录），先再执行一次本回滚（其 DELETE 也会删掉失败记录），再重跑那份回滚。",
-      "en": "Before the rollback, roll the application back to a runtime that admits USD budgets only, then run the rollback script; it can be rerun. Rolling back 20261218090000_llm_spend_budget_currency requires this rollback first: that rollback refuses while these triggers exist, because they read the counter column it drops. The identity running it needs the TRIGGER privilege and DELETE on _prisma_migrations. If prisma migrate deploy runs after that rollback was interrupted, it re-applies only this migration (re-creating the triggers while the counter column exists, or failing with 1054 and recording a failed migration once it is gone): run this rollback again, whose DELETE also removes a failed record, then rerun that rollback."
+      "zh": "先执行本回滚，再回退应用：旧版 store 的加锁顺序与这些触发器同时存在时，同月并发预约必然死锁。脚本可重复执行。要回滚 20261218090000_llm_spend_budget_currency 时，必须先执行本回滚：那份回滚在这些触发器存在时会拒绝执行，因为触发器读取它要删除的计数列。执行回滚的身份需要 TRIGGER 权限和 _prisma_migrations 的 DELETE 权限。那份回滚中途中断后若有人执行了 prisma migrate deploy，deploy 只会重新应用本迁移（计数列还在时重建触发器；计数列已删时报 1054 并留下失败记录），先再执行一次本回滚（其 DELETE 也会删掉失败记录），再重跑那份回滚。",
+      "en": "Run this rollback before rolling the application back: the previous store's lock order deadlocks against these triggers on concurrent reservations of one month. The script can be rerun. Rolling back 20261218090000_llm_spend_budget_currency requires this rollback first: that rollback refuses while these triggers exist, because they read the counter column it drops. The identity running it needs the TRIGGER privilege and DELETE on _prisma_migrations. If prisma migrate deploy runs after that rollback was interrupted, it re-applies only this migration (re-creating the triggers while the counter column exists, or failing with 1054 and recording a failed migration once it is gone): run this rollback again, whose DELETE also removes a failed record, then rerun that rollback."
     },
     {
       "zh": "本迁移和接受 CNY 预算的应用上线后，库里可能出现 CNY 预算、台账行或计数行。此后 20261218090000_llm_spend_budget_currency 的回滚只能用在没有任何 CNY 数据的库上：有 CNY 数据时它拒绝执行，只能向前修。",
       "en": "Once this migration and the runtime that admits CNY budgets are live, CNY budgets, ledger rows or counters may exist. From then on the rollback of 20261218090000_llm_spend_budget_currency applies only to a database without any CNY data: with CNY data it refuses, and the only path is forward."
+    },
+    {
+      "zh": "已知限制：某月还没有计数行时写入的 v2 账本行不受检查，所以能直接写这两张表的身份，可以先写一行 CNY 账本、再写一行 USD 计数，库这一层拦不住。store 自己总是先建并锁住计数行再写账本行，运行时身份没有 DELETE 权限，靠这两点兜底。若在计数行插入时再读账本来补这个缺口，触发器里的读是加锁读，会对账本索引加共享间隙锁，相邻月份的并发预约会死锁，所以不加。",
+      "en": "Known limit: a v2 ledger row written in a month that has no counter yet is not checked, so an identity that can write both tables directly can write a CNY ledger row and then a USD counter, and the database does not stop it. The store always creates and locks the counter before it writes a ledger row, and the runtime identity holds no DELETE; those two cover it. Closing it with a trigger on counter insert that reads the ledger is not done: a read in a trigger is a locking read, it takes shared gap locks on the ledger index, and concurrent reservations of neighbouring months deadlock."
     }
   ]
 }

@@ -40,8 +40,8 @@ BEGIN
     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'LLMSpendPeriodCounter' AND COLUMN_NAME = 'budgetCurrency';
 
   IF EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN
-      ('LLMSpendPeriodCounter_currency_immutable', 'LLMSpendPeriodCounter_currency_matches_ledger',
-       'LLMSpendLedgerEntry_currency_matches_counter_insert', 'LLMSpendLedgerEntry_currency_matches_counter_update')) THEN
+      ('LLMSpendPeriodCounter_currency_immutable', 'LLMSpendLedgerEntry_currency_matches_counter_insert',
+       'LLMSpendLedgerEntry_currency_matches_counter_update')) THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first';
   END IF;
   IF (SELECT COUNT(*) FROM `Workspace` WHERE BINARY `llmBudgetCurrency` = BINARY 'CNY') > 0 THEN
