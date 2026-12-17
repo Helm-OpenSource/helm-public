@@ -1,0 +1,43 @@
+CREATE TABLE `PersonalAccessKey` (
+  `id` VARCHAR(191) NOT NULL,
+  `workspaceId` VARCHAR(191) NOT NULL,
+  `userId` VARCHAR(191) NOT NULL,
+  `membershipId` VARCHAR(191) NOT NULL,
+  `sourceConnectionId` VARCHAR(191) NOT NULL,
+  `family` VARCHAR(32) NOT NULL,
+  `clientType` VARCHAR(32) NOT NULL,
+  `destinationPolicyRef` VARCHAR(80) NULL,
+  `label` VARCHAR(80) NOT NULL,
+  `scopesJson` TEXT NOT NULL,
+  `keyDigest` CHAR(64) NOT NULL,
+  `keyPrefix` VARCHAR(16) NOT NULL,
+  `status` VARCHAR(16) NOT NULL,
+  `version` INTEGER NOT NULL DEFAULT 0,
+  `passwordSetAt` DATETIME(3) NULL,
+  `membershipJoinedAt` DATETIME(3) NOT NULL,
+  `issuedAt` DATETIME(3) NOT NULL,
+  `expiresAt` DATETIME(3) NOT NULL,
+  `revokedAt` DATETIME(3) NULL,
+  `revokedByUserId` VARCHAR(191) NULL,
+  `lastUsedAt` DATETIME(3) NULL,
+  `hostDigest` CHAR(64) NULL,
+  UNIQUE INDEX `PersonalAccessKey_keyDigest_key` (`keyDigest`),
+  INDEX `PersonalAccessKey_workspaceId_userId_status_idx` (`workspaceId`, `userId`, `status`),
+  INDEX `PersonalAccessKey_sourceConnectionId_idx` (`sourceConnectionId`),
+  PRIMARY KEY (`id`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE `PersonalAccessKeyToken` (
+  `accessDigest` CHAR(64) NOT NULL,
+  `keyId` VARCHAR(191) NOT NULL,
+  `keyVersion` INTEGER NOT NULL,
+  `audience` VARCHAR(191) NOT NULL,
+  `sourceDigest` CHAR(64) NOT NULL,
+  `issuedAt` DATETIME(3) NOT NULL,
+  `expiresAt` DATETIME(3) NOT NULL,
+  `evictedAt` DATETIME(3) NULL,
+  INDEX `PersonalAccessKeyToken_keyId_expiresAt_idx` (`keyId`, `expiresAt`),
+  INDEX `PersonalAccessKeyToken_keyId_sourceDigest_expiresAt_idx` (`keyId`, `sourceDigest`, `expiresAt`),
+  PRIMARY KEY (`accessDigest`),
+  CONSTRAINT `PersonalAccessKeyToken_keyId_fkey` FOREIGN KEY (`keyId`) REFERENCES `PersonalAccessKey`(`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

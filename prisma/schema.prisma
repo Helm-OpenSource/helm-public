@@ -1455,6 +1455,56 @@ model AiDeviceRetiredRefresh {
   @@index([grantId])
 }
 
+// A member's own access key: generated on the website from one of their live
+// shared-read approvals, shown once, stored as a digest. It never reaches the
+// gateway itself; it is exchanged for short access credentials (below).
+model PersonalAccessKey {
+  id                   String                   @id @default(cuid())
+  workspaceId          String
+  userId               String
+  membershipId         String
+  sourceConnectionId   String
+  family               String                   @db.VarChar(32)
+  clientType           String                   @db.VarChar(32)
+  destinationPolicyRef String?                  @db.VarChar(80)
+  label                String                   @db.VarChar(80)
+  scopesJson           String                   @db.Text
+  keyDigest            String                   @unique @db.Char(64)
+  keyPrefix            String                   @db.VarChar(16)
+  status               String                   @db.VarChar(16)
+  version              Int                      @default(0)
+  passwordSetAt        DateTime?
+  membershipJoinedAt   DateTime
+  issuedAt             DateTime
+  expiresAt            DateTime
+  revokedAt            DateTime?
+  revokedByUserId      String?
+  lastUsedAt           DateTime?
+  hostDigest           String?                  @db.Char(64)
+  tokens               PersonalAccessKeyToken[]
+
+  @@index([workspaceId, userId, status])
+  @@index([sourceConnectionId])
+}
+
+// One short access credential exchanged from a key. It is honoured only while
+// the key is still at the version it was minted under and it was not evicted.
+// Rows stay until expiry, evicted ones too, because they are the exchange budget.
+model PersonalAccessKeyToken {
+  accessDigest String            @id @db.Char(64)
+  keyId        String
+  keyVersion   Int
+  audience     String            @db.VarChar(191)
+  sourceDigest String            @db.Char(64)
+  issuedAt     DateTime
+  expiresAt    DateTime
+  evictedAt    DateTime?
+  key          PersonalAccessKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
+
+  @@index([keyId, expiresAt])
+  @@index([keyId, sourceDigest, expiresAt])
+}
+
 /// Seat desktop device authorization (D1): a device-initiated request that a
 /// member approves on the website, then the device's rotating credential. id is
 /// both requestId and deviceId; identity columns stay null until approval.

@@ -22,6 +22,7 @@ import {
   type AiDeviceIdentity,
 } from "./device-contract";
 import { AiDeviceError } from "./pairing";
+import { readPersonalKeyAccessIdentity } from "./personal-key";
 import { aiDeviceNow } from "./device-clock";
 import { readSharedDeviceStanding } from "./shared-device-standing";
 
@@ -118,9 +119,17 @@ export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): P
   const config = readAiDeviceConfig();
   if (!config) return null;
   return db.$transaction(async (tx) => {
-    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
+    const accessDigest = digestAiDeviceSecret(token);
+    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest } });
     const now = await aiDeviceNow(tx, fixtureTime);
-    if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
+    // An access credential exchanged from a personal key lives in its own table
+    // and answers the same identity; it is off with the key switch.
+    if (!grant) {
+      const keyed = await readPersonalKeyAccessIdentity(tx, accessDigest, config.audience, now);
+      if (!keyed || keyed.exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+      return { ...keyed.identity, exp: keyed.exp };
+    }
+    if (grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
     const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
     if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
     const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
