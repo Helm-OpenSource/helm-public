@@ -52,8 +52,8 @@
       "en": "Deployed alone, this migration leaves the runtime refusing a CNY budget (budget_not_enforceable) with no ledger or counter row written."
     },
     {
-      "zh": "回滚前先回退应用，用遇错即停的客户端整份执行回滚脚本（mysql --batch，不加 --force）。存在 CNY 预算、CNY 账本行或 CNY 计数行时脚本拒绝执行。脚本先收窄约束（复制时逐行校验）再删除列，最后删迁移记录；中途中断（锁等待超时、会话被杀、检查后又写入 CNY 行）后可原样重跑。失败的一次会留下存储过程，执行 DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency` 删除。",
-      "en": "Roll the application back first and run the rollback script whole with a stop-on-error client (mysql --batch, never --force). It refuses while any CNY budget, CNY ledger row or CNY counter exists. It narrows the constraints first (each copy validates every row), drops the counter column after that and removes the migration record last; after an interruption (a lock wait timeout, a killed session, a CNY row written after the checks) it is rerun as is. A failed run leaves its procedure behind: remove it with DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency`."
+      "zh": "回滚前先回退应用；已应用 20261218100000_llm_spend_currency_triggers 时先执行它的回滚（本脚本在那些触发器存在时拒绝执行）。用遇错即停的客户端整份执行回滚脚本（mysql --batch，不加 --force）。存在 CNY 预算、CNY 账本行或 CNY 计数行时脚本拒绝执行。脚本先收窄约束（复制时逐行校验）再删除列，最后删迁移记录；中途中断（锁等待超时、会话被杀、检查后又写入 CNY 行）后可原样重跑。失败的一次会留下存储过程，执行 DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency` 删除。",
+      "en": "Roll the application back first; when 20261218100000_llm_spend_currency_triggers is applied, run its rollback first (this script refuses while those triggers exist). Then run the rollback script whole with a stop-on-error client (mysql --batch, never --force). It refuses while any CNY budget, CNY ledger row or CNY counter exists. It narrows the constraints first (each copy validates every row), drops the counter column after that and removes the migration record last; after an interruption (a lock wait timeout, a killed session, a CNY row written after the checks) it is rerun as is. A failed run leaves its procedure behind: remove it with DROP PROCEDURE IF EXISTS `rollback_llm_spend_budget_currency`."
     }
   ]
 }

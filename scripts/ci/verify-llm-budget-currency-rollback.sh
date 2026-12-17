@@ -4,12 +4,17 @@
 # Every case migrates its own empty database with `prisma migrate deploy` (no rows from other suites), seeds its own
 # rows, runs the rollback whole through a stop-on-error client and checks what it leaves. A completed rollback must
 # match, column for column, constraint for constraint, a baseline database migrated without this migration.
+# The currency triggers of the next migration read the counter column, so every case first runs their rollback
+# (twice: it must be rerunnable) and the baseline leaves out both migrations.
+#   triggers_first  with the triggers still there, the rollback refuses and nothing changes.
 #   ok            USD rows only: the rollback completes and matches the baseline; `prisma migrate deploy` then
-#                 re-applies the migration and the schema matches its state before the rollback.
+#                 re-applies both migrations and the schema matches the fully migrated one.
 #   cut_ledger    interrupted by a lock wait timeout after its first ALTER: the migration record is still there, so
-#                 `prisma migrate deploy` reports nothing pending and changes nothing; a rerun completes.
-#   cut_record    interrupted after every ALTER, before the migration record is removed: a rerun, which finds no
-#                 counter column, completes.
+#                 `prisma migrate deploy` re-applies nothing of it (only the rolled-back trigger migration, which makes
+#                 the rollback refuse until the triggers are rolled back again); a rerun completes.
+#   cut_record    interrupted after every ALTER, before the migration record is removed: deploy fails on the
+#                 trigger migration (no counter column, 1054) and re-applies nothing else; after the trigger rollback a
+#                 rerun, which finds no counter column, completes.
 #   race_ledger   a CNY ledger row committed after the pre-checks: the ledger copy refuses it (3819); a rerun
 #                 refuses on the row and changes nothing; re-running the migration's two widening statements restores
 #                 the migrated schema; without the row a rerun completes.
@@ -31,6 +36,8 @@ set -uo pipefail
 
 MIGRATION=20261218090000_llm_spend_budget_currency
 ROLLBACK=prisma/rollback/20261218_rollback_llm_spend_budget_currency.sql
+TRIGGERS_MIGRATION=20261218100000_llm_spend_currency_triggers
+TRIGGERS_ROLLBACK=prisma/rollback/20261218_rollback_llm_spend_currency_triggers.sql
 : "${CCY_DB_PREFIX:?}" "${CCY_USER:?}" "${CCY_URL_PREFIX:?}" "${CCY_URL_SUFFIX?}"
 [[ -f "${ROLLBACK}" ]] && [[ -d "prisma/migrations/${MIGRATION}" ]] || { echo "run from the repository root" >&2; exit 2; }
 
@@ -53,11 +60,20 @@ LEDGER_FORWARD="%\`providerCurrency\`%\`budgetCurrency\`%"
 migrate() {
   DATABASE_URL="${CCY_URL_PREFIX}$1${CCY_URL_SUFFIX}" npx prisma migrate deploy --schema "${2:-prisma/schema.prisma}" 2>&1
 }
-# fresh <case>: an empty database migrated to the current schema
+# fresh <case> [keep-triggers]: an empty database migrated to the current schema; FULL holds its schema. Unless
+# asked to keep them, the currency triggers are then rolled back, twice.
 fresh() {
   CASE=$1; DB="${CCY_DB_PREFIX}$1"
   my -e "DROP DATABASE IF EXISTS \`${DB}\`; CREATE DATABASE \`${DB}\`" || fail "create ${DB}"
   local log; log="$(migrate "${DB}")" || { echo "${log}" | tail -20 >&2; fail "migrate ${DB}"; }
+  FULL="$(fingerprint "${DB}")"
+  [[ "${2:-}" == keep-triggers ]] && return 0
+  q <"${TRIGGERS_ROLLBACK}" || fail "roll back the currency triggers"
+  q <"${TRIGGERS_ROLLBACK}" || fail "rerun the currency trigger rollback"
+  [[ "$(one "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME LIKE '%currency%'")" == 0 ]] \
+    || fail "currency triggers left after their rollback"
+  [[ "$(one "SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '${TRIGGERS_MIGRATION}'")" == 0 ]] \
+    || fail "the currency trigger migration record is still there"
 }
 q() { my "${DB}" "$@"; }
 one() { q -N -e "$1"; }
@@ -185,32 +201,63 @@ fix_forward() {
   [[ "$(fingerprint "${DB}")" == "${FORWARD}" ]] || fail "fixing forward did not restore the migrated schema"
 }
 # the migration record survives an interrupted run: deploy reports nothing and changes nothing
+# expect_nothing_pending <column|no-column>: deploy after an interruption re-applies nothing of this migration; only
+# the trigger migration, rolled back first, is pending. While the counter column is there deploy re-creates the
+# triggers and the rollback refuses until they are rolled back again; once the column is gone deploy fails on the
+# trigger migration (1054) and records it as failed. Either way the trigger rollback (whose DELETE also removes a
+# failed record) brings back the interrupted schema.
 expect_nothing_pending() {
-  local before log; before="$(fingerprint "${DB}")"
-  log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "migrate deploy after the interruption"; }
-  grep -q "No pending migrations to apply" <<<"${log}" || { echo "${log}" >&2; fail "deploy found a pending migration"; }
-  [[ "$(fingerprint "${DB}")" == "${before}" ]] || fail "deploy changed the interrupted schema"
+  local before log out; before="$(fingerprint "${DB}")"
+  if [[ "$1" == column ]]; then
+    log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "migrate deploy after the interruption"; }
+    grep -q "${TRIGGERS_MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the trigger migration"; }
+    BEFORE="$(fingerprint "${DB}")"
+    if out="$(rollback)"; then fail "the rollback ran over the re-applied triggers"; fi
+    expect_refused 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first' "${out}"
+  else
+    if log="$(migrate "${DB}")"; then echo "${log}" >&2; fail "deploy applied the trigger migration without the counter column"; fi
+    grep -q "Migration name: ${TRIGGERS_MIGRATION}" <<<"${log}" && grep -q "Database error code: 1054" <<<"${log}" \
+      || { echo "${log}" >&2; fail "deploy failed for another reason"; }
+  fi
+  grep -q "${MIGRATION}" <<<"${log}" && { echo "${log}" >&2; fail "deploy re-applied the interrupted migration"; }
+  q <"${TRIGGERS_ROLLBACK}" || fail "roll back the re-applied triggers"
+  [[ "$(one "SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '${TRIGGERS_MIGRATION}'")" == 0 ]] \
+    || fail "the trigger migration record survived its rollback"
+  [[ "$(fingerprint "${DB}")" == "${before}" ]] || fail "deploy and the trigger rollback changed the interrupted schema"
 }
 
-# Baseline: the same migrations without this one.
+# Baseline: the migrations without this one and the trigger migration after it.
 CASE=baseline; mkdir -p "${WORK}/prisma/migrations"
 cp prisma/schema.prisma "${WORK}/prisma/schema.prisma" || fail "copy schema"
-for m in prisma/migrations/*; do [[ "${m##*/}" == "${MIGRATION}" ]] || cp -R "${m}" "${WORK}/prisma/migrations/"; done
+for m in prisma/migrations/*; do
+  name="${m##*/}"
+  [[ "${name}" == "${MIGRATION}" ]] && continue
+  [[ "${name}" == "${TRIGGERS_MIGRATION}" ]] && continue
+  cp -R "${m}" "${WORK}/prisma/migrations/" || fail "copy ${name}"
+done
 DB="${CCY_DB_PREFIX}baseline"
 my -e "DROP DATABASE IF EXISTS \`${DB}\`; CREATE DATABASE \`${DB}\`" || fail "create ${DB}"
 log="$(migrate "${DB}" "${WORK}/prisma/schema.prisma")" || { echo "${log}" | tail -20 >&2; fail "migrate the baseline"; }
 [[ "$(record)" == 0 ]] && [[ "$(counter_column)" == 0 ]] || fail "the baseline holds the migration"
 echo "baseline: migrated without ${MIGRATION}"
 
+# triggers_first
+fresh triggers_first keep-triggers; seed_usd
+BEFORE="$(fingerprint "${DB}")"
+if out="$(rollback)"; then fail "the rollback completed although the currency triggers exist"; fi
+expect_refused 'rollback refused: roll back 20261218100000_llm_spend_currency_triggers first' "${out}"
+echo "triggers_first: refused while the currency triggers exist, nothing changed"
+
 # ok
 fresh ok; seed_usd; expect_forward
-FORWARD="$(fingerprint "${DB}")"
+FORWARD="$(fingerprint "${DB}")"; MIGRATED="${FULL}"
 out="$(rollback)" || fail "rollback failed: ${out}"
 expect_baseline
-log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "re-apply the migration"; }
+log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "re-apply the migrations"; }
 grep -q "${MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the migration"; }
-[[ "$(fingerprint "${DB}")" == "${FORWARD}" ]] || fail "the re-applied schema differs from the first application"
-echo "ok: completed, matches the baseline; migrate deploy re-applied the migration"
+grep -q "${TRIGGERS_MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the trigger migration"; }
+[[ "$(fingerprint "${DB}")" == "${MIGRATED}" ]] || fail "the re-applied schema differs from the first application"
+echo "ok: completed, matches the baseline; migrate deploy re-applied both migrations"
 
 # cut_ledger: another session holds the ledger, so the ledger ALTER times out after the Workspace ALTER.
 fresh cut_ledger; seed_usd
@@ -222,10 +269,10 @@ grep -q "ERROR 1205" <<<"${out}" || fail "expected a lock wait timeout, got: ${o
 [[ "$(check_like LLMSpendLedgerEntry_v2_shape_check "${LEDGER_FORWARD}")" == 1 ]] || fail "the ledger changed"
 [[ "$(check_like LLMSpendPeriodCounter_budget_currency_check '%CNY%')" == 1 ]] && [[ "$(counter_column)" == 1 ]] || fail "the counter changed"
 [[ "$(record)" == 1 ]] || fail "the migration record was removed"
-drop_procedure; expect_nothing_pending
+drop_procedure; expect_nothing_pending column
 out="$(rollback)" || fail "the rerun failed: ${out}"
 expect_baseline
-echo "cut_ledger: 1205 after the Workspace ALTER; deploy reported nothing pending; rerun completed, matches the baseline"
+echo "cut_ledger: 1205 after the Workspace ALTER; deploy re-applied only the trigger migration and the rollback refused; after the trigger rollback the rerun completed, matches the baseline"
 
 # cut_record: every ALTER runs, then removing the migration record times out.
 fresh cut_record; seed_usd
@@ -235,10 +282,10 @@ release
 grep -q "ERROR 1205" <<<"${out}" || fail "expected a lock wait timeout, got: ${out}"
 [[ "$(counter_column)" == 0 ]] || fail "the counter column survived the interrupted run"
 [[ "$(record)" == 1 ]] || fail "the migration record was removed before the interruption"
-drop_procedure; expect_nothing_pending
+drop_procedure; expect_nothing_pending no-column
 out="$(rollback)" || fail "the rerun without the counter column failed: ${out}"
 expect_baseline
-echo "cut_record: 1205 after every ALTER; deploy reported nothing pending; rerun without the column completed, matches the baseline"
+echo "cut_record: 1205 after every ALTER; deploy failed on the trigger migration (1054) and re-applied nothing; after the trigger rollback the rerun without the column completed, matches the baseline"
 
 # race_ledger: the pre-checks pass, then a CNY ledger row commits before the ledger is narrowed.
 fresh race_ledger; seed_usd
@@ -303,7 +350,7 @@ for c in workspace ledger counter; do
   echo "ref_${c}: refused with its own message, nothing changed"
 done
 
-for c in baseline ok cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
+for c in baseline triggers_first ok cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
   my -e "DROP DATABASE IF EXISTS \`${CCY_DB_PREFIX}${c}\`"
 done
 echo "all rollback cases passed"

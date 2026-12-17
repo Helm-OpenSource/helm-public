@@ -11,7 +11,7 @@ const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 const RETRIES = 4;
 
 type RefusalReason = "conflict" | "budget_exhausted" | "period_policy_conflict" | "budget_config_conflict" |
-  "legacy_period_requires_reconciliation" | "spend_invariant_breach";
+  "period_currency_conflict" | "legacy_period_requires_reconciliation" | "spend_invariant_breach";
 
 class Refusal extends Error {
   constructor(readonly reason: RefusalReason) { super(reason); }
@@ -54,9 +54,8 @@ export async function reserveSpendInTransaction(
   tx: Prisma.TransactionClient,
   input: ReserveSpendRecord,
 ): Promise<AtomicReservationResult> {
-  // The schema admits CNY budgets, so no CHECK stops a CNY row next to a USD counter any more. Until the runtime
-  // admits CNY with a currency-matched counter, refuse it here, whatever the caller's types say, before any write.
-  if (input.budgetCurrency !== "USD") throw new RangeError("budget_currency_unsupported");
+  // Whatever the caller's types say: the counter is created in, and matched on, this currency below.
+  if (input.budgetCurrency !== "USD" && input.budgetCurrency !== "CNY") throw new RangeError("budget_currency_unsupported");
   amount(input.maximumChargeMicros, "maximum_charge_micros");
   if (input.budgetLimitMicros !== null) amount(input.budgetLimitMicros, "budget_limit_micros");
   if (!Number.isFinite(input.expiresAt.getTime())) throw new RangeError("expires_at_invalid");
@@ -64,6 +63,13 @@ export async function reserveSpendInTransaction(
     where: { workspaceId_attemptRef: { workspaceId: input.workspaceId, attemptRef: input.attemptRef } },
   });
   if (existing) return identityMatches(existing, input) ? "duplicate" : "conflict";
+  // A month keeps the currency it started in. Refuse before the ledger insert, which the database backstop would
+  // otherwise reject with an error; a counter created concurrently is caught by the CAS below.
+  const period = await tx.lLMSpendPeriodCounter.findUnique({
+    where: { workspaceId_periodKey: { workspaceId: input.workspaceId, periodKey: input.periodKey } },
+    select: { budgetCurrency: true },
+  });
+  if (period && period.budgetCurrency !== input.budgetCurrency) throw new Refusal("period_currency_conflict");
 
   await tx.lLMSpendLedgerEntry.create({ data: {
     id: randomUUID(), workspaceId: input.workspaceId, periodKey: input.periodKey,
@@ -117,6 +123,9 @@ export async function reserveSpendInTransaction(
     where: { workspaceId_periodKey: { workspaceId: input.workspaceId, periodKey: input.periodKey } },
     create: { id: randomUUID(), workspaceId: input.workspaceId, periodKey: input.periodKey,
       periodPolicyVersion: input.periodPolicyVersion, contractVersion: 2,
+      // Fixed for the month once the row exists: a period never mixes micro-dollars and micro-yuan. A row an
+      // older writer created takes the column default, USD, the only currency that writer admits.
+      budgetCurrency: input.budgetCurrency,
       budgetConfigVersion: input.budgetConfigVersion, budgetMode: input.budgetMode,
       budgetLimitMicros: input.budgetLimitMicros, policyApprovalRef: input.policyApprovalRef,
       admissionState: "open" },
@@ -129,6 +138,7 @@ export async function reserveSpendInTransaction(
     WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
       AND contractVersion = 2 AND admissionState = 'open'
+      AND CAST(budgetCurrency AS BINARY) = CAST(${input.budgetCurrency} AS BINARY)
       AND CAST(periodPolicyVersion AS BINARY) = CAST(${input.periodPolicyVersion} AS BINARY)
       AND budgetConfigVersion = ${input.budgetConfigVersion}
       AND CAST(budgetMode AS BINARY) = CAST(${input.budgetMode} AS BINARY)
@@ -151,6 +161,8 @@ export async function reserveSpendInTransaction(
     throw new Refusal("conflict");
   }
   if (counter.admissionState === "invariant_breach") throw new Refusal("spend_invariant_breach");
+  // A currency switch takes effect from the next month; this month keeps the currency it started in.
+  if (counter.budgetCurrency !== input.budgetCurrency) throw new Refusal("period_currency_conflict");
   if (counter.periodPolicyVersion !== input.periodPolicyVersion) throw new Refusal("period_policy_conflict");
   if (counter.budgetConfigVersion !== input.budgetConfigVersion) throw new Refusal("budget_config_conflict");
   if (counter.budgetMode !== input.budgetMode || counter.budgetLimitMicros !== input.budgetLimitMicros ||
@@ -246,8 +258,6 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
   });
   if (row.state !== "reserved") return "not_reserved";
-  // USD only until the runtime admits CNY; a legacy row has no budget currency and is USD by construction.
-  if (row.budgetCurrency !== null && row.budgetCurrency !== "USD") throw new Error("spend_budget_currency_unsupported");
   const bound = row.maximumChargeMicros ?? row.reservedMicros;
   // Resolve the physical counter identity through its existing unicode_ci
   // unique key, then use the returned canonical bytes for the mutation. A
@@ -259,10 +269,14 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     where: { workspaceId_periodKey: { workspaceId: row.workspaceId, periodKey: row.periodKey } },
   });
   if (!counter) throw new Error("spend_counter_transition_conflict");
-  if (counter.budgetCurrency !== "USD") throw new Error("spend_budget_currency_unsupported");
   if (row.contractVersion === 2 && (counter.workspaceId !== row.workspaceId ||
       counter.periodKey !== row.periodKey || counter.periodPolicyVersion !== row.periodPolicyVersion)) {
     throw new Error("spend_counter_transition_conflict");
+  }
+  // Micros move only between a row and a counter of the same currency. A v1 row has no currency and was charged
+  // in USD, so it moves micros only on a USD counter.
+  if ((row.contractVersion === 2 ? row.budgetCurrency : "USD") !== counter.budgetCurrency) {
+    throw new Error("spend_counter_currency_conflict");
   }
 
   if (requestedState === "settled" && row.contractVersion !== 2) {
