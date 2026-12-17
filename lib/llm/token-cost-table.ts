@@ -15,7 +15,7 @@
 
 import type { LLMProvider } from "@/lib/llm/types";
 
-export const PRICING_TABLE_VERSION = "2026-10-31";
+export const PRICING_TABLE_VERSION = "2026-12-17";
 
 export type TokenCost = {
   /** USD per 1M input tokens */
@@ -61,6 +61,14 @@ const COST_TABLE: Record<string, TokenCost> = {
   // same conversion already used for qwen3.7-max. The guarding test now pins
   // price parity with qwen3.7-max instead of the fallback.
   "qwen:qwen3.8-max": { inputPerMillion: 1.65, outputPerMillion: 4.951, source: "aliyun model studio cn-beijing list price 2026-10-31 (12/36 CNY per 1M tokens, identical to qwen3.7-max; snapshot qwen3.8-max-0902 same price)" },
+
+  // qwen4-max: the Model Studio pricing page (cn-beijing) read on 2026-12-17
+  // lists it at 10 CNY in / 30 CNY out per 1M tokens, a single 0–1M tier, with
+  // no dated snapshot alongside it. The USD figures use the 7.2 CNY rate stated
+  // at the top of the Qwen block, rounded UP (10/7.2 = 1.3889, 30/7.2 = 4.1667):
+  // this table is a worst-case budget bound, and scaling the qwen3.8-max figures
+  // instead (1.375 / 4.126) would under-count by about 1%.
+  "qwen:qwen4-max": { inputPerMillion: 1.389, outputPerMillion: 4.167, source: "aliyun model studio cn-beijing list price 2026-12-17 (10/30 CNY per 1M tokens, single 0-1M tier, converted at 7.2 CNY per USD and rounded up)" },
 };
 
 /**
