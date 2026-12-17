@@ -291,17 +291,17 @@ type Decision = { kind: "confirm"; password?: string } | { kind: "reject" };
 
 /** The session identifiers must come from the website's authenticated session, never the posted form. */
 export async function decideBusinessActionConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: ConfirmationSurface) {
-  const { row: initial, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
-  requireState(initial, "pending", previewedAt);
-  const verifiedAt = decision.kind === "confirm" && initial.reauth ? await aiDeviceNow(db) : null;
+  const { row: preview, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
+  requireState(preview, "pending", previewedAt);
+  const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
   const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
   return runWithWriteConflictRetry(() => db.$transaction(async tx => {
     if (surface?.websiteQualification) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
-      await requireWebsiteQualification(tx, website, initial, surface);
+      await requireWebsiteQualification(tx, website, preview, surface);
     }
     const row = await findTicket(tx, website, ref, true);
-    if (surface?.websiteQualification) requireSameWebsiteTicket(initial, row);
+    if (surface?.websiteQualification) requireSameWebsiteTicket(preview, row);
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
     const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
