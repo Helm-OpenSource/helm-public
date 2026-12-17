@@ -9,6 +9,7 @@ const { dbMock, auditMock, serviceGovernanceMock } = vi.hoisted(() => {
     enterpriseObservationProgram: {
       create: vi.fn(),
       findFirst: vi.fn(),
+      update: vi.fn(),
       updateMany: vi.fn(),
     },
     dataAssetCatalogEntry: {
@@ -52,6 +53,7 @@ import {
   completeObservationSourceRun,
   createEnterpriseObservationProgram,
   registerObservationSource,
+  renewEnterpriseObservationProgram,
   revokeEnterpriseObservationProgram,
 } from "./observation.service";
 
@@ -795,6 +797,152 @@ describe("Stage 1 observation runtime", () => {
     expect(dbMock.observationSource.updateMany).toHaveBeenCalledTimes(1);
     expect(dbMock.observationSourceRun.updateMany).toHaveBeenCalledTimes(1);
     expect(auditMock.writeAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  describe("program renewal", () => {
+    const renewedExpiry = new Date("2036-08-01T00:00:00.000Z");
+    const renewal = (overrides: Record<string, unknown> = {}) => ({
+      workspaceId: "workspace-1",
+      programId: "program-1",
+      expectedAuthorizationVersion: 1,
+      expectedExpiresAt: expiresAt,
+      expiresAt: renewedExpiry,
+      reason: "Business authorization renewed",
+      actorName: "Owner",
+      actorUserId: "owner-1",
+      now,
+      ...overrides,
+    });
+    const expectNoWrite = () => {
+      expect(dbMock.enterpriseObservationProgram.update).not.toHaveBeenCalled();
+      expect(dbMock.enterpriseObservationProgram.updateMany).not.toHaveBeenCalled();
+      expect(dbMock.observationSource.updateMany).not.toHaveBeenCalled();
+      expect(dbMock.observationSourceRun.updateMany).not.toHaveBeenCalled();
+      expect(auditMock.writeAuditLog).not.toHaveBeenCalled();
+    };
+
+    it("extends only the expiry in place, after locking the row, with one audit on the same client", async () => {
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValue(program());
+      dbMock.enterpriseObservationProgram.update.mockResolvedValue(
+        program({ expiresAt: renewedExpiry }),
+      );
+
+      const renewed = await renewEnterpriseObservationProgram(renewal());
+
+      expect(renewed).toMatchObject({ id: "program-1", authorizationVersion: 1, expiresAt: renewedExpiry });
+      expect(dbMock.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        dbMock.membership.findUnique.mock.invocationCallOrder[0],
+      );
+      expect(dbMock.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(
+        dbMock.enterpriseObservationProgram.findFirst.mock.invocationCallOrder[0],
+      );
+      expect(dbMock.enterpriseObservationProgram.update).toHaveBeenCalledWith({
+        where: { id: "program-1" },
+        data: { expiresAt: renewedExpiry },
+      });
+      // Sources, runs and the authorization version are untouched.
+      expect(dbMock.enterpriseObservationProgram.updateMany).not.toHaveBeenCalled();
+      expect(dbMock.observationSource.updateMany).not.toHaveBeenCalled();
+      expect(dbMock.observationSourceRun.updateMany).not.toHaveBeenCalled();
+      expect(auditMock.writeAuditLog).toHaveBeenCalledTimes(1);
+      expect(auditMock.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actorType: ActorType.USER,
+          userId: "owner-1",
+          actionType: "ENTERPRISE_OBSERVATION_RENEWED",
+          targetId: "program-1",
+          payload: expect.objectContaining({
+            reason: "Business authorization renewed",
+            authorizationVersion: 1,
+            previousExpiresAt: expiresAt,
+            expiresAt: renewedExpiry,
+            renewedWhileExpired: false,
+          }),
+        }),
+        { client: dbMock },
+      );
+    });
+
+    it("renews a program whose window has already passed, and records that it had", async () => {
+      const later = new Date("2026-09-01T00:00:00.000Z");
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValue(program());
+      dbMock.enterpriseObservationProgram.update.mockResolvedValue(
+        program({ expiresAt: renewedExpiry }),
+      );
+
+      await renewEnterpriseObservationProgram(renewal({ now: later }));
+
+      expect(auditMock.writeAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payload: expect.objectContaining({ renewedWhileExpired: true }),
+        }),
+        { client: dbMock },
+      );
+    });
+
+    it("refuses anyone but an ACTIVE workspace owner, re-checked inside the transaction", async () => {
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValue(program());
+      dbMock.membership.findUnique.mockResolvedValueOnce({ role: "ADMIN", status: "ACTIVE" });
+      await expect(renewEnterpriseObservationProgram(renewal())).rejects.toMatchObject({
+        reasons: ["workspace_owner_required"],
+      });
+      dbMock.membership.findUnique.mockResolvedValueOnce({ role: "OWNER", status: "INACTIVE" });
+      await expect(renewEnterpriseObservationProgram(renewal())).rejects.toMatchObject({
+        reasons: ["workspace_policy_access_lost"],
+      });
+      dbMock.membership.findUnique.mockResolvedValueOnce(null);
+      await expect(renewEnterpriseObservationProgram(renewal())).rejects.toMatchObject({
+        reasons: ["workspace_policy_access_lost"],
+      });
+      await expect(renewEnterpriseObservationProgram(renewal({ actorUserId: " " }))).rejects.toThrow(
+        /一把手/,
+      );
+      expectNoWrite();
+    });
+
+    it("refuses a missing, revoked or changed program and any expiry that does not move later", async () => {
+      const cases: Array<[Record<string, unknown> | null, Record<string, unknown>, string]> = [
+        [null, {}, "program_not_found"],
+        [{ status: "REVOKED", revokedAt: now, revokedByRef: "owner-1", revocationReason: "Withdrawn" }, {}, "program_not_active"],
+        [{ status: "DRAFT" }, {}, "program_not_active"],
+        [{ authorizationVersion: 2 }, {}, "program_authorization_version_changed"],
+        [{ expiresAt: new Date("2026-09-01T00:00:00.000Z") }, {}, "program_expiry_changed"],
+        [{}, { expiresAt }, "renewal_must_extend_expiry"],
+        [{}, { expiresAt: new Date("2026-07-20T00:00:00.000Z") }, "renewal_must_extend_expiry"],
+        [{}, { expiresAt: new Date("2026-08-15T00:00:00.000Z"), now: new Date("2026-09-01T00:00:00.000Z") }, "renewal_expiry_not_in_future"],
+      ];
+      for (const [stored, overrides, reason] of cases) {
+        dbMock.enterpriseObservationProgram.findFirst.mockResolvedValueOnce(stored === null ? null : program(stored));
+        await expect(renewEnterpriseObservationProgram(renewal(overrides))).rejects.toMatchObject({ reasons: [reason] });
+      }
+      dbMock.$queryRaw.mockResolvedValueOnce([]);
+      await expect(renewEnterpriseObservationProgram(renewal())).rejects.toMatchObject({ reasons: ["program_not_found"] });
+      expectNoWrite();
+    });
+
+    it("validates the request before opening a transaction", async () => {
+      for (const [overrides, reasons] of [
+        [{ reason: "  " }, ["renewal_reason_required"]],
+        [{ expectedAuthorizationVersion: 0 }, ["expected_authorization_version_invalid"]],
+        [{ expectedAuthorizationVersion: 1.5 }, ["expected_authorization_version_invalid"]],
+        [{ expiresAt: new Date(Number.NaN) }, ["authorization_window_invalid"]],
+      ] as const) {
+        await expect(renewEnterpriseObservationProgram(renewal(overrides))).rejects.toMatchObject({ reasons });
+      }
+      expect(dbMock.$transaction).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("refuses a repeated renewal read from the old expiry, even with the same target", async () => {
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValue(
+        program({ expiresAt: renewedExpiry }),
+      );
+
+      await expect(renewEnterpriseObservationProgram(renewal())).rejects.toMatchObject({
+        reasons: ["program_expiry_changed"],
+      });
+      expectNoWrite();
+    });
   });
 
   it("keeps a terminal source receipt immutable and does not emit a second audit", async () => {

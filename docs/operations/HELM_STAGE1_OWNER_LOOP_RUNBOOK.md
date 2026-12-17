@@ -238,6 +238,33 @@ UI 已可完成该流程。
 调用 `revokeEnterpriseObservationProgram`，记录撤销人、原因和时间。撤销后新运行必须
 fail closed；已完成回执不重写。
 
+### 授权续期
+
+调用 `renewEnterpriseObservationProgram`，由 ACTIVE 的工作区 OWNER 原地延长 `expiresAt`。
+调用方带上读到的 `authorizationVersion` 和 `expiresAt` 作比对，不一致即拒绝；新到期时间必须
+晚于当前值且在未来。计划 id、授权引用、范围和 `authorizationVersion` 都不变，已登记的来源
+继续挂在原计划下，已完成回执仍然有效。已撤销的计划不能续期。两个基于同一读数的续期并发时只有
+一个成功，另一个报 `program_expiry_changed`；调用方丢失响应后要先重新读取再决定是否重试。
+操作台和命令行走同一个 OWNER 入口 `renewObservationProgram`。
+来源对应的数据资产授权有自己的有效期，要另走 `recordDataAssetAuthorizationReceipt` 续期；
+续授权会让资产 version 加 1，之后要重录连接回执和初始化回执，初始化评估才能重新解析回执链。
+外部智能体连接（`ExternalAgentConnection`）的 `expiresAt` 也是独立的，续期计划不会延长它，
+要在连接列表里查看，并按连接的轮换流程更新。
+
+Renewal: an ACTIVE workspace OWNER calls `renewEnterpriseObservationProgram` to extend `expiresAt`
+in place. The caller passes the `authorizationVersion` and `expiresAt` it read; a mismatch is
+refused, and the new expiry must be later than the current one and in the future. The program id,
+authorization ref, scope and `authorizationVersion` are unchanged, so registered sources stay bound
+and completed receipts stay valid. A revoked program cannot be renewed. Of two concurrent renewals
+read from the same state one lands and the other gets `program_expiry_changed`; a caller that lost
+a response re-reads before retrying. The console and command-line callers use the same OWNER entry
+point, `renewObservationProgram`. The data asset authorization behind a source has its own validity,
+renewed separately through `recordDataAssetAuthorizationReceipt`; that bumps the asset version, after
+which the connection and initialization receipts are recorded again so the initialization assessment
+can resolve its receipt chain. An external agent connection (`ExternalAgentConnection`) also has its own
+`expiresAt`, which renewing the program does not extend; read it from the connection list and update it
+through the connection's rotation flow.
+
 ### 应用回滚
 
 - Dashboard 读侧可独立回滚，不改变持久化真值。

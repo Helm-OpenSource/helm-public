@@ -18,8 +18,9 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 
 import { db } from "@/lib/db";
+import { createEnterpriseObservationProgram } from "@/lib/stage1-owner-loop/observation.service";
 
-import { createCatalogEntryAction, createObservationProgramAction } from "./actions";
+import { createCatalogEntryAction, createObservationProgramAction, renewObservationProgramAction } from "./actions";
 
 const integrationDatabaseUrl = process.env.CAIO_OPERATOR_DATABASE_URL;
 const describeMysql = integrationDatabaseUrl ? describe.sequential : describe.skip;
@@ -106,5 +107,33 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     const audits = await db.auditLog.findMany({ where: { workspaceId }, select: { actionType: true, userId: true } });
     expect(audits.length).toBeGreaterThan(0);
     expect(audits.every((row) => row.userId === owner.id)).toBe(true);
+  });
+
+  it("renews an observation program through the owner entry point with strict CAS and audit", async () => {
+    const startsAt = new Date(Date.now() - 60_000);
+    const expiresAt = new Date(Date.now() + 86_400_000);
+    const program = await createEnterpriseObservationProgram({
+      workspaceId, purpose: "Observe operations for renewal", scopeRefs: ["scope:workspace"],
+      dataCategories: ["operations_aggregate"], startsAt, expiresAt, retentionDays: 90,
+      authorizationRef: `authorization:operator-renewal-${suffix}`, actorName: owner.name, actorUserId: owner.id,
+    });
+    const renewal = {
+      programId: program.id, expectedAuthorizationVersion: program.authorizationVersion,
+      expectedExpiresAt: expiresAt.toISOString(), expiresAt: new Date(expiresAt.getTime() + 10 * 365 * 86_400_000).toISOString(),
+      reason: "Owner renewed the observation authorization",
+    };
+
+    actAs(workspaceId, reviewer);
+    expect(await renewObservationProgramAction(renewal)).toMatchObject({ ok: false, code: "not_owner" });
+    expect(await auditCount("ENTERPRISE_OBSERVATION_RENEWED")).toBe(0);
+
+    actAs(workspaceId, owner);
+    expect(await renewObservationProgramAction(renewal)).toMatchObject({ ok: true, value: { id: program.id, status: "ACTIVE" } });
+    // The same request again holds a stale expiresAt and is refused with a closed code.
+    expect(await renewObservationProgramAction(renewal)).toMatchObject({ ok: false, code: "observation_denied" });
+    expect(await auditCount("ENTERPRISE_OBSERVATION_RENEWED")).toBe(1);
+    expect(await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).toMatchObject({
+      expiresAt: new Date(renewal.expiresAt), authorizationVersion: program.authorizationVersion,
+    });
   });
 });

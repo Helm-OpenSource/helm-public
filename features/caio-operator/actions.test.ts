@@ -22,6 +22,7 @@ const { cacheMock, sessionMock, catalogMock, observationMock, gateMock, question
   observationMock: {
     createEnterpriseObservationProgram: vi.fn(),
     registerObservationSource: vi.fn(),
+    renewEnterpriseObservationProgram: vi.fn(),
   },
   cacheMock: { revalidatePath: vi.fn() },
   sessionMock: { getCurrentWorkspaceSession: vi.fn() },
@@ -70,6 +71,7 @@ import {
   recordCatalogConnectionAction,
   recordCatalogInitializationAction,
   registerObservationSourceAction,
+  renewObservationProgramAction,
 } from "./actions";
 import { summarizeOperationResult } from "./run-owner-operation";
 
@@ -134,6 +136,11 @@ const catalogCases: readonly Case[] = [
     input: { programId: "program_1", catalogEntryId: "asset_1", sourceKey: "activity", sourceKind: "relational_database",
       accessMode: "read_only_replica", ownerRef: "owner:operations", freshnessSlaMinutes: 10, sensitivity: "confidential",
       authorizationRef: "authorization:1", secretRef: "managed-ref:activity", retentionDays: 90 } },
+  { name: "renewObservationProgram", access: "owner", action: renewObservationProgramAction,
+    service: observationMock.renewEnterpriseObservationProgram, dateFields: ["expectedExpiresAt", "expiresAt"],
+    rejection: [new ObservationAuthorizationDeniedError(["private_denied"]), "observation_denied"],
+    input: { programId: "program_1", expectedAuthorizationVersion: 1, expectedExpiresAt: LATER,
+      expiresAt: "2036-09-22T08:00:00.000Z", reason: "Owner renewed the observation authorization" } },
 ];
 
 const gateRejection = [new CaioInitializationGateStoreError("private gate detail"), "initialization_rejected"] as const;
@@ -265,6 +272,7 @@ describe("session-derived actor name", () => {
   it.each([
     [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, 5],
     [registerObservationSourceAction, observationMock.registerObservationSource, 6],
+    [renewObservationProgramAction, observationMock.renewEnterpriseObservationProgram, 7],
     [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, 0],
   ] as const)("passes actorName from the session (%#)", async (action, service, index) => {
     await action(catalogCases[index].input);

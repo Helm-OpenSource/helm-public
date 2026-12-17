@@ -19,7 +19,8 @@ describe("CAIO operator operation catalog", () => {
     expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key).sort()).toEqual([
       "acceptInitializationGate", "bindQuestionSelection", "createCatalogEntry", "createObservationProgram",
       "recordCatalogAuthorization", "recordCatalogClassification", "recordCatalogConnection", "recordCatalogInitialization",
-      "recordInitializationAssessment", "registerObservationSource", "revokeInitializationGate", "selectOperatingQuestions",
+      "recordInitializationAssessment", "registerObservationSource", "renewObservationProgram", "revokeInitializationGate",
+      "selectOperatingQuestions",
     ]);
   });
 

@@ -907,6 +907,166 @@ export async function revokeEnterpriseObservationProgram(input: {
   return result;
 }
 
+async function assertActiveOwnerInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; actorUserId: string },
+): Promise<void> {
+  const membership = await tx.membership.findUnique({
+    where: {
+      workspaceId_userId: {
+        workspaceId: input.workspaceId,
+        userId: input.actorUserId,
+      },
+    },
+    select: { role: true, status: true },
+  });
+  if (!membership || membership.status !== "ACTIVE") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_policy_access_lost",
+    ]);
+  }
+  if (membership.role !== "OWNER") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_owner_required",
+    ]);
+  }
+}
+
+/**
+ * Extends an ACTIVE program's `expiresAt` in place. The program id,
+ * `authorizationRef`, scope, categories, retention and `authorizationVersion`
+ * are unchanged, so the program's ObservationSources stay bound and the
+ * terminal runs already recorded under this version remain valid evidence.
+ * Renewal is not a reissue: an ObservationSource is unique per workspace and
+ * source key, so a new program could not take over a source without first
+ * revoking the old one, which would stop every source and leave a gap.
+ *
+ * Only an ACTIVE workspace OWNER may renew. The caller states the version and
+ * the expiry it read (`expectedAuthorizationVersion`, `expectedExpiresAt`);
+ * the program row is locked before any read, and a mismatch is refused, so a
+ * renewal can never land on a revoked program or on top of another renewal it
+ * did not see: of two concurrent renewals read from the same state, one lands
+ * and the other gets `program_expiry_changed`. A caller retrying after a lost
+ * response re-reads first. The new expiry must be later than the current one
+ * and in the future.
+ */
+export async function renewEnterpriseObservationProgram(input: {
+  workspaceId: string;
+  programId: string;
+  expectedAuthorizationVersion: number;
+  expectedExpiresAt: Date;
+  expiresAt: Date;
+  reason: string;
+  actorName: string;
+  actorUserId: string;
+  now?: Date;
+  english?: boolean;
+}) {
+  const actorUserId = requireHumanOwner(input);
+  await assertWorkspacePolicyServiceAccess({
+    workspaceId: input.workspaceId,
+    userId: actorUserId,
+    actorType: ActorType.USER,
+    english: input.english ?? false,
+  });
+  const reason = input.reason.trim();
+  const errors: string[] = [];
+  if (!reason) errors.push("renewal_reason_required");
+  if (
+    !Number.isSafeInteger(input.expectedAuthorizationVersion) ||
+    input.expectedAuthorizationVersion < 1
+  ) {
+    errors.push("expected_authorization_version_invalid");
+  }
+  if (
+    !Number.isFinite(input.expectedExpiresAt.getTime()) ||
+    !Number.isFinite(input.expiresAt.getTime())
+  ) {
+    errors.push("authorization_window_invalid");
+  }
+  if (errors.length > 0) throw new ObservationContractError(errors);
+  const now = input.now ?? new Date();
+
+  return runWithWriteConflictRetry(() =>
+    db.$transaction(async (tx) => {
+      await lockObservationProgram(tx, {
+        workspaceId: input.workspaceId,
+        programId: input.programId,
+      });
+      await assertActiveOwnerInTransaction(tx, {
+        workspaceId: input.workspaceId,
+        actorUserId,
+      });
+      const program = await tx.enterpriseObservationProgram.findFirst({
+        where: { id: input.programId, workspaceId: input.workspaceId },
+      });
+      if (!program) {
+        throw new ObservationAuthorizationDeniedError(["program_not_found"]);
+      }
+      if (program.status !== "ACTIVE" || program.revokedAt !== null) {
+        throw new ObservationAuthorizationDeniedError(["program_not_active"]);
+      }
+      if (
+        program.authorizationVersion !== input.expectedAuthorizationVersion
+      ) {
+        throw new ObservationAuthorizationDeniedError([
+          "program_authorization_version_changed",
+        ]);
+      }
+      const currentExpiry = program.expiresAt.getTime();
+      if (currentExpiry !== input.expectedExpiresAt.getTime()) {
+        throw new ObservationAuthorizationDeniedError([
+          "program_expiry_changed",
+        ]);
+      }
+      if (input.expiresAt.getTime() <= currentExpiry) {
+        throw new ObservationContractError(["renewal_must_extend_expiry"]);
+      }
+      if (input.expiresAt.getTime() <= now.getTime()) {
+        throw new ObservationContractError(["renewal_expiry_not_in_future"]);
+      }
+      const validation = validateEnterpriseObservationProgram({
+        ...toProgramContract(program),
+        expiresAt: input.expiresAt.toISOString(),
+      });
+      if (!validation.valid) {
+        throw new ObservationContractError(validation.errors);
+      }
+
+      // The row is locked FOR UPDATE and its state was checked above, so a
+      // plain update by id cannot race another renewal or a revocation.
+      const renewed = await tx.enterpriseObservationProgram.update({
+        where: { id: program.id },
+        data: { expiresAt: input.expiresAt },
+      });
+      await writeAuditLog(
+        {
+          workspaceId: input.workspaceId,
+          userId: actorUserId,
+          actor: input.actorName,
+          actorType: ActorType.USER,
+          actionType: "ENTERPRISE_OBSERVATION_RENEWED",
+          targetType: "EnterpriseObservationProgram",
+          targetId: program.id,
+          summary: input.english
+            ? "Owner extended the observation program's expiry; its sources stay bound"
+            : "一把手已延长观察计划的到期时间，原有来源保持不变",
+          payload: {
+            reason,
+            authorizationRef: program.authorizationRef,
+            authorizationVersion: program.authorizationVersion,
+            previousExpiresAt: program.expiresAt,
+            expiresAt: renewed.expiresAt,
+            renewedWhileExpired: currentExpiry <= now.getTime(),
+          },
+        },
+        { client: tx },
+      );
+      return renewed;
+    }),
+  );
+}
+
 export async function beginObservationSourceRun(input: {
   workspaceId: string;
   sourceKey: string;
