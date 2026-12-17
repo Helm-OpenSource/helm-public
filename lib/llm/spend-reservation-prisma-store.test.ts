@@ -80,17 +80,18 @@ describe("Prisma spend store currency refusal", () => {
       for (const state of ["settled", "unknown", "released"] as const) {
         const { tx, calls } = recordingTx({
           "lLMSpendLedgerEntry.findUnique": { workspaceId: row.workspaceId, periodKey: row.periodKey },
-          "$queryRaw": [{ id: "row" }],
-          "lLMSpendLedgerEntry.findUniqueOrThrow": row,
+          // Both locking reads get this answer; the ledger one reads the row itself.
+          "$queryRaw": [row],
           "lLMSpendPeriodCounter.findUnique": counter,
         });
         const refusal = await transitionSpendInTransaction(tx, usd.workspaceId, usd.attemptRef, state, BigInt(100))
           .catch((error: unknown) => error);
         expect(refusal).toBeInstanceOf(Error);
         expect((refusal as Error).message).toBe("spend_counter_currency_conflict");
-        // The plain read finds the month, the counter is locked, then the ledger row; nothing is written.
+        // The plain read finds the month, the counter is locked, then the ledger row is locked and read; nothing is
+        // written.
         expect(calls).toEqual(["lLMSpendLedgerEntry.findUnique", "$queryRaw LLMSpendPeriodCounter", "$queryRaw LLMSpendLedgerEntry",
-          "lLMSpendLedgerEntry.findUniqueOrThrow", "lLMSpendPeriodCounter.findUnique"]);
+          "lLMSpendPeriodCounter.findUnique"]);
       }
     });
 });

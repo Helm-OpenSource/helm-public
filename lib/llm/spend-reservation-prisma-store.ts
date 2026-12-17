@@ -277,15 +277,20 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       SELECT id FROM LLMSpendPeriodCounter
       WHERE workspaceId = ${located.workspaceId} AND periodKey = ${located.periodKey} FOR UPDATE`;
   }
-  const locked = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM LLMSpendLedgerEntry
+  // The row is read by this locking (current) read itself. The plain read above opened this transaction's snapshot
+  // before the locks, so a later plain read would not see a transition committed in between.
+  const [row] = await tx.$queryRaw<Array<{
+    id: string; workspaceId: string; periodKey: string; periodPolicyVersion: string; state: string;
+    contractVersion: number | null; budgetCurrency: string | null; reservedMicros: bigint;
+    maximumChargeMicros: bigint | null;
+  }>>`
+    SELECT id, workspaceId, periodKey, periodPolicyVersion, state, contractVersion, budgetCurrency, reservedMicros,
+      maximumChargeMicros
+    FROM LLMSpendLedgerEntry
     WHERE workspaceId = ${workspaceId} AND attemptRef = ${attemptRef}
       AND CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
       AND CAST(attemptRef AS BINARY) = CAST(${attemptRef} AS BINARY) FOR UPDATE`;
-  if (locked.length === 0) return "not_reserved";
-  const row = await tx.lLMSpendLedgerEntry.findUniqueOrThrow({
-    where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
-  });
+  if (!row) return "not_reserved";
   // A row committed after the plain read, or moved to another month, was not covered by the counter lock above.
   if (!located || row.workspaceId !== located.workspaceId || row.periodKey !== located.periodKey) {
     throw new Error("spend_counter_transition_conflict");

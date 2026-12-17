@@ -271,11 +271,16 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
       await expect(a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: currency } })).rejects.toThrow();
     }
     const hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    // In a USD month: a CNY price without FX and any other currency are refused by the CHECK.
+    // In a USD month: a CNY price without FX is refused by the CHECK; another budget currency is refused first by
+    // the currency trigger (a BEFORE trigger runs before the CHECK), and by the CHECK where no counter decides it.
     const where = { workspaceId_attemptRef: { workspaceId, attemptRef: "currency-shape" } };
-    for (const data of [{ budgetCurrency: "USD", providerCurrency: "CNY" }, { budgetCurrency: "EUR", providerCurrency: "EUR" }]) {
-      await expect(a.lLMSpendLedgerEntry.update({ where, data })).rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
-    }
+    await expect(a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "USD", providerCurrency: "CNY" } }))
+      .rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
+    await expect(a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "EUR", providerCurrency: "EUR" } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    await expect(a.lLMSpendLedgerEntry.create({ data: { id: randomUUID(),
+      ...record("currency-shape-eur", BigInt(1), "2027-05-currency-shape-eur"), state: "reserved", reservedMicros: BigInt(1),
+      budgetCurrency: "EUR", providerCurrency: "EUR" } })).rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
     // In a CNY month: a CNY budget naming FX or with a USD price is refused by the CHECK, and the CNY price with no
     // FX record is the row the store writes (the old constraint allowed only USD budgets).
     expect(await storeA.reserve({ ...record("currency-shape-cny", BigInt(100), "2027-05-currency-shape-cny"),
@@ -316,12 +321,13 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
   });
 
   it("refuses CNY in a month an older writer opened, and never moves micros between a row and a counter of different currencies", async () => {
-    // The base store opens a counter without naming the currency (the column did not exist), so the row is USD.
+    // The base store opens a counter without naming the currency (the column did not exist), so the row is USD. It
+    // holds nothing yet: the final reconciliation matches every counter with its ledger rows.
     const month = "2027-08-older-writer";
     await a.$executeRaw`INSERT INTO LLMSpendPeriodCounter (id, workspaceId, periodKey, periodPolicyVersion, contractVersion,
-      budgetConfigVersion, budgetMode, budgetLimitMicros, policyApprovalRef, admissionState, reservedMicros, updatedAt)
+      budgetConfigVersion, budgetMode, budgetLimitMicros, policyApprovalRef, admissionState, updatedAt)
       VALUES (${randomUUID()}, ${workspaceId}, ${month}, 'shanghai-month.v1', 2, 7, 'limited', 1000, 'approval:synthetic',
-      'open', 100, CURRENT_TIMESTAMP(3))`;
+      'open', CURRENT_TIMESTAMP(3))`;
     const where = { workspaceId_periodKey: { workspaceId, periodKey: month } };
     expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where })).toMatchObject({ budgetCurrency: "USD" });
     const cny = { ...record("older-month-cny", BigInt(100), month), budgetCurrency: "CNY" as never, providerCurrency: "CNY" as const };
