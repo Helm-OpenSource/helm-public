@@ -731,6 +731,28 @@ jobs:
           after="$(q -e "${state}")" || exit 1
           [ "${after}" = "${before}" ] || { echo "the refused rollback changed the kind ENUM, triggers or migration record" >&2; exit 1; }
 
+      - name: The LLM budget currency rollback refuses while CNY budgets exist and keeps the constraints, the counter column and the migration record
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -uo pipefail
+          MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
+          export MYSQL_PWD
+          q() { docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" mysql --host=127.0.0.1 --protocol=tcp \
+            --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
+          # The signed spend authority suite above leaves CNY-budget workspaces and ledger rows behind.
+          [ "$(q -N -e "SELECT COUNT(*) FROM Workspace WHERE BINARY llmBudgetCurrency = BINARY 'CNY'")" -gt 0 ] || { echo "no CNY budget row to refuse on" >&2; exit 1; }
+          state="SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME IN ('Workspace_llm_budget_currency_check', 'LLMSpendLedgerEntry_v2_shape_check', 'LLMSpendPeriodCounter_budget_currency_check') ORDER BY CONSTRAINT_NAME; SELECT COLUMN_NAME, COLUMN_DEFAULT, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'LLMSpendPeriodCounter' AND COLUMN_NAME = 'budgetCurrency'; SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '20261217120000_llm_spend_budget_currency'"
+          before="$(q -e "${state}")" || exit 1
+          grep -q "CNY" <<<"${before}" || { echo "the budget currency migration is not applied" >&2; exit 1; }
+          if output="$(q <prisma/rollback/20261217_rollback_llm_spend_budget_currency.sql 2>&1)"; then
+            echo "rollback ran although CNY budgets exist" >&2; exit 1
+          fi
+          grep -q 'rollback refused: a workspace declares a CNY LLM budget' <<<"${output}" || { echo "${output}" >&2; exit 1; }
+          after="$(q -e "${state}")" || exit 1
+          grep -q "LLMSpendPeriodCounter_budget_currency_check" <<<"${before}" || { echo "the counter currency constraint is missing" >&2; exit 1; }
+          [ "${after}" = "${before}" ] || { echo "the refused rollback changed a constraint, the counter column or the migration record" >&2; exit 1; }
+
       - name: Remove isolated bootstrap credential on all outcomes
         if: always()
         run: rm -f "${RUNNER_TEMP}/helm-c4-root-password"

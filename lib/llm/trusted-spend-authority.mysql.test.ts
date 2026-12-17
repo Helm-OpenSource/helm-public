@@ -27,7 +27,9 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
   const runtime = new PrismaClient({ datasources: { db: { url: runtimeUrl.toString() } } });
   afterAll(async () => { await Promise.all([a.$disconnect(), b.$disconnect(), runtime.$disconnect()]); });
   const keys = generateKeyPairSync("ed25519");
-  async function fixture(options: { limit?: string; currency?: "USD" | "CNY"; expires?: boolean; validForMs?: number; changeEnvelope?: (kind: string, envelope: Record<string, unknown>) => Record<string, unknown>; wrongSigner?: boolean } = {}) {
+  /** `currency` is the price currency, `budgetCurrency` the budget's (default USD). A CNY price in a USD budget gets a
+   * signed CNY->USD record. */
+  async function fixture(options: { limit?: string; currency?: "USD" | "CNY"; budgetCurrency?: "USD" | "CNY"; expires?: boolean; validForMs?: number; changeEnvelope?: (kind: string, envelope: Record<string, unknown>) => Record<string, unknown>; wrongSigner?: boolean } = {}) {
     const id = `synthetic-${randomUUID()}`, owner = `owner-${randomUUID()}`, grantId = `issuer:${randomUUID()}`;
     const now = new Date(), before = new Date(now.getTime() - 60_000), after = new Date(now.getTime() + (options.validForMs ?? 3_600_000));
     const grant = { id: grantId, workspaceId: id, issuerUserId: owner,
@@ -53,12 +55,13 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     };
     const period = await issue("period", "period:one", "v1", { algorithm: "calendar-month-v1", timezone: "Asia/Shanghai" });
     const price = await issue("price", "price:one", "price-v1", { billing: "input-output-only-v1", provider: "synthetic", model: "synthetic-model", sku: "text-only", currency: options.currency ?? "USD", input: { numerator: "2", denominator: "1", ceiling: "100" }, output: { numerator: "2", denominator: "1", ceiling: "50" } });
-    const fx = options.currency === "CNY" ? await issue("fx", "fx:one", "fx-v1", { from: "CNY", to: "USD", numerator: "1", denominator: "7" }) : null;
-    const budget = await issue("budget", "approval:one", "budget-v1", { configVersion: 1, mode: "limited", limitMicros: options.limit ?? "100", currency: "USD", updatedBy: owner, updatedAt: now.toISOString(), periodRef: period.ref, periodHash: period.hash, priceRef: price.ref, priceHash: price.hash, fxRef: fx?.ref ?? null, fxHash: fx?.hash ?? null });
+    const budgetCurrency = options.budgetCurrency ?? "USD";
+    const fx = options.currency === "CNY" && budgetCurrency === "USD" ? await issue("fx", "fx:one", "fx-v1", { from: "CNY", to: "USD", numerator: "1", denominator: "7" }) : null;
+    const budget = await issue("budget", "approval:one", "budget-v1", { configVersion: 1, mode: "limited", limitMicros: options.limit ?? "100", currency: budgetCurrency, updatedBy: owner, updatedAt: now.toISOString(), periodRef: period.ref, periodHash: period.hash, priceRef: price.ref, priceHash: price.hash, fxRef: fx?.ref ?? null, fxHash: fx?.hash ?? null });
     await a.$executeRaw`INSERT INTO Workspace
       (id,name,slug,updatedAt,llmBudgetMode,llmMonthlyBudgetMicros,llmBudgetEnforcementMode,llmBudgetPeriodPolicyVersion,llmBudgetConfigVersion,
        llmBudgetApprovalRef,llmBudgetUpdatedBy,llmBudgetUpdatedAt,llmBudgetCurrency,llmBudgetPriceBookRef,llmBudgetFxPolicyRef)
-      VALUES (${id},'Synthetic registry workspace',${id},${now},'limited',${BigInt(options.limit ?? "100")},'enforce','v1',1,${budget.ref},${owner},${now},'USD',${price.ref},${fx?.ref ?? null})`;
+      VALUES (${id},'Synthetic registry workspace',${id},${now},'limited',${BigInt(options.limit ?? "100")},'enforce','v1',1,${budget.ref},${owner},${now},${budgetCurrency},${price.ref},${fx?.ref ?? null})`;
     await a.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt) VALUES (${randomUUID()},${id},${owner},'OWNER','ACTIVE',${now})`;
     const config = { expectedPeriodPolicyVersion: "v1", trustedIssuerGrants: { [grantId]: grant.contentHash } };
     const input = { workspaceId: id, operationRef: `operation:${randomUUID()}`, attemptRef: `attempt:${randomUUID()}`,
@@ -109,6 +112,17 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     expect(quote.quote.maximumChargeMicros).toBe(BigInt(60));
     await expect(runtime.$transaction((tx)=>port.resolveDispatch({...request,tx,runtime:{provider:"forged",modelId:"synthetic-model"}} as Parameters<typeof port.resolveDispatch>[0]))).rejects.toThrow("dispatch_route_binding_invalid");
     await expect(runtime.$executeRaw`UPDATE LLMSpendIssuerGrant SET contentHash='forged' WHERE id=${f.grantId}`).rejects.toThrow();
+  });
+  it("stores a CNY budget declaration, and the runtime still refuses it before writing anything", async () => {
+    // The schema accepts CNY; reservation and settlement for it are not part of this change.
+    const f = await fixture({ currency: "CNY", budgetCurrency: "CNY" });
+    expect(await a.workspace.findUniqueOrThrow({ where: { id: f.id }, select: { llmBudgetCurrency: true } }))
+      .toEqual({ llmBudgetCurrency: "CNY" });
+    await expect(runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config)))
+      .rejects.toThrow("budget_not_enforceable");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(0);
+    expect(await a.lLMSpendPeriodCounter.count({ where: { workspaceId: f.id } })).toBe(0);
+    await expect(a.$executeRaw`UPDATE Workspace SET llmBudgetCurrency='EUR' WHERE id=${f.id}`).rejects.toThrow();
   });
   it("refuses expired metadata, case aliases, wrong period and unauthenticated terminal", async () => {
     const expired=await fixture({expires:true});

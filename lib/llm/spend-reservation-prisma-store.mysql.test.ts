@@ -262,6 +262,32 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     }
   });
 
+  it("holds one currency per counter, USD unless set, and accepts only the two currency shapes on a ledger row", async () => {
+    // A counter created by a writer that does not set the currency, as this store does not yet, is USD.
+    expect(await storeA.reserve(record("currency-shape", BigInt(100), "2027-05-currency-shape"))).toBe("reserved");
+    const counterKey = { workspaceId_periodKey: { workspaceId, periodKey: "2027-05-currency-shape" } };
+    expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey })).toMatchObject({ budgetCurrency: "USD" });
+    for (const currency of ["EUR", "usd", "cny", ""]) {
+      await expect(a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: currency } })).rejects.toThrow();
+    }
+    const where = { workspaceId_attemptRef: { workspaceId, attemptRef: "currency-shape" } };
+    const hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    // Refused: a CNY budget naming FX, a CNY budget with a USD price, a CNY price in a USD budget without FX, and
+    // any other currency.
+    for (const data of [
+      { budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: "fx:synthetic", fxSnapshotHash: hash },
+      { budgetCurrency: "CNY", providerCurrency: "USD" },
+      { budgetCurrency: "USD", providerCurrency: "CNY" },
+      { budgetCurrency: "EUR", providerCurrency: "EUR" },
+    ]) {
+      await expect(a.lLMSpendLedgerEntry.update({ where, data })).rejects.toThrow();
+    }
+    // Accepted: a CNY budget with a CNY price and no FX record (the old constraint allowed only USD budgets).
+    await a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "CNY", providerCurrency: "CNY" } });
+    expect(await a.lLMSpendLedgerEntry.findUniqueOrThrow({ where })).toMatchObject({
+      budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null, fxSnapshotHash: null });
+  });
+
   it("rejects NULL in every nullable v2 ledger, CNY FX and breach requirement", async () => {
     const periodKey = "2027-04-null-ledger";
     const attemptRef = "null-ledger";
