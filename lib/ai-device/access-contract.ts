@@ -21,6 +21,7 @@ export const POLICY_SHARED_SCOPES = [
   "tenant.analytics.read",
   "ops.alerts.read",
   "cases.material.list",
+  "seat.call-note.list",
 ] as const;
 export const ALL_SHARED_SCOPES = [...SHARED_BUSINESS_SCOPES, ...POLICY_SHARED_SCOPES] as const;
 export type SharedScope = (typeof ALL_SHARED_SCOPES)[number];
