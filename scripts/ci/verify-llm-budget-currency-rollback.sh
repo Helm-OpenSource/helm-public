@@ -4,7 +4,7 @@
 # Every case migrates its own empty database with `prisma migrate deploy` (no rows from other suites), seeds its own
 # rows, runs the rollback whole through a stop-on-error client and checks what it leaves. A completed rollback must
 # match, column for column, constraint for constraint, a baseline database migrated without this migration.
-#   ok            USD rows only: the rollback completes and matches the baseline; `prisma migrate deploy` then
+#   ok            USD rows only, run through a latin1 client: the rollback completes and matches the baseline; `prisma migrate deploy` then
 #                 re-applies the migration and the schema matches its state before the rollback.
 #   cut_ledger    interrupted by a lock wait timeout after its first ALTER: the migration record is still there, so
 #                 `prisma migrate deploy` reports nothing pending and changes nothing; a rerun completes.
@@ -15,6 +15,9 @@
 #                 the migrated schema; without the row a rerun completes.
 #   race_counter  the same with a CNY counter: the counter's USD-only copy refuses it (3819), so the column and its
 #                 amounts survive.
+#   nocheck_counter  the counter CHECK dropped by hand: a CNY counter is refused by the pre-check; one committed after
+#                 the pre-checks is refused by the USD-only CHECK the rollback adds before dropping the column (3819);
+#                 without it a rerun completes.
 #   ref_workspace, ref_ledger, ref_counter
 #                 only a CNY workspace, only a CNY ledger row or only a CNY counter: refused with its own message
 #                 and nothing changes (after removing the procedure a failed run leaves behind, as documented).
@@ -34,11 +37,16 @@ ROLLBACK=prisma/rollback/20261218_rollback_llm_spend_budget_currency.sql
 : "${CCY_DB_PREFIX:?}" "${CCY_USER:?}" "${CCY_URL_PREFIX:?}" "${CCY_URL_SUFFIX?}"
 [[ -f "${ROLLBACK}" ]] && [[ -d "prisma/migrations/${MIGRATION}" ]] || { echo "run from the repository root" >&2; exit 2; }
 
+# The client character set is pinned: string literals in DDL sent through it take the connection character set, and
+# a client defaulting to latin1 (as the mysql client in the CI container does) would write _latin1 literals. The ok
+# case still runs the rollback once through a latin1 client, to prove the file pins its own character set.
 if [[ -n "${CCY_CONTAINER:-}" ]]; then
-  my() { docker exec -e MYSQL_PWD -i "${CCY_CONTAINER}" mysql --host=127.0.0.1 --protocol=tcp --user="${CCY_USER}" --batch "$@"; }
+  my() { docker exec -e MYSQL_PWD -i "${CCY_CONTAINER}" mysql --host=127.0.0.1 --protocol=tcp --user="${CCY_USER}" --batch \
+    --default-character-set=utf8mb4 "$@"; }
 else
   : "${CCY_SOCKET:?}"
-  my() { mysql --no-defaults --protocol=SOCKET --socket="${CCY_SOCKET}" --user="${CCY_USER}" --batch "$@"; }
+  my() { mysql --no-defaults --protocol=SOCKET --socket="${CCY_SOCKET}" --user="${CCY_USER}" --batch \
+    --default-character-set=utf8mb4 "$@"; }
 fi
 
 WORK="$(mktemp -d)"
@@ -205,12 +213,12 @@ echo "baseline: migrated without ${MIGRATION}"
 # ok
 fresh ok; seed_usd; expect_forward
 FORWARD="$(fingerprint "${DB}")"
-out="$(rollback)" || fail "rollback failed: ${out}"
+out="$(q --default-character-set=latin1 <"${ROLLBACK}" 2>&1)" || fail "rollback through a latin1 client failed: ${out}"
 expect_baseline
 log="$(migrate "${DB}")" || { echo "${log}" >&2; fail "re-apply the migration"; }
 grep -q "${MIGRATION}" <<<"${log}" || { echo "${log}" >&2; fail "deploy did not re-apply the migration"; }
 [[ "$(fingerprint "${DB}")" == "${FORWARD}" ]] || fail "the re-applied schema differs from the first application"
-echo "ok: completed, matches the baseline; migrate deploy re-applied the migration"
+echo "ok: completed through a latin1 client, matches the baseline; migrate deploy re-applied the migration"
 
 # cut_ledger: another session holds the ledger, so the ledger ALTER times out after the Workspace ALTER.
 fresh cut_ledger; seed_usd
@@ -286,6 +294,32 @@ out="$(rollback)" || fail "the rerun without the CNY counter failed: ${out}"
 expect_baseline
 echo "race_counter: the counter copy refused the late CNY counter (3819), column and amount kept; rerun refused, changed nothing; fixing forward restored the migrated schema; without the row it completed"
 
+# nocheck_counter: the counter CHECK was dropped by hand, the column is still there.
+fresh nocheck_counter; seed_usd
+q -e "ALTER TABLE LLMSpendPeriodCounter DROP CHECK LLMSpendPeriodCounter_budget_currency_check" || fail "drop the counter CHECK"
+cny_counter c-cny-nocheck || fail "insert a CNY counter without the CHECK"
+drop_procedure; BEFORE="$(fingerprint "${DB}")"
+if out="$(rollback)"; then fail "the rollback completed over a CNY counter without the CHECK"; fi
+expect_refused 'rollback refused: an LLM spend period counter is not in USD' "${out}"
+q -e "DELETE FROM LLMSpendPeriodCounter WHERE id = 'c-cny-nocheck'" || fail "remove the synthetic CNY counter"
+hold "LLMSpendLedgerEntry READ"
+rollback 120 >"${WORK}/race.out" & runner=$!
+wait_for_blocked_rollback
+cny_counter c-cny-nocheck-late || fail "insert the late CNY counter"
+release
+if wait "${runner}"; then fail "the rollback dropped the column over a late CNY counter without the CHECK"; fi
+out="$(cat "${WORK}/race.out")"
+grep -q "ERROR 3819" <<<"${out}" || fail "expected the added USD-only CHECK to refuse the row, got: ${out}"
+[[ "$(counter_column)" == 1 ]] || fail "the counter column was dropped over a CNY counter"
+[[ "$(one "SELECT CONCAT(budgetCurrency, '/', reservedMicros) FROM LLMSpendPeriodCounter WHERE id = 'c-cny-nocheck-late'")" == CNY/300 ]] \
+  || fail "the CNY counter lost its currency or amount"
+[[ "$(record)" == 1 ]] || fail "the migration record was removed"
+q -e "DELETE FROM LLMSpendPeriodCounter WHERE id = 'c-cny-nocheck-late'" || fail "remove the late CNY counter"
+drop_procedure
+out="$(rollback)" || fail "the rerun without the CNY counter failed: ${out}"
+expect_baseline
+echo "nocheck_counter: without the counter CHECK a CNY counter is refused up front, a late one by the USD-only CHECK the rollback adds (3819) with the column kept; without the row it completed"
+
 # One refusal branch at a time, each with only its own CNY row.
 for c in workspace ledger counter; do
   fresh "ref_${c}"; seed_usd
@@ -303,7 +337,7 @@ for c in workspace ledger counter; do
   echo "ref_${c}: refused with its own message, nothing changed"
 done
 
-for c in baseline ok cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
+for c in baseline ok nocheck_counter cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
   my -e "DROP DATABASE IF EXISTS \`${CCY_DB_PREFIX}${c}\`"
 done
 echo "all rollback cases passed"

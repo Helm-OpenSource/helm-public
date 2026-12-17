@@ -581,7 +581,7 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     const cny = { ...record("currency-guard-cny", BigInt(300), periodKey), budgetCurrency: "CNY", providerCurrency: "CNY" };
     // The schema would store this as a CNY ledger row next to a USD counter.
     await expect(storeA.reserve(cny as unknown as Parameters<typeof storeA.reserve>[0]))
-      .rejects.toThrow("budget_currency_unsupported");
+      .rejects.toThrow(/^spend_budget_currency_unsupported$/u);
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, attemptRef: "currency-guard-cny" } })).toBe(0);
     expect(await a.lLMSpendPeriodCounter.count({ where: { workspaceId, periodKey } })).toBe(0);
     expect(await a.lLMSpendPeriodCompatibility.count({ where: { workspaceId, periodKey } })).toBe(0);
@@ -602,13 +602,13 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     };
     await a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "CNY", providerCurrency: "CNY" } });
     for (const transition of transitions) {
-      await expect(transition()).rejects.toThrow("spend_budget_currency_unsupported");
+      await expect(transition()).rejects.toThrow(/^spend_budget_currency_unsupported$/u);
       await unchanged();
     }
     await a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "USD", providerCurrency: "USD" } });
     await a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: "CNY" } });
     for (const transition of transitions) {
-      await expect(transition()).rejects.toThrow("spend_budget_currency_unsupported");
+      await expect(transition()).rejects.toThrow(/^spend_budget_currency_unsupported$/u);
       await unchanged();
     }
     await a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: "USD" } });
