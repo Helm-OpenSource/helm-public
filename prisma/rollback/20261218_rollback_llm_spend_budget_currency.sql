@@ -2,10 +2,10 @@
 -- client (`mysql --batch --default-character-set=utf8mb4`, never `--force`). Roll the application back first so no
 -- new CNY row is admitted meanwhile.
 --
--- Privileges of the identity running it, on this database: SELECT, INSERT, DELETE, CREATE, ALTER, CREATE ROUTINE and
--- ALTER ROUTINE. It also relies on automatic_sp_privileges=1 (the default), which grants the creator EXECUTE and
--- ALTER ROUTINE on the procedure; otherwise grant EXECUTE explicitly. Without ALTER ROUTINE the leading
--- DROP PROCEDURE IF EXISTS fails with 1370 once a failed run has left the procedure behind.
+-- Privileges of the identity running it, on this database: SELECT, DELETE, ALTER, CREATE ROUTINE and ALTER ROUTINE.
+-- It also relies on automatic_sp_privileges=1 (the default), which grants the creator EXECUTE on the procedure;
+-- otherwise grant EXECUTE explicitly. Without ALTER ROUTINE the leading DROP PROCEDURE IF EXISTS fails with 1370 on
+-- every run, the first run on a database without the procedure included.
 --
 -- The character set is pinned below: string literals in the re-created CHECK clauses take the connection's
 -- character set, and a latin1 client would leave _latin1 literals where the schema before the migration has
@@ -13,7 +13,8 @@
 --
 -- Refuses while any workspace declares a CNY budget, any ledger row is in a CNY budget or any monthly counter is in
 -- CNY: those rows are spend records, not a cache, and the old schema cannot hold them, so a used CNY budget only
--- fixes forward.
+-- fixes forward, by re-running the migration's two widening statements through
+-- `mysql --batch --default-character-set=utf8mb4` (the migration SQL has no SET NAMES).
 --
 -- Order: narrow first, with each copy validating every row, then drop. Workspace and the ledger go back to USD-only;
 -- the counter's CHECK becomes USD-only (its copy refuses a CNY counter written after the checks); only then are the
