@@ -42,9 +42,9 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  *
  * It also carries read-only queries of state the OWNER sees in the operator console, with the same
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
- * it. The console's inventory confirmation and withdrawal are deliberately NOT offered here: they
- * change what model egress may bind, so a command-line write entry waits for its own security review
- * and an explicit owner release.
+ * it. There is no inventory confirmation or withdrawal entry, here or in the console: both would change
+ * what model egress may bind, so the write entries are deferred until their own security review and an
+ * explicit owner release.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */

@@ -102,13 +102,11 @@ import {
 import { syntheticOperatingQuestionCandidate } from "./caio-operating-question.test-fixtures";
 import { recordCaioProV1CompletionAssessment } from "./caio-pro-completion-store.service";
 import {
-  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
   recordDataAssetClassificationReceipt,
   recordDataAssetConnectionReceipt,
   recordDataAssetInitializationReceipt,
-  withdrawDataAssetInventoryConfirmation,
 } from "./data-asset-catalog.service";
 import {
   beginObservationSourceRun,
@@ -830,7 +828,7 @@ describeMysql(
                     where: { id: receipt.id },
                   });
                 }
-                // Written by the inventory confirmation case, which re-derives the completion gate.
+                // Written by the confirmed-asset case, which re-derives the completion gate.
                 await tx.caioProV1CompletionAssessment.deleteMany({
                   where: { workspaceId: cleanupWorkspaceId },
                 });
@@ -2467,7 +2465,9 @@ describeMysql(
       expect(await db.approvalTask.count({ where: { workspaceId } })).toBe(0);
     });
 
-    it("keeps an accepted G0 current when the owner confirms or withdraws an initialized asset", async () => {
+    // Core has no governed confirmation write yet (the owner entry points are deferred), so these cases set the
+    // stored inventory state directly and prove only the read side: the projection, the status read and replay.
+    it("keeps an accepted G0 current when an initialized asset is stored as confirmed and back as inventoried", async () => {
       await acceptCurrentG0ForP1c("inventory-confirmation", 60_000);
       const statusAt = (offsetMs: number) =>
         getCaioInitializationGateStatus({
@@ -2497,17 +2497,10 @@ describeMysql(
         where: { workspaceId, assetKey: `asset-g0-${suffix}` },
       });
       expect(asset).toMatchObject({ inventoryStatus: "INVENTORIED", initializationStatus: "INITIALIZED" });
-      const request = {
-        workspaceId,
-        assetId: asset.id,
-        expectedVersion: asset.version,
-        reason: "Owner reviewed the initialized inventory",
-        evidenceRefs: [`evidence:g0-inventory-review:${suffix}`],
-        actorName: "CAIO G0 Owner",
-        actorUserId: ownerUserId,
-      };
+      const setInventoryStatus = (inventoryStatus: "CONFIRMED" | "INVENTORIED") =>
+        db.dataAssetCatalogEntry.update({ where: { id: asset.id }, data: { inventoryStatus } });
 
-      await confirmDataAssetInventory(request);
+      await setInventoryStatus("CONFIRMED");
       // The version and the stage receipt chain are untouched, so the initialization receipt still resolves.
       expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({
         inventoryStatus: "CONFIRMED",
@@ -2518,16 +2511,16 @@ describeMysql(
       await expect(statusAt(61_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
       expect(await completionItemsAt(61_600, "confirmed")).toEqual(completeItems);
 
-      await withdrawDataAssetInventoryConfirmation(request);
+      await setInventoryStatus("INVENTORIED");
       expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({
         inventoryStatus: "INVENTORIED",
         version: asset.version,
       });
       await expect(statusAt(62_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
-      expect(await completionItemsAt(62_600, "withdrawn")).toEqual(completeItems);
+      expect(await completionItemsAt(62_600, "inventoried-again")).toEqual(completeItems);
     });
 
-    it("replays recorded G0 evaluations unchanged and never revives an expired G0 when an asset is confirmed", async () => {
+    it("replays recorded G0 evaluations unchanged and never revives an expired G0 when an asset reads confirmed", async () => {
       await acceptCurrentG0ForP1c("inventory-replay", 60_000);
       const statusAt = (offsetMs: number) =>
         getCaioInitializationGateStatus({
@@ -2548,17 +2541,9 @@ describeMysql(
         expect(expiredBefore.status).toBe("stale");
         expect(evidenceExpiredBefore.status).toBe("stale");
 
-        await confirmDataAssetInventory({
-          workspaceId,
-          assetId: asset.id,
-          expectedVersion: asset.version,
-          reason: "Owner reviewed the initialized inventory",
-          evidenceRefs: [`evidence:g0-inventory-replay:${suffix}`],
-          actorName: "CAIO G0 Owner",
-          actorUserId: ownerUserId,
-        });
+        await db.dataAssetCatalogEntry.update({ where: { id: asset.id }, data: { inventoryStatus: "CONFIRMED" } });
 
-        // Confirming revives neither: the same stale verdict, the same reasons.
+        // A confirmed row revives neither: the same stale verdict, the same reasons.
         expect(await statusAt(MANDATE_EXPIRED)).toEqual(expiredBefore);
         expect(await statusAt(EVIDENCE_EXPIRED)).toEqual(evidenceExpiredBefore);
         // Inside both windows the accepted G0 stays accepted.
@@ -2626,18 +2611,8 @@ describeMysql(
           assessment: { assessmentId: legacy.assessmentId, decision: "not_ready", basisHash: legacy.basisHash },
         });
 
-        // A row set to CONFIRMED outside the service projects like an inventoried one, so the accepted G0
-        // still reads accepted: staleness is computed from the current projection, not stored.
-        await withdrawDataAssetInventoryConfirmation({
-          workspaceId,
-          assetId: asset.id,
-          expectedVersion: asset.version,
-          reason: "Owner withdrew",
-          evidenceRefs: [`evidence:g0-inventory-replay:${suffix}`],
-          actorName: "CAIO G0 Owner",
-          actorUserId: ownerUserId,
-        });
-        await db.dataAssetCatalogEntry.update({ where: { id: asset.id }, data: { inventoryStatus: "CONFIRMED" } });
+        // The row is still CONFIRMED (no governed write produces that state yet): it projects like an inventoried
+        // one, so the accepted G0 still reads accepted; staleness is computed from the current projection, not stored.
         await expect(statusAt(64_000)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
         expect(await statusAt(MANDATE_EXPIRED)).toEqual(expiredBefore);
       } finally {

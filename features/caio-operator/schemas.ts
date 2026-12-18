@@ -91,14 +91,6 @@ export const catalogInitializationSchema = z.object({
   reasonCodes: refs,
 }).strict();
 
-// OWNER confirms, or withdraws the confirmation of, ONE inventoried asset; there is no batch form.
-export const catalogInventoryConfirmationSchema = z.object({
-  assetId: ref,
-  expectedVersion: positiveInt(2_147_483_647),
-  reason: text(1000),
-  evidenceRefs: refs.min(1),
-}).strict();
-
 export const createObservationProgramSchema = z.object({
   purpose: text(1000),
   scopeRefs: refs,

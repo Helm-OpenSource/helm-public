@@ -53,18 +53,17 @@ describe("mapCaioOperatorError", () => {
 
 describe("mapInventoryConfirmationError", () => {
   it.each([
-    [new DataAssetCatalogTransitionError(["asset_already_confirmed"]), "already_confirmed"],
-    [new DataAssetCatalogTransitionError(["asset_not_confirmed"]), "not_confirmed"],
-    [new DataAssetCatalogTransitionError(["asset_not_inventoried"]), "not_inventoried"],
     [new DataAssetCatalogTransitionError(["asset_not_found"]), "not_found"],
-    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "version_conflict"],
     [new DataAssetCatalogTransitionError(["workspace_owner_required"]), "forbidden"],
     [new DataAssetCatalogTransitionError(["workspace_policy_access_lost"]), "forbidden"],
     [new DataAssetCatalogTransitionError(["signed_in_human_actor_required"]), "forbidden"],
     [new WorkspaceServiceGovernanceError("private policy detail"), "forbidden"],
-    // Anything without exactly one known reason keeps the catalog-wide codes.
-    [new DataAssetCatalogContractError(["inventory_confirmation_reason_required"]), "catalog_rejected"],
-    [new DataAssetCatalogTransitionError(["asset_not_found", "asset_not_confirmed"]), "catalog_rejected"],
+    // Anything without exactly one known reason keeps the catalog-wide codes, including the write-side
+    // reasons: no write entry point reports them any more.
+    [new DataAssetCatalogTransitionError(["asset_not_found", "workspace_owner_required"]), "catalog_rejected"],
+    [new DataAssetCatalogTransitionError(["asset_not_found", "private_reason"]), "catalog_rejected"],
+    [new DataAssetCatalogTransitionError(["asset_already_confirmed"]), "catalog_rejected"],
+    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "catalog_conflict"],
     [new DataAssetCatalogTransitionError(["private_reason"]), "catalog_rejected"],
     [new DataAssetCatalogConflictError(["private_reason"]), "catalog_conflict"],
     [new Error("private sql detail"), "unavailable"],

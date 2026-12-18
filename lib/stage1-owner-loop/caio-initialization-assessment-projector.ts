@@ -562,8 +562,8 @@ export function projectCaioInitializationAssessmentInput(
       return {
         assetRef: asset.id,
         // Owner confirmation is projected as `inventoried`: the gate reaches the same verdict for both, and an
-        // accepted G0 must stay current when the owner confirms or withdraws an asset. The cost is that the gate
-        // input does not show confirmation; read the asset row or its audit for that.
+        // accepted G0 must stay current when an asset moves between the two states. The cost is that the gate
+        // input does not show confirmation; read the asset row for that.
         inventoryStatus: (isInScopeStoredInventoryStatus(asset.inventoryStatus)
           ? "inventoried"
           : asset.inventoryStatus.toLowerCase()) as CaioInitializationAssessmentInput["assets"][number]["inventoryStatus"],

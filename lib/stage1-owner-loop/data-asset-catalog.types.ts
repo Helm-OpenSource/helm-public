@@ -44,7 +44,8 @@ export type DataAssetInventoryStatus =
 
 /**
  * Inventory states in which an asset is in scope. `confirmed` is the stronger
- * state: the workspace owner confirmed an inventoried asset. Readers that
+ * state: the workspace owner confirmed an inventoried asset (its governed
+ * write entry points are deferred; see the requirements doc). Readers that
  * accept an inventoried asset accept a confirmed one; `excluded` stays out of
  * scope. Model egress additionally requires `confirmed` on its own.
  */

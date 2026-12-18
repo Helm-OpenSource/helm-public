@@ -6,7 +6,6 @@ import {
   catalogClassificationSchema,
   catalogConnectionSchema,
   catalogInitializationSchema,
-  catalogInventoryConfirmationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
   recordInitializationAssessmentSchema,
@@ -55,9 +54,6 @@ const validInputs = {
   catalogInitialization: [catalogInitializationSchema, {
     ...stageBase, initializationStatus: "initialized", connectionReceiptRef: "receipt:conn-1", observationRunRefs: ["run:1"],
     schemaMappingRefs: [], companyMemoryRefs: [], temporalContextSnapshotRef: null, reasonCodes: [],
-  }],
-  catalogInventoryConfirmation: [catalogInventoryConfirmationSchema, {
-    assetId: "asset_1", expectedVersion: 3, reason: "Owner reviewed the inventory", evidenceRefs: ["evidence:inventory-review-1"],
   }],
   createObservationProgram: [createObservationProgramSchema, {
     purpose: "Observe operations", scopeRefs: ["scope:workspace"], dataCategories: ["operations_aggregate"],
@@ -124,10 +120,6 @@ describe("CAIO operator schemas", () => {
     expect(createObservationProgramSchema.safeParse({ ...validInputs.createObservationProgram[1], startsAt: "yesterday" }).success).toBe(false);
     expect(createObservationProgramSchema.safeParse({ ...validInputs.createObservationProgram[1], retentionDays: 0 }).success).toBe(false);
     expect(catalogClassificationSchema.safeParse({ ...validInputs.catalogClassification[1], expectedVersion: -1 }).success).toBe(false);
-    const confirmation = validInputs.catalogInventoryConfirmation[1];
-    for (const overrides of [{ expectedVersion: 0 }, { expectedVersion: 1.5 }, { evidenceRefs: [] }, { reason: " " }, { assetId: ["a", "b"] }]) {
-      expect(catalogInventoryConfirmationSchema.safeParse({ ...confirmation, ...overrides }).success).toBe(false);
-    }
   });
 
   it("converts service Date fields", () => {

@@ -11,10 +11,7 @@
  * controlled CLI `npm run caio:governance-operator`. These actions grant no runtime permission and
  * trigger no execution or outbound effect.
  */
-import {
-  CaioOperatorPreconditionError,
-  mapInventoryConfirmationError,
-} from "@/lib/caio-operator/operator-error-codes";
+import { CaioOperatorPreconditionError } from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
   getCaioInitializationGateStatus,
@@ -26,10 +23,8 @@ import {
   selectCaioOperatingQuestions,
 } from "@/lib/stage1-owner-loop/caio-operating-question-store.service";
 import {
-  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
-  withdrawDataAssetInventoryConfirmation,
   recordDataAssetClassificationReceipt,
   recordDataAssetConnectionReceipt,
   recordDataAssetInitializationReceipt,
@@ -47,7 +42,6 @@ import {
   catalogClassificationSchema,
   catalogConnectionSchema,
   catalogInitializationSchema,
-  catalogInventoryConfirmationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
   recordInitializationAssessmentSchema,
@@ -108,26 +102,6 @@ export async function recordCatalogInitializationAction(rawInput: unknown) {
     schema: catalogInitializationSchema,
     rawInput,
     invoke: (ctx, input) => recordDataAssetInitializationReceipt({ ...input, ...actor(ctx) }),
-  });
-}
-
-export async function confirmCatalogInventoryAction(rawInput: unknown) {
-  return runOwnerOperation({
-    access: "owner",
-    schema: catalogInventoryConfirmationSchema,
-    rawInput,
-    invoke: (ctx, input) => confirmDataAssetInventory({ ...input, ...actor(ctx) }),
-    mapError: mapInventoryConfirmationError,
-  });
-}
-
-export async function withdrawCatalogInventoryConfirmationAction(rawInput: unknown) {
-  return runOwnerOperation({
-    access: "owner",
-    schema: catalogInventoryConfirmationSchema,
-    rawInput,
-    invoke: (ctx, input) => withdrawDataAssetInventoryConfirmation({ ...input, ...actor(ctx) }),
-    mapError: mapInventoryConfirmationError,
   });
 }
 

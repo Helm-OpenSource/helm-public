@@ -10,10 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  */
 
 import { db } from "@/lib/db";
-import {
-  confirmDataAssetInventory,
-  createDataAssetCatalogEntry,
-} from "@/lib/stage1-owner-loop/data-asset-catalog.service";
+import { createDataAssetCatalogEntry } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 
 import { runCaioGovernanceOperation, type CaioGovernanceOperationKey } from "./governance-operator";
 
@@ -130,10 +127,8 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(read(ownerId, { assetId })).resolves.toEqual({
       ok: true, value: { assetId, inventoryStatus: "INVENTORIED", version: 1 },
     });
-    await confirmDataAssetInventory({
-      workspaceId, assetId, expectedVersion: 1, reason: "Owner reviewed", evidenceRefs: [`evidence:cli-${suffix}`],
-      actorName: "CAIO owner", actorUserId: ownerId,
-    });
+    // Core has no governed confirmation write yet (deferred), so the fixture sets the stored state directly.
+    await db.dataAssetCatalogEntry.update({ where: { id: assetId }, data: { inventoryStatus: "CONFIRMED" } });
     await expect(read(ownerId, { assetId })).resolves.toEqual({
       ok: true, value: { assetId, inventoryStatus: "CONFIRMED", version: 1 },
     });
@@ -153,7 +148,7 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     expect(JSON.stringify(crossed)).not.toContain(foreignId);
     await expect(read(ownerId, { assetId: `missing-${suffix}` })).resolves.toMatchObject({ ok: false, code: "not_found" });
 
-    // Only the explicit confirmation above wrote an audit row; the reads wrote none.
-    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore + 1);
+    // The reads wrote no audit row.
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore);
   });
 });
