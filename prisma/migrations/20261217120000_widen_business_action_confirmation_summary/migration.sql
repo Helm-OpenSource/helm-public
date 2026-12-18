@@ -1,0 +1,3 @@
+ALTER TABLE `BusinessActionConfirmation`
+  MODIFY COLUMN `summary` VARCHAR(1024) NOT NULL,
+  ALGORITHM=INPLACE, LOCK=NONE;
