@@ -1,3 +1,4 @@
+import { WorkspaceServiceGovernanceError } from "@/lib/auth/service-governance";
 import { CaioInitializationGateStoreError } from "@/lib/stage1-owner-loop/caio-initialization-gate-store.service";
 import { CaioOperatingQuestionStoreError } from "@/lib/stage1-owner-loop/caio-operating-question-store.service";
 import {
@@ -25,6 +26,9 @@ export const CAIO_OPERATOR_ERROR_CODES = [
   "initialization_rejected",
   "catalog_rejected",
   "catalog_conflict",
+  // Read-only asset inventory query: one closed code per refusal.
+  "not_found",
+  "forbidden",
   "observation_rejected",
   "observation_denied",
   "g0_not_accepted",
@@ -65,6 +69,27 @@ export function mapCaioOperatorError(error: unknown): CaioOperatorErrorCode {
     return error.reasons.some((reason) => SELECTION_CONFLICT_REASONS.has(reason)) ? "selection_conflict" : "selection_rejected";
   }
   return "unavailable";
+}
+
+const INVENTORY_CONFIRMATION_CODES: Readonly<Record<string, CaioOperatorErrorCode>> = {
+  asset_not_found: "not_found",
+  workspace_owner_required: "forbidden",
+  workspace_policy_access_lost: "forbidden",
+  signed_in_human_actor_required: "forbidden",
+};
+
+/**
+ * The read-only query of an asset's inventory confirmation state reports one closed code per
+ * refusal instead of the catalog-wide ones. Anything else falls back to mapCaioOperatorError.
+ */
+export function mapInventoryConfirmationError(error: unknown): CaioOperatorErrorCode {
+  if (error instanceof WorkspaceServiceGovernanceError) return "forbidden";
+  if (error instanceof DataAssetCatalogTransitionError) {
+    const codes = new Set(error.reasons.map((reason) => INVENTORY_CONFIRMATION_CODES[reason]));
+    const [code] = codes;
+    if (codes.size === 1 && code) return code;
+  }
+  return mapCaioOperatorError(error);
 }
 
 const MESSAGES: Readonly<Record<CaioOperatorErrorCode, { zh: string; en: string }>> = {
@@ -119,6 +144,14 @@ const MESSAGES: Readonly<Record<CaioOperatorErrorCode, { zh: string; en: string 
   goal_ledger_conflict: {
     zh: "目标台账的链头已被其它写入更新，请重新读取链头后再试。",
     en: "The goal ledger head changed concurrently. Read the head again and retry.",
+  },
+  not_found: {
+    zh: "本工作区没有这条资产。",
+    en: "No such asset in this workspace.",
+  },
+  forbidden: {
+    zh: "只有在职的工作区所有者可执行此操作。",
+    en: "Only an active workspace owner can perform this operation.",
   },
   unavailable: {
     zh: "暂时无法完成，请稍后重试。",

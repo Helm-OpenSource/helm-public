@@ -37,7 +37,7 @@ export type CaioOperatorAccess = "owner" | "principal_bound";
 
 const SUMMARY_FIELDS = [
   "id", "mandateId", "stopId", "assetId", "programId", "sourceId", "receiptId", "assessmentId",
-  "status", "state", "version", "outcome", "replayed",
+  "status", "state", "inventoryStatus", "version", "outcome", "replayed",
   // Goal ledger writes: seq and digests only.
   "seq", "entryHash", "documentHash", "appended",
 ] as const;

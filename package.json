@@ -90,7 +90,7 @@
     "test:api-user-fields:mysql": "vitest run lib/auth/api-user-fields.mysql.test.ts lib/auth/page-person-fields.mysql.test.ts lib/auth/activity-record-access.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false",
     "test:caio-context-memory:mysql": "vitest run lib/caio-context-broker/context-broker.mysql.test.ts lib/caio-enterprise-memory/enterprise-memory.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false",
     "test:caio-audit-state:mysql": "vitest run lib/caio-audit-state/audit-state.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false",
-    "test:caio-operator:mysql": "vitest run features/caio-operator/actions.mysql.test.ts lib/caio-operator/governance-operator.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false",
+    "test:caio-operator:mysql": "node -e \"const u=process.env.CAIO_OPERATOR_DATABASE_URL;if(!u||process.env.DATABASE_URL!==u){console.error('test:caio-operator:mysql requires CAIO_OPERATOR_DATABASE_URL and an equal DATABASE_URL; refusing to skip.');process.exit(2)}\" && vitest run features/caio-operator/actions.mysql.test.ts lib/caio-operator/governance-operator.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false",
     "billing:credit-operator": "node --import tsx --import ./scripts/node-hooks/allow-server-only.mjs scripts/billing-credit-operator.ts",
     "billing:topup-exceptions": "node --import tsx --import ./scripts/node-hooks/allow-server-only.mjs scripts/billing-topup-exceptions.ts",
     "billing:finance-grant": "node --import tsx --import ./scripts/node-hooks/allow-server-only.mjs scripts/billing-finance-grant.ts",

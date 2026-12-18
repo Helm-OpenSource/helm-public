@@ -16,6 +16,7 @@ import {
   suspendCaioMandate,
 } from "@/lib/caio-governance/mandate-store.service";
 import { db } from "@/lib/db";
+import { readDataAssetInventoryConfirmation } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 
 import {
   executeCaioOperation,
@@ -24,7 +25,11 @@ import {
   type CaioOperatorContext,
   type CaioOperatorResult,
 } from "./operation-core";
-import { mapCaioOperatorError, type CaioOperatorErrorCode } from "./operator-error-codes";
+import {
+  mapCaioOperatorError,
+  mapInventoryConfirmationError,
+  type CaioOperatorErrorCode,
+} from "./operator-error-codes";
 import { instant, principalRef, ref, refs, text } from "./schema-primitives";
 
 /**
@@ -34,6 +39,12 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  * operator with database access, never from the web. The services re-check OWNER membership, CEO /
  * guardian bindings and write the audit log inside their own transactions. Registering a record
  * grants no runtime permission and triggers no execution or outbound effect.
+ *
+ * It also carries read-only queries of state the OWNER sees in the operator console, with the same
+ * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
+ * it. There is no inventory confirmation or withdrawal entry, here or in the console: both would change
+ * what model egress may bind, so the write entries are deferred until their own security review and an
+ * explicit owner release.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */
@@ -85,9 +96,15 @@ export const resumeGuardianStopSchema = z.object({
   stopRecordId: ref,
 }).strict();
 
+export const readAssetInventoryConfirmationSchema = z.object({ assetId: ref }).strict();
+
 type GovernanceOperation = Readonly<{
   access: CaioOperatorAccess;
   actor: "owner" | "ceo" | "guardian";
+  /** Read-only: runs without --apply, refuses --apply and writes nothing. */
+  readOnly?: true;
+  /** Closed-code mapper when the operation has its own refusal codes. */
+  mapError?: (error: unknown) => CaioOperatorErrorCode;
   schema: z.ZodTypeAny;
   invoke: (ctx: CaioOperatorContext, input: never) => Promise<unknown>;
   /** Schema-valid example; placeholder refs must be replaced with real references before --apply. */
@@ -103,6 +120,8 @@ const identity = (ctx: CaioOperatorContext) => ({
 function operation<S extends z.ZodTypeAny>(definition: {
   access: CaioOperatorAccess;
   actor: "owner" | "ceo" | "guardian";
+  readOnly?: true;
+  mapError?: (error: unknown) => CaioOperatorErrorCode;
   schema: S;
   invoke: (ctx: CaioOperatorContext, input: z.infer<S>) => Promise<unknown>;
   template: Readonly<Record<string, unknown>>;
@@ -157,6 +176,14 @@ export const CAIO_GOVERNANCE_OPERATIONS = {
     invoke: (ctx, input) => resumeCaioGuardianStop({ ...input, ...identity(ctx) }),
     template: { actorCeoRef: "ceo-primary", stopRecordId: "stop-record-id" },
   }),
+  readAssetInventoryConfirmation: operation({
+    access: "owner", actor: "owner", readOnly: true, mapError: mapInventoryConfirmationError,
+    schema: readAssetInventoryConfirmationSchema,
+    invoke: (ctx, input) => readDataAssetInventoryConfirmation({
+      assetId: input.assetId, workspaceId: ctx.workspaceId, actorUserId: ctx.actorUserId, english: ctx.english,
+    }),
+    template: { assetId: "asset-id" },
+  }),
 } as const satisfies Record<string, GovernanceOperation>;
 
 export type CaioGovernanceOperationKey = keyof typeof CAIO_GOVERNANCE_OPERATIONS;
@@ -172,7 +199,7 @@ export function mapCaioGovernanceOperatorError(error: unknown): CaioOperatorErro
 
 /**
  * Runs one governance operation for an explicit actor. Without apply, only access and input are
- * validated and nothing is written. The actor is named by the operator, so every write still passes
+ * validated and nothing is written; a read-only operation runs without apply and never writes. The actor is named by the operator, so every write still passes
  * the services' own membership, binding and audit checks.
  */
 export async function runCaioGovernanceOperation(args: {
@@ -204,13 +231,14 @@ export async function runCaioGovernanceOperation(args: {
     schema: definition.schema,
     rawInput: args.rawInput,
     invoke: definition.invoke as (ctx: CaioOperatorContext, input: unknown) => Promise<unknown>,
-    mapError: mapCaioGovernanceOperatorError,
-    validateOnly: !args.apply,
+    mapError: definition.mapError ?? mapCaioGovernanceOperatorError,
+    validateOnly: !args.apply && !definition.readOnly,
   });
 }
 
 export type CaioGovernanceCliArgs =
-  | { mode: "template"; operation: CaioGovernanceOperationKey }
+  | { mode: "help" }
+  | { mode: "template"; operation: CaioGovernanceOperationKey; json: boolean }
   | {
     mode: "run";
     operation: CaioGovernanceOperationKey;
@@ -218,8 +246,34 @@ export type CaioGovernanceCliArgs =
     actorUserId: string;
     inputFile: string;
     apply: boolean;
+    json: boolean;
   }
   | { mode: "invalid"; reason: string };
+
+/** Offline usage text: printed for --help without touching the database. */
+export function caioGovernanceCliUsage(): string {
+  const lines = Object.entries(CAIO_GOVERNANCE_OPERATIONS).map(([key, definition]) => {
+    const kind = (definition as GovernanceOperation).readOnly ? "read-only" : "write, needs --apply";
+    return `  ${key.padEnd(34)} actor=${definition.actor} access=${definition.access} (${kind})`;
+  });
+  return [
+    "Controlled CLI for CAIO governance records and OWNER read-only queries.",
+    "",
+    "Usage:",
+    "  npm run caio:governance-operator -- --help",
+    "  npm run caio:governance-operator -- --template=<operation> [--json]",
+    "  npm run caio:governance-operator -- --operation=<operation> --workspace-id=<id> \\",
+    "    --actor-user-id=<id> --input-file=<path.json> [--apply] [--json]",
+    "",
+    "Write operations only validate unless --apply is given. Read-only operations run without",
+    "--apply and refuse it. Results are a closed code or a whitelisted summary; --json prints one",
+    "stable JSON line (the default output is the same line; --json also compacts --template).",
+    "Exit codes: 0 ok, 1 refused or failed, 2 usage error.",
+    "",
+    "Operations:",
+    ...lines,
+  ].join("\n");
+}
 
 export function parseCaioGovernanceCliArgs(argv: readonly string[]): CaioGovernanceCliArgs {
   const get = (name: string) => {
@@ -227,18 +281,27 @@ export function parseCaioGovernanceCliArgs(argv: readonly string[]): CaioGoverna
     return hits.length === 1 ? hits[0].slice(name.length + 3).trim() : hits.length === 0 ? undefined : null;
   };
   const known = new Set(["operation", "template", "workspace-id", "actor-user-id", "input-file"]);
+  const flags = new Set(["--apply", "--json", "--help"]);
   for (const arg of argv) {
-    if (arg === "--apply") continue;
+    if (flags.has(arg)) continue;
     const name = /^--([a-z-]+)=/u.exec(arg)?.[1];
     if (!name || !known.has(name)) return { mode: "invalid", reason: "unknown_argument" };
   }
-  if (argv.filter((arg) => arg === "--apply").length > 1) return { mode: "invalid", reason: "duplicate_argument" };
+  for (const flag of flags) {
+    if (argv.filter((arg) => arg === flag).length > 1) return { mode: "invalid", reason: "duplicate_argument" };
+  }
+  if (argv.includes("--help")) {
+    return argv.length === 1 ? { mode: "help" } : { mode: "invalid", reason: "help_takes_no_other_arguments" };
+  }
+  const json = argv.includes("--json");
 
   const template = get("template");
   if (template !== undefined) {
-    if (template === null || argv.length !== 1) return { mode: "invalid", reason: "template_takes_no_other_arguments" };
+    if (template === null || argv.length !== (json ? 2 : 1)) {
+      return { mode: "invalid", reason: "template_takes_no_other_arguments" };
+    }
     if (!isCaioGovernanceOperationKey(template)) return { mode: "invalid", reason: "unknown_operation" };
-    return { mode: "template", operation: template };
+    return { mode: "template", operation: template, json };
   }
 
   const operationKey = get("operation");
@@ -250,5 +313,9 @@ export function parseCaioGovernanceCliArgs(argv: readonly string[]): CaioGoverna
   }
   if (!operationKey || !workspaceId || !actorUserId || !inputFile) return { mode: "invalid", reason: "missing_argument" };
   if (!isCaioGovernanceOperationKey(operationKey)) return { mode: "invalid", reason: "unknown_operation" };
-  return { mode: "run", operation: operationKey, workspaceId, actorUserId, inputFile, apply: argv.includes("--apply") };
+  const apply = argv.includes("--apply");
+  if (apply && (CAIO_GOVERNANCE_OPERATIONS[operationKey] as GovernanceOperation).readOnly) {
+    return { mode: "invalid", reason: "read_only_operation_takes_no_apply" };
+  }
+  return { mode: "run", operation: operationKey, workspaceId, actorUserId, inputFile, apply, json };
 }
