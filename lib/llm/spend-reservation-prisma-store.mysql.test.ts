@@ -271,12 +271,13 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
       await expect(a.lLMSpendPeriodCounter.update({ where: counterKey, data: { budgetCurrency: currency } })).rejects.toThrow();
     }
     const hash = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-    // In a USD month: a CNY price without FX and any other budget currency are refused by the CHECK.
+    // In a USD month: a CNY price without FX is refused by the CHECK; another budget currency is refused first by
+    // the currency trigger (a BEFORE trigger runs before the CHECK), and by the CHECK where no counter decides it.
     const where = { workspaceId_attemptRef: { workspaceId, attemptRef: "currency-shape" } };
     await expect(a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "USD", providerCurrency: "CNY" } }))
       .rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
     await expect(a.lLMSpendLedgerEntry.update({ where, data: { budgetCurrency: "EUR", providerCurrency: "EUR" } }))
-      .rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
     await expect(a.lLMSpendLedgerEntry.create({ data: { id: randomUUID(),
       ...record("currency-shape-eur", BigInt(1), "2027-05-currency-shape-eur"), state: "reserved", reservedMicros: BigInt(1),
       budgetCurrency: "EUR", providerCurrency: "EUR" } })).rejects.toThrow("LLMSpendLedgerEntry_v2_shape_check");
@@ -334,6 +335,12 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, attemptRef: "older-month-cny" } })).toBe(0);
     expect(await storeA.reserve(record("older-month-usd", BigInt(100), month))).toBe("reserved");
 
+    // A CNY v2 row in this USD month is refused by the database, whoever writes it.
+    await expect(a.lLMSpendLedgerEntry.create({ data: { id: randomUUID(), ...record("stray-cny", BigInt(100), month),
+      state: "reserved", reservedMicros: BigInt(100), budgetCurrency: "CNY", providerCurrency: "CNY" } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, attemptRef: "stray-cny" } })).toBe(0);
+
     // A v1 row has no budget currency and was charged in USD: in a CNY month it never moves micros, in either
     // direction, so the store refuses every transition and changes nothing.
     const cnyMonth = "2027-08-older-writer-cny";
@@ -353,6 +360,58 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
       .toMatchObject({ state: "reserved" });
     // The synthetic v1 row never reached the counter; remove it so the final reconciliation holds.
     await a.lLMSpendLedgerEntry.delete({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: "v1-in-cny-month" } } });
+  });
+
+  // The reservation statements of the store before the counter carried a currency, run raw: it neither writes nor
+  // compares budgetCurrency. Only the pinned increment differs from the current store.
+  const previousStoreReserve = (client: PrismaClient, input: ReturnType<typeof record>,
+    afterLedgerInsert?: () => Promise<void>) => client.$transaction(async (tx) => {
+    await tx.lLMSpendLedgerEntry.create({ data: { id: randomUUID(), ...input, state: "reserved", reservedMicros: input.maximumChargeMicros } });
+    await afterLedgerInsert?.();
+    await tx.$executeRaw`INSERT INTO LLMSpendPeriodCompatibility (id, workspaceId, periodKey, state, createdAt, updatedAt)
+      VALUES (${randomUUID()}, ${input.workspaceId}, ${input.periodKey}, 'open', CURRENT_TIMESTAMP(3), CURRENT_TIMESTAMP(3))
+      ON DUPLICATE KEY UPDATE id = id`;
+    await tx.$queryRaw`SELECT state FROM LLMSpendPeriodCompatibility WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+      AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY) FOR UPDATE`;
+    await tx.$executeRaw`INSERT INTO LLMSpendPeriodCounter (id, workspaceId, periodKey, periodPolicyVersion, contractVersion,
+      budgetConfigVersion, budgetMode, budgetLimitMicros, policyApprovalRef, admissionState, updatedAt)
+      VALUES (${randomUUID()}, ${input.workspaceId}, ${input.periodKey}, ${input.periodPolicyVersion}, 2, ${input.budgetConfigVersion},
+      ${input.budgetMode}, ${input.budgetLimitMicros}, ${input.policyApprovalRef}, 'open', CURRENT_TIMESTAMP(3))
+      ON DUPLICATE KEY UPDATE id = id`;
+    const changed = await tx.$executeRaw`UPDATE LLMSpendPeriodCounter
+      SET reservedMicros = reservedMicros + ${input.maximumChargeMicros}, updatedAt = CURRENT_TIMESTAMP(3)
+      WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+        AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
+        AND contractVersion = 2 AND admissionState = 'open'
+        AND CAST(periodPolicyVersion AS BINARY) = CAST(${input.periodPolicyVersion} AS BINARY)
+        AND budgetConfigVersion = ${input.budgetConfigVersion}
+        AND CAST(budgetMode AS BINARY) = CAST(${input.budgetMode} AS BINARY)
+        AND CAST(policyApprovalRef AS BINARY) = CAST(${input.policyApprovalRef} AS BINARY)
+        AND ((budgetLimitMicros IS NULL AND ${input.budgetLimitMicros} IS NULL) OR budgetLimitMicros = ${input.budgetLimitMicros})
+        AND (budgetMode = 'unlimited' OR CAST(reservedMicros AS DECIMAL(65,0)) + CAST(settledMicros AS DECIMAL(65,0)) +
+          CAST(unknownBoundMicros AS DECIMAL(65,0)) + CAST(invariantBreachBoundMicros AS DECIMAL(65,0)) +
+          ${input.maximumChargeMicros} <= budgetLimitMicros)`;
+    if (changed !== 1) throw new Error("synthetic_previous_store_refused");
+    return "reserved" as const;
+  });
+
+  it("refuses the previous store's write into a month the current store opened in another currency", async () => {
+    // A signed approval names one currency, so a CNY month and a USD writer never share an approval reference.
+    const cny = (attemptRef: string, periodKey: string) => ({ ...record(attemptRef, BigInt(100), periodKey),
+      budgetCurrency: "CNY" as never, providerCurrency: "CNY" as const, policyApprovalRef: "approval:synthetic-cny" });
+    const usd = (attemptRef: string, periodKey: string) => ({ ...record(attemptRef, BigInt(100), periodKey),
+      policyApprovalRef: "approval:synthetic-usd" });
+    const month = (periodKey: string) => Promise.all([
+      a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: { workspaceId_periodKey: { workspaceId, periodKey } } }),
+      a.lLMSpendLedgerEntry.findMany({ where: { workspaceId, periodKey } }),
+    ]);
+    // In a month the current store opened in CNY, the previous statements write nothing.
+    expect(await storeA.reserve(cny("mixed-open", "2027-09-mixed"))).toBe("reserved");
+    // Its USD ledger row is refused by the database backstop before the pinned update is reached.
+    await expect(previousStoreReserve(b, usd("mixed-previous", "2027-09-mixed"))).rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    const [counter, rows] = await month("2027-09-mixed");
+    expect(counter).toMatchObject({ budgetCurrency: "CNY", reservedMicros: BigInt(100) });
+    expect(rows.map((row) => row.budgetCurrency)).toEqual(["CNY"]);
   });
 
   it("keeps every month in one currency when reservations in both currencies race to open it", async () => {
@@ -376,6 +435,39 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
       expect([first, second]).toEqual(raced.budgetCurrency === "CNY"
         ? ["reserved", "period_currency_conflict"] : ["period_currency_conflict", "reserved"]);
     }
+  });
+
+  it("deadlocks, every time, two reservations of one month in the previous store's lock order once the triggers exist", async () => {
+    // Why the triggers ship after the code: the previous store writes the ledger row before it locks the counter, and
+    // the ledger trigger's read of the counter is a shared lock. Two such reservations of one month each hold it and
+    // then wait for the other's to write the counter. Stepped so the cycle forms on every run.
+    const periodKey = "2027-11-previous-order";
+    expect(await storeA.reserve(record("previous-order-open", BigInt(100), periodKey))).toBe("reserved");
+    const gate = () => { let open!: () => void; const opened = new Promise<void>((resolve) => { open = resolve; }); return { open, opened }; };
+    const [firstIn, secondIn, firstGo, secondGo] = [gate(), gate(), gate(), gate()];
+    const first = previousStoreReserve(a, record("previous-order-1", BigInt(100), periodKey),
+      async () => { firstIn.open(); await firstGo.opened; });
+    const second = previousStoreReserve(b, record("previous-order-2", BigInt(100), periodKey),
+      async () => { secondIn.open(); await secondGo.opened; });
+    const outcomes = Promise.allSettled([first, second]);
+    await Promise.all([firstIn.opened, secondIn.opened]);
+    firstGo.open();
+    let waiting = false;
+    for (let i = 0; i < 200 && !waiting; i++) {
+      const [row] = await a.$queryRaw<Array<{ waits: bigint }>>`SELECT COUNT(*) AS waits FROM performance_schema.data_lock_waits`;
+      waiting = Number(row?.waits) > 0;
+      if (!waiting) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(waiting).toBe(true);
+    secondGo.open();
+    const settled = await outcomes;
+    const rejected = settled.filter((outcome) => outcome.status === "rejected");
+    expect(rejected).toHaveLength(1);
+    expect(String((rejected[0] as PromiseRejectedResult).reason)).toMatch(/1213|deadlock/iu);
+    expect(settled.filter((outcome) => outcome.status === "fulfilled")).toEqual([{ status: "fulfilled", value: "reserved" }]);
+    expect((await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: { workspaceId_periodKey: { workspaceId, periodKey } } }))
+      .reservedMicros).toBe(BigInt(200));
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId, periodKey } })).toBe(2);
   });
 
   it("rejects NULL in every nullable v2 ledger, CNY FX and breach requirement", async () => {
@@ -682,6 +774,47 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
     expect(await storeB.reserve(record("month-a", BigInt(1_000), "2027-09"))).toBe("conflict");
     expect((await storeA.readTotals({ workspaceId, periodKey: "2027-08" })).reservedMicros).toBe(BigInt(1_000));
     expect((await storeA.readTotals({ workspaceId, periodKey: "2027-09" })).reservedMicros).toBe(BigInt(1_000));
+  });
+
+  it("refuses at the database any write that would put two currencies in one month", async () => {
+    const usdMonth = "2027-12-backstop-usd", cnyMonth = "2027-12-backstop-cny";
+    const counterOf = (periodKey: string) => ({ workspaceId_periodKey: { workspaceId, periodKey } });
+    expect(await storeA.reserve(record("backstop-usd", BigInt(300), usdMonth))).toBe("reserved");
+    expect(await storeA.reserve({ ...record("backstop-cny", BigInt(300), cnyMonth), budgetCurrency: "CNY" as never,
+      providerCurrency: "CNY" as const })).toBe("reserved");
+    // A counter keeps its currency.
+    await expect(a.lLMSpendPeriodCounter.update({ where: counterOf(usdMonth), data: { budgetCurrency: "CNY" } }))
+      .rejects.toThrow("llm_spend_counter_currency_immutable");
+    await expect(a.$executeRaw`UPDATE LLMSpendPeriodCounter SET budgetCurrency = 'USD'
+      WHERE workspaceId = ${workspaceId} AND periodKey = ${cnyMonth}`).rejects.toThrow("llm_spend_counter_currency_immutable");
+    // A v2 ledger row takes the currency of its month's counter, on insert and on update.
+    await expect(a.lLMSpendLedgerEntry.create({ data: { id: randomUUID(), ...record("backstop-cny-in-usd", BigInt(10), usdMonth),
+      state: "reserved", reservedMicros: BigInt(10), budgetCurrency: "CNY", providerCurrency: "CNY" } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    await expect(a.lLMSpendLedgerEntry.update({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: "backstop-cny" } },
+      data: { budgetCurrency: "USD", providerCurrency: "USD" } })).rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    // Known limit: a ledger row written before its month has a counter is not checked, so a direct writer of both
+    // tables can still pair a CNY row with a USD counter. The store never writes in that order (it locks the counter
+    // first); a counter-insert trigger reading the ledger would close this but deadlocks neighbouring months.
+    const orphanMonth = "2027-12-backstop-orphan";
+    await a.lLMSpendLedgerEntry.create({ data: { id: randomUUID(), ...record("backstop-orphan", BigInt(10), orphanMonth),
+      state: "reserved", reservedMicros: BigInt(10), budgetCurrency: "CNY", providerCurrency: "CNY" } });
+    await a.$executeRaw`INSERT INTO LLMSpendPeriodCounter (id, workspaceId, periodKey, periodPolicyVersion, contractVersion,
+      budgetConfigVersion, budgetMode, budgetLimitMicros, policyApprovalRef, admissionState, updatedAt)
+      VALUES (${randomUUID()}, ${workspaceId}, ${orphanMonth}, 'shanghai-month.v1', 2, 7, 'limited', 1000, 'approval:synthetic',
+      'open', CURRENT_TIMESTAMP(3))`;
+    expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterOf(orphanMonth) }))
+      .toMatchObject({ budgetCurrency: "USD" });
+    // Synthetic rows outside the store; remove them so the final reconciliation holds.
+    await a.lLMSpendLedgerEntry.delete({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: "backstop-orphan" } } });
+    await a.lLMSpendPeriodCounter.delete({ where: counterOf(orphanMonth) });
+    // Nothing moved, and same-currency writes still go through.
+    expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterOf(usdMonth) }))
+      .toMatchObject({ budgetCurrency: "USD", reservedMicros: BigInt(300) });
+    expect(await a.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterOf(cnyMonth) }))
+      .toMatchObject({ budgetCurrency: "CNY", reservedMicros: BigInt(300) });
+    expect(await storeB.settle({ workspaceId, attemptRef: "backstop-cny", settledMicros: BigInt(120) })).toBe("settled");
+    expect(await storeB.release({ workspaceId, attemptRef: "backstop-usd" })).toBe("released");
   });
 
   it("rejects out-of-range amounts without writing", async () => {
