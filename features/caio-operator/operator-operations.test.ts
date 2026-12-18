@@ -19,9 +19,17 @@ describe("CAIO operator operation catalog", () => {
     expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key).sort()).toEqual([
       "acceptInitializationGate", "bindQuestionSelection", "createCatalogEntry", "createObservationProgram",
       "recordCatalogAuthorization", "recordCatalogClassification", "recordCatalogConnection", "recordCatalogInitialization",
-      "recordInitializationAssessment", "registerObservationSource", "renewObservationProgram", "revokeInitializationGate",
-      "selectOperatingQuestions",
+      "recordInitializationAssessment", "registerObservationSource", "revokeInitializationGate", "selectOperatingQuestions",
     ]);
+  });
+
+  it("offers no observation program renewal write entry (deferred)", async () => {
+    const actionModule = await import("./actions");
+    const observationModule = await import("@/lib/stage1-owner-loop/observation.service");
+    expect(actionModule).not.toHaveProperty("renewObservationProgramAction");
+    expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key)).not.toContain("renewObservationProgram");
+    expect(schemas).not.toHaveProperty("renewObservationProgramSchema");
+    expect(observationModule).not.toHaveProperty("renewEnterpriseObservationProgram");
   });
 
   it.each(CAIO_OPERATOR_OPERATIONS.map((operation) => [operation.key, operation] as const))(

@@ -127,8 +127,8 @@ export type Stage1OwnerLoopReadout = {
   observation: {
     activePrograms: number;
     /**
-     * Every program, newest expiry first, including expired and revoked ones (read-only), with
-     * what a renewal echoes back: id, authorizationVersion and expiresAt.
+     * Every program, newest expiry first, including expired and revoked ones (read-only), with its
+     * id, authorizationVersion and expiresAt.
      */
     programs: Array<{
       id: string;

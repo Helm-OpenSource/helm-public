@@ -108,7 +108,7 @@ describe("Stage 1 owner-loop dashboard readout", () => {
       ],
     });
 
-    // Expired and revoked programs stay readable, with the id, version and expiry a renewal echoes back.
+    // Expired and revoked programs stay readable, with their id, version and expiry.
     expect(readout.observation.programs).toEqual([
       { id: "program-revoked", status: "REVOKED", state: "revoked", authorizationVersion: 2,
         startsAt: "2026-06-01T00:00:00.000Z", expiresAt: "2026-08-01T00:00:00.000Z" },

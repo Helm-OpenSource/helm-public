@@ -38,8 +38,9 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  *
  * It also carries read-only queries of state the OWNER sees in the operator console, with the same
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
- * it. Observation program renewal is deliberately NOT offered here: it extends an authorization, so a
- * command-line write entry waits for its own security review and an explicit owner release.
+ * it. There is no observation program renewal entry, here or in the console: it would extend an
+ * authorization, so the write entries are deferred until their own security review and an explicit
+ * owner release.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */

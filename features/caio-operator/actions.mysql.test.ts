@@ -18,12 +18,8 @@ vi.mock("@/lib/auth/session", () => ({
 }));
 
 import { db } from "@/lib/db";
-import {
-  createEnterpriseObservationProgram,
-  renewEnterpriseObservationProgram,
-} from "@/lib/stage1-owner-loop/observation.service";
 
-import { createCatalogEntryAction, createObservationProgramAction, renewObservationProgramAction } from "./actions";
+import { createCatalogEntryAction, createObservationProgramAction } from "./actions";
 
 const integrationDatabaseUrl = process.env.CAIO_OPERATOR_DATABASE_URL;
 const describeMysql = integrationDatabaseUrl ? describe.sequential : describe.skip;
@@ -110,91 +106,5 @@ describeMysql("CAIO operator entry points with an isolated MySQL database", () =
     const audits = await db.auditLog.findMany({ where: { workspaceId }, select: { actionType: true, userId: true } });
     expect(audits.length).toBeGreaterThan(0);
     expect(audits.every((row) => row.userId === owner.id)).toBe(true);
-  });
-
-  it("renews an observation program through the owner entry point with strict CAS and audit", async () => {
-    const startsAt = new Date(Date.now() - 60_000);
-    const expiresAt = new Date(Date.now() + 86_400_000);
-    const program = await createEnterpriseObservationProgram({
-      workspaceId, purpose: "Observe operations for renewal", scopeRefs: ["scope:workspace"],
-      dataCategories: ["operations_aggregate"], startsAt, expiresAt, retentionDays: 90,
-      authorizationRef: `authorization:operator-renewal-${suffix}`, actorName: owner.name, actorUserId: owner.id,
-    });
-    const renewal = {
-      programId: program.id, expectedAuthorizationVersion: program.authorizationVersion,
-      expectedExpiresAt: expiresAt.toISOString(), expiresAt: new Date(expiresAt.getTime() + 9 * 365 * 86_400_000).toISOString(),
-      reason: "Owner renewed the observation authorization",
-    };
-
-    actAs(workspaceId, reviewer);
-    expect(await renewObservationProgramAction(renewal)).toMatchObject({ ok: false, code: "not_owner" });
-    expect(await auditCount("ENTERPRISE_OBSERVATION_RENEWED")).toBe(0);
-
-    actAs(workspaceId, owner);
-    expect(await renewObservationProgramAction(renewal)).toMatchObject({
-      ok: true, value: { id: program.id, status: "ACTIVE", expiresAt: renewal.expiresAt },
-    });
-    // The same request again holds a stale expiresAt: a conflict, so the caller re-reads.
-    expect(await renewObservationProgramAction(renewal)).toMatchObject({ ok: false, code: "observation_conflict" });
-    expect(await auditCount("ENTERPRISE_OBSERVATION_RENEWED")).toBe(1);
-    expect(await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).toMatchObject({
-      expiresAt: new Date(renewal.expiresAt), authorizationVersion: program.authorizationVersion,
-    });
-  });
-
-  it("refuses renewing another workspace's program, and an ADMIN or INVITED member the session calls OWNER, with no write", async () => {
-    const other = await db.workspace.create({ data: { name: `CAIO operator renew other ${suffix}`, slug: `caio-operator-renew-other-${suffix}` } });
-    const otherOwner = await db.user.create({ data: { email: `caio-operator-renew-other-${suffix}@example.com`, name: "Other owner" } });
-    await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
-    const expiresAt = new Date(Date.now() + 86_400_000);
-    const programInput = (target: string, actorUserId: string, label: string) => ({
-      workspaceId: target, purpose: "Observe operations for renewal guards", scopeRefs: ["scope:workspace"],
-      dataCategories: ["operations_aggregate"], startsAt: new Date(Date.now() - 60_000), expiresAt, retentionDays: 90,
-      authorizationRef: `authorization:operator-renewal-${label}-${suffix}`, actorName: "Owner", actorUserId,
-    });
-    const foreign = await createEnterpriseObservationProgram(programInput(other.id, otherOwner.id, "foreign"));
-    const own = await createEnterpriseObservationProgram(programInput(workspaceId, owner.id, "own"));
-    const makeMember = async (label: string, role: WorkspaceRole, status: MembershipStatus) => {
-      const user = await db.user.create({ data: { email: `caio-operator-renew-${label}-${suffix}@example.com`, name: label } });
-      await db.membership.create({ data: { workspaceId, userId: user.id, role, status } });
-      return user.id;
-    };
-    const adminId = await makeMember("admin", WorkspaceRole.ADMIN, MembershipStatus.ACTIVE);
-    const invitedId = await makeMember("invited", WorkspaceRole.OWNER, MembershipStatus.INVITED);
-    const request = (programId: string) => ({
-      programId, expectedAuthorizationVersion: 1, expectedExpiresAt: expiresAt.toISOString(),
-      expiresAt: new Date(expiresAt.getTime() + 30 * 86_400_000).toISOString(), reason: "Owner renewed",
-    });
-    const renewals = () => db.auditLog.count({
-      where: { workspaceId: { in: [workspaceId, other.id] }, actionType: "ENTERPRISE_OBSERVATION_RENEWED" },
-    });
-    const before = await renewals();
-
-    // Another workspace's program reads exactly like a missing one.
-    actAs(workspaceId, owner);
-    const crossed = await renewObservationProgramAction(request(foreign.id));
-    expect(crossed).toMatchObject({ ok: false, code: "observation_denied" });
-    expect(JSON.stringify(crossed)).not.toContain(foreign.id);
-    expect(await renewObservationProgramAction(request(`missing-${suffix}`))).toMatchObject({ ok: false, code: "observation_denied" });
-    await expect(renewEnterpriseObservationProgram({
-      ...request(foreign.id), workspaceId, expectedExpiresAt: expiresAt, expiresAt: new Date(expiresAt.getTime() + 1_000),
-      actorName: owner.name, actorUserId: owner.id,
-    })).rejects.toMatchObject({ reasons: ["program_not_found"] });
-
-    // The session claims OWNER; the database says ADMIN (caught in the transaction) or INVITED.
-    actAs(workspaceId, { id: adminId, name: "admin", role: WorkspaceRole.OWNER });
-    expect(await renewObservationProgramAction(request(own.id))).toMatchObject({ ok: false, code: "observation_denied" });
-    await expect(renewEnterpriseObservationProgram({
-      ...request(own.id), workspaceId, expectedExpiresAt: expiresAt, expiresAt: new Date(expiresAt.getTime() + 1_000),
-      actorName: "admin", actorUserId: adminId,
-    })).rejects.toMatchObject({ reasons: ["workspace_owner_required"] });
-    actAs(workspaceId, { id: invitedId, name: "invited", role: WorkspaceRole.OWNER });
-    expect(await renewObservationProgramAction(request(own.id))).toMatchObject({ ok: false, code: "observation_denied" });
-
-    for (const program of [foreign, own]) {
-      expect(await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } }))
-        .toMatchObject({ expiresAt, authorizationVersion: 1, status: "ACTIVE" });
-    }
-    expect(await renewals()).toBe(before);
   });
 });

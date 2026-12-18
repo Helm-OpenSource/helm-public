@@ -511,17 +511,6 @@ export class ObservationContractError extends Error {
   }
 }
 
-/** The caller's read is stale: another operation changed the record first. Re-read, then retry. */
-export class ObservationConflictError extends Error {
-  readonly reasons: string[];
-
-  constructor(reasons: string[]) {
-    super(`Observation record changed concurrently: ${reasons.join(", ")}`);
-    this.name = "ObservationConflictError";
-    this.reasons = reasons;
-  }
-}
-
 export class ObservationAuthorizationDeniedError extends Error {
   readonly reasons: string[];
 
@@ -944,173 +933,16 @@ async function assertActiveOwnerInTransaction(
   }
 }
 
-/** Upper bound for a renewed expiry, counted from the renewal time. */
-export const RENEWAL_MAX_HORIZON_DAYS = 3660;
-const RENEWAL_LONG_HORIZON_DAYS = 365;
-const DAY_MS = 24 * 60 * 60 * 1000;
-
-/**
- * Extends an ACTIVE program's `expiresAt` in place. The program id,
- * `authorizationRef`, scope, categories, retention and `authorizationVersion`
- * are unchanged, so the program's ObservationSources stay bound and the
- * terminal runs already recorded under this version remain valid evidence.
- * Renewal is not a reissue: an ObservationSource is unique per workspace and
- * source key, so a new program could not take over a source without first
- * revoking the old one, which would stop every source and leave a gap.
- *
- * Only an ACTIVE workspace OWNER may renew. The caller states the version and
- * the expiry it read (`expectedAuthorizationVersion`, `expectedExpiresAt`);
- * the program row is locked before any read, and a mismatch is refused, so a
- * renewal can never land on a revoked program or on top of another renewal it
- * did not see: of two concurrent renewals read from the same state, one lands
- * and the other gets `program_expiry_changed` (an ObservationConflictError). A
- * caller retrying after a lost response re-reads first.
- *
- * Only a program that has not yet expired can be renewed: once `expiresAt`
- * has passed, the authorization lapsed and a new program is created instead,
- * so no renewal silently closes a gap in which nothing was authorized. The new
- * expiry must be later than the current one (hence in the future) and at most
- * RENEWAL_MAX_HORIZON_DAYS ahead; a renewal more than a year ahead is marked
- * `longHorizon` in the audit. Because revocation bumps the version and only
- * an ACTIVE program can be renewed, a renewable program always has
- * `authorizationVersion` 1. The audit keeps the reason's length only, never
- * the free-form text.
- */
-export async function renewEnterpriseObservationProgram(input: {
-  workspaceId: string;
-  programId: string;
-  expectedAuthorizationVersion: number;
-  expectedExpiresAt: Date;
-  expiresAt: Date;
-  reason: string;
-  actorName: string;
-  actorUserId: string;
-  now?: Date;
-  english?: boolean;
-}) {
-  const actorUserId = requireHumanOwner(input);
-  await assertWorkspacePolicyServiceAccess({
-    workspaceId: input.workspaceId,
-    userId: actorUserId,
-    actorType: ActorType.USER,
-    english: input.english ?? false,
-  });
-  const reason = input.reason.trim();
-  const errors: string[] = [];
-  if (!reason) errors.push("renewal_reason_required");
-  if (
-    !Number.isSafeInteger(input.expectedAuthorizationVersion) ||
-    input.expectedAuthorizationVersion < 1
-  ) {
-    errors.push("expected_authorization_version_invalid");
-  }
-  if (
-    !Number.isFinite(input.expectedExpiresAt.getTime()) ||
-    !Number.isFinite(input.expiresAt.getTime())
-  ) {
-    errors.push("authorization_window_invalid");
-  }
-  if (errors.length > 0) throw new ObservationContractError(errors);
-  const now = input.now ?? new Date();
-
-  return runWithWriteConflictRetry(() =>
-    db.$transaction(async (tx) => {
-      await lockObservationProgram(tx, {
-        workspaceId: input.workspaceId,
-        programId: input.programId,
-      });
-      await assertActiveOwnerInTransaction(tx, {
-        workspaceId: input.workspaceId,
-        actorUserId,
-      });
-      const program = await tx.enterpriseObservationProgram.findFirst({
-        where: { id: input.programId, workspaceId: input.workspaceId },
-      });
-      if (!program) {
-        throw new ObservationAuthorizationDeniedError(["program_not_found"]);
-      }
-      if (program.status !== "ACTIVE" || program.revokedAt !== null) {
-        throw new ObservationAuthorizationDeniedError(["program_not_active"]);
-      }
-      if (
-        program.authorizationVersion !== input.expectedAuthorizationVersion
-      ) {
-        throw new ObservationConflictError([
-          "program_authorization_version_changed",
-        ]);
-      }
-      const currentExpiry = program.expiresAt.getTime();
-      if (currentExpiry !== input.expectedExpiresAt.getTime()) {
-        throw new ObservationConflictError(["program_expiry_changed"]);
-      }
-      if (currentExpiry <= now.getTime()) {
-        throw new ObservationAuthorizationDeniedError(["program_expired"]);
-      }
-      // Later than an unexpired expiry, hence also later than now.
-      if (input.expiresAt.getTime() <= currentExpiry) {
-        throw new ObservationContractError(["renewal_must_extend_expiry"]);
-      }
-      if (
-        input.expiresAt.getTime() >
-        now.getTime() + RENEWAL_MAX_HORIZON_DAYS * DAY_MS
-      ) {
-        throw new ObservationContractError(["renewal_expiry_too_far"]);
-      }
-      const validation = validateEnterpriseObservationProgram({
-        ...toProgramContract(program),
-        expiresAt: input.expiresAt.toISOString(),
-      });
-      if (!validation.valid) {
-        throw new ObservationContractError(validation.errors);
-      }
-
-      // The row is locked FOR UPDATE and its state was checked above; the
-      // workspace stays in the write condition as well.
-      const renewed = await tx.enterpriseObservationProgram.update({
-        where: { id: program.id, workspaceId: input.workspaceId },
-        data: { expiresAt: input.expiresAt },
-      });
-      await writeAuditLog(
-        {
-          workspaceId: input.workspaceId,
-          userId: actorUserId,
-          actor: input.actorName,
-          actorType: ActorType.USER,
-          actionType: "ENTERPRISE_OBSERVATION_RENEWED",
-          targetType: "EnterpriseObservationProgram",
-          targetId: program.id,
-          summary: input.english
-            ? "Owner extended the observation program's expiry; its sources stay bound"
-            : "一把手已延长观察计划的到期时间，原有来源保持不变",
-          payload: {
-            // Free text may carry personal data: only its length (an unkeyed digest of short text can be guessed back).
-            reasonLength: reason.length,
-            authorizationRef: program.authorizationRef,
-            authorizationVersion: program.authorizationVersion,
-            previousExpiresAt: program.expiresAt,
-            expiresAt: renewed.expiresAt,
-            longHorizon:
-              input.expiresAt.getTime() - now.getTime() >
-              RENEWAL_LONG_HORIZON_DAYS * DAY_MS,
-          },
-        },
-        { client: tx },
-      );
-      return renewed;
-    }),
-  );
-}
-
 /** Rows the read-only program listing returns at most, newest first. */
 export const OBSERVATION_PROGRAM_LISTING_LIMIT = 50;
 
 /**
  * Read-only: the workspace's observation programs, newest first, including
- * expired and revoked ones, with what a renewal must echo back (id,
- * `authorizationVersion` as `version`, `expiresAt`). Same authority as the
- * owner console: an ACTIVE workspace OWNER, re-checked in the read
- * transaction. `state` is derived at `now`: active, not_started, expired,
- * revoked or inactive.
+ * expired and revoked ones, with id, `authorizationVersion` as `version` and
+ * `expiresAt`. Same authority as the owner console: an ACTIVE workspace
+ * OWNER, re-checked in the read transaction. `state` is derived at `now`:
+ * active, not_started, expired, revoked or inactive. In-place renewal has no
+ * write entry point (deferred); an expired program is replaced by a new one.
  */
 export async function listEnterpriseObservationPrograms(input: {
   workspaceId: string;

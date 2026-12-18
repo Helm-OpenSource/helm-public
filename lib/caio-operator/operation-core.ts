@@ -40,7 +40,7 @@ const SUMMARY_FIELDS = [
   "status", "state", "version", "outcome", "replayed",
   // Goal ledger writes: seq and digests only.
   "seq", "entryHash", "documentHash", "appended",
-  // Observation program reads and renewal: the expiry the caller must echo back on renewal.
+  // Observation program reads: each program's expiry.
   "expiresAt",
 ] as const;
 // Service results wrap their records one level deep; only these wrappers are expanded.

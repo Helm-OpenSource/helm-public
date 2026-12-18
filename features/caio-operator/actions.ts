@@ -11,10 +11,7 @@
  * controlled CLI `npm run caio:governance-operator`. These actions grant no runtime permission and
  * trigger no execution or outbound effect.
  */
-import {
-  CaioOperatorPreconditionError,
-  mapObservationRenewalError,
-} from "@/lib/caio-operator/operator-error-codes";
+import { CaioOperatorPreconditionError } from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
   getCaioInitializationGateStatus,
@@ -34,7 +31,6 @@ import {
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import {
   createEnterpriseObservationProgram,
-  renewEnterpriseObservationProgram,
   registerObservationSource,
 } from "@/lib/stage1-owner-loop/observation.service";
 
@@ -48,7 +44,6 @@ import {
   catalogInitializationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
-  renewObservationProgramSchema,
   recordInitializationAssessmentSchema,
   registerObservationSourceSchema,
   revokeInitializationGateSchema,
@@ -116,16 +111,6 @@ export async function createObservationProgramAction(rawInput: unknown) {
     schema: createObservationProgramSchema,
     rawInput,
     invoke: (ctx, input) => createEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
-  });
-}
-
-export async function renewObservationProgramAction(rawInput: unknown) {
-  return runOwnerOperation({
-    access: "owner",
-    schema: renewObservationProgramSchema,
-    rawInput,
-    invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
-    mapError: mapObservationRenewalError,
   });
 }
 
