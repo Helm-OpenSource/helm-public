@@ -61,7 +61,8 @@ export async function createGovernedDashScopeUsageCollector(provided: {
       for (const r of [price, ...(fx ? [fx] : [])]) if (r.grant.validUntil <= clock.now || authorityDate(r.envelope.validUntil) <= clock.now) refuse("usage_price_expired");
       const existing = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM LLMTrustedUsageEvidence WHERE workspaceId=${call.workspaceId} AND providerIdempotencyKey=${call.providerIdempotencyKey}`;
       if (existing.length) refuse("usage_evidence_already_exists");
-      return { quoteHash: claim.ledger.quoteHash, price, fx, leaseRemainingMs: claim.row.dispatchLeaseExpiresAt!.getTime() - clock.now.getTime() };
+      return { quoteHash: claim.ledger.quoteHash, budgetCurrency: claim.ledger.budgetCurrency, price, fx,
+        leaseRemainingMs: claim.row.dispatchLeaseExpiresAt!.getTime() - clock.now.getTime() };
     });
   }
 
@@ -76,7 +77,7 @@ export async function createGovernedDashScopeUsageCollector(provided: {
     const outputContentHash = sha256(canonicalJson(exchange.output));
     if (outputContentHash !== sha256(canonicalJson(JSON.parse(decoded.rawOutput)))) refuse("usage_output_binding_invalid");
     const amount = computeMaximumCharge(pinned.price.envelope.payload, pinned.fx?.envelope.payload ?? null,
-      BigInt(decoded.promptTokens), BigInt(decoded.completionTokens));
+      BigInt(decoded.promptTokens), BigInt(decoded.completionTokens), pinned.budgetCurrency);
     if (amount > BigInt(MODEL_GOVERNANCE_PERSISTED_INT_MAX)) refuse("usage_cost_out_of_range");
     await collectorClient.$transaction(async (tx) => {
       const current = await readUsageClaimInTransaction(tx, call.workspaceId, call.providerIdempotencyKey);
