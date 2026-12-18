@@ -312,6 +312,9 @@ describe("parseCaioGovernanceCliArgs", () => {
     expect(usage).toMatch(/readAssetInventoryConfirmation\s+actor=owner access=owner \(read-only\)/);
     expect(usage).toMatch(/readObservationPrograms\s+actor=owner access=owner \(read-only\)/);
     expect(usage).toMatch(/--json/);
+    // The usage text describes the real output: indented by default, one line with --json.
+    expect(usage).toMatch(/default\s+output is indented multi-line JSON/);
+    expect(usage).not.toMatch(/same line/);
     // The help path never reads the database.
     expect(dbMock.membership.findUnique).not.toHaveBeenCalled();
   });
