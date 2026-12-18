@@ -1,0 +1,78 @@
+import { describe, expect, it } from "vitest";
+
+import type { Prisma } from "@prisma/client";
+
+import {
+  reserveSpendInTransaction,
+  SPEND_BUDGET_CURRENCY_UNSUPPORTED,
+  transitionSpendInTransaction,
+} from "./spend-reservation-prisma-store";
+import type { ReserveSpendRecord } from "./spend-reservation";
+
+const HASH = `sha256:${"a".repeat(64)}`;
+const usd: ReserveSpendRecord = {
+  workspaceId: "synthetic-workspace", periodKey: "2027-01", periodPolicyVersion: "shanghai-month.v1",
+  attemptRef: "attempt:synthetic", contractVersion: 2, operationRef: "operation:synthetic",
+  quoteRef: "quote:synthetic", quoteHash: HASH, maximumChargeMicros: BigInt(400),
+  budgetCurrency: "USD", providerCurrency: "USD", budgetConfigVersion: 1,
+  priceBookRef: "price-book:synthetic", priceBookVersion: "v1", priceBookHash: HASH,
+  fxSnapshotRef: null, fxSnapshotHash: null, policyApprovalRef: "approval:synthetic",
+  provenanceState: "complete", budgetMode: "limited", budgetLimitMicros: BigInt(1_000),
+  provider: "synthetic", model: "synthetic-model", expiresAt: new Date("2027-01-01T00:00:00Z"),
+};
+
+/** A transaction client that records every call; `answers` supplies the result of the named ones. */
+function recordingTx(answers: Record<string, unknown>) {
+  const calls: string[] = [];
+  const handler = (path: string): unknown => new Proxy(() => undefined, {
+    get: (_target, key) => handler(path ? `${path}.${String(key)}` : String(key)),
+    apply: () => {
+      calls.push(path);
+      if (!(path in answers)) throw new Error(`unexpected call ${path}`);
+      return Promise.resolve(answers[path]);
+    },
+  });
+  return { tx: handler("") as Prisma.TransactionClient, calls };
+}
+
+const ledgerRow = (budgetCurrency: string | null) => ({
+  ...usd, id: "row", state: "reserved", reservedMicros: BigInt(400), budgetCurrency,
+  providerCurrency: budgetCurrency, contractVersion: budgetCurrency === null ? 1 : 2,
+});
+const counterRow = (budgetCurrency: string) => ({
+  workspaceId: usd.workspaceId, periodKey: usd.periodKey, periodPolicyVersion: usd.periodPolicyVersion,
+  budgetCurrency, reservedMicros: BigInt(400), settledMicros: BigInt(0), unknownBoundMicros: BigInt(0), unknownCalls: 0,
+});
+
+describe("Prisma spend store currency refusal", () => {
+  it("refuses a non-USD reservation with the spend_ error code before touching the transaction", async () => {
+    const { tx, calls } = recordingTx({});
+    const cny = { ...usd, budgetCurrency: "CNY" } as unknown as ReserveSpendRecord;
+    const refusal = await reserveSpendInTransaction(tx, cny).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Error);
+    expect(refusal).not.toBeInstanceOf(RangeError);
+    expect((refusal as Error).message).toBe(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([
+    ["a CNY ledger row", ledgerRow("CNY"), counterRow("USD"), ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow"]],
+    ["a CNY counter", ledgerRow("USD"), counterRow("CNY"),
+      ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow", "lLMSpendPeriodCounter.findUnique"]],
+    ["a v1 row against a CNY counter", ledgerRow(null), counterRow("CNY"),
+      ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow", "lLMSpendPeriodCounter.findUnique"]],
+  ] as const)("refuses settle, unknown and release of %s with the same error, before any write", async (_name, row, counter, reads) => {
+    for (const state of ["settled", "unknown", "released"] as const) {
+      const { tx, calls } = recordingTx({
+        "$queryRaw": [{ id: "row" }],
+        "lLMSpendLedgerEntry.findUniqueOrThrow": row,
+        "lLMSpendPeriodCounter.findUnique": counter,
+      });
+      const refusal = await transitionSpendInTransaction(tx, usd.workspaceId, usd.attemptRef, state, BigInt(100))
+        .catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(Error);
+      expect((refusal as Error).message).toBe(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
+      expect(calls).toEqual(reads);
+    }
+  });
+});

@@ -632,6 +632,11 @@ jobs:
             printf "CREATE USER 'c4_runtime'@'%%' IDENTIFIED BY '%s';\n" "${c4_password}"
             printf "CREATE USER 'c5_writer'@'%%' IDENTIFIED BY '%s';\n" "${c5_writer_password}"
             printf "CREATE USER 'usage_collector'@'%%' IDENTIFIED BY '%s';\n" "${usage_password}"
+            # One empty database per case of the budget currency rollback verification, and one for its
+            # baseline, so no case depends on rows another suite leaves behind.
+            for case_db in baseline ok nocheck_counter cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
+              printf "GRANT ALL PRIVILEGES ON \`helm_ccy_%s\`.* TO '%s'@'%%';\n" "${case_db}" "${HELM_CI_MYSQL_USER}"
+            done
             # Migrations create append-only triggers, which the server refuses
             # under binary logging from a user without SUPER (error 1419).
             # Measured on the pinned mysql:8.4 image: SET_USER_ID no longer
@@ -826,6 +831,18 @@ jobs:
           grep -q 'rollback refused: repayment rows exist; fix forward' <<<"${output}" || { echo "${output}" >&2; exit 1; }
           after="$(q -e "${state}")" || exit 1
           [ "${after}" = "${before}" ] || { echo "the refused rollback changed the kind ENUM, triggers or migration record" >&2; exit 1; }
+
+      - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -uo pipefail
+          MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
+          export MYSQL_PWD
+          # Each case migrates its own empty database through the same credential as DATABASE_URL.
+          CCY_URL_PREFIX="${DATABASE_URL%/*}/" CCY_URL_SUFFIX="?${DATABASE_URL#*\?}" CCY_DB_PREFIX=helm_ccy_ \
+            CCY_USER="${HELM_CI_MYSQL_USER}" CCY_CONTAINER="${HELM_CI_MYSQL_CONTAINER}" \
+            bash scripts/ci/verify-llm-budget-currency-rollback.sh
 
       - name: Remove isolated bootstrap credential on all outcomes
         if: always()

@@ -17,6 +17,14 @@ class Refusal extends Error {
   constructor(readonly reason: RefusalReason) { super(reason); }
 }
 
+/** Thrown, before any write, for a budget currency the runtime does not admit yet: on reservation, and on settle,
+ * unknown or release of a ledger row or counter that is not in USD. */
+export const SPEND_BUDGET_CURRENCY_UNSUPPORTED = "spend_budget_currency_unsupported";
+
+function refuseUnsupportedCurrency(): never {
+  throw new Error(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
+}
+
 function amount(value: bigint, name: string): bigint {
   if (value < BigInt(0) || value > MAX_MICROS) throw new RangeError(`${name}_out_of_range`);
   return value;
@@ -54,6 +62,9 @@ export async function reserveSpendInTransaction(
   tx: Prisma.TransactionClient,
   input: ReserveSpendRecord,
 ): Promise<AtomicReservationResult> {
+  // The schema admits CNY budgets, so no CHECK stops a CNY row next to a USD counter any more. Until the runtime
+  // admits CNY with a currency-matched counter, refuse it here, whatever the caller's types say, before any write.
+  if (input.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   amount(input.maximumChargeMicros, "maximum_charge_micros");
   if (input.budgetLimitMicros !== null) amount(input.budgetLimitMicros, "budget_limit_micros");
   if (!Number.isFinite(input.expiresAt.getTime())) throw new RangeError("expires_at_invalid");
@@ -94,12 +105,19 @@ export async function reserveSpendInTransaction(
   // Prisma findUnique can retain an earlier snapshot and miss the row
   // that a concurrent transaction just committed before our duplicate-
   // key insert resumed.
+  //
+  // Every locking statement below pairs its byte-exact comparison with a plain
+  // equality on the unique key. Bytes that are equal are equal under the
+  // column collation too, so the rows matched do not change; the plain
+  // equality lets MySQL use the key (const or range access) instead of
+  // scanning, and under REPEATABLE READ locking, a whole index.
   const [compatibility] = await tx.$queryRaw<Array<{
     workspaceId: string; periodKey: string; state: string;
   }>>`
     SELECT workspaceId, periodKey, state
     FROM LLMSpendPeriodCompatibility
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
     FOR UPDATE`;
   if (!compatibility || compatibility.workspaceId !== input.workspaceId ||
@@ -123,7 +141,8 @@ export async function reserveSpendInTransaction(
   const changed = await tx.$executeRaw`
     UPDATE LLMSpendPeriodCounter
     SET reservedMicros = reservedMicros + ${input.maximumChargeMicros}, updatedAt = CURRENT_TIMESTAMP(3)
-    WHERE CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
+    WHERE workspaceId = ${input.workspaceId} AND periodKey = ${input.periodKey}
+      AND CAST(workspaceId AS BINARY) = CAST(${input.workspaceId} AS BINARY)
       AND CAST(periodKey AS BINARY) = CAST(${input.periodKey} AS BINARY)
       AND contractVersion = 2 AND admissionState = 'open'
       AND CAST(periodPolicyVersion AS BINARY) = CAST(${input.periodPolicyVersion} AS BINARY)
@@ -236,13 +255,16 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
   if (requestedState === "settled") amount(measured, "settled_micros");
   const locked = await tx.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM LLMSpendLedgerEntry
-    WHERE CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
+    WHERE workspaceId = ${workspaceId} AND attemptRef = ${attemptRef}
+      AND CAST(workspaceId AS BINARY) = CAST(${workspaceId} AS BINARY)
       AND CAST(attemptRef AS BINARY) = CAST(${attemptRef} AS BINARY) FOR UPDATE`;
   if (locked.length === 0) return "not_reserved";
   const row = await tx.lLMSpendLedgerEntry.findUniqueOrThrow({
     where: { workspaceId_attemptRef: { workspaceId, attemptRef } },
   });
   if (row.state !== "reserved") return "not_reserved";
+  // USD only until the runtime admits CNY; a legacy row has no budget currency and is USD by construction.
+  if (row.budgetCurrency !== null && row.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   const bound = row.maximumChargeMicros ?? row.reservedMicros;
   // Resolve the physical counter identity through its existing unicode_ci
   // unique key, then use the returned canonical bytes for the mutation. A
@@ -254,6 +276,7 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     where: { workspaceId_periodKey: { workspaceId: row.workspaceId, periodKey: row.periodKey } },
   });
   if (!counter) throw new Error("spend_counter_transition_conflict");
+  if (counter.budgetCurrency !== "USD") refuseUnsupportedCurrency();
   if (row.contractVersion === 2 && (counter.workspaceId !== row.workspaceId ||
       counter.periodKey !== row.periodKey || counter.periodPolicyVersion !== row.periodPolicyVersion)) {
     throw new Error("spend_counter_transition_conflict");
@@ -271,7 +294,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
           invariantBreachBoundMicros = invariantBreachBoundMicros + ${bound},
           invariantBreachCalls = invariantBreachCalls + 1,
           admissionState = 'invariant_breach', updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -282,7 +306,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, settledMicros = settledMicros + ${measured},
           updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -292,7 +317,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, unknownBoundMicros = unknownBoundMicros + ${bound},
           unknownCalls = unknownCalls + 1, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}
@@ -302,7 +328,8 @@ export async function transitionSpendInTransaction<T extends "settled" | "unknow
     changed = await tx.$executeRaw`
       UPDATE LLMSpendPeriodCounter
       SET reservedMicros = reservedMicros - ${bound}, updatedAt = CURRENT_TIMESTAMP(3)
-      WHERE CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
+      WHERE workspaceId = ${counter.workspaceId} AND periodKey = ${counter.periodKey}
+        AND CAST(workspaceId AS BINARY) = CAST(${counter.workspaceId} AS BINARY)
         AND CAST(periodKey AS BINARY) = CAST(${counter.periodKey} AS BINARY)
         AND CAST(periodPolicyVersion AS BINARY) = CAST(${counter.periodPolicyVersion} AS BINARY)
         AND reservedMicros >= ${bound}`;
