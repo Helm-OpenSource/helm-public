@@ -67,7 +67,7 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     const input = { workspaceId: id, operationRef: `operation:${randomUUID()}`, attemptRef: `attempt:${randomUUID()}`,
       provider: "synthetic", model: "synthetic-model", pricingVersion: "price-v1", maxInputTokens: 20,
       maxOutputTokens: 30, requestedMaxOutputTokens: 10, leaseMs: 30_000 };
-    return { id, owner, grantId, config, input, issue };
+    return { id, owner, grantId, config, input, issue, period, now };
   }
   it("joins actual protected readback with C2 reserve and refuses unregistered roots", async () => {
     const f = await fixture();
@@ -78,25 +78,25 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     const totals = await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } });
     expect(totals.reservedMicros).toBe(BigInt(60));
   });
-  it("only one of two clients crosses budget; forced rollback preserves no ledger", async () => {
-    const f = await fixture();
+  it.each(["USD", "CNY"] as const)("only one of two clients crosses budget; forced rollback preserves no ledger (%s)", async (currency) => {
+    const f = await fixture({ currency, budgetCurrency: currency });
     const results = await Promise.allSettled([a,b].map((client) => client.$transaction((tx) => reserveTrustedSpendInTransaction(tx, { ...f.input, attemptRef: `attempt:${randomUUID()}` }, f.config))));
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(1);
-    const rollback = await fixture();
+    const rollback = await fixture({ currency, budgetCurrency: currency });
     await expect(a.$transaction(async (tx) => { await reserveTrustedSpendInTransaction(tx, rollback.input, rollback.config); throw new Error("synthetic_rollback"); })).rejects.toThrow("synthetic_rollback");
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: rollback.id } })).toBe(0);
     expect(await a.lLMSpendPeriodCounter.count({ where: { workspaceId: rollback.id } })).toBe(0);
   });
-  it("serializes Workspace changes and issuer revocation across separate clients", async () => {
-    const f = await fixture(); let ready!: () => void, release!: () => void;
+  it.each(["USD", "CNY"] as const)("serializes Workspace changes and issuer revocation across separate clients (%s)", async (currency) => {
+    const f = await fixture({ currency, budgetCurrency: currency }); let ready!: () => void, release!: () => void;
     const held = new Promise<void>((r) => { ready = r; }), barrier = new Promise<void>((r) => { release = r; });
     const reservation = a.$transaction(async (tx) => { await reserveTrustedSpendInTransaction(tx, f.input, f.config); ready(); await barrier; }, { timeout: 10_000 });
     await held; let changed = false;
     const update = b.$executeRaw`UPDATE Workspace SET llmBudgetConfigVersion=2 WHERE id=${f.id}`.then(() => { changed = true; });
     await new Promise((r) => setTimeout(r, 80)); expect(changed).toBe(false); release(); await reservation; await update;
     await expect(a.$transaction((tx) => resolveTrustedSpendInTransaction(tx, f.input, f.config))).rejects.toThrow("approval_config_mismatch");
-    const revoke = await fixture();
+    const revoke = await fixture({ currency, budgetCurrency: currency });
     let ready2!: () => void, release2!: () => void;
     const held2 = new Promise<void>((r) => { ready2=r; }), barrier2 = new Promise<void>((r) => { release2=r; });
     const first = a.$transaction(async (tx) => { await resolveTrustedSpendInTransaction(tx,revoke.input,revoke.config); ready2(); await barrier2; }, {timeout:10_000});
@@ -113,27 +113,73 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     await expect(runtime.$transaction((tx)=>port.resolveDispatch({...request,tx,runtime:{provider:"forged",modelId:"synthetic-model"}} as Parameters<typeof port.resolveDispatch>[0]))).rejects.toThrow("dispatch_route_binding_invalid");
     await expect(runtime.$executeRaw`UPDATE LLMSpendIssuerGrant SET contentHash='forged' WHERE id=${f.grantId}`).rejects.toThrow();
   });
-  it("stores a CNY budget declaration, and the runtime still refuses it before writing anything", async () => {
-    // The schema accepts CNY; reservation and settlement for it are not part of this change.
-    const f = await fixture({ currency: "CNY", budgetCurrency: "CNY" });
-    expect(await a.workspace.findUniqueOrThrow({ where: { id: f.id }, select: { llmBudgetCurrency: true } }))
-      .toEqual({ llmBudgetCurrency: "CNY" });
-    await expect(runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config)))
-      .rejects.toThrow("budget_not_enforceable");
-    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(0);
-    expect(await a.lLMSpendPeriodCounter.count({ where: { workspaceId: f.id } })).toBe(0);
-    await expect(a.$executeRaw`UPDATE Workspace SET llmBudgetCurrency='EUR' WHERE id=${f.id}`).rejects.toThrow();
-  });
   it("refuses expired metadata, case aliases, wrong period and unauthenticated terminal", async () => {
     const expired=await fixture({expires:true});
     await expect(a.$transaction((tx)=>reserveTrustedSpendInTransaction(tx,expired.input,expired.config))).rejects.toThrow("authority_expired");
-    const f=await fixture({currency:"CNY"});
-    const result=await a.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,f.input,f.config));expect(result.quote.maximumChargeMicros).toBe(BigInt(9));
+    const f=await fixture({currency:"CNY",budgetCurrency:"CNY"});
+    const result=await a.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,f.input,f.config));expect(result.quote.maximumChargeMicros).toBe(BigInt(60));
     await expect(a.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,{...f.input,workspaceId:f.id.toUpperCase()},f.config))).rejects.toThrow();
     await expect(a.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,f.input,{...f.config,expectedPeriodPolicyVersion:"v2"}))).rejects.toThrow("budget_not_enforceable");
     const port=createRegisteredGovernedSpendAuthority(f.config);
     await expect(port.verifyTerminal({} as Parameters<typeof port.verifyTerminal>[0])).rejects.toThrow("trusted_usage_evidence_unavailable");
     expect(await a.lLMSpendLedgerEntry.count({where:{workspaceId:expired.id}})).toBe(0);
+  });
+  it("reserves a CNY budget in CNY micros with no FX and refuses any cross-currency admission", async () => {
+    const cny = await fixture({ currency: "CNY", budgetCurrency: "CNY" });
+    const result = await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, cny.input, cny.config));
+    // 20 input and 10 output units at 2 CNY micros each, unconverted.
+    expect(result.admission).toBe("reserved");
+    expect(result.quote).toMatchObject({ maximumChargeMicros: BigInt(60), budgetCurrency: "CNY", providerCurrency: "CNY",
+      fxSnapshotRef: null, fxSnapshotHash: null });
+    expect(await a.lLMSpendLedgerEntry.findFirstOrThrow({ where: { workspaceId: cny.id } })).toMatchObject({
+      budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null, reservedMicros: BigInt(60) });
+    // A USD-priced CNY budget is refused: a CNY budget is never converted into.
+    const usdPrice = await fixture({ currency: "USD", budgetCurrency: "CNY" });
+    await expect(runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, usdPrice.input, usdPrice.config)))
+      .rejects.toThrow("price_budget_currency_mismatch");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: usdPrice.id } })).toBe(0);
+    // A CNY price in a USD budget converts through the FX record locked at issuance: 60 CNY micros at 1/7, rounded up.
+    const converted = await fixture({ currency: "CNY", budgetCurrency: "USD" });
+    const admitted = await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, converted.input, converted.config));
+    expect(admitted.admission).toBe("reserved");
+    expect(admitted.quote).toMatchObject({ maximumChargeMicros: BigInt(9), budgetCurrency: "USD", providerCurrency: "CNY",
+      fxSnapshotRef: "fx:one" });
+    expect(admitted.quote.fxSnapshotHash).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect(await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: converted.id } }))
+      .toMatchObject({ budgetCurrency: "USD", reservedMicros: BigInt(9) });
+    // The workspace currency column and the signed budget approval must agree.
+    const split = await fixture({ currency: "CNY", budgetCurrency: "CNY" });
+    await a.$executeRaw`UPDATE Workspace SET llmBudgetCurrency='USD' WHERE id=${split.id}`;
+    await expect(runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, split.input, split.config))).rejects.toThrow("approval_config_mismatch");
+    await expect(a.$executeRaw`UPDATE Workspace SET llmBudgetCurrency='EUR' WHERE id=${split.id}`).rejects.toThrow();
+  });
+  it.each(["USD", "CNY"] as const)("in %s, a retried request charges once and a reservation rolled back before any write leaves nothing", async (currency) => {
+    const f = await fixture({ currency, budgetCurrency: currency, limit: "1000" });
+    const first = await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config));
+    expect(first.admission).toBe("reserved");
+    expect(first.quote).toMatchObject({ maximumChargeMicros: BigInt(60), budgetCurrency: currency, providerCurrency: currency });
+    const retry = await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config));
+    expect(retry.admission).toBe("duplicate");
+    const counter = () => a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } });
+    expect(await counter()).toMatchObject({ budgetCurrency: currency, reservedMicros: BigInt(60) });
+    const rolledBack = { ...f.input, attemptRef: `attempt:${randomUUID()}` };
+    await expect(runtime.$transaction(async (tx) => {
+      expect((await reserveTrustedSpendInTransaction(tx, rolledBack, f.config)).admission).toBe("reserved");
+      throw new Error("synthetic_failure_before_provider_request");
+    })).rejects.toThrow("synthetic_failure_before_provider_request");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(1);
+    expect(await counter()).toMatchObject({ budgetCurrency: currency, reservedMicros: BigInt(60) });
+  });
+  it("refuses to switch a period's counter to another currency mid-period", async () => {
+    const f = await fixture({ currency: "USD", budgetCurrency: "USD", limit: "1000" });
+    expect((await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config))).admission).toBe("reserved");
+    // A CNY re-approval is a new budget config version; the period counter is pinned to the USD one.
+    const price = await f.issue("price", "price:cny", "price-v1", { billing: "input-output-only-v1", provider: "synthetic", model: "synthetic-model", sku: "text-only", currency: "CNY", input: { numerator: "2", denominator: "1", ceiling: "100" }, output: { numerator: "2", denominator: "1", ceiling: "50" } });
+    const budget = await f.issue("budget", "approval:cny", "budget-v2", { configVersion: 2, mode: "limited", limitMicros: "1000", currency: "CNY", updatedBy: f.owner, updatedAt: f.now.toISOString(), periodRef: f.period.ref, periodHash: f.period.hash, priceRef: price.ref, priceHash: price.hash, fxRef: null, fxHash: null });
+    await a.$executeRaw`UPDATE Workspace SET llmBudgetConfigVersion=2, llmBudgetApprovalRef=${budget.ref}, llmBudgetCurrency='CNY', llmBudgetPriceBookRef=${price.ref}, llmBudgetFxPolicyRef=NULL WHERE id=${f.id}`;
+    await expect(runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, { ...f.input, attemptRef: `attempt:${randomUUID()}` }, f.config))).rejects.toThrow("period_currency_conflict");
+    expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(1);
+    expect(await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } })).toMatchObject({ budgetCurrency: "USD" });
   });
   it("refuses self-signed unknown keys, signed wrong scope and unknown billable dimensions", async () => {
     for (const options of [
@@ -166,8 +212,8 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     await expect(runtime.$transaction((tx)=>port.resolveDispatch({...req,tx} as Parameters<typeof port.resolveDispatch>[0]))).rejects.toThrow("dispatch_deadline_missing");
   });
 
-  it("preserves a historical ledger month for known and unknown C2 terminal primitives", async () => {
-    const f=await fixture(); const resolved=await runtime.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,f.input,f.config));
+  it.each(["USD", "CNY"] as const)("preserves a historical ledger month for known and unknown C2 terminal primitives (%s)", async (currency) => {
+    const f=await fixture({ currency, budgetCurrency: currency }); const resolved=await runtime.$transaction((tx)=>resolveTrustedSpendInTransaction(tx,f.input,f.config));
     // Historical synthetic seed represents an ALREADY reserved attempt. It is
     // not a fresh C4 admission and supplies no provider usage authentication.
     const oldPeriod="2025-12";
