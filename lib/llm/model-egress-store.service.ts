@@ -2603,10 +2603,12 @@ export async function claimModelRouteDispatch(input: {
           throw new ModelEgressStoreError("spend_budget_policy_not_enforceable");
         }
         const spendPolicy = parsedSpend.declaration;
+        // The route cap is in USD micros, so the quote's maximum is compared with it only once the quote is known to
+        // be in USD (resolveDispatch already refuses any other budget currency).
         if (spend.quote.policyApprovalRef !== spendPolicy.approvalRef ||
             spend.quote.operationRef !== decision.decisionId ||
-            spend.quote.maximumChargeMicros > BigInt(decision.routeSnapshot.maxCostUsdMicros) ||
             spend.quote.budgetCurrency !== "USD" ||
+            spend.quote.maximumChargeMicros > BigInt(decision.routeSnapshot.maxCostUsdMicros) ||
             spend.quote.priceBookVersion !== decision.routeSnapshot.pricingVersion) {
           throw new ModelEgressStoreError("spend_quote_route_or_policy_mismatch");
         }

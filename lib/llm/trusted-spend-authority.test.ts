@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { canonicalAuthorityJson, readSignedAuthority, computeMaximumCharge, monthAt } from "./trusted-spend-authority";
+import { assertAdmissibleCurrencies, canonicalAuthorityJson, readSignedAuthority, computeMaximumCharge, monthAt } from "./trusted-spend-authority";
 
 const keys = generateKeyPairSync("ed25519");
 const publicKey = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
@@ -17,11 +17,35 @@ describe("signed immutable spend metadata contracts", () => {
     expect(() => readSignedAuthority(JSON.stringify({ ...envelope, injected: true }), s.signature, publicKey)).toThrow();
   });
   it("rejects signed unknown dimensions and non-integer FX, retaining conservative rounding", () => {
-    expect(computeMaximumCharge(price, { numerator: "1", denominator: "7", from: "CNY", to: "USD" }, BigInt(3), BigInt(2))).toBe(BigInt(1));
-    expect(() => computeMaximumCharge({ ...price, reasoning: true }, null, BigInt(1), BigInt(1))).toThrow();
-    expect(() => computeMaximumCharge(price, { numerator: "0.14", denominator: "1", from: "CNY", to: "USD" }, BigInt(1), BigInt(1))).toThrow();
-    expect(() => computeMaximumCharge(price, null, BigInt(1), BigInt(1))).toThrow();
-    expect(() => computeMaximumCharge(price, { numerator: "1", denominator: "7", from: "CNY", to: "USD" }, BigInt(101), BigInt(1))).toThrow();
+    expect(computeMaximumCharge(price, { numerator: "1", denominator: "7", from: "CNY", to: "USD" }, BigInt(3), BigInt(2), "USD")).toBe(BigInt(1));
+    expect(() => computeMaximumCharge({ ...price, reasoning: true }, null, BigInt(1), BigInt(1), "USD")).toThrow();
+    expect(() => computeMaximumCharge(price, { numerator: "0.14", denominator: "1", from: "CNY", to: "USD" }, BigInt(1), BigInt(1), "USD")).toThrow();
+    expect(() => computeMaximumCharge(price, null, BigInt(1), BigInt(1), "USD")).toThrow();
+    expect(() => computeMaximumCharge(price, { numerator: "1", denominator: "7", from: "CNY", to: "USD" }, BigInt(101), BigInt(1), "USD")).toThrow();
+  });
+  it("prices a CNY budget in CNY only, with no FX record and no conversion", () => {
+    // 3 input units at 1/3 plus 2 output units at 2/3: 1 + ceil(4/3) = 3 CNY micros.
+    expect(computeMaximumCharge(price, null, BigInt(3), BigInt(2), "CNY")).toBe(BigInt(3));
+    const usdPrice = { ...price, currency: "USD" };
+    expect(computeMaximumCharge(usdPrice, null, BigInt(3), BigInt(2), "USD")).toBe(BigInt(3));
+    expect(() => computeMaximumCharge(price, { numerator: "1", denominator: "7", from: "CNY", to: "USD" }, BigInt(3), BigInt(2), "CNY")).toThrow("fx_unexpected");
+    expect(() => computeMaximumCharge(usdPrice, null, BigInt(3), BigInt(2), "CNY")).toThrow("price_budget_currency_mismatch");
+    expect(() => computeMaximumCharge(usdPrice, { numerator: "7", denominator: "1", from: "USD", to: "CNY" }, BigInt(3), BigInt(2), "CNY")).toThrow("price_budget_currency_mismatch");
+    for (const budget of ["EUR", "cny", "", null, undefined]) {
+      expect(() => computeMaximumCharge(price, null, BigInt(3), BigInt(2), budget)).toThrow("currency_invalid");
+    }
+    expect(() => computeMaximumCharge({ ...price, currency: "EUR" }, null, BigInt(1), BigInt(1), "CNY")).toThrow("billing_unbounded");
+  });
+  it("admits the budget currency with no FX record, or a CNY price in a USD budget with one", () => {
+    expect(assertAdmissibleCurrencies({ budgetCurrency: "CNY", priceCurrency: "CNY", fxRef: null })).toBe("CNY");
+    expect(assertAdmissibleCurrencies({ budgetCurrency: "USD", priceCurrency: "USD", fxRef: null })).toBe("USD");
+    expect(assertAdmissibleCurrencies({ budgetCurrency: "USD", priceCurrency: "CNY", fxRef: "fx:one" })).toBe("USD");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "USD", priceCurrency: "CNY", fxRef: null })).toThrow("fx_binding_invalid");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "CNY", priceCurrency: "CNY", fxRef: "fx:one" })).toThrow("fx_binding_invalid");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "USD", priceCurrency: "USD", fxRef: "fx:one" })).toThrow("fx_binding_invalid");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "CNY", priceCurrency: "USD", fxRef: null })).toThrow("price_budget_currency_mismatch");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "CNY", priceCurrency: "USD", fxRef: "fx:one" })).toThrow("price_budget_currency_mismatch");
+    expect(() => assertAdmissibleCurrencies({ budgetCurrency: "JPY", priceCurrency: "JPY", fxRef: null })).toThrow("currency_invalid");
   });
   it.each(["\n", "\r\n"])("rejects terminal whitespace in signed references %j", (tail) => {
     const sample=signed({...envelope,ref:envelope.ref+tail});
@@ -32,8 +56,8 @@ describe("signed immutable spend metadata contracts", () => {
     expect(()=>readSignedAuthority(sample.json,sample.signature,publicKey)).toThrow("source_receipt_invalid");
   });
   it.each(["\n", "\r\n"])("rejects terminal whitespace in integer rate and FX %j", (tail) => {
-    expect(()=>computeMaximumCharge({...price,input:{...price.input,numerator:"1"+tail}}, {from:"CNY",to:"USD",numerator:"1",denominator:"7"},BigInt(1),BigInt(1))).toThrow("integer_invalid");
-    expect(()=>computeMaximumCharge(price, {from:"CNY",to:"USD",numerator:"1",denominator:"7"+tail},BigInt(1),BigInt(1))).toThrow("integer_invalid");
+    expect(()=>computeMaximumCharge({...price,input:{...price.input,numerator:"1"+tail}}, {from:"CNY",to:"USD",numerator:"1",denominator:"7"},BigInt(1),BigInt(1), "USD")).toThrow("integer_invalid");
+    expect(()=>computeMaximumCharge(price, {from:"CNY",to:"USD",numerator:"1",denominator:"7"+tail},BigInt(1),BigInt(1), "USD")).toThrow("integer_invalid");
   });
   it("uses explicitly issued month policy across local midnight and DST", () => {
     expect(monthAt(new Date("2026-03-31T16:00:00.000Z"), "Asia/Shanghai")).toBe("2026-04");

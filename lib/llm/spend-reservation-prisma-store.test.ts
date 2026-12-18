@@ -21,13 +21,15 @@ const usd: ReserveSpendRecord = {
   provider: "synthetic", model: "synthetic-model", expiresAt: new Date("2027-01-01T00:00:00Z"),
 };
 
-/** A transaction client that records every call; `answers` supplies the result of the named ones. */
+/** A transaction client that records every call (a raw query by the table it reads); `answers` supplies the result
+ * of the named ones. */
 function recordingTx(answers: Record<string, unknown>) {
   const calls: string[] = [];
   const handler = (path: string): unknown => new Proxy(() => undefined, {
     get: (_target, key) => handler(path ? `${path}.${String(key)}` : String(key)),
-    apply: () => {
-      calls.push(path);
+    apply: (_target, _this, args: unknown[]) => {
+      const sql = path === "$queryRaw" ? (args[0] as readonly string[]).join("?") : "";
+      calls.push(sql ? `${path} ${/FROM\s+(\w+)/u.exec(sql)?.[1] ?? "?"}` : path);
       if (!(path in answers)) throw new Error(`unexpected call ${path}`);
       return Promise.resolve(answers[path]);
     },
@@ -45,34 +47,51 @@ const counterRow = (budgetCurrency: string) => ({
 });
 
 describe("Prisma spend store currency refusal", () => {
-  it("refuses a non-USD reservation with the spend_ error code before touching the transaction", async () => {
+  it("refuses a reservation in neither USD nor CNY with the spend_ error code before touching the transaction", async () => {
     const { tx, calls } = recordingTx({});
-    const cny = { ...usd, budgetCurrency: "CNY" } as unknown as ReserveSpendRecord;
-    const refusal = await reserveSpendInTransaction(tx, cny).catch((error: unknown) => error);
+    const eur = { ...usd, budgetCurrency: "EUR" } as unknown as ReserveSpendRecord;
+    const refusal = await reserveSpendInTransaction(tx, eur).catch((error: unknown) => error);
     expect(refusal).toBeInstanceOf(Error);
     expect(refusal).not.toBeInstanceOf(RangeError);
     expect((refusal as Error).message).toBe(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
     expect(calls).toEqual([]);
   });
 
-  it.each([
-    ["a CNY ledger row", ledgerRow("CNY"), counterRow("USD"), ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow"]],
-    ["a CNY counter", ledgerRow("USD"), counterRow("CNY"),
-      ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow", "lLMSpendPeriodCounter.findUnique"]],
-    ["a v1 row against a CNY counter", ledgerRow(null), counterRow("CNY"),
-      ["$queryRaw", "lLMSpendLedgerEntry.findUniqueOrThrow", "lLMSpendPeriodCounter.findUnique"]],
-  ] as const)("refuses settle, unknown and release of %s with the same error, before any write", async (_name, row, counter, reads) => {
-    for (const state of ["settled", "unknown", "released"] as const) {
-      const { tx, calls } = recordingTx({
-        "$queryRaw": [{ id: "row" }],
-        "lLMSpendLedgerEntry.findUniqueOrThrow": row,
-        "lLMSpendPeriodCounter.findUnique": counter,
-      });
-      const refusal = await transitionSpendInTransaction(tx, usd.workspaceId, usd.attemptRef, state, BigInt(100))
-        .catch((error: unknown) => error);
-      expect(refusal).toBeInstanceOf(Error);
-      expect((refusal as Error).message).toBe(SPEND_BUDGET_CURRENCY_UNSUPPORTED);
-      expect(calls).toEqual(reads);
-    }
+  it("locks the fence, then the counter, and refuses another currency in the month before writing a ledger row", async () => {
+    const { tx, calls } = recordingTx({
+      "lLMSpendLedgerEntry.findUnique": null,
+      "$executeRaw": 1,
+      "$queryRaw": [{ workspaceId: usd.workspaceId, periodKey: usd.periodKey, state: "open", budgetCurrency: "USD" }],
+      "lLMSpendPeriodCounter.upsert": counterRow("USD"),
+    });
+    const cny = { ...usd, budgetCurrency: "CNY", providerCurrency: "CNY" } as unknown as ReserveSpendRecord;
+    const refusal = await reserveSpendInTransaction(tx, cny).catch((error: unknown) => error);
+    expect((refusal as Error).message).toBe("period_currency_conflict");
+    expect(calls).toEqual(["lLMSpendLedgerEntry.findUnique", "$executeRaw", "$queryRaw LLMSpendPeriodCompatibility",
+      "lLMSpendPeriodCounter.upsert", "$queryRaw LLMSpendPeriodCounter"]);
   });
+
+  it.each([
+    ["a CNY ledger row against a USD counter", ledgerRow("CNY"), counterRow("USD")],
+    ["a USD ledger row against a CNY counter", ledgerRow("USD"), counterRow("CNY")],
+    ["a v1 row against a CNY counter", ledgerRow(null), counterRow("CNY")],
+  ] as const)("refuses settle, unknown and release of %s, after locking the counter before the row and before any write",
+    async (_name, row, counter) => {
+      for (const state of ["settled", "unknown", "released"] as const) {
+        const { tx, calls } = recordingTx({
+          "lLMSpendLedgerEntry.findUnique": { workspaceId: row.workspaceId, periodKey: row.periodKey },
+          // Both locking reads get this answer; the ledger one reads the row itself.
+          "$queryRaw": [row],
+          "lLMSpendPeriodCounter.findUnique": counter,
+        });
+        const refusal = await transitionSpendInTransaction(tx, usd.workspaceId, usd.attemptRef, state, BigInt(100))
+          .catch((error: unknown) => error);
+        expect(refusal).toBeInstanceOf(Error);
+        expect((refusal as Error).message).toBe("spend_counter_currency_conflict");
+        // The plain read finds the month, the counter is locked, then the ledger row is locked and read; nothing is
+        // written.
+        expect(calls).toEqual(["lLMSpendLedgerEntry.findUnique", "$queryRaw LLMSpendPeriodCounter", "$queryRaw LLMSpendLedgerEntry",
+          "lLMSpendPeriodCounter.findUnique"]);
+      }
+    });
 });
