@@ -12,7 +12,8 @@ import {
   ACTION_REQUESTED,
   BUSINESS_ACTION_ACCESS_TTL,
   BUSINESS_ACTION_RESOURCE,
-  BUSINESS_ACTION_SESSION_TTL,
+  businessSessionEnd,
+  readBusinessActionSessionLimits,
   businessActionDeviceSchemas,
   grantedBusinessCapabilities,
   mintBusinessActionSecret,
@@ -178,9 +179,11 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       ? await readBusinessActionCredentialStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
-    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
+    // An idle session has ended even though its absolute limit is still ahead.
+    const previousLive = previous && !previous.revokedAt && businessSessionEnd(previous, config) > now &&
+      sameGenerations(previous, standing.generations);
     if (previousLive) throw new AiDeviceError("state_conflict");
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + config.sessionSeconds * 1000, standing.notAfter));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
@@ -274,17 +277,23 @@ export async function revokeBusinessActionsOfDepartedMemberInTx(
 
 // Live device sessions by connection, for the connection list.
 export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
-  if (connectionIds.length === 0) return {};
+  const limits = readBusinessActionSessionLimits();
+  if (connectionIds.length === 0 || !limits) return {};
+  const activeSince = new Date(now.getTime() - limits.idleSeconds * 1000);
+  const issuedSince = new Date(now.getTime() - limits.sessionSeconds * 1000);
   // The settings list can predate a connection revocation. Read both states together.
-  const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt">[]>`
-    SELECT deviceGrant.connectionId, deviceGrant.expiresAt
+  const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt" | "issuedAt" | "lastRefreshAt">[]>`
+    SELECT deviceGrant.connectionId, deviceGrant.expiresAt, deviceGrant.issuedAt, deviceGrant.lastRefreshAt
     FROM AiDeviceGrant AS deviceGrant
     JOIN MemberAgentConnection AS connection ON connection.id = deviceGrant.connectionId
     WHERE deviceGrant.connectionId IN (${Prisma.join(connectionIds)})
       AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt > ${now}
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt) > ${activeSince}
+      AND deviceGrant.issuedAt > ${issuedSince}
       AND connection.resourceType = ${BUSINESS_ACTION_RESOURCE} AND connection.status = ${ACTION_APPROVED}
   `;
-  return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
+  // Shown as when the session ends if left alone: absolute end or idle cut-off, whichever is first.
+  return Object.fromEntries(grants.map((grant) => [grant.connectionId, businessSessionEnd(grant, limits).toISOString()]));
 }
 
 export async function refreshBusinessActionDevice(token: string, fixtureTime?: Date): Promise<BusinessActionGrantAnswer | null> {
@@ -296,6 +305,8 @@ export async function refreshBusinessActionDevice(token: string, fixtureTime?: D
     ready: () => true,
     mint: mintBusinessActionSecret,
     accessTtl: BUSINESS_ACTION_ACCESS_TTL,
+    idleSeconds: config.idleSeconds,
+    sessionSeconds: config.sessionSeconds,
     revoke: revokeBusinessGrantInTx,
   }, token, fixtureTime);
 }
@@ -343,13 +354,14 @@ export async function classifyBusinessActionAccessToken(
   const accessDigest = digestAiDeviceSecret(accessToken);
   const grant = await reader.aiDeviceGrant.findUnique({
     where: { accessDigest },
-    select: { id: true, audience: true, revokedAt: true, expiresAt: true, accessExpiresAt: true,
-      connectionId: true, connectionVersion: true, passwordSetAt: true, membershipJoinedAt: true },
+    select: { id: true, audience: true, revokedAt: true, expiresAt: true, accessExpiresAt: true, issuedAt: true,
+      lastRefreshAt: true, connectionId: true, connectionVersion: true, passwordSetAt: true, membershipJoinedAt: true },
   });
   if (!grant || grant.audience !== config.audience) return { ok: false, code: "token_invalid" };
   if (grant.revokedAt) return { ok: false, code: "credential_revoked" };
   const now = await aiDeviceNow(reader, options.now);
-  if (grant.expiresAt <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
+  // Today's limits apply to a session issued under longer ones.
+  if (businessSessionEnd(grant, config) <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
   const row = await reader.memberAgentConnection.findUnique({
     where: { id: grant.connectionId }, select: { ...businessActionStandingColumns, version: true },
   });

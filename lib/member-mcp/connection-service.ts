@@ -33,6 +33,7 @@ import {
   BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
   BUSINESS_ACTION_RESOURCE,
   readBusinessActionAudience,
+  readBusinessActionSessionLimits,
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionApproval,
@@ -684,6 +685,13 @@ export async function listOwnBusinessSessionRefs(
 ) {
   const config = ownSessionEndConfig();
   if (!config) return {};
+  // A session past today's idle or absolute limit has ended and is not offered
+  // as a live session to end. With the limits misconfigured (the channel is
+  // then off) every unrevoked, unexpired session is listed so it can be ended.
+  const limits = readBusinessActionSessionLimits();
+  const ended = limits ? Prisma.sql`
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt)>${new Date(now.getTime() - limits.idleSeconds * 1000)}
+      AND deviceGrant.issuedAt>${new Date(now.getTime() - limits.sessionSeconds * 1000)}` : Prisma.empty;
   const candidates = await db.$queryRaw<OwnSessionCandidate[]>`
     SELECT connection.id, connection.userId, connection.membershipId, connection.workspaceId, connection.clientType,
       connection.resourceType, connection.scopesJson, connection.status, connection.claimDeadlineAt,
@@ -695,7 +703,7 @@ export async function listOwnBusinessSessionRefs(
       AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
       AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.status=${ACTION_APPROVED}
       AND connection.version=deviceGrant.connectionVersion AND connection.claimDeadlineAt>${now}
-      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}
+      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}${ended}
     ORDER BY connection.requestedAt DESC, connection.id
     LIMIT 50
   `;

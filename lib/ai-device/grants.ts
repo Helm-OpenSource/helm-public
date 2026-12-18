@@ -178,6 +178,12 @@ export type RotatingFamily<Identity> = {
   ready: () => boolean;
   mint: (kind: "access" | "refresh") => { value: string; digest: string };
   accessTtl: number;
+  // When set, a grant not refreshed (or, if never refreshed, not issued) within
+  // this many seconds has ended: it refreshes no more and the member pairs again.
+  idleSeconds?: number;
+  // When set, the grant also ends this many seconds after its issue, read from
+  // today's configuration, so a shortened limit applies to issued grants too.
+  sessionSeconds?: number;
   revoke: (tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "refresh_reuse") => Promise<void>;
 };
 
@@ -196,6 +202,11 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
       return null;
     }
     const grant = hit.grant;
+    if (family.idleSeconds !== undefined &&
+      now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= family.idleSeconds * 1000) return null;
+    const absoluteEnd = Math.min(grant.expiresAt.getTime(),
+      family.sessionSeconds === undefined ? Infinity : grant.issuedAt.getTime() + family.sessionSeconds * 1000);
+    if (absoluteEnd <= now.getTime()) return null;
     if (grant.lastRefreshAt && now.getTime() - grant.lastRefreshAt.getTime() < 10_000) {
       throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
     }
@@ -205,7 +216,7 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
     if (!standing || !sameGenerations(grant, standing.generations)) return null;
     const { identity, notAfter } = standing;
     if (!family.ready()) throw new AiDeviceError("unavailable", 1);
-    const deadline = Math.min(grant.expiresAt.getTime(), notAfter);
+    const deadline = Math.min(absoluteEnd, notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     const expiresIn = Math.min(family.accessTtl, Math.floor((deadline - writeTime.getTime()) / 1000));
     if (expiresIn < 1) return null;
