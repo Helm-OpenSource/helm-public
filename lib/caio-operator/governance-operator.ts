@@ -16,6 +16,7 @@ import {
   suspendCaioMandate,
 } from "@/lib/caio-governance/mandate-store.service";
 import { db } from "@/lib/db";
+import { readDataAssetInventoryConfirmation } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import { listEnterpriseObservationPrograms } from "@/lib/stage1-owner-loop/observation.service";
 
 import {
@@ -25,7 +26,11 @@ import {
   type CaioOperatorContext,
   type CaioOperatorResult,
 } from "./operation-core";
-import { mapCaioOperatorError, type CaioOperatorErrorCode } from "./operator-error-codes";
+import {
+  mapCaioOperatorError,
+  mapInventoryConfirmationError,
+  type CaioOperatorErrorCode,
+} from "./operator-error-codes";
 import { instant, principalRef, ref, refs, text } from "./schema-primitives";
 
 /**
@@ -38,9 +43,10 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  *
  * It also carries read-only queries of state the OWNER sees in the operator console, with the same
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
- * it. There is no observation program renewal entry, here or in the console: it would extend an
- * authorization, so the write entries are deferred until their own security review and an explicit
- * owner release.
+ * it. There is no inventory confirmation or withdrawal entry and no observation program renewal
+ * entry, here or in the console: the first two would change what model egress may bind and the
+ * renewal would extend an authorization, so the write entries are deferred until their own security
+ * review and an explicit owner release.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */
@@ -92,6 +98,7 @@ export const resumeGuardianStopSchema = z.object({
   stopRecordId: ref,
 }).strict();
 
+export const readAssetInventoryConfirmationSchema = z.object({ assetId: ref }).strict();
 export const readObservationProgramsSchema = z.object({}).strict();
 
 type GovernanceOperation = Readonly<{
@@ -171,6 +178,14 @@ export const CAIO_GOVERNANCE_OPERATIONS = {
     access: "principal_bound", actor: "ceo", schema: resumeGuardianStopSchema,
     invoke: (ctx, input) => resumeCaioGuardianStop({ ...input, ...identity(ctx) }),
     template: { actorCeoRef: "ceo-primary", stopRecordId: "stop-record-id" },
+  }),
+  readAssetInventoryConfirmation: operation({
+    access: "owner", actor: "owner", readOnly: true, mapError: mapInventoryConfirmationError,
+    schema: readAssetInventoryConfirmationSchema,
+    invoke: (ctx, input) => readDataAssetInventoryConfirmation({
+      assetId: input.assetId, workspaceId: ctx.workspaceId, actorUserId: ctx.actorUserId, english: ctx.english,
+    }),
+    template: { assetId: "asset-id" },
   }),
   readObservationPrograms: operation({
     access: "owner", actor: "owner", readOnly: true,

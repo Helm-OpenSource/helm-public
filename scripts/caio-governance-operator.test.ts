@@ -72,6 +72,16 @@ describe("caio governance CLI output", () => {
     expect(run.stderr).toBe("");
   }, 90_000);
 
+  it("refuses --apply on the inventory confirmation read the same way", () => {
+    const run = cli(["--operation=readAssetInventoryConfirmation", "--workspace-id=workspace-1", "--actor-user-id=user-1",
+      `--input-file=${inputFile}`, "--apply", "--json"]);
+    expect(run.status).toBe(2);
+    expect(JSON.parse(run.stdout)).toEqual({
+      operation: "readAssetInventoryConfirmation", applied: false, ok: false, code: "usage", reason: "read_only_operation_takes_no_apply",
+    });
+    expect(run.stderr).toBe("");
+  }, 90_000);
+
   it("names no operation in a usage error when the given one is not registered, and never echoes it", () => {
     const run = cli(["--operation=notARegisteredOperation", "--workspace-id=workspace-1", "--actor-user-id=user-1",
       `--input-file=${inputFile}`, "--json"]);
@@ -97,6 +107,7 @@ describe("caio governance CLI output", () => {
     const run = cli(["--help"]);
     expect(run.status).toBe(0);
     expect(run.stdout).toContain("readObservationPrograms");
+    expect(run.stdout).toContain("readAssetInventoryConfirmation");
     expect(run.stderr).toBe("");
   }, 90_000);
 });

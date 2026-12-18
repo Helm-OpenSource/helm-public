@@ -484,6 +484,64 @@ export async function createDataAssetCatalogEntry(input: {
   }
 }
 
+async function assertActiveOwnerInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; actorUserId: string },
+): Promise<void> {
+  const membership = await tx.membership.findUnique({
+    where: {
+      workspaceId_userId: {
+        workspaceId: input.workspaceId,
+        userId: input.actorUserId,
+      },
+    },
+    select: { role: true, status: true },
+  });
+  if (!membership || membership.status !== "ACTIVE") {
+    throw new DataAssetCatalogTransitionError([
+      "workspace_policy_access_lost",
+    ]);
+  }
+  if (membership.role !== "OWNER") {
+    throw new DataAssetCatalogTransitionError(["workspace_owner_required"]);
+  }
+}
+
+/**
+ * Read-only: one asset's inventory status and version, for the controlled
+ * CLI. Same authority as the operator console: an ACTIVE workspace OWNER,
+ * re-checked in the read transaction. An asset of another workspace reads
+ * exactly like a missing one. Core offers no governed write of `confirmed`
+ * yet: the owner confirmation and withdrawal entry points are deferred.
+ */
+export async function readDataAssetInventoryConfirmation(input: {
+  workspaceId: string;
+  assetId: string;
+  actorUserId: string;
+  english?: boolean;
+}): Promise<{ assetId: string; inventoryStatus: string; version: number }> {
+  const actorUserId = await assertPolicyAccess(input);
+  return db.$transaction(async (tx) => {
+    await assertActiveOwnerInTransaction(tx, {
+      workspaceId: input.workspaceId,
+      actorUserId,
+    });
+    const entry = await tx.dataAssetCatalogEntry.findFirst({
+      where: { id: input.assetId, workspaceId: input.workspaceId },
+      select: { id: true, inventoryStatus: true, version: true },
+    });
+    if (!entry) {
+      throw new DataAssetCatalogTransitionError(["asset_not_found"]);
+    }
+    return {
+      assetId: entry.id,
+      // Stored form (`CONFIRMED`, `INVENTORIED`), as the catalog row and its receipts carry it.
+      inventoryStatus: entry.inventoryStatus,
+      version: entry.version,
+    };
+  });
+}
+
 async function persistStageReceipt(input: {
   workspaceId: string;
   assetId: string;

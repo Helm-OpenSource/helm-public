@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  */
 
 import { db } from "@/lib/db";
+import { createDataAssetCatalogEntry } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import { createEnterpriseObservationProgram } from "@/lib/stage1-owner-loop/observation.service";
 
 import { runCaioGovernanceOperation, type CaioGovernanceOperationKey } from "./governance-operator";
@@ -109,6 +110,49 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(run("revokeMandate", ownerId, { actorCeoRef: CEO_REF, mandateRecordId })).resolves.toMatchObject({ ok: true });
   });
 
+  it("reads one asset's inventory confirmation read-only, with the console's authority and no write", async () => {
+    const catalogInput = (key: string, actorUserId: string, targetWorkspaceId: string) => ({
+      workspaceId: targetWorkspaceId, actorUserId, actorName: "CAIO owner", assetKey: `${key}-${suffix}`,
+      sourceSystemRef: "system:operator-it", displayName: "Operator IT asset", sourceKind: "relational_database",
+      businessDomain: "operations", businessOwnerRef: "owner:operations", purpose: "Observe aggregate activity",
+      scopeRefs: ["scope:workspace"], recommendedAccessMode: "read_only_replica" as const, retentionDays: 90,
+      freshnessSlaMinutes: 10, residencyRequirements: ["domestic"], blindSpots: [], blockerCodes: [],
+      riskOwnerRef: null, nextReviewAt: null, evidenceRefs: [`evidence:${key}-${suffix}`],
+    });
+    const created = await createDataAssetCatalogEntry(catalogInput("cli-read", ownerId, workspaceId));
+    const assetId = (created as { id: string }).id;
+    const read = (actorUserId: string, rawInput: unknown) =>
+      runCaioGovernanceOperation({ operation: "readAssetInventoryConfirmation", workspaceId, actorUserId, rawInput, apply: false });
+    const auditsBefore = await db.auditLog.count({ where: { workspaceId } });
+
+    await expect(read(ownerId, { assetId })).resolves.toEqual({
+      ok: true, value: { assetId, inventoryStatus: "INVENTORIED", version: 1 },
+    });
+    // Core has no governed confirmation write yet (deferred), so the fixture sets the stored state directly.
+    await db.dataAssetCatalogEntry.update({ where: { id: assetId }, data: { inventoryStatus: "CONFIRMED" } });
+    await expect(read(ownerId, { assetId })).resolves.toEqual({
+      ok: true, value: { assetId, inventoryStatus: "CONFIRMED", version: 1 },
+    });
+
+    // Not the owner: refused before the read. An ADMIN (the guardian here) is not the owner either.
+    await expect(read(reviewerId, { assetId })).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    await expect(read(guardianId, { assetId })).resolves.toMatchObject({ ok: false, code: "not_owner" });
+
+    // Another workspace's asset reads exactly like a missing one.
+    const other = await db.workspace.create({ data: { name: `CAIO governance other ${suffix}`, slug: `caio-governance-other-${suffix}` } });
+    const otherOwner = await db.user.create({ data: { email: `caio-governance-other-${suffix}@example.com`, name: "Other owner" } });
+    await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+    const foreign = await createDataAssetCatalogEntry(catalogInput("cli-foreign", otherOwner.id, other.id));
+    const foreignId = (foreign as { id: string }).id;
+    const crossed = await read(ownerId, { assetId: foreignId });
+    expect(crossed).toMatchObject({ ok: false, code: "not_found" });
+    expect(JSON.stringify(crossed)).not.toContain(foreignId);
+    await expect(read(ownerId, { assetId: `missing-${suffix}` })).resolves.toMatchObject({ ok: false, code: "not_found" });
+
+    // The reads wrote no audit row.
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore);
+  });
+
   it("lists observation programs read-only, expired ones included, with the console's authority and no write", async () => {
     const day = 86_400_000;
     const program = (label: string, startsAt: number, expiresAt: number) => createEnterpriseObservationProgram({
@@ -143,8 +187,8 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(list(ownerId, { workspaceId: "other" })).resolves.toMatchObject({ ok: false, code: "input_invalid" });
 
     // Another workspace's programs never appear.
-    const other = await db.workspace.create({ data: { name: `CAIO governance other ${suffix}`, slug: `caio-governance-other-${suffix}` } });
-    const otherOwner = await db.user.create({ data: { email: `caio-governance-other-${suffix}@example.com`, name: "Other owner" } });
+    const other = await db.workspace.create({ data: { name: `CAIO governance programs other ${suffix}`, slug: `caio-governance-programs-other-${suffix}` } });
+    const otherOwner = await db.user.create({ data: { email: `caio-governance-programs-other-${suffix}@example.com`, name: "Other owner" } });
     await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
     const foreign = await createEnterpriseObservationProgram({
       workspaceId: other.id, purpose: "Observe operations (foreign)", scopeRefs: ["scope:workspace"], dataCategories: ["operations_aggregate"],
