@@ -1,8 +1,9 @@
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock, governanceMock, catalogMock } = vi.hoisted(() => ({
+const { dbMock, governanceMock, catalogMock, observationMock } = vi.hoisted(() => ({
   catalogMock: { readDataAssetInventoryConfirmation: vi.fn() },
+  observationMock: { listEnterpriseObservationPrograms: vi.fn() },
   dbMock: {
     membership: { findUnique: vi.fn() },
     user: { findUnique: vi.fn() },
@@ -25,6 +26,10 @@ vi.mock("@/lib/stage1-owner-loop/data-asset-catalog.service", async (importOrigi
   ...(await importOriginal<typeof import("@/lib/stage1-owner-loop/data-asset-catalog.service")>()),
   ...catalogMock,
 }));
+vi.mock("@/lib/stage1-owner-loop/observation.service", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/stage1-owner-loop/observation.service")>()),
+  ...observationMock,
+}));
 vi.mock("@/lib/caio-governance/mandate-store.service", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/caio-governance/mandate-store.service")>()),
   ...governanceMock,
@@ -35,6 +40,7 @@ import {
   DataAssetCatalogConflictError,
   DataAssetCatalogTransitionError,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
+import { ObservationAuthorizationDeniedError } from "@/lib/stage1-owner-loop/observation.service";
 
 import {
   CAIO_GOVERNANCE_OPERATIONS,
@@ -65,6 +71,7 @@ const inputs: Readonly<Record<CaioGovernanceOperationKey, Record<string, unknown
   recordGuardianStop: { guardianRef: "guardian-primary", mandateRecordId: "mandate_1", reason: "unexpected volume", auditRefs: ["audit:2"] },
   resumeGuardianStop: { actorCeoRef: "ceo-primary", stopRecordId: "stop_1" },
   readAssetInventoryConfirmation: { assetId: "asset_1" },
+  readObservationPrograms: {},
 };
 
 const services: Readonly<Record<CaioGovernanceOperationKey, ReturnType<typeof vi.fn>>> = {
@@ -77,6 +84,7 @@ const services: Readonly<Record<CaioGovernanceOperationKey, ReturnType<typeof vi
   recordGuardianStop: governanceMock.recordCaioGuardianStop,
   resumeGuardianStop: governanceMock.resumeCaioGuardianStop,
   readAssetInventoryConfirmation: catalogMock.readDataAssetInventoryConfirmation,
+  readObservationPrograms: observationMock.listEnterpriseObservationPrograms,
 };
 
 const allKeys = Object.keys(CAIO_GOVERNANCE_OPERATIONS) as CaioGovernanceOperationKey[];
@@ -144,11 +152,16 @@ describe.each(keys)("%s governance operation", (operation) => {
   });
 });
 
+describe("read-only operations", () => {
+  it("are exactly the inventory confirmation read and the observation program listing", () => {
+    expect(allKeys.filter(isReadOnly)).toEqual(["readAssetInventoryConfirmation", "readObservationPrograms"]);
+  });
+});
+
 describe("read-only asset inventory confirmation query", () => {
   const read = catalogMock.readDataAssetInventoryConfirmation;
 
-  it("is the only read-only operation and ships a valid template", () => {
-    expect(allKeys.filter(isReadOnly)).toEqual(["readAssetInventoryConfirmation"]);
+  it("ships a valid template", () => {
     const definition = CAIO_GOVERNANCE_OPERATIONS.readAssetInventoryConfirmation;
     expect(definition.schema.safeParse(definition.template).success).toBe(true);
   });
@@ -180,6 +193,54 @@ describe("read-only asset inventory confirmation query", () => {
   ] as const)("maps a refusal to a closed code (%s)", async (error, code) => {
     read.mockRejectedValueOnce(error);
     const result = await run("readAssetInventoryConfirmation", false);
+    expect(result).toMatchObject({ ok: false, code });
+    expect(JSON.stringify(result)).not.toMatch(/private/);
+  });
+});
+
+describe("read-only observation program listing", () => {
+  const list = observationMock.listEnterpriseObservationPrograms;
+
+  it("ships a valid template", () => {
+    const definition = CAIO_GOVERNANCE_OPERATIONS.readObservationPrograms;
+    expect(definition.schema.safeParse(definition.template).success).toBe(true);
+  });
+
+  it("runs without --apply for the OWNER and returns each program's id, state, version and expiry, expired ones included", async () => {
+    list.mockResolvedValueOnce({ items: [
+      { programId: "program_2", status: "ACTIVE", state: "active", version: 1, expiresAt: new Date("2027-01-01T00:00:00.000Z"),
+        purpose: "private purpose" },
+      { programId: "program_1", status: "ACTIVE", state: "expired", version: 1, expiresAt: new Date("2026-01-01T00:00:00.000Z") },
+    ] });
+    await expect(run("readObservationPrograms", false)).resolves.toEqual({
+      ok: true,
+      value: {
+        itemCount: 2,
+        "items.0.programId": "program_2", "items.0.status": "ACTIVE", "items.0.state": "active", "items.0.version": 1,
+        "items.0.expiresAt": "2027-01-01T00:00:00.000Z",
+        "items.1.programId": "program_1", "items.1.status": "ACTIVE", "items.1.state": "expired", "items.1.version": 1,
+        "items.1.expiresAt": "2026-01-01T00:00:00.000Z",
+      },
+    });
+    expect(list).toHaveBeenCalledWith({ workspaceId: "workspace_1", actorUserId: "user_actor", english: false });
+  });
+
+  it("refuses a non-owner before the read and an unregistered field without echoing it", async () => {
+    member(WorkspaceRole.ADMIN);
+    await expect(run("readObservationPrograms", false)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    member(WorkspaceRole.OWNER);
+    const smuggled = await run("readObservationPrograms", false, { workspaceId: "secret-ws" });
+    expect(smuggled).toMatchObject({ ok: false, code: "input_invalid" });
+    expect(JSON.stringify(smuggled)).not.toContain("secret-ws");
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [new ObservationAuthorizationDeniedError(["workspace_owner_required"]), "observation_denied"],
+    [new Error("private sql detail"), "unavailable"],
+  ] as const)("maps a refusal to a closed code (%s)", async (error, code) => {
+    list.mockRejectedValueOnce(error);
+    const result = await run("readObservationPrograms", false);
     expect(result).toMatchObject({ ok: false, code });
     expect(JSON.stringify(result)).not.toMatch(/private/);
   });
@@ -240,24 +301,33 @@ describe("parseCaioGovernanceCliArgs", () => {
       .toEqual({ mode: "template", operation: "recordGuardianStop", json: false });
     expect(parseCaioGovernanceCliArgs(["--template=readAssetInventoryConfirmation", "--json"]))
       .toEqual({ mode: "template", operation: "readAssetInventoryConfirmation", json: true });
+    expect(parseCaioGovernanceCliArgs(["--template=readObservationPrograms", "--json"]))
+      .toEqual({ mode: "template", operation: "readObservationPrograms", json: true });
   });
 
-  it("answers --help alone, offline, listing every operation and marking the read-only one", () => {
+  it("answers --help alone, offline, listing every operation and marking the read-only ones", () => {
     expect(parseCaioGovernanceCliArgs(["--help"])).toEqual({ mode: "help" });
     const usage = caioGovernanceCliUsage();
     for (const key of allKeys) expect(usage).toContain(key);
     expect(usage).toMatch(/readAssetInventoryConfirmation\s+actor=owner access=owner \(read-only\)/);
+    expect(usage).toMatch(/readObservationPrograms\s+actor=owner access=owner \(read-only\)/);
     expect(usage).toMatch(/--json/);
+    // The usage text describes the real output: indented by default, one line with --json.
+    expect(usage).toMatch(/default\s+output is indented multi-line JSON/);
+    expect(usage).not.toMatch(/same line/);
     // The help path never reads the database.
     expect(dbMock.membership.findUnique).not.toHaveBeenCalled();
   });
 
-  it("runs the read-only query without --apply and refuses --apply on it", () => {
-    const read = ["--operation=readAssetInventoryConfirmation", ...base.slice(1)];
-    expect(parseCaioGovernanceCliArgs(read)).toMatchObject({ mode: "run", operation: "readAssetInventoryConfirmation", apply: false });
-    expect(parseCaioGovernanceCliArgs([...read, "--apply"]))
-      .toEqual({ mode: "invalid", reason: "read_only_operation_takes_no_apply" });
-  });
+  it.each(["readAssetInventoryConfirmation", "readObservationPrograms"] as const)(
+    "runs the read-only query %s without --apply and refuses --apply on it",
+    (operation) => {
+      const read = [`--operation=${operation}`, ...base.slice(1)];
+      expect(parseCaioGovernanceCliArgs(read)).toMatchObject({ mode: "run", operation, apply: false });
+      expect(parseCaioGovernanceCliArgs([...read, "--apply"]))
+        .toEqual({ mode: "invalid", reason: "read_only_operation_takes_no_apply" });
+    },
+  );
 
   it.each([
     [["--operation=activateMandate"], "missing_argument"],
@@ -271,6 +341,9 @@ describe("parseCaioGovernanceCliArgs", () => {
     [["--help", "--json"], "help_takes_no_other_arguments"],
     [["--help", "--help"], "duplicate_argument"],
     [[...base, "--json", "--json"], "duplicate_argument"],
+    // The observation program renewal write entry is deferred: the CLI does not know it.
+    [["--operation=renewObservationProgram", ...base.slice(1)], "unknown_operation"],
+    [["--template=renewObservationProgram"], "unknown_operation"],
     // The inventory confirmation write entries are deferred: the CLI does not know them.
     [["--operation=confirmCatalogInventory", ...base.slice(1)], "unknown_operation"],
     [["--operation=withdrawCatalogInventoryConfirmation", ...base.slice(1)], "unknown_operation"],

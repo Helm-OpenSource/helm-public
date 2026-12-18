@@ -17,6 +17,7 @@ import {
 } from "@/lib/caio-governance/mandate-store.service";
 import { db } from "@/lib/db";
 import { readDataAssetInventoryConfirmation } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
+import { listEnterpriseObservationPrograms } from "@/lib/stage1-owner-loop/observation.service";
 
 import {
   executeCaioOperation,
@@ -42,9 +43,10 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  *
  * It also carries read-only queries of state the OWNER sees in the operator console, with the same
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
- * it. There is no inventory confirmation or withdrawal entry, here or in the console: both would change
- * what model egress may bind, so the write entries are deferred until their own security review and an
- * explicit owner release.
+ * it. There is no inventory confirmation or withdrawal entry and no observation program renewal
+ * entry, here or in the console: the first two would change what model egress may bind and the
+ * renewal would extend an authorization, so the write entries are deferred until their own security
+ * review and an explicit owner release.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */
@@ -97,6 +99,7 @@ export const resumeGuardianStopSchema = z.object({
 }).strict();
 
 export const readAssetInventoryConfirmationSchema = z.object({ assetId: ref }).strict();
+export const readObservationProgramsSchema = z.object({}).strict();
 
 type GovernanceOperation = Readonly<{
   access: CaioOperatorAccess;
@@ -184,6 +187,14 @@ export const CAIO_GOVERNANCE_OPERATIONS = {
     }),
     template: { assetId: "asset-id" },
   }),
+  readObservationPrograms: operation({
+    access: "owner", actor: "owner", readOnly: true,
+    schema: readObservationProgramsSchema,
+    invoke: (ctx) => listEnterpriseObservationPrograms({
+      workspaceId: ctx.workspaceId, actorUserId: ctx.actorUserId, english: ctx.english,
+    }),
+    template: {},
+  }),
 } as const satisfies Record<string, GovernanceOperation>;
 
 export type CaioGovernanceOperationKey = keyof typeof CAIO_GOVERNANCE_OPERATIONS;
@@ -266,8 +277,9 @@ export function caioGovernanceCliUsage(): string {
     "    --actor-user-id=<id> --input-file=<path.json> [--apply] [--json]",
     "",
     "Write operations only validate unless --apply is given. Read-only operations run without",
-    "--apply and refuse it. Results are a closed code or a whitelisted summary; --json prints one",
-    "stable JSON line (the default output is the same line; --json also compacts --template).",
+    "--apply and refuse it. Results are a closed code or a whitelisted summary on stdout. The default",
+    "output is indented multi-line JSON; for machine reading pass --json, which prints one stable JSON",
+    "line (also for --template).",
     "Exit codes: 0 ok, 1 refused or failed, 2 usage error.",
     "",
     "Operations:",

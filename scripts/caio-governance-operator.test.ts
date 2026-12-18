@@ -10,7 +10,7 @@ import { afterAll, describe, expect, it } from "vitest";
 const UNREACHABLE = "mysql://cli_user@127.0.0.1:1/cli_unreachable";
 const dir = mkdtempSync(path.join(tmpdir(), "caio-governance-cli-"));
 const inputFile = path.join(dir, "input.json");
-writeFileSync(inputFile, JSON.stringify({ assetId: "asset-1" }));
+writeFileSync(inputFile, JSON.stringify({}));
 
 function cli(args: string[], env: Record<string, string> = {}) {
   const run = spawnSync(process.execPath, [
@@ -25,9 +25,11 @@ function cli(args: string[], env: Record<string, string> = {}) {
 }
 
 const runArgs = [
-  "--operation=readAssetInventoryConfirmation", "--workspace-id=workspace-1", "--actor-user-id=user-1",
+  "--operation=readObservationPrograms", "--workspace-id=workspace-1", "--actor-user-id=user-1",
   `--input-file=${inputFile}`,
 ];
+
+const UNAVAILABLE = { operation: "readObservationPrograms", applied: false, ok: false, code: "unavailable" };
 
 function expectNoLeak(text: string) {
   for (const leak of ["127.0.0.1", ":1", "cli_unreachable", "cli_user", "prisma", "Prisma", "invocation", "scripts/", "lib/", dir]) {
@@ -45,7 +47,7 @@ describe("caio governance CLI output", () => {
       expect(run.status).toBe(1);
       const lines = run.stdout.split("\n").filter(Boolean);
       expect(lines).toHaveLength(1);
-      expect(JSON.parse(lines[0])).toEqual({ ok: false, code: "unavailable" });
+      expect(JSON.parse(lines[0])).toEqual(UNAVAILABLE);
       expect(run.stderr).toBe("");
       expectNoLeak(run.stdout);
     },
@@ -56,7 +58,7 @@ describe("caio governance CLI output", () => {
     const run = cli(runArgs, { NODE_ENV: "development" });
     expect(run.status).toBe(1);
     expect(run.stdout.split("\n").filter(Boolean).length).toBeGreaterThan(1);
-    expect(JSON.parse(run.stdout)).toEqual({ ok: false, code: "unavailable" });
+    expect(JSON.parse(run.stdout)).toEqual(UNAVAILABLE);
     expect(run.stderr).toBe("");
     expectNoLeak(run.stdout);
   }, 90_000);
@@ -64,13 +66,47 @@ describe("caio governance CLI output", () => {
   it("reports usage errors as JSON on stdout with exit code 2, before any database access", () => {
     const run = cli([...runArgs, "--apply", "--json"]);
     expect(run.status).toBe(2);
-    expect(JSON.parse(run.stdout)).toEqual({ ok: false, code: "usage", reason: "read_only_operation_takes_no_apply" });
+    expect(JSON.parse(run.stdout)).toEqual({
+      operation: "readObservationPrograms", applied: false, ok: false, code: "usage", reason: "read_only_operation_takes_no_apply",
+    });
     expect(run.stderr).toBe("");
+  }, 90_000);
+
+  it("refuses --apply on the inventory confirmation read the same way", () => {
+    const run = cli(["--operation=readAssetInventoryConfirmation", "--workspace-id=workspace-1", "--actor-user-id=user-1",
+      `--input-file=${inputFile}`, "--apply", "--json"]);
+    expect(run.status).toBe(2);
+    expect(JSON.parse(run.stdout)).toEqual({
+      operation: "readAssetInventoryConfirmation", applied: false, ok: false, code: "usage", reason: "read_only_operation_takes_no_apply",
+    });
+    expect(run.stderr).toBe("");
+  }, 90_000);
+
+  it("names no operation in a usage error when the given one is not registered, and never echoes it", () => {
+    const run = cli(["--operation=notARegisteredOperation", "--workspace-id=workspace-1", "--actor-user-id=user-1",
+      `--input-file=${inputFile}`, "--json"]);
+    expect(run.status).toBe(2);
+    expect(JSON.parse(run.stdout)).toEqual({ operation: null, applied: false, ok: false, code: "usage", reason: "unknown_operation" });
+    expect(run.stdout).not.toContain("notARegisteredOperation");
+  }, 90_000);
+
+  it("in production, keeps the database client's structured category events on stderr and nothing else", () => {
+    const run = cli([...runArgs, "--json"], { NODE_ENV: "production" });
+    expect(run.status).toBe(1);
+    expect(run.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line))).toEqual([UNAVAILABLE]);
+    const events = run.stderr.split("\n").filter(Boolean);
+    expect(events.length).toBeGreaterThan(0);
+    for (const line of events) {
+      expect(JSON.parse(line)).toEqual({ event: "database_client_error", category: expect.stringMatching(/^[a-z_]+$/u) });
+    }
+    expectNoLeak(run.stdout);
+    expectNoLeak(run.stderr);
   }, 90_000);
 
   it("prints help offline", () => {
     const run = cli(["--help"]);
     expect(run.status).toBe(0);
+    expect(run.stdout).toContain("readObservationPrograms");
     expect(run.stdout).toContain("readAssetInventoryConfirmation");
     expect(run.stderr).toBe("");
   }, 90_000);
