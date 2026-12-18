@@ -19,6 +19,8 @@ import { hashLoginIdentifier } from "./login-rate-limit";
 import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
 import { classifySeatDeviceAccessToken } from "@/lib/seat-device/store-tokens";
 import { registerSeatDeviceRevocationObserver, type SeatDeviceRevocationNotice } from "@/lib/seat-device/revocation-observer";
+import { verifyDeviceConfirmationPassword } from "@/lib/seat-device/store-authorize";
+import { isAuthSessionPasswordFresh } from "./session-password-freshness";
 
 const enabled = process.env.PASSWORD_MANAGEMENT_MYSQL_REQUIRED === "1";
 if (enabled && !process.env.PASSWORD_MANAGEMENT_DATABASE_URL) throw new Error("Password management requires an isolated MySQL URL");
@@ -283,5 +285,100 @@ run("transactional password management on MySQL", () => {
   });
   it.each(["short", "onlyletters", "123456789", "a1".repeat(129)])("rejects invalid password without changing credentials: %s", async newPassword => {
     await expect(changeMemberPassword(actor.context, { ...command(), newPassword, membershipId: target.m.id })).rejects.toThrow(); await unchanged();
+  });
+
+  // Session password stamp (passwordVerifiedAt + passwordSetAt): written by password login and a successful
+  // password re-check only, copied unchanged by rotation, null everywhere else.
+  const stampOf = async (id: string) => db.authSession.findUniqueOrThrow({ where: { id }, select: { passwordVerifiedAt: true, passwordSetAt: true } });
+  const reverify = (userId: string, authSessionId: string, password = old, now = new Date()) =>
+    verifyDeviceConfirmationPassword({ userId, authSessionId, password, now });
+  it("refuses a password re-check without the website session it stamps, before counting an attempt", async () => {
+    const counted = () => db.failedLoginAttempt.count();
+    const before = await counted();
+    for (const authSessionId of ["", undefined, null, 7]) {
+      await expect(reverify(target.user.id, authSessionId as unknown as string, "wrong-password-placeholder")).rejects.toBeInstanceOf(TypeError);
+    }
+    expect(await counted()).toBe(before);
+  });
+  it("a session created without a password login carries no stamp", async () => {
+    expect(await stampOf(target.context.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    for (const providerType of ["PHONE_CODE", "EMAIL_ENTRY", "PASSWORD"] as const) {
+      request.values.clear();
+      // PASSWORD without the verified hash is not a password login either.
+      const created = await createSession({ userId: target.user.id, email: target.user.email, workspaceId, providerType });
+      expect(await stampOf(created.id)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    }
+  });
+  it("password login stamps the new session with its time and the current password generation", async () => {
+    const before = Date.now();
+    const created = await loginTarget();
+    const stamp = await stampOf(created.id);
+    expect(stamp.passwordSetAt).toEqual(target.user.passwordSetAt);
+    expect(stamp.passwordVerifiedAt!.getTime()).toBeGreaterThanOrEqual(before - 1);
+    expect(stamp.passwordVerifiedAt!.getTime()).toBeLessThanOrEqual(Date.now() + 1);
+  });
+  it("a successful password re-check stamps only the caller's live password session", async () => {
+    const at = new Date(Date.now() - 5000);
+    await reverify(target.user.id, target.context.sessionId, old, at);
+    expect(await stampOf(target.context.sessionId)).toEqual({ passwordVerifiedAt: at, passwordSetAt: target.user.passwordSetAt });
+    // Wrong password: refused, nothing written.
+    await expect(reverify(actor.user.id, actor.context.sessionId, "WrongPassword000")).rejects.toMatchObject({ code: "password_invalid" });
+    expect(await stampOf(actor.context.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    // Another user's session id: the proof is the caller's, the other session stays unstamped.
+    await reverify(target.user.id, actor.context.sessionId);
+    expect(await stampOf(actor.context.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    // Revoked, expired or non-password sessions of the same user are not stamped.
+    const extra = async (data: Partial<Prisma.AuthSessionUncheckedCreateInput>) => (await db.authSession.create({ data: {
+      userId: target.user.id, activeWorkspaceId: workspaceId, providerType: "PASSWORD", sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"),
+      expiresAt: new Date(Date.now() + 60000), ...data,
+    } })).id;
+    for (const id of [await extra({ revokedAt: new Date() }), await extra({ expiresAt: new Date(Date.now() - 1000) }), await extra({ providerType: "PHONE_CODE" })]) {
+      await reverify(target.user.id, id);
+      expect(await stampOf(id)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    }
+  });
+  it("rotation copies the stamp unchanged instead of writing the rotation time", async () => {
+    const at = new Date(Date.now() - 120000);
+    await reverify(target.user.id, target.context.sessionId, old, at);
+    request.values.set("helm-auth-session", target.key);
+    const rotated = await rotateCurrentAuthSession();
+    if (!rotated.ok) throw new Error("rotation failed");
+    expect(rotated.sessionId).not.toBe(target.context.sessionId);
+    expect(await stampOf(rotated.sessionId)).toEqual({ passwordVerifiedAt: at, passwordSetAt: target.user.passwordSetAt });
+    expect((await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } })).revokedAt).not.toBeNull();
+    // An unstamped session stays unstamped across rotation.
+    request.values.set("helm-auth-session", actor.key);
+    const plain = await rotateCurrentAuthSession();
+    if (!plain.ok) throw new Error("rotation failed");
+    expect(await stampOf(plain.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+  });
+  it("a password change makes every earlier stamp stale by generation, even on a session left alive", async () => {
+    await reverify(target.user.id, target.context.sessionId);
+    const before = await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } });
+    expect(isAuthSessionPasswordFresh(before, target.user, new Date())).toBe(true);
+    // Admin reset: the session is revoked, and its generation no longer matches either.
+    await changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id });
+    const changed = await db.user.findUniqueOrThrow({ where: { id: target.user.id } });
+    const after = await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } });
+    expect(after.revokedAt).not.toBeNull();
+    expect(after.passwordSetAt).toEqual(target.user.passwordSetAt);
+    expect(after.passwordSetAt!.getTime()).not.toBe(changed.passwordSetAt!.getTime());
+    expect(isAuthSessionPasswordFresh({ ...after, revokedAt: null }, changed, new Date())).toBe(false);
+    // A path that sets a new password without revoking sessions (written here directly) leaves the session
+    // alive; the generation alone refuses it.
+    await reverify(actor.user.id, actor.context.sessionId);
+    await db.user.update({ where: { id: actor.user.id }, data: { passwordSetAt: new Date(actor.user.passwordSetAt!.getTime() + 1) } });
+    const alive = await db.authSession.findUniqueOrThrow({ where: { id: actor.context.sessionId } });
+    expect(alive.revokedAt).toBeNull();
+    expect(isAuthSessionPasswordFresh(alive, await db.user.findUniqueOrThrow({ where: { id: actor.user.id } }), new Date())).toBe(false);
+  });
+  it("a stored stamp counts for ten minutes and not one second more", async () => {
+    const at = new Date(Date.now() - 1000);
+    // Outlive the window so only the stamp's age decides.
+    await db.authSession.update({ where: { id: target.context.sessionId }, data: { expiresAt: new Date(Date.now() + 3_600_000) } });
+    await reverify(target.user.id, target.context.sessionId, old, at);
+    const row = await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } });
+    expect(isAuthSessionPasswordFresh(row, target.user, new Date(at.getTime() + 600_000))).toBe(true);
+    expect(isAuthSessionPasswordFresh(row, target.user, new Date(at.getTime() + 601_000))).toBe(false);
   });
 });

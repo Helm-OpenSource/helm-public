@@ -1,0 +1,4 @@
+ALTER TABLE `AuthSession`
+  ADD COLUMN `passwordVerifiedAt` DATETIME(3) NULL,
+  ADD COLUMN `passwordSetAt` DATETIME(3) NULL,
+  ALGORITHM=INSTANT;

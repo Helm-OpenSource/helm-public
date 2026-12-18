@@ -162,7 +162,7 @@ describeMysql("seat device endpoints on MySQL", () => {
       requestId: grant.requestId,
       pairingCode: normalizeSeatDevicePairingCode(grant.pairingCode)!,
       decision: "approve",
-      passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, password: PASSWORD }),
+      passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, authSessionId: authSession.id, password: PASSWORD }),
       expectedWorkspaceId: workspaceId,
       source: null,
     });

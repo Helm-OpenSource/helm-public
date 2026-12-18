@@ -384,7 +384,7 @@ mysql("business action confirmations against MySQL", () => {
     for (let attempt = 0; attempt < 8; attempt++) {
       await expect(confirm(ref, "wrong")).rejects.toMatchObject({ code: "password_invalid" });
     }
-    await expect(verifyDeviceConfirmationPassword({ userId: actor.userId, password })).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(verifyDeviceConfirmationPassword({ userId: actor.userId, authSessionId: website.authSessionId, password })).rejects.toMatchObject({ code: "rate_limited" });
     await expect(confirm(ref, password)).rejects.toMatchObject({ code: "rate_limited" });
     expect(await readBusinessActionConfirmation(actor, ref)).toMatchObject({ state: "pending" });
   });
