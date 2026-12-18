@@ -95,6 +95,12 @@ export async function reserveSpendInTransaction(
   // Prisma findUnique can retain an earlier snapshot and miss the row
   // that a concurrent transaction just committed before our duplicate-
   // key insert resumed.
+  //
+  // Every locking statement below pairs its byte-exact comparison with a plain
+  // equality on the unique key. Bytes that are equal are equal under the
+  // column collation too, so the rows matched do not change; the plain
+  // equality lets MySQL use the key (const or range access) instead of
+  // scanning, and under REPEATABLE READ locking, a whole index.
   const [compatibility] = await tx.$queryRaw<Array<{
     workspaceId: string; periodKey: string; state: string;
   }>>`
