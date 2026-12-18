@@ -793,6 +793,9 @@ describe.skipIf(!configuredUrl)("Prisma spend reservation in isolated MySQL", ()
       .rejects.toThrow("llm_spend_ledger_currency_mismatch");
     await expect(a.lLMSpendLedgerEntry.update({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: "backstop-cny" } },
       data: { budgetCurrency: "USD", providerCurrency: "USD" } })).rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    // A v2 ledger row stays v2: as a v1 row it would escape both the check above and the v2 shape CHECK.
+    await expect(a.lLMSpendLedgerEntry.update({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: "backstop-cny" } },
+      data: { contractVersion: 1 } })).rejects.toThrow("llm_spend_ledger_contract_version_immutable");
     // Known limit: a ledger row written before its month has a counter is not checked, so a direct writer of both
     // tables can still pair a CNY row with a USD counter. The store never writes in that order (it locks the counter
     // first); a counter-insert trigger reading the ledger would close this but deadlocks neighbouring months.

@@ -2,8 +2,8 @@
   "schema": "helm.upgrade-note/v1",
   "migration": "20261218100000_llm_spend_currency_triggers",
   "summary": {
-    "zh": "为按币种分开的 LLM 预算加库级兜底：计数行的 budgetCurrency 建行后不可改；v2 账本行只能按所在月份已有计数行的币种写入或改动。只加三个触发器，不重建表，不改任何数据行。",
-    "en": "Adds the database backstop for per-currency LLM budgets: a counter's budgetCurrency never changes once the row exists, and a v2 ledger row is written or changed only in the currency of its month's existing counter. Three triggers only; no table is rebuilt and no row changes."
+    "zh": "为按币种分开的 LLM 预算加库级兜底：计数行的 budgetCurrency 建行后不可改；v2 账本行只能按所在月份已有计数行的币种写入或改动，也不能改回 v1。只加三个触发器，不重建表，不改任何数据行。",
+    "en": "Adds the database backstop for per-currency LLM budgets: a counter's budgetCurrency never changes once the row exists, and a v2 ledger row is written or changed only in the currency of its month's existing counter, and never turns back into a v1 row. Three triggers only; no table is rebuilt and no row changes."
   },
   "ddl": [
     {
@@ -29,16 +29,16 @@
   "env": [],
   "verification": [
     {
-      "zh": "发布分两步：先在一个窗口发布本变更的应用代码（它先锁计数行、再写账本行），确认已全部替换旧版实例后，再在之后的窗口单独执行本迁移。不要与代码同窗执行：旧版 store 先写账本行、后锁计数行，账本触发器对计数行加共享锁，同月的并发预约会互相等待对方的共享锁而死锁（真库用例逐步复现了这个环）。两步之间受治理出站仍拒绝非 USD 预算，没有 CNY 预约会进入 store；放开出站 CNY 的变更必须在本迁移执行之后发布。",
-      "en": "Release in two steps: first ship this change's application code (it locks the counter before writing a ledger row) in one window, confirm no instance of the previous version is left, then run this migration alone in a later window. Do not run it in the same window as the code: the previous store writes the ledger row before it locks the counter, the ledger trigger takes a shared lock on the counter, and concurrent reservations of one month deadlock, each waiting for the other's shared lock (a real-database case reproduces the cycle step by step). Between the two steps governed egress still refuses a non-USD budget, so no CNY reservation reaches the store; the change that lets egress admit CNY ships only after this migration has run."
+      "zh": "发布分两步：第 1 步是 20261218100000 之前的那个变更，即 store 的新加锁顺序与币种校验（先锁计数行、再写账本行），在一个窗口发布并确认已全部替换旧版实例；本迁移是第 2 步，在之后的窗口单独执行。不要与代码同窗执行：旧版 store 先写账本行、后锁计数行，账本触发器对计数行加共享锁，同月的并发预约会互相等待对方的共享锁而死锁（真库用例逐步复现了这个环）。两步之间受治理出站仍拒绝非 USD 预算，没有 CNY 预约会进入 store；放开出站 CNY 的变更必须在本迁移执行之后发布。",
+      "en": "Release in two steps: step one is the change before this one, the store's new lock order and currency checks (it locks the counter before writing a ledger row), shipped in one window, after which no instance of the previous version may be left; this migration is step two, run alone in a later window. Do not run it in the same window as the code: the previous store writes the ledger row before it locks the counter, the ledger trigger takes a shared lock on the counter, and concurrent reservations of one month deadlock, each waiting for the other's shared lock (a real-database case reproduces the cycle step by step). Between the two steps governed egress still refuses a non-USD budget, so no CNY reservation reaches the store; the change that lets egress admit CNY ships only after this migration has run."
     },
     {
-      "zh": "前置：发布身份具备 TRIGGER 权限；开了 binlog 时还需要 SUPER 或 log_bin_trust_function_creators=1，与既有花费迁移相同。CREATE TRIGGER 要短暂取得两张表的元数据锁，窗前同样检查长事务，并给执行会话设较小的 lock_wait_timeout。",
-      "en": "Prerequisites: the release identity holds the TRIGGER privilege, and with binary logging on also SUPER or log_bin_trust_function_creators=1, as earlier spend migrations require. CREATE TRIGGER briefly takes the metadata lock of both tables, so check for long transactions before the window and run with a small lock_wait_timeout."
+      "zh": "前置（窗前逐项核对，任何一项不满足就不执行）：执行迁移的身份对该库有 TRIGGER 权限；开了 binlog 且该身份没有 SUPER 时，log_bin_trust_function_creators 必须为 1，否则 CREATE TRIGGER 报 1419，这个开关只是额外条件，代替不了 TRIGGER 权限。触发器的 DEFINER 是执行迁移的账号（CURRENT_USER）：触发器每次执行都以这个账号的权限运行，它需要对两张表保留 SELECT 和 TRIGGER 权限；这个账号被删除、改名或权限被收回后，两张表的每次写入都会失败（1449 或权限错误），所以要用长期保留的发布账号执行，不要用临时账号。CREATE TRIGGER 要短暂取得两张表的元数据锁，窗前同样检查长事务，并给执行会话设较小的 lock_wait_timeout。",
+      "en": "Prerequisites, each checked before the window (if any fails, do not run it): the identity running the migration holds the TRIGGER privilege on the schema; with binary logging on and no SUPER for that identity, log_bin_trust_function_creators must be 1, or CREATE TRIGGER fails with 1419; that setting is an extra condition and never replaces the TRIGGER privilege. The triggers' DEFINER is the account that runs the migration (CURRENT_USER): every trigger execution runs with that account's privileges, so it must keep SELECT and TRIGGER on both tables; once that account is dropped, renamed or loses those privileges, every write to both tables fails (1449 or a privilege error), so run it with a long-lived release account, never a temporary one. CREATE TRIGGER briefly takes the metadata lock of both tables, so check for long transactions before the window and run with a small lock_wait_timeout."
     },
     {
-      "zh": "在 information_schema.TRIGGERS 中核对三个触发器；用只有表级写权限的身份确认：改计数行币种被拒绝（llm_spend_counter_currency_immutable），USD 计数行所在月份写入或改成 CNY v2 账本行被拒绝（llm_spend_ledger_currency_mismatch），同币种写入照常。",
-      "en": "Check the three triggers in information_schema.TRIGGERS; with an identity holding table-level write only, confirm that changing a counter's currency is refused (llm_spend_counter_currency_immutable), that writing or changing a v2 ledger row to CNY in a month whose counter is USD is refused (llm_spend_ledger_currency_mismatch), and that same-currency writes succeed."
+      "zh": "在 information_schema.TRIGGERS 中核对三个触发器；用只有表级写权限的身份确认：改计数行币种被拒绝（llm_spend_counter_currency_immutable），USD 计数行所在月份写入或改成 CNY v2 账本行被拒绝（llm_spend_ledger_currency_mismatch），把 v2 账本行改成 v1 被拒绝（llm_spend_ledger_contract_version_immutable），同币种写入照常。",
+      "en": "Check the three triggers in information_schema.TRIGGERS; with an identity holding table-level write only, confirm that changing a counter's currency is refused (llm_spend_counter_currency_immutable), that writing or changing a v2 ledger row to CNY in a month whose counter is USD is refused (llm_spend_ledger_currency_mismatch), that turning a v2 ledger row into a v1 row is refused (llm_spend_ledger_contract_version_immutable), and that same-currency writes succeed."
     },
     {
       "zh": "先执行本回滚，再回退应用：旧版 store 的加锁顺序与这些触发器同时存在时，同月并发预约必然死锁。脚本可重复执行。要回滚 20261218090000_llm_spend_budget_currency 时，必须先执行本回滚：那份回滚在这些触发器存在时会拒绝执行，因为触发器读取它要删除的计数列。执行回滚的身份需要 TRIGGER 权限和 _prisma_migrations 的 DELETE 权限。那份回滚中途中断后若有人执行了 prisma migrate deploy，deploy 只会重新应用本迁移（计数列还在时重建触发器；计数列已删时报 1054 并留下失败记录），先再执行一次本回滚（其 DELETE 也会删掉失败记录），再重跑那份回滚。",

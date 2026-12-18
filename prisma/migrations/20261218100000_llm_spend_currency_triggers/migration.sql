@@ -7,7 +7,9 @@
 -- identity with table-level write only:
 --   * a counter's budgetCurrency never changes once the row exists;
 --   * a v2 ledger row is written only in the currency of its month's counter,
---     when that counter exists.
+--     when that counter exists;
+--   * a v2 ledger row stays v2: turned into a v1 row it would escape both the
+--     check above and the v2 shape CHECK.
 -- A v1 ledger row has no budget currency and is not checked.
 --
 -- Known limit: a v2 ledger row written in a month that has no counter yet is
@@ -45,6 +47,8 @@ FOR EACH ROW BEGIN
 END;
 CREATE TRIGGER `LLMSpendLedgerEntry_currency_matches_counter_update` BEFORE UPDATE ON `LLMSpendLedgerEntry`
 FOR EACH ROW BEGIN
+ IF OLD.`contractVersion` = 2 AND NOT (NEW.`contractVersion` <=> 2) THEN
+ SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='llm_spend_ledger_contract_version_immutable'; END IF;
  IF NEW.`contractVersion` = 2 AND (NOT (BINARY NEW.`budgetCurrency` <=> BINARY OLD.`budgetCurrency`)
      OR NOT (BINARY NEW.`workspaceId` <=> BINARY OLD.`workspaceId`) OR NOT (BINARY NEW.`periodKey` <=> BINARY OLD.`periodKey`)
      OR NOT (NEW.`contractVersion` <=> OLD.`contractVersion`))
