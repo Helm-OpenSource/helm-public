@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { lstatSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -22,7 +23,7 @@ describe.skipIf(!url)("ordinary paid operation uses a private synthetic MySQL so
     statSync(dirname(socket)).uid === process.getuid?.() &&
     (statSync(dirname(socket)).mode & 0o077) === 0 &&
     /^helm_c5_synth_[0-9]+$/u.test(database);
-  const ownedCi = process.env.GITHUB_ACTIONS === "true" &&
+  const ownedCi = isMysqlCiService(process.env.ORDINARY_PAID_OPERATION_CI_CONTAINER, target) &&
     process.env.HELM_CI_MYSQL_DATABASE === "helm_caio_p1d_ci" &&
     target.hostname === "127.0.0.1" && target.port === "3306" &&
     target.username === "helm_ci" && !socket && database === "helm_caio_p1d_ci" &&

@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -25,7 +26,7 @@ function assertIsolatedTarget(raw: string) {
         (directory.mode & 0o077) !== 0 || realpathSync(socket) !== socket) throw new Error("synthetic_socket_identity_invalid");
     return join(dirname(socket), "data");
   }
-  if (process.env.GITHUB_ACTIONS !== "true" || !/^[a-f0-9]{12,64}$/.test(process.env.BILLING_MYSQL_CI_CONTAINER ?? "") ||
+  if (!isMysqlCiService(process.env.BILLING_MYSQL_CI_CONTAINER, parsed) || !/^[a-f0-9]{12,64}$/.test(process.env.BILLING_MYSQL_CI_CONTAINER ?? "") ||
       parsed.protocol !== "mysql:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "3306" ||
       parsed.pathname !== "/helm_caio_p1d_ci") throw new Error("ephemeral_ci_target_invalid");
   return null;

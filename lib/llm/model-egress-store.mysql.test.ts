@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
@@ -90,7 +91,7 @@ function assertTrustedUsageTestTargets(): void {
     if (socket) {
       if (!isAbsolute(socket) || !lstatSync(socket).isSocket() || lstatSync(socket).uid !== process.getuid?.() ||
           statSync(dirname(socket)).uid !== process.getuid?.() || (statSync(dirname(socket)).mode & 0o077) !== 0) throw new Error("trusted_usage_socket_refused");
-    } else if (process.env.GITHUB_ACTIONS !== "true" || process.env.HELM_CI_MYSQL_DATABASE !== "helm_caio_p1d_ci" ||
+    } else if (!isMysqlCiService(process.env.HELM_CI_MYSQL_CONTAINER, url) || process.env.HELM_CI_MYSQL_DATABASE !== "helm_caio_p1d_ci" ||
         confirmedIntegrationDatabaseName !== "helm_caio_p1d_ci" || url.hostname !== "127.0.0.1" || url.port !== "3306" ||
         !/^[a-f0-9]{12,64}$/u.test(process.env.HELM_CI_MYSQL_CONTAINER ?? "")) throw new Error("trusted_usage_ci_container_required");
   }
@@ -2569,7 +2570,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       execFileSync("mysql",["--no-defaults","--protocol=SOCKET","--socket="+socket,"-u","root",database],{input:sql,stdio:["pipe","pipe","pipe"]});
     } else {
       const container=process.env.HELM_CI_MYSQL_CONTAINER??"";
-      if(process.env.GITHUB_ACTIONS!=="true"||target.hostname!=="127.0.0.1"||target.port!=="3306"||database!=="helm_caio_p1d_ci"||process.env.HELM_CI_MYSQL_DATABASE!==database||target.username!==process.env.HELM_CI_MYSQL_USER||!/^[a-f0-9]{64}$/u.test(container)) throw new Error("synthetic_audit_ci_target_invalid");
+      if(!isMysqlCiService(container, target)||target.hostname!=="127.0.0.1"||target.port!=="3306"||database!=="helm_caio_p1d_ci"||process.env.HELM_CI_MYSQL_DATABASE!==database||target.username!==process.env.HELM_CI_MYSQL_USER||!/^[a-f0-9]{64}$/u.test(container)) throw new Error("synthetic_audit_ci_target_invalid");
       execFileSync("docker",["exec","-e","MYSQL_PWD","-i",container,"mysql","--no-defaults","--host=127.0.0.1","--protocol=TCP","--user="+target.username,database],{input:sql,env:{...process.env,MYSQL_PWD:decodeURIComponent(target.password)},stdio:["pipe","pipe","pipe"]});
     }
   }

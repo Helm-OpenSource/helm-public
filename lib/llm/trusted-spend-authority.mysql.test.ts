@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
@@ -15,7 +16,7 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
   const parsed = new URL(url), socket = parsed.searchParams.get("socket"), database = parsed.pathname.slice(1);
   const ownedSocket=parsed.hostname==="localhost" && !!socket && isAbsolute(socket) && lstatSync(socket).isSocket() &&
     statSync(dirname(socket)).uid===process.getuid?.() && (statSync(dirname(socket)).mode & 0o077)===0 && /^helm_c4_budget_[0-9]+$/u.test(database);
-  const ownedCi=process.env.GITHUB_ACTIONS==="true" && process.env.HELM_CI_MYSQL_DATABASE==="helm_caio_p1d_ci" &&
+  const ownedCi=isMysqlCiService(process.env.TRUSTED_SPEND_MYSQL_CI_CONTAINER, parsed) && process.env.HELM_CI_MYSQL_DATABASE==="helm_caio_p1d_ci" &&
     parsed.hostname==="127.0.0.1" && parsed.port==="3306" && database==="helm_caio_p1d_ci" && !socket &&
     /^[a-f0-9]{64}$/u.test(process.env.TRUSTED_SPEND_MYSQL_CI_CONTAINER??"");
   if(parsed.protocol!=="mysql:" || database!==process.env.TRUSTED_SPEND_MYSQL_DATABASE || (!ownedSocket&&!ownedCi)) throw new Error("synthetic_registry_target_invalid");

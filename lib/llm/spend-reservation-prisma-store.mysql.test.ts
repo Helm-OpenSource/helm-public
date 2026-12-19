@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
@@ -37,7 +38,7 @@ function assertIsolatedTarget(databaseUrl: string): URL {
       throw new Error("synthetic_socket_permissions_invalid");
     }
   } else if (database !== "helm_caio_p1d_ci" || parsed.hostname !== "127.0.0.1" ||
-    parsed.port !== "3306" || process.env.GITHUB_ACTIONS !== "true" ||
+    parsed.port !== "3306" || !isMysqlCiService(process.env.SPEND_RESERVATION_MYSQL_CONTAINER, parsed) ||
     !container || !/^[a-f0-9]{12,64}$/u.test(container)) {
     throw new Error("ephemeral_ci_target_invalid");
   }

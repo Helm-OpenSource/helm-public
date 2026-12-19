@@ -1,3 +1,4 @@
+import { isMysqlCiService } from "@/tests/mysql-ci-service";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -37,7 +38,7 @@ describe.skipIf(!socket && !ciUrl)("persisted usage observation concurrency", ()
       url = `mysql://root@localhost/${database}?socket=${encodeURIComponent(socket)}`;
     } else {
       const parsed = new URL(ciUrl!);
-      if (process.env.GITHUB_ACTIONS !== "true" || !/^[a-f0-9]{12,64}$/.test(process.env.USAGE_LEDGER_MYSQL_CI_CONTAINER ?? "") ||
+      if (!isMysqlCiService(process.env.USAGE_LEDGER_MYSQL_CI_CONTAINER, parsed) || !/^[a-f0-9]{12,64}$/.test(process.env.USAGE_LEDGER_MYSQL_CI_CONTAINER ?? "") ||
           parsed.protocol !== "mysql:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "3306" ||
           parsed.pathname !== "/helm_caio_p1d_ci" || parsed.searchParams.has("socket")) throw new Error("ephemeral_ci_target_invalid");
       url = parsed.toString();
