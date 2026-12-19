@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 
 const database = "helm_caio_p1d_ci";
 const plan = "/tmp/core-plan";
@@ -8,9 +8,8 @@ const service = plan + "/mysql-service";
 // An external Linux runner must prove isolation independently of the job env.
 export function isMysqlCiService(id: string | undefined, target: URL): boolean {
   if (!id || !/^[a-f0-9]{12,64}$/u.test(id)) return false;
-  // A hosted-runner flag must not override a provisioned service binding.
-  if (process.env.GITHUB_ACTIONS === "true" && !existsSync(service)) return true;
-  if (process.platform !== "linux" || !process.getuid?.() || id.length !== 64 ||
+  // All roles in this matrix share one service, including billing and usage.
+  if (process.platform !== "linux" || !process.getuid?.() ||
       process.env.HELM_CI_MYSQL_DATABASE !== database ||
       target.protocol !== "mysql:" || target.hostname !== "127.0.0.1" || target.port !== "3306" ||
       !["helm_ci", "c4_runtime", "c5_writer", "usage_collector"].includes(target.username) ||
@@ -20,7 +19,11 @@ export function isMysqlCiService(id: string | undefined, target: URL): boolean {
   try {
     // A sticky root-owned tmpfs protects the plan entry from replacement.
     const tmp = lstatSync("/tmp");
-    const dir = lstatSync(plan);
+    // Only an absent plan permits the hosted path. I/O errors, dangling
+    // symlinks and incomplete bindings must never fall back to a runner flag.
+    const dir = lstatSync(plan, { throwIfNoEntry: false });
+    if (!dir) return process.env.GITHUB_ACTIONS === "true";
+    if (id.length !== 64) return false;
     const file = lstatSync(service);
     if (!tmp.isDirectory() || tmp.uid !== 0 || !(tmp.mode & 0o1000) ||
         !dir.isDirectory() || dir.uid !== 0 || (dir.mode & 0o7777) !== 0o555 ||

@@ -2,15 +2,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMysqlCiService } from "@/tests/mysql-ci-service";
 
 const fixture = vi.hoisted(() => ({
-  mode: 0o444, uid: 0, directory: 0o555, sticky: 0o1777, regular: true,
+  planError: "", mode: 0o444, uid: 0, directory: 0o555, sticky: 0o1777, regular: true,
   links: 1, namespace: "net:[42]", interfaces: ["lo"], record: "",
 }));
 
 vi.mock("node:fs", async (original) => ({
   ...await original<typeof import("node:fs")>(),
-  existsSync: (path: string) => path === "/tmp/core-plan/mysql-service" && Boolean(fixture.record),
   lstatSync(path: string) {
     if (path === "/tmp") return { isDirectory: () => true, uid: 0, mode: fixture.sticky };
+    if (path === "/tmp/core-plan" && fixture.planError === "ENOENT") return undefined;
+    if (path === "/tmp/core-plan" && fixture.planError) throw new Error(fixture.planError);
     if (path === "/tmp/core-plan") return { isDirectory: () => true, uid: 0, mode: fixture.directory };
     if (path !== "/tmp/core-plan/mysql-service" || !fixture.record) throw new Error("no service");
     return { isFile: () => fixture.regular, uid: fixture.uid, mode: fixture.mode,
@@ -71,9 +72,23 @@ it("does not let a hosted flag override a mismatched service", () => {
   expect(isMysqlCiService("e".repeat(64), url)).toBe(false);
 });
 
+it.each(["EACCES", "ENOTDIR", "ELOOP", ""])("fails closed for an inaccessible or incomplete plan %s", (error) => {
+  vi.stubEnv("GITHUB_ACTIONS", "true");
+  fixture.planError = error;
+  fixture.record = "";
+  expect(isMysqlCiService(id, url)).toBe(false);
+});
+
 it("preserves the hosted service ID format without accepting arbitrary labels", () => {
   fixture.record = "";
   vi.stubEnv("GITHUB_ACTIONS", "true");
+  fixture.planError = "ENOENT";
   expect(isMysqlCiService(id.slice(0, 12), url)).toBe(true);
+  const remote = new URL(url);
+  remote.hostname = "example.invalid";
+  expect(isMysqlCiService(id, remote)).toBe(false);
+  remote.hostname = "127.0.0.1";
+  remote.username = "root";
+  expect(isMysqlCiService(id, remote)).toBe(false);
   expect(isMysqlCiService("isolated-mysql", url)).toBe(false);
 });
