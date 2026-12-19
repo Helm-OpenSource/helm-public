@@ -19,14 +19,14 @@ export function isMysqlCiService(id: string | undefined, target: URL): boolean {
   try {
     // A sticky root-owned tmpfs protects the plan entry from replacement.
     const tmp = lstatSync("/tmp");
+    if (!tmp.isDirectory() || tmp.uid !== 0 || !(tmp.mode & 0o1000)) return false;
     // Only an absent plan permits the hosted path. I/O errors, dangling
     // symlinks and incomplete bindings must never fall back to a runner flag.
     const dir = lstatSync(plan, { throwIfNoEntry: false });
     if (!dir) return process.env.GITHUB_ACTIONS === "true";
     if (id.length !== 64) return false;
     const file = lstatSync(service);
-    if (!tmp.isDirectory() || tmp.uid !== 0 || !(tmp.mode & 0o1000) ||
-        !dir.isDirectory() || dir.uid !== 0 || (dir.mode & 0o7777) !== 0o555 ||
+    if (!dir.isDirectory() || dir.uid !== 0 || (dir.mode & 0o7777) !== 0o555 ||
         !file.isFile() || file.uid !== 0 || (file.mode & 0o7777) !== 0o444 ||
         file.nlink !== 1 || file.size > 160) return false;
     const network = readlinkSync("/proc/self/ns/net");

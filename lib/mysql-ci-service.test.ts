@@ -2,14 +2,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { isMysqlCiService } from "@/tests/mysql-ci-service";
 
 const fixture = vi.hoisted(() => ({
-  planError: "", mode: 0o444, uid: 0, directory: 0o555, sticky: 0o1777, regular: true,
+  planError: "", mode: 0o444, uid: 0, directory: 0o555, sticky: 0o1777, tmpUid: 0, regular: true,
   links: 1, namespace: "net:[42]", interfaces: ["lo"], record: "",
 }));
 
 vi.mock("node:fs", async (original) => ({
   ...await original<typeof import("node:fs")>(),
   lstatSync(path: string) {
-    if (path === "/tmp") return { isDirectory: () => true, uid: 0, mode: fixture.sticky };
+    if (path === "/tmp") return { isDirectory: () => true, uid: fixture.tmpUid, mode: fixture.sticky };
     if (path === "/tmp/core-plan" && fixture.planError === "ENOENT") return undefined;
     if (path === "/tmp/core-plan" && fixture.planError) throw new Error(fixture.planError);
     if (path === "/tmp/core-plan") return { isDirectory: () => true, uid: 0, mode: fixture.directory };
@@ -76,6 +76,18 @@ it.each(["EACCES", "ENOTDIR", "ELOOP", ""])("fails closed for an inaccessible or
   vi.stubEnv("GITHUB_ACTIONS", "true");
   fixture.planError = error;
   fixture.record = "";
+  expect(isMysqlCiService(id, url)).toBe(false);
+});
+
+it("rejects an absent plan outside hosted CI", () => {
+  fixture.planError = "ENOENT";
+  expect(isMysqlCiService(id, url)).toBe(false);
+});
+
+it.each([{ sticky: 0o777 }, { tmpUid: 1000 }])("rejects an unsafe temporary directory before hosted fallback %j", (change) => {
+  fixture.planError = "ENOENT";
+  vi.stubEnv("GITHUB_ACTIONS", "true");
+  Object.assign(fixture, change);
   expect(isMysqlCiService(id, url)).toBe(false);
 });
 
