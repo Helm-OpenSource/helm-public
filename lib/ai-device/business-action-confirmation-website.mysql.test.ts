@@ -172,13 +172,13 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       } });
     };
     let failPrepare = true, failDecision = true, bound = binding;
-    const prepare = (intent = binding) => transaction(tx => prepareCaseTermRenewalConfirmation(tx, identity, intent,
+    const prepare = (intent = binding) => runWithWriteConflictRetry(() => transaction(tx => prepareCaseTermRenewalConfirmation(tx, identity, intent,
       async (writer, ref) => {
         expect(writer).toBe(tx);
         await append(writer, ref, "FIXTURE_RENEWAL_BINDING");
         if (failPrepare) throw new Error("Fixture binding append failed");
       },
-    ));
+    )), { maxAttempts: 8 });
     const qualify: CaseTermRenewalWebsiteConfirmationHooks["qualify"] = async (tx, ticket) => {
       const record = await tx.auditLog.findFirst({ where: {
         workspaceId: scope, targetId: ticket.confirmationRef, actionType: "FIXTURE_RENEWAL_BINDING",
