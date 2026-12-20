@@ -253,12 +253,34 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await proofCount()).toBe(0);
       expect(await db.auditLog.count({ where: coreAudit })).toBe(0);
       rollbackAfterDecision = false;
-      await decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks, host);
+      const writerLocked = Promise.withResolvers<void>();
+      const qualificationStarted = Promise.withResolvers<void>();
+      let qualificationRuns = 0;
+      const writer = db.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM Workspace WHERE id=${workspaceId} FOR UPDATE`;
+        writerLocked.resolve();
+        await qualificationStarted.promise;
+        await tx.$queryRaw`SELECT id FROM BusinessActionConfirmation WHERE id=${ref} FOR UPDATE`;
+      }, { isolationLevel: "Serializable" });
+      await Promise.race([writerLocked.promise, writer]);
+      await Promise.all([
+        writer,
+        decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, {
+          ...hooks,
+          qualify: async tx => {
+            qualificationRuns++;
+            qualificationStarted.resolve();
+            await tx.$queryRaw`SELECT id FROM Workspace WHERE id=${workspaceId} FOR SHARE`;
+            return subject;
+          },
+        }, host),
+      ]);
+      expect(qualificationRuns).toBe(2);
       expect(await stored()).toMatchObject({ status: "confirmed", confirmedSessionId: auth.id });
       await readSeatRosterConfirmationForWebsite(session, ref, qualify);
       expect(await proofCount()).toBe(1);
 
-      expect(hostedRuns).toBe(6);
+      expect(hostedRuns).toBe(9);
       const removal: ConfirmationIntent = {
         ...subject, operationKey: subject.operationKey + ":full-removal",
         body: { ...subject.body, stage: "full-removal" },

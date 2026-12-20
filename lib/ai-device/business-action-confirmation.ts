@@ -427,11 +427,10 @@ async function loadWebsiteTicket(
     return { row, now, deviceLabel };
   };
   if (host) {
-    return runWithWriteConflictRetry(() => host.transaction(async tx => {
-      const initial = await findTicket(tx, website, ref, false);
-      requireSurface(initial, surface);
-      return read(tx, initial);
-    }));
+    // End the initial lookup before qualification so a Serializable host releases its ticket lock.
+    const initial = await runWithWriteConflictRetry(() => host.transaction(tx => findTicket(tx, website, ref, false)));
+    requireSurface(initial, surface);
+    return runWithWriteConflictRetry(() => host.transaction(tx => read(tx, initial)));
   }
   if (!surface?.websiteQualification) return read(db);
   const initial = await findTicket(db, website, ref, false);
