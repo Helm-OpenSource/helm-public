@@ -18,7 +18,7 @@ import {
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
-  executeConfirmedQcDraw, listExternalBusinessActionConfirmationsForWebsite, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
+  executeConfirmedQcDraw, findExternalBusinessActionConfirmationForWebsite, listExternalBusinessActionConfirmationsForWebsite, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -725,7 +725,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       if (grant.status !== "claimed") throw new Error("Expected a paired confirmation fixture.");
       const actor = await classifyBusinessActionAccessToken(grant.accessToken, { externalScope: surface.externalMemberSurface });
       if (!actor.ok || !actor.scopes.includes(capability)) throw new Error("Expected a classified confirmation fixture.");
-      return { key, sessionId: website.id, actor: { ...actor, route, capability } };
+      return { key, sessionId: website.id, adminUserId: admin.actor.userId, actor: { ...actor, route, capability } };
     };
     const transact = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
       db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
@@ -748,7 +748,8 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await prepareTicket(a.actor, action, first)).toEqual(prepared);
       const anotherAction = intent();
       const another = await prepareTicket(a.actor, anotherAction, first);
-      const foreign = await prepareTicket(b.actor, intent(), second);
+      const foreignIntent = intent();
+      const foreign = await prepareTicket(b.actor, foreignIntent, second);
       const firstTicket = await stored(ref);
       await db.businessActionConfirmation.update({ where: { id: another.confirmationRef }, data: { createdAt: firstTicket.createdAt } });
 
@@ -759,6 +760,42 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       );
       const listSurface = { ...first, route, capability, websiteQualification: qualification };
       const auditCount = await db.auditLog.count({ where: { targetId: ref } });
+      const find = (operationKey: string) => findExternalBusinessActionConfirmationForWebsite(session, listSurface, operationKey);
+      const [explanation] = await db.$queryRaw<Array<Record<string, string>>>`EXPLAIN FORMAT=JSON SELECT id
+        FROM BusinessActionConfirmation WHERE workspaceId = ${session.workspaceId} AND userId = ${session.userId}
+          AND operationKeyDigest = ${firstTicket.operationKeyDigest}`;
+      const pointPlan = JSON.parse(Object.values(explanation)[0]).query_block.table;
+      expect(pointPlan.key).toBe("BusinessActionConfirmation_operation_key");
+      expect(pointPlan.access_type).toBe("const");
+      expect(pointPlan.rows_examined_per_scan).toBe(1);
+      process.stdout.write("Protected operation lookup uses BusinessActionConfirmation_operation_key, estimated rows 1\n");
+      expect(await find(action.operationKey)).toEqual({ confirmationRef: ref });
+      expect(await find(anotherAction.operationKey)).toEqual({ confirmationRef: another.confirmationRef });
+      await expect(find("wrong-operation")).rejects.toMatchObject(notFound);
+      await expect(find(foreignIntent.operationKey)).rejects.toMatchObject(notFound);
+      await expect(findExternalBusinessActionConfirmationForWebsite({ ...session, authSessionId: b.sessionId }, listSurface, action.operationKey))
+        .rejects.toMatchObject(notFound);
+      const otherPerson = await db.authSession.create({ data: {
+        userId: a.adminUserId, activeWorkspaceId: a.actor.workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000),
+      } });
+      await expect(findExternalBusinessActionConfirmationForWebsite({ ...session, authSessionId: otherPerson.id, userId: a.adminUserId },
+        listSurface, action.operationKey)).rejects.toMatchObject(notFound);
+      await expect(findExternalBusinessActionConfirmationForWebsite(session, { ...listSurface, route: "fixture/other:POST" }, action.operationKey))
+        .rejects.toMatchObject(notFound);
+      await expect(findExternalBusinessActionConfirmationForWebsite(session, { ...listSurface, websiteQualification: undefined! },
+        action.operationKey)).rejects.toMatchObject(notFound);
+      await expect(findExternalBusinessActionConfirmationForWebsite(session, { ...listSurface, websiteQualification: async () => false },
+        action.operationKey)).rejects.toMatchObject(notFound);
+      await expect(findExternalBusinessActionConfirmationForWebsite(session, { ...listSurface, websiteQualification: async () => {
+        throw new Error("fixture database failure");
+      } }, action.operationKey)).rejects.toThrow("fixture database failure");
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: now } });
+      try {
+        await expect(find(action.operationKey)).rejects.toMatchObject(notFound);
+      } finally {
+        await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: firstTicket.expiresAt } });
+      }
       const page = await listExternalBusinessActionConfirmationsForWebsite(session, listSurface);
       expect(await stored(ref)).toEqual(firstTicket);
       expect(await db.auditLog.count({ where: { targetId: ref } })).toBe(auditCount);
@@ -786,6 +823,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await listExternalBusinessActionConfirmationsForWebsite(session, { ...listSurface, websiteQualification: async () => false }))
         .toEqual({ items: [], nextCursor: null });
       await db.businessActionConfirmation.update({ where: { id: another.confirmationRef }, data: { grantId: b.actor.grantId } });
+      await expect(find(anotherAction.operationKey)).rejects.toMatchObject(notFound);
+      await db.businessActionConfirmation.update({ where: { id: another.confirmationRef }, data: { grantId: "" } });
+      await expect(find(anotherAction.operationKey)).rejects.toMatchObject(notFound);
       expect((await listExternalBusinessActionConfirmationsForWebsite(session, listSurface)).items.map(item => item.confirmationRef))
         .toEqual([ref]);
       await transact(tx => cancelBusinessActionConfirmation(tx, b.actor, foreign.confirmationRef, second));
@@ -822,6 +862,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       __resetPackRegistryForTest();
       register(first);
       expect(await (await post(first, ref, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
+      await expect(find(action.operationKey)).rejects.toMatchObject(notFound);
       expect((await post(first, ref, { kind: "confirm", password })).status).toBe(409);
       const grantWhere = { id: a.actor.grantId };
       const expiration = await db.aiDeviceGrant.findUniqueOrThrow({ where: grantWhere, select: { accessExpiresAt: true, expiresAt: true } });
