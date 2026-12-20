@@ -20,7 +20,7 @@ import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
   executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
-  decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
+  decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
   SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -188,6 +188,20 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
       const { confirmationRef: ref } = await prepare();
       const stored = () => db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
+      const identity = { ...actor, ...target };
+      const terminalRead = (subject = identity, reference = ref) => db.$transaction(
+        tx => readSeatRosterConfirmation(subject, reference, tx), { isolationLevel: "Serializable" },
+      );
+      expect(await terminalRead()).toEqual({
+        confirmationRef: ref, state: "pending", expiresAt: (await stored()).expiresAt.toISOString(),
+      });
+      await expect(readBusinessActionConfirmation(identity, ref)).rejects.toMatchObject(missing);
+      await expect(terminalRead({ ...identity, connectionId: "fixture-other-connection" })).rejects.toMatchObject(missing);
+      await expect(terminalRead({ ...identity, grantId: "fixture-other-grant" })).rejects.toMatchObject(missing);
+      await expect(terminalRead({ ...identity, workspaceId: "fixture-other-workspace" })).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "false");
+      await expect(terminalRead()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
       await expect(readBusinessActionConfirmationForWebsite(session, ref)).rejects.toMatchObject(missing);
       await expect(readSeatRosterConfirmationForWebsite(session, ref, async () => null)).rejects.toMatchObject(missing);
       await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks))
@@ -206,6 +220,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await decideSeatRosterConfirmationForWebsite(session, rejectedRef, { kind: "reject" }, { ...hooks, qualify: async () => second });
       expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: rejectedRef } })).toMatchObject({ status: "rejected" });
       expect(await proofCount()).toBe(1);
+      expect((await terminalRead()).state).toBe("confirmed");
+      expect((await terminalRead(identity, rejectedRef)).state).toBe("rejected");
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+      await expect(terminalRead()).rejects.toMatchObject(missing);
     } finally {
       vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", originalFlag);
     }
