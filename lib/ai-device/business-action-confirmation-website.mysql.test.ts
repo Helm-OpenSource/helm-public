@@ -167,12 +167,20 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const qualify = async () => subject;
     const hostClient = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
     const hostedTransactions = new WeakSet<Prisma.TransactionClient>();
-    let hostedRuns = 0;
+    const stagedProofs = new WeakSet<Prisma.TransactionClient>();
+    const abortHostDecision = new Error("Fixture host rolled back completed decision");
+    const coreAudit = { workspaceId, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" };
+    let hostedRuns = 0, rollbackAfterDecision = false;
     const host: SeatRosterWebsiteTransactionHost = {
       transaction: work => hostClient.$transaction(async tx => {
         hostedRuns++;
         hostedTransactions.add(tx);
-        return work(tx);
+        const result = await work(tx);
+        if (rollbackAfterDecision && stagedProofs.has(tx)) {
+          expect(await tx.auditLog.count({ where: coreAudit })).toBe(1);
+          throw abortHostDecision;
+        }
+        return result;
       }, { isolationLevel: "Serializable" }),
     };
     let failProofWrite = true;
@@ -190,6 +198,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         targetType: "BusinessActionConfirmation", targetId: proof.confirmationRef, summary: "Record verified roster proof",
       } });
       if (failProofWrite) throw new Error("Fixture proof persistence failure");
+      stagedProofs.add(tx);
     };
     const hooks = { qualify, recordVerifiedConfirmation };
     const originalFlag = process.env.HELM_SEAT_ROSTER_CONFIRMATION_ENABLED;
@@ -237,12 +246,19 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await proofCount()).toBe(0);
 
       failProofWrite = false;
+      rollbackAfterDecision = true;
+      await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks, host))
+        .rejects.toBe(abortHostDecision);
+      expect(await stored()).toMatchObject({ status: "pending", confirmedSessionId: null });
+      expect(await proofCount()).toBe(0);
+      expect(await db.auditLog.count({ where: coreAudit })).toBe(0);
+      rollbackAfterDecision = false;
       await decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks, host);
       expect(await stored()).toMatchObject({ status: "confirmed", confirmedSessionId: auth.id });
       await readSeatRosterConfirmationForWebsite(session, ref, qualify);
       expect(await proofCount()).toBe(1);
 
-      expect(hostedRuns).toBe(4);
+      expect(hostedRuns).toBe(6);
       const removal: ConfirmationIntent = {
         ...subject, operationKey: subject.operationKey + ":full-removal",
         body: { ...subject.body, stage: "full-removal" },
