@@ -260,7 +260,7 @@ function bindIntent(actor: Pick<ConfirmationActor, "userId">, intent: Confirmati
   return digestAiDeviceSecret(canonicalJson({ operationKey: intent.operationKey, body, approval: intent.approval, reauth: intent.reauth }));
 }
 
-function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: BusinessActionConfirmation) {
+function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: Pick<BusinessActionConfirmation, "grantId" | "route" | "capability">) {
   if (!surface) return { grantId: row?.grantId };
   if (actor.externalScope !== (isInternal(surface) ? null : surface.externalMemberSurface) || !actor.grantId || !actor.accessDigest
     || (row && (row.grantId !== actor.grantId || row.route !== actor.route || row.capability !== actor.capability))) {
@@ -449,7 +449,7 @@ async function findTicket(
   return row;
 }
 
-function requireTicketAction(row: BusinessActionConfirmation, actor: ConfirmationActor) {
+function requireTicketAction(row: Pick<BusinessActionConfirmation, "route" | "capability">, actor: ConfirmationActor) {
   if (row.route !== actor.route || row.capability !== actor.capability) {
     throw new BusinessActionConfirmationError("not_found");
   }
@@ -923,6 +923,43 @@ export async function consumeSeatRosterConfirmation(
   return consumeConfirmation(tx, actor, ref, intent, surface);
 }
 
+type RenewalConsumptionProof = Readonly<{
+  confirmationRef: string;
+  userId: string;
+  workspaceId: string;
+  connectionId: string;
+  grantId: string;
+  authSessionId: string;
+  confirmedAt: Date;
+  inputDigest: string;
+}>;
+
+type VerifyRenewalConsumption = (tx: Prisma.TransactionClient, proof: RenewalConsumptionProof) => Promise<boolean>;
+
+/** The host locks and validates the original business plan before calling, then verifies its persisted website proof. */
+export async function consumeCaseTermRenewalConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, binding: CaseTermRenewalConfirmationBinding,
+  verifyProof: VerifyRenewalConsumption,
+) {
+  const surface = caseTermRenewalSurface();
+  if (typeof verifyProof !== "function") throw new BusinessActionConfirmationError("not_found");
+  return consumeConfirmation(tx, actor, ref, caseTermRenewalIntent(binding), surface, undefined, verifyProof);
+}
+
+/** A terminal receipt shows historical ticket state only. It grants no new operation. */
+export async function readCaseTermRenewalConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string,
+) {
+  const surface = caseTermRenewalSurface();
+  requireSurface(actor, surface);
+  const row = await findTicket(tx, actor, ref, false, true);
+  requireSurface(row, surface);
+  requireTicketAction(row, actor);
+  const now = await aiDeviceNow(tx);
+  await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
+  return receipt(row, now);
+}
+
 type QcDrawExecution<Receipt extends { operationKey: string }> = {
   // Take the owning host's business locks and return the live intent from its authoritative sources.
   lockAndReadIntent: (tx: Prisma.TransactionClient) => Promise<ConfirmationIntent | null>;
@@ -955,8 +992,14 @@ export async function executeConfirmedQcDraw<Receipt extends { operationKey: str
   }, TX));
 }
 
+const consumptionProofSelect = {
+  method: true, confirmedAt: true, confirmedSessionId: true, passwordVerifiedAt: true, passwordSetAt: true,
+} as const satisfies Prisma.BusinessActionConfirmationSelect;
+
+type ConsumptionTicket = WebsiteTicket & Prisma.BusinessActionConfirmationGetPayload<{ select: typeof consumptionProofSelect }>;
+
 async function consumptionDeadline(
-  tx: Prisma.TransactionClient, row: BusinessActionConfirmation, actor: ConfirmationActor, surface?: Surface,
+  tx: Prisma.TransactionClient, row: ConsumptionTicket, actor: ConfirmationActor, surface?: Surface,
 ) {
   const now = await aiDeviceNow(tx);
   const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
@@ -971,20 +1014,33 @@ async function consumptionDeadline(
 
 async function consumeConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
-  beforeConsume?: BeforeConsume,
+  beforeConsume?: BeforeConsume, verifyRenewalProof?: VerifyRenewalConsumption,
 ) {
   requireSurface(actor, surface);
-  const row = await findTicket(tx, actor, ref, true);
+  const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
+  const row = renewal
+    ? {
+      ...await findTicket(tx, actor, ref, true, true),
+      ...await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref }, select: consumptionProofSelect }),
+    }
+    : await findTicket(tx, actor, ref, true);
   requireSurface(row, surface);
-  // Check current standing before reporting an intent mismatch for a roster ticket.
-  const rosterDeadline = isInternal(surface) && surface[internalSurface] === "seat_roster"
+  // Protected owner actions check standing before returning a binding mismatch.
+  const originalDeadline = isInternal(surface) && surface[internalSurface] !== "call_quality_draw"
     ? await consumptionDeadline(tx, row, actor, surface)
     : undefined;
   const inputDigest = bindIntent(actor, intent);
   if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
-  let deadline = rosterDeadline ?? await consumptionDeadline(tx, row, actor, surface);
+  let deadline = originalDeadline ?? await consumptionDeadline(tx, row, actor, surface);
+  if (renewal) {
+    if (!verifyRenewalProof || !row.confirmedSessionId || !row.confirmedAt || !await verifyRenewalProof(tx, {
+      confirmationRef: row.id, userId: row.userId, workspaceId: row.workspaceId, connectionId: row.connectionId,
+      grantId: row.grantId, authSessionId: row.confirmedSessionId, confirmedAt: row.confirmedAt, inputDigest,
+    })) throw new BusinessActionConfirmationError("not_found");
+    deadline = await consumptionDeadline(tx, row, actor, surface);
+  }
   await beforeConsume?.(tx, row.id);
   if (isInternal(surface) && surface[internalSurface] === "call_quality_draw") {
     // A host write may have waited. Keep the same ticket lock and revalidate current standing and session.

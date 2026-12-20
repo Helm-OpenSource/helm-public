@@ -19,6 +19,7 @@ import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   CASE_TERM_RENEWAL_CONFIRMATION_TARGET, decideCaseTermRenewalConfirmationForWebsite, prepareCaseTermRenewalConfirmation,
   readCaseTermRenewalConfirmationForWebsite, type CaseTermRenewalWebsiteConfirmationHooks,
+  consumeCaseTermRenewalConfirmation, readCaseTermRenewalConfirmation,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
   executeConfirmedQcDraw, findExternalBusinessActionConfirmationForWebsite, listExternalBusinessActionConfirmationsForWebsite, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
@@ -238,6 +239,38 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await auditCount("BUSINESS_ACTION_CONFIRMATION_CONFIRMED")).toBe(1);
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, genericIntent))).rejects.toMatchObject(missing);
       await expect(decide()).rejects.toMatchObject({ code: "confirmation_confirmed" });
+      const consume = (subject = identity, candidate = binding, fail = false, proofPresent = true) =>
+        runWithWriteConflictRetry(() => transaction(async tx => {
+          const result = await consumeCaseTermRenewalConfirmation(tx, subject, ref, candidate, async (client, proof) => {
+            expect(client).toBe(tx);
+            expect(proof).toMatchObject({ confirmationRef: ref, authSessionId: auth.id, workspaceId: scope,
+              userId: identity.userId, connectionId: identity.connectionId, grantId: identity.grantId, confirmedAt: expect.any(Date) });
+            return proofPresent && !!await client.auditLog.findFirst({
+              where: { workspaceId: scope, targetId: ref, actionType: "FIXTURE_RENEWAL_PROOF" }, select: { id: true },
+            });
+          });
+          if (fail) throw new Error("Fixture rolled back after consuming");
+          return result;
+        }), { maxAttempts: 4 });
+      await expect(consume({ ...identity, userId: approver.actor.userId })).rejects.toMatchObject(missing);
+      await expect(consume({ ...identity, connectionId: "fixture-other-connection" })).rejects.toMatchObject(missing);
+      await expect(consume(identity, { ...binding, reviewDigest: "d".repeat(64) })).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(identity, binding, false, false)).rejects.toMatchObject(missing);
+      const stored = await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: new Date(0) } });
+      await expect(consume()).rejects.toMatchObject({ code: "confirmation_expired" });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: stored.expiresAt } });
+      const originalGrant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: identity.connectionId } });
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: await databaseNow() } });
+      await expect(consume()).rejects.toMatchObject(missing);
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: null } });
+      await expect(consume(identity, binding, true)).rejects.toThrow("Fixture rolled back after consuming");
+      const read = () => transaction(tx => readCaseTermRenewalConfirmation(tx, identity, ref));
+      expect(await read()).toMatchObject({ confirmationRef: ref, state: "confirmed" });
+      const race = await Promise.allSettled([consume(), consume()]);
+      expect(race.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(race.find(result => result.status === "rejected")).toMatchObject({ reason: { code: "confirmation_consumed" } });
+      expect(await read()).toMatchObject({ confirmationRef: ref, state: "consumed" });
       await db.aiDeviceGrant.update({ where: { connectionId: classified.connectionId }, data: { revokedAt: await databaseNow() } });
       await expect(readCaseTermRenewalConfirmationForWebsite(website, ref, qualify, host)).rejects.toMatchObject(missing);
     } finally {
