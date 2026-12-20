@@ -24,6 +24,7 @@ export const POLICY_SHARED_SCOPES = [
   "cases.material.list",
   "seat.call-note.list",
   CALL_QC_READOUT_SCOPE,
+  "imports.template.read",
 ] as const;
 export const ALL_SHARED_SCOPES = [...SHARED_BUSINESS_SCOPES, ...POLICY_SHARED_SCOPES] as const;
 export type SharedScope = (typeof ALL_SHARED_SCOPES)[number];
