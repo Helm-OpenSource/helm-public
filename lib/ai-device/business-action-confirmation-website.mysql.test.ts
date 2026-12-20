@@ -17,6 +17,9 @@ import {
 } from "@/lib/member-mcp/connection-service";
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
+  CASE_TERM_RENEWAL_CONFIRMATION_TARGET, decideCaseTermRenewalConfirmationForWebsite, prepareCaseTermRenewalConfirmation,
+  readCaseTermRenewalConfirmationForWebsite, type CaseTermRenewalWebsiteConfirmationHooks,
+  cancelStaleCaseTermRenewalConfirmation, consumeCaseTermRenewalConfirmation, readCaseTermRenewalConfirmation,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
   executeConfirmedQcDraw, findExternalBusinessActionConfirmationForWebsite, listExternalBusinessActionConfirmationsForWebsite, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
@@ -132,6 +135,257 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       body: JSON.stringify(body),
     }), routeContext(ref));
   }
+
+  it("keeps case term renewal private and commits the password-backed host proof with the fixed intent", async () => {
+    const target = CASE_TERM_RENEWAL_CONFIRMATION_TARGET;
+    enableBusinessActionChannel([route, target.route]);
+    const now = await databaseNow();
+    const suffix = randomUUID();
+    const scope = await createBusinessWorkspace(`term-renewal-${suffix}`, [target.capability]);
+    const owner = await addBusinessMember(scope, `term-owner-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const approver = await addBusinessMember(scope, `term-admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    const subject = owner.actor.userId;
+    await db.user.update({ where: { id: subject }, data: { passwordHash: hashPassword(password), passwordSetAt: now } });
+    const access = await claimBusinessAccessToken(owner, approver, [target.capability], now);
+    const classified = await classifyBusinessActionAccessToken(access.accessToken);
+    if (!classified.ok) throw new Error("Fixture device authorization failed.");
+    const identity = { ...classified, ...target };
+    const auth = await db.authSession.create({ data: {
+      userId: subject, activeWorkspaceId: scope, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+      sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"),
+      expiresAt: new Date(now.getTime() + 3_600_000),
+    } });
+    const website = { authSessionId: auth.id, userId: subject, workspaceId: scope };
+    const binding = { operationKey: randomUUID(), reviewDigest: "a".repeat(64) };
+    const genericIntent: ConfirmationIntent = {
+      operationKey: binding.operationKey, approval: { kind: "presence" }, reauth: true, body: { reviewDigest: binding.reviewDigest },
+    };
+    const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      db.$transaction(work, { isolationLevel: "Serializable" });
+    const host = { transaction };
+    const missing = { code: "not_found" };
+    const auditCount = (actionType: string) => db.auditLog.count({ where: { workspaceId: scope, actionType } });
+    const append = async (tx: Prisma.TransactionClient, ref: string, actionType: string) => {
+      await tx.auditLog.create({ data: {
+        workspaceId: scope, userId: subject, actor: "Fixture owner", actorType: "USER", actionType,
+        targetType: "BusinessActionConfirmation", targetId: ref, summary: "Test immutable review binding",
+      } });
+    };
+    let failPrepare = true, failDecision = true, bound = binding;
+    const prepare = (intent = binding) => runWithWriteConflictRetry(() => transaction(tx => prepareCaseTermRenewalConfirmation(tx, identity, intent,
+      async (writer, ref) => {
+        expect(writer).toBe(tx);
+        await append(writer, ref, "FIXTURE_RENEWAL_BINDING");
+        if (failPrepare) throw new Error("Fixture binding append failed");
+      },
+    )), { maxAttempts: 8 });
+    const qualify: CaseTermRenewalWebsiteConfirmationHooks["qualify"] = async (tx, ticket) => {
+      const record = await tx.auditLog.findFirst({ where: {
+        workspaceId: scope, targetId: ticket.confirmationRef, actionType: "FIXTURE_RENEWAL_BINDING",
+      }, select: { id: true } });
+      return record && ticket.authSessionId === auth.id ? bound : null;
+    };
+    const recordVerifiedConfirmation: CaseTermRenewalWebsiteConfirmationHooks["recordVerifiedConfirmation"] = async (tx, proof) => {
+      const ticket = await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: proof.confirmationRef } });
+      expect(ticket).toMatchObject({ status: "confirmed", inputDigest: proof.inputDigest, confirmedSessionId: auth.id, grantId: classified.grantId });
+      expect(proof).toMatchObject({ authSessionId: auth.id, userId: subject, workspaceId: scope, passwordVerifiedAt: expect.any(Date) });
+      await append(tx, proof.confirmationRef, "FIXTURE_RENEWAL_PROOF");
+      if (failDecision) throw new Error("Fixture proof append failed");
+    };
+    const prior = process.env.HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED;
+    vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "false");
+    try {
+      await expect(prepare()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "true");
+      await expect(prepareTicket(identity, genericIntent)).rejects.toMatchObject(missing);
+      await expect(prepareTicket({ ...identity, route }, genericIntent)).rejects.toMatchObject(missing);
+      await expect(prepareTicket({ ...identity, capability }, genericIntent)).rejects.toMatchObject(missing);
+      await expect(prepare()).rejects.toThrow("Fixture binding append failed");
+      expect(await auditCount("FIXTURE_RENEWAL_BINDING")).toBe(0);
+      expect(await db.businessActionConfirmation.count({ where: { workspaceId: scope } })).toBe(0);
+      failPrepare = false;
+      const pending = await prepare();
+      const ref = pending.confirmationRef;
+      expect(await prepare()).toEqual(pending);
+      expect(await auditCount("FIXTURE_RENEWAL_BINDING")).toBe(1);
+      await expect(prepare({ ...binding, reviewDigest: "b".repeat(64) })).rejects.toMatchObject({ code: "idempotency_conflict" });
+      await expect(readBusinessActionConfirmation(identity, ref)).rejects.toMatchObject(missing);
+      await expect(readBusinessActionConfirmationForWebsite(website, ref)).rejects.toMatchObject(missing);
+      await expect(decideBusinessActionConfirmation(website, ref, { kind: "confirm", password })).rejects.toMatchObject(missing);
+      await expect(transaction(tx => cancelBusinessActionConfirmation(tx, identity, ref))).rejects.toMatchObject(missing);
+      await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, genericIntent))).rejects.toMatchObject(missing);
+      await expect(readCaseTermRenewalConfirmationForWebsite({ ...website, workspaceId: otherWorkspaceId }, ref, qualify, host))
+        .rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "false");
+      await expect(readCaseTermRenewalConfirmationForWebsite(website, ref, qualify, host)).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "true");
+      expect(await readCaseTermRenewalConfirmationForWebsite(website, ref, qualify, host)).toMatchObject({ state: "pending", reauth: true });
+      const decide = (given = password) => decideCaseTermRenewalConfirmationForWebsite(website, ref, { kind: "confirm", password: given },
+        { qualify, recordVerifiedConfirmation }, host);
+      await db.membership.update({ where: { id: owner.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+      await expect(decide()).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: owner.membershipId }, data: { role: WorkspaceRole.OWNER } });
+      bound = { ...binding, reviewDigest: "c".repeat(64) };
+      await expect(decide()).rejects.toMatchObject(missing);
+      bound = binding;
+      await expect(decide("wrong fixture password")).rejects.toMatchObject({ code: "password_invalid" });
+      await expect(decide()).rejects.toThrow("Fixture proof append failed");
+      expect(await auditCount("FIXTURE_RENEWAL_PROOF")).toBe(0);
+      expect(await auditCount("BUSINESS_ACTION_CONFIRMATION_CONFIRMED")).toBe(0);
+      expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } })).toMatchObject({ status: "pending" });
+      failDecision = false;
+      expect(await decide()).toMatchObject({ state: "confirmed" });
+      expect(await auditCount("FIXTURE_RENEWAL_PROOF")).toBe(1);
+      expect(await auditCount("BUSINESS_ACTION_CONFIRMATION_CONFIRMED")).toBe(1);
+      await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, genericIntent))).rejects.toMatchObject(missing);
+      await expect(decide()).rejects.toMatchObject({ code: "confirmation_confirmed" });
+      const consume = (subject = identity, candidate = binding, fail = false, proofPresent = true) =>
+        runWithWriteConflictRetry(() => transaction(async tx => {
+          const result = await consumeCaseTermRenewalConfirmation(tx, subject, ref, candidate, async (client, proof) => {
+            expect(client).toBe(tx);
+            expect(proof).toMatchObject({ confirmationRef: ref, authSessionId: auth.id, workspaceId: scope,
+              userId: identity.userId, connectionId: identity.connectionId, grantId: identity.grantId, confirmedAt: expect.any(Date) });
+            return proofPresent && !!await client.auditLog.findFirst({
+              where: { workspaceId: scope, targetId: ref, actionType: "FIXTURE_RENEWAL_PROOF" }, select: { id: true },
+            });
+          });
+          if (fail) throw new Error("Fixture rolled back after consuming");
+          return result;
+        }), { maxAttempts: 4 });
+      await expect(consume({ ...identity, userId: approver.actor.userId })).rejects.toMatchObject(missing);
+      await expect(consume({ ...identity, connectionId: "fixture-other-connection" })).rejects.toMatchObject(missing);
+      await expect(consume(identity, { ...binding, reviewDigest: "d".repeat(64) })).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(identity, binding, false, false)).rejects.toMatchObject(missing);
+      const stored = await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: new Date(0) } });
+      await expect(consume()).rejects.toMatchObject({ code: "confirmation_expired" });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: stored.expiresAt } });
+      const originalGrant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: identity.connectionId } });
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: await databaseNow() } });
+      await expect(consume()).rejects.toMatchObject(missing);
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: null } });
+      await expect(consume(identity, binding, true)).rejects.toThrow("Fixture rolled back after consuming");
+      const read = () => transaction(tx => readCaseTermRenewalConfirmation(tx, identity, ref));
+      expect(await read()).toMatchObject({ confirmationRef: ref, state: "confirmed" });
+      const race = await Promise.allSettled([consume(), consume()]);
+      expect(race.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(race.find(result => result.status === "rejected")).toMatchObject({ reason: { code: "confirmation_consumed" } });
+      expect(await read()).toMatchObject({ confirmationRef: ref, state: "consumed" });
+
+      const actionType = "BUSINESS_ACTION_CONFIRMATION_RENEWAL_INVALIDATED";
+      const approved = async () => {
+        const candidate = { ...binding, operationKey: randomUUID() };
+        const ticket = await prepare(candidate);
+        bound = candidate;
+        await decideCaseTermRenewalConfirmationForWebsite(website, ticket.confirmationRef, { kind: "confirm", password },
+          { qualify, recordVerifiedConfirmation }, host);
+        return { candidate, ref: ticket.confirmationRef };
+      };
+      const hasProof = async (tx: Prisma.TransactionClient, targetRef: string) => !!await tx.auditLog.findFirst({
+        where: { workspaceId: scope, targetId: targetRef, actionType: "FIXTURE_RENEWAL_PROOF" }, select: { id: true },
+      });
+      let targetChanged = true, allowProof = true, failRead = false;
+      const stale = await approved();
+      const invalidate = (ticket = stale, actor = identity, fail = false) =>
+        runWithWriteConflictRetry(() => transaction(async tx => {
+          const result = await cancelStaleCaseTermRenewalConfirmation(tx, actor, ticket.ref, ticket.candidate, async (client, proof) => {
+            expect(client).toBe(tx);
+            expect(proof).toMatchObject({ confirmationRef: ticket.ref, authSessionId: auth.id, workspaceId: scope,
+              userId: identity.userId, connectionId: identity.connectionId, grantId: identity.grantId, confirmedAt: expect.any(Date) });
+            if (failRead) throw new Error("Host target lookup failed");
+            return targetChanged && allowProof && await hasProof(client, proof.confirmationRef) ? "verified_target_drift" : null;
+          });
+          if (fail) throw new Error("Host rolled back the stale decision");
+          return result;
+        }), { maxAttempts: 4 });
+      const consumeOriginal = (ticket = stale) => runWithWriteConflictRetry(() => transaction(tx =>
+        consumeCaseTermRenewalConfirmation(tx, identity, ticket.ref, ticket.candidate,
+          async (client, proof) => !targetChanged && await hasProof(client, proof.confirmationRef))), { maxAttempts: 4 });
+
+      const approvedBefore = await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: stale.ref } });
+      const proofCount = await auditCount("FIXTURE_RENEWAL_PROOF");
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "false");
+      await expect(invalidate()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", "true");
+      await expect(invalidate(stale, { ...identity, userId: approver.actor.userId })).rejects.toMatchObject(missing);
+      await expect(invalidate(stale, { ...identity, workspaceId: otherWorkspaceId })).rejects.toMatchObject(missing);
+      await expect(invalidate(stale, { ...identity, grantId: "wrong-grant" })).rejects.toMatchObject(missing);
+      await expect(invalidate(stale, { ...identity, connectionId: "wrong-connection" })).rejects.toMatchObject(missing);
+      await expect(invalidate(stale, { ...identity, route })).rejects.toMatchObject(missing);
+      await expect(invalidate({ ...stale, ref: "wrong-ticket" })).rejects.toMatchObject(missing);
+      await expect(invalidate({ ...stale, candidate: { ...stale.candidate, operationKey: randomUUID() } }))
+        .rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(invalidate({ ...stale, candidate: { ...stale.candidate, reviewDigest: "b".repeat(64) } }))
+        .rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(invalidate({ ref, candidate: binding })).rejects.toMatchObject({ code: "confirmation_consumed" });
+      const pendingCandidate = { ...binding, operationKey: randomUUID() };
+      const pendingStale = await prepare(pendingCandidate);
+      await expect(invalidate({ ref: pendingStale.confirmationRef, candidate: pendingCandidate }))
+        .rejects.toMatchObject({ code: "confirmation_pending" });
+      await expect(transaction(tx => cancelBusinessActionConfirmation(tx, identity, stale.ref))).rejects.toMatchObject(missing);
+      await db.businessActionConfirmation.update({ where: { id: stale.ref }, data: { expiresAt: new Date(0) } });
+      await expect(invalidate()).rejects.toMatchObject({ code: "confirmation_expired" });
+      await db.businessActionConfirmation.update({ where: { id: stale.ref }, data: { expiresAt: approvedBefore.expiresAt } });
+      await db.authSession.update({ where: { id: auth.id }, data: { revokedAt: await databaseNow() } });
+      await expect(invalidate()).rejects.toMatchObject({ code: "reauthentication_required" });
+      await db.authSession.update({ where: { id: auth.id }, data: { revokedAt: null } });
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: await databaseNow() } });
+      await expect(invalidate()).rejects.toMatchObject(missing);
+      await db.aiDeviceGrant.update({ where: { id: originalGrant.id }, data: { revokedAt: null } });
+      for (const branch of ["no-drift", "no-proof", "lookup-error"] as const) {
+        targetChanged = branch !== "no-drift";
+        allowProof = branch !== "no-proof";
+        failRead = branch === "lookup-error";
+        if (failRead) await expect(invalidate()).rejects.toThrow("Host target lookup failed");
+        else await expect(invalidate()).rejects.toMatchObject(missing);
+      }
+      failRead = false;
+      await expect(transaction(async tx => {
+        const failure = vi.spyOn(tx.auditLog, "createMany").mockRejectedValueOnce(new Error("Fixture invalidation audit failed"));
+        try {
+          return await cancelStaleCaseTermRenewalConfirmation(tx, identity, stale.ref, stale.candidate, async (client, proof) =>
+            await hasProof(client, proof.confirmationRef) ? "verified_target_drift" : null);
+        } finally {
+          failure.mockRestore();
+        }
+      })).rejects.toThrow("Fixture invalidation audit failed");
+      expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: stale.ref } })).toEqual(approvedBefore);
+      await expect(invalidate(stale, identity, true)).rejects.toThrow("Host rolled back the stale decision");
+      expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: stale.ref } })).toEqual(approvedBefore);
+      expect(await auditCount(actionType)).toBe(0);
+
+      const concurrent = await Promise.allSettled([invalidate(), invalidate()]);
+      expect(concurrent.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(concurrent.find(result => result.status === "rejected")).toMatchObject({ reason: { code: "confirmation_cancelled" } });
+      expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: stale.ref } }))
+        .toEqual({ ...approvedBefore, status: "cancelled" });
+      expect(await auditCount("FIXTURE_RENEWAL_PROOF")).toBe(proofCount);
+      const audits = await db.auditLog.findMany({ where: { workspaceId: scope, actionType } });
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({ targetId: stale.ref, actorType: "SYSTEM", userId: null, payload: null });
+
+      targetChanged = false;
+      await expect(consumeOriginal()).rejects.toMatchObject({ code: "confirmation_cancelled" });
+      expect(await prepare(stale.candidate)).toMatchObject({ confirmationRef: stale.ref, state: "cancelled" });
+      await expect(prepare({ ...stale.candidate, reviewDigest: "b".repeat(64) }))
+        .rejects.toMatchObject({ code: "idempotency_conflict" });
+
+      const contested = await approved();
+      const outcomes = await Promise.allSettled([
+        consumeOriginal(contested),
+        invalidate(contested),
+      ]);
+      expect(outcomes.filter(result => result.status === "fulfilled")).toHaveLength(1);
+      expect(await transaction(tx => readCaseTermRenewalConfirmation(tx, identity, contested.ref)))
+        .toMatchObject({ confirmationRef: contested.ref, state: "consumed" });
+      expect(await auditCount(actionType)).toBe(1);
+      await db.aiDeviceGrant.update({ where: { connectionId: classified.connectionId }, data: { revokedAt: await databaseNow() } });
+      await expect(readCaseTermRenewalConfirmationForWebsite(website, ref, qualify, host)).rejects.toMatchObject(missing);
+    } finally {
+      vi.stubEnv("HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED", prior);
+      enableBusinessActionChannel([route]);
+    }
+  });
 
   it("commits internal roster website proof and consumes the owner's ticket in the caller transaction", async () => {
     const target = SEAT_ROSTER_CONFIRMATION_TARGET;
