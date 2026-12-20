@@ -327,7 +327,7 @@ export async function requestMemberAgentConnection(input: {
   // Trusted server input from a surface that has already authenticated the member.
   externalMemberSurface?: string;
   now?: Date;
-}) {
+}, checkExternalAccess?: (tx: Prisma.TransactionClient) => Promise<boolean>) {
   const now = input.now ?? new Date();
   const resourceType = input.resourceType ?? MEMBER_COLLABORATION_RESOURCE;
   const business = resourceType === BUSINESS_ACTION_RESOURCE;
@@ -358,6 +358,11 @@ export async function requestMemberAgentConnection(input: {
       const parsed = requestedCapabilitiesSchema.safeParse(input.scopeIds);
       if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid business capabilities");
       requireOfferedBusinessCapabilities(flags, parsed.data, externalScope);
+      // A registered surface can require additional live standing in this same
+      // transaction. Core capability approval and membership checks still apply.
+      if (checkExternalAccess && (!externalScope || !(await checkExternalAccess(tx)))) {
+        throw new MemberAgentConnectionError("FORBIDDEN", "The member is no longer eligible on the registered surface");
+      }
       scopes = parsed.data;
     } else {
       if (!flags.enabled) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Member MCP is disabled");
