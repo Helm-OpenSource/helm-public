@@ -17,11 +17,12 @@ import {
 } from "@/lib/member-mcp/connection-service";
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
-  cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
+  cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
+  prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
-import { handleBusinessActionConfirmationWebsiteRequest } from "./website-routes";
+import { handleBusinessActionConfirmationWebsiteRequest, handleQcDrawConfirmationWebsiteRequest } from "./website-routes";
 import { businessActionConfirmationApiPath } from "./business-action-confirmation-paths";
 import { BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA } from "./business-action-contract";
 import {
@@ -129,6 +130,105 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       body: JSON.stringify(body),
     }), routeContext(ref));
   }
+
+  it("keeps protected internal confirmations out of generic endpoints and rechecks the dedicated website decision", async () => {
+    const scope = "ops.call-qc.draw", actionRoute = "call-qc.draw";
+    const now = await databaseNow(), suffix = randomUUID();
+    const scopedWorkspace = await createBusinessWorkspace(`quality-confirmation-${suffix}`, [scope]);
+    const member = await addBusinessMember(scopedWorkspace, `quality-member-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    const owner = await addBusinessMember(scopedWorkspace, `quality-owner-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const scopedUser = member.actor.userId;
+    await db.user.update({ where: { id: scopedUser }, data: { passwordHash: hashPassword(password), passwordSetAt: now } });
+    const access = await claimBusinessAccessToken(member, owner, [scope], now);
+    const caller = await classifyBusinessActionAccessToken(access.accessToken);
+    if (!caller.ok) throw new Error("Fixture device authorization failed.");
+    const identity = { ...caller, route: actionRoute, capability: scope };
+    const key = randomUUID();
+    const auth = await db.authSession.create({
+      data: { userId: scopedUser, activeWorkspaceId: scopedWorkspace, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        sessionKeyHash: createHash("sha256").update(key).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000) },
+    });
+    const session = { authSessionId: auth.id, userId: scopedUser, workspaceId: scopedWorkspace };
+    const intent = (): ConfirmationIntent => ({ operationKey: randomUUID(), body: { revision: "fixture-1" }, approval: { kind: "presence" }, reauth: true });
+    const transaction = <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      db.$transaction(work, { isolationLevel: "Serializable" });
+    const prepare = (input: ConfirmationIntent, actor: ConfirmationActor = identity) =>
+      transaction(tx => prepareQcDrawConfirmation(tx, actor, input, "Review the selected call quality scope."));
+    const notFound = { code: "not_found" };
+    vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "");
+    await expect(prepare(intent())).rejects.toMatchObject(notFound);
+    expect(await db.businessActionConfirmation.count({ where: { workspaceId: scopedWorkspace } })).toBe(0);
+    vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "true");
+    try {
+      await expect(prepareTicket(identity, intent())).rejects.toMatchObject(notFound);
+      await expect(prepareTicket({ ...identity, route }, intent())).rejects.toMatchObject(notFound);
+      await expect(prepareTicket({ ...identity, capability }, intent())).rejects.toMatchObject(notFound);
+      await expect(prepare(intent(), { ...identity, externalScope: "foreign" })).rejects.toMatchObject(notFound);
+      await expect(prepare(intent(), { ...identity, accessDigest: "noncurrent" })).rejects.toMatchObject(notFound);
+      await expect(prepare({ ...intent(), reauth: false })).rejects.toMatchObject(notFound);
+      const subject = intent();
+      const { confirmationRef: ref } = await prepare(subject);
+      cookie.sessionKey = key;
+      cookie.workspaceId = scopedWorkspace;
+      await expect(Page(routeContext(ref))).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
+      expect((await decide(ref, { kind: "confirm", password })).status).toBe(404);
+      expect((await decide(ref, { kind: "reject" })).status).toBe(404);
+      await expect(readBusinessActionConfirmationForWebsite(session, ref)).rejects.toMatchObject(notFound);
+      await expect(decideBusinessActionConfirmation(session, ref, { kind: "confirm", password })).rejects.toMatchObject(notFound);
+      await expect(readBusinessActionConfirmation(identity, ref)).rejects.toMatchObject(notFound);
+      await expect(transaction(tx => cancelBusinessActionConfirmation(tx, identity, ref))).rejects.toMatchObject(notFound);
+      await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
+
+      const post = (body: object, qualify: Parameters<typeof readQcDrawConfirmationForWebsite>[2], ticket = ref) =>
+        handleQcDrawConfirmationWebsiteRequest(new Request(
+          `${issuer}/api/settings/operator-device/confirmations/call-quality-draw/${ticket}`, {
+            method: "POST", headers: { origin: issuer, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify(body),
+          },
+        ), ticket, getCurrentBusinessActionConfirmationSessionOrNull, qualify);
+      const qualify = vi.fn(async () => subject);
+      vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "false");
+      expect((await post({ kind: "confirm", password }, qualify)).status).toBe(404);
+      expect(qualify).not.toHaveBeenCalled();
+      vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "true");
+      expect(await readQcDrawConfirmationForWebsite(session, ref, qualify)).toMatchObject({ state: "pending", capability: scope });
+      expect((await post({ kind: "confirm", password, workspaceId: scopedWorkspace }, qualify)).status).toBe(400);
+      cookie.sessionKey = otherUserKey;
+      expect((await post({ kind: "confirm", password }, qualify)).status).toBe(404);
+      cookie.sessionKey = key;
+      expect((await post({ kind: "confirm", password: "wrong-fixture-password" }, qualify)).status).toBe(400);
+      const changed = vi.fn()
+        .mockResolvedValueOnce(subject)
+        .mockResolvedValueOnce({ ...subject, body: { revision: "fixture-2" } });
+      expect((await post({ kind: "confirm", password }, changed)).status).toBe(404);
+      expect(changed).toHaveBeenCalledTimes(2);
+      expect((await stored(ref)).status).toBe("pending");
+
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.MEMBER } });
+      try {
+        expect((await post({ kind: "confirm", password }, qualify)).status).toBe(404);
+        await expect(prepare(intent())).rejects.toMatchObject(notFound);
+      } finally {
+        await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+      }
+      expect((await post({ kind: "confirm", password }, qualify)).status).toBe(200);
+      expect(await stored(ref)).toMatchObject({ status: "confirmed", method: "website", confirmedSessionId: auth.id, connectionId: access.connectionId,
+        grantId: caller.grantId });
+      await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
+
+      const rejectedIntent = intent(), rejected = await prepare(rejectedIntent);
+      expect((await post({ kind: "reject" }, async () => rejectedIntent, rejected.confirmationRef)).status).toBe(200);
+      expect((await stored(rejected.confirmationRef)).status).toBe("rejected");
+      const revokedIntent = intent(), revoked = await prepare(revokedIntent);
+      await endBusinessActionSession({ workspaceId: scopedWorkspace, connectionId: access.connectionId, actor: member.actor });
+      expect((await post({ kind: "confirm", password }, async () => revokedIntent, revoked.confirmationRef)).status).toBe(404);
+      expect((await stored(revoked.confirmationRef)).status).toBe("pending");
+      expect(await db.auditLog.count({ where: { workspaceId: scopedWorkspace, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } })).toBe(1);
+    } finally {
+      vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "false");
+      cookie.sessionKey = ownerKey;
+      cookie.workspaceId = workspaceId;
+    }
+  });
 
   function stored(ref: string) {
     return db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
