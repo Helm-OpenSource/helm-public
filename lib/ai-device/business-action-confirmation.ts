@@ -9,7 +9,8 @@ import { canonicalJson } from "@/lib/expert-capability/hashing";
 import {
   SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
-import { readBusinessActionConfig } from "./business-action-contract";
+import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
+import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, readBusinessActionConfig } from "./business-action-contract";
 import { businessActionStandingColumns, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
@@ -159,7 +160,7 @@ function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, r
 }
 
 async function connectionStanding(
-  tx: Prisma.TransactionClient, actor: Omit<ConfirmationActor, "route">, now: Date,
+  tx: Prisma.TransactionClient, actor: Pick<ConfirmationActor, "userId" | "workspaceId" | "connectionId" | "capability">, now: Date,
   surface?: Surface, { grantId, accessDigest }: { grantId?: string; accessDigest?: string } = {},
 ) {
   const config = readBusinessActionConfig();
@@ -364,6 +365,86 @@ export async function readBusinessActionConfirmationForWebsite(website: WebsiteS
 
 export async function readQcDrawConfirmationForWebsite(website: WebsiteSession, ref: string, qualify: QcDrawConfirmationQualification) {
   return readWebsiteConfirmation(website, ref, qcDrawSurface(qualify));
+}
+
+const QC_DRAW_WEBSITE_LIST_LIMIT = 6;
+const QC_DRAW_WEBSITE_SCAN_LIMIT = 24;
+type QcDrawWebsiteCursor = { createdAt: string; operationKeyDigest: string };
+const qcDrawWebsiteSummary = /^Robot quality draw, week (\d{4}-\d{2}-\d{2}), ([1-9]\d{0,5}) of ([1-9]\d{0,5}) eligible calls\.(?: Operation ending ([a-f0-9]{8})\.)?$/u;
+
+function projectQcDrawWebsiteSummary(summary: string) {
+  const parsed = qcDrawWebsiteSummary.exec(summary);
+  if (!parsed) return null;
+  const [, weekStart, rawSample, rawPopulation, operationSuffix] = parsed;
+  const day = new Date(weekStart);
+  const sampleN = Number(rawSample), populationN = Number(rawPopulation);
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== weekStart || day.getUTCDay() !== 1
+    || sampleN > populationN || populationN > 500_000) return null;
+  return { weekStart, sampleN, populationN, operationSuffix: operationSuffix ?? null };
+}
+
+/** Protected website discovery. The owning host qualifies the session against its current registration.
+ * Opening an individual ticket still requalifies the complete intent and password proof.
+ */
+export function listQcDrawConfirmationsForWebsite(
+  website: WebsiteSession,
+  qualify: (tx: Prisma.TransactionClient, website: WebsiteSession) => Promise<boolean>,
+  cursor?: QcDrawWebsiteCursor,
+) {
+  const surface = qcDrawSurface();
+  const before = cursor && new Date(cursor.createdAt);
+  if (cursor && (!before || !Number.isFinite(before.getTime()) || before.toISOString() !== cursor.createdAt
+    || !/^[a-f0-9]{64}$/u.test(cursor.operationKeyDigest))) throw new BusinessActionConfirmationError("not_found");
+  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
+    await requireInternalSupervisor(tx, website);
+    if (await qualify(tx, website) !== true) throw new BusinessActionConfirmationError("not_found");
+
+    const now = await aiDeviceNow(tx);
+    const session = await loadWebsiteSession(tx, website, now);
+    const connections = await tx.memberAgentConnection.findMany({
+      where: { workspaceId: website.workspaceId, userId: website.userId, clientType: OPERATOR_CLI_CLIENT_TYPE,
+        resourceType: BUSINESS_ACTION_RESOURCE, status: ACTION_APPROVED, claimDeadlineAt: { gt: now } },
+      select: { id: true },
+    });
+    if (!connections.length) return { items: [], nextCursor: null };
+
+    const tickets = await tx.businessActionConfirmation.findMany({
+      where: { connectionId: { in: connections.map(connection => connection.id) },
+        userId: website.userId, workspaceId: website.workspaceId, route: QC_DRAW_ROUTE, capability: QC_DRAW_SCOPE,
+        reauth: true, status: "pending", expiresAt: { gt: now }, createdAt: { gte: new Date(now.getTime() - PENDING_MS), lte: now },
+        ...(cursor && before ? { OR: [{ createdAt: { lt: before } },
+          { createdAt: before, operationKeyDigest: { lt: cursor.operationKeyDigest } }] } : {}) },
+      orderBy: [{ createdAt: "desc" }, { operationKeyDigest: "desc" }],
+      take: QC_DRAW_WEBSITE_SCAN_LIMIT + 1,
+      select: { id: true, userId: true, workspaceId: true, connectionId: true, grantId: true, capability: true, route: true,
+        createdAt: true, expiresAt: true, operationKeyDigest: true, summary: true },
+    });
+    const visible = [];
+    let examined = 0;
+    for (const ticket of tickets.slice(0, QC_DRAW_WEBSITE_SCAN_LIMIT)) {
+      examined++;
+      const summary = projectQcDrawWebsiteSummary(ticket.summary);
+      if (!summary || !/^c[a-z0-9]{24}$/u.test(ticket.id)) continue;
+      try {
+        requireSurface(ticket, surface);
+        const { authorizationExpiresAt } = await connectionStanding(tx, ticket, now, surface, { grantId: ticket.grantId });
+        visible.push({ confirmationRef: ticket.id, ...summary,
+          expiresAt: new Date(Math.min(ticket.expiresAt.getTime(), authorizationExpiresAt.getTime(), session.expiresAt.getTime())) });
+        if (visible.length === QC_DRAW_WEBSITE_LIST_LIMIT) break;
+      } catch (error) {
+        if (!(error instanceof BusinessActionConfirmationError) || !["not_found", "reauthentication_required"].includes(error.code)) throw error;
+      }
+    }
+    const returnedAt = await aiDeviceNow(tx);
+    // Continue after the last examined row even when this page has no visible tickets.
+    // The unique operation digest disambiguates equal timestamps without disclosing a refused ticket's reference.
+    const last = examined < tickets.length ? tickets[examined - 1] : null;
+    return {
+      items: visible.filter(item => item.expiresAt > returnedAt).map(item => ({ ...item, expiresAt: item.expiresAt.toISOString() })),
+      nextCursor: last ? { createdAt: last.createdAt.toISOString(), operationKeyDigest: last.operationKeyDigest } : null,
+    };
+  }, TX));
 }
 
 async function readWebsiteConfirmation(website: WebsiteSession, ref: string, surface?: Surface) {

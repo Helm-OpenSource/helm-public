@@ -18,7 +18,7 @@ import {
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
-  executeConfirmedQcDraw, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
+  executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -157,6 +157,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const notFound = { code: "not_found" };
     vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "");
     await expect(prepare(intent())).rejects.toMatchObject(notFound);
+    await expect(async () => listQcDrawConfirmationsForWebsite(session, async () => true)).rejects.toMatchObject(notFound);
     expect(await db.businessActionConfirmation.count({ where: { workspaceId: scopedWorkspace } })).toBe(0);
     vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "true");
     try {
@@ -178,6 +179,115 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await expect(readBusinessActionConfirmation(identity, ref)).rejects.toMatchObject(notFound);
       await expect(transaction(tx => cancelBusinessActionConfirmation(tx, identity, ref))).rejects.toMatchObject(notFound);
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
+
+      const qualifyList = vi.fn<Parameters<typeof listQcDrawConfirmationsForWebsite>[1]>(async (_tx, subject) => subject.workspaceId === scopedWorkspace);
+      const listingPage = (cursor?: Parameters<typeof listQcDrawConfirmationsForWebsite>[2]) =>
+        listQcDrawConfirmationsForWebsite(session, qualifyList, cursor);
+      const list = async () => (await listingPage()).items;
+      const validSummary = "Robot quality draw, week 2026-12-14, 3 of 12 eligible calls.";
+      expect(await list()).toEqual([]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { summary: validSummary } });
+      expect(await list()).toEqual([{ confirmationRef: ref, weekStart: "2026-12-14", sampleN: 3, populationN: 12,
+        operationSuffix: null, expiresAt: (await stored(ref)).expiresAt.toISOString() }]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { summary: validSummary + " Operation ending 1a2b3c4d." } });
+      expect(await list()).toMatchObject([{ confirmationRef: ref, operationSuffix: "1a2b3c4d" }]);
+      await expect(listQcDrawConfirmationsForWebsite(session, async () => false)).rejects.toMatchObject(notFound);
+      const otherSupervisorSession = await db.authSession.create({ data: {
+        userId: owner.actor.userId, activeWorkspaceId: scopedWorkspace, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: auth.expiresAt,
+      } });
+      expect((await listQcDrawConfirmationsForWebsite({ ...session, userId: owner.actor.userId,
+        authSessionId: otherSupervisorSession.id }, qualifyList)).items).toEqual([]);
+      await expect(listQcDrawConfirmationsForWebsite({ ...session, workspaceId: otherWorkspaceId }, qualifyList))
+        .rejects.toMatchObject({ code: "reauthentication_required" });
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
+      await expect(list()).rejects.toMatchObject(notFound);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+      await db.authSession.update({ where: { id: auth.id }, data: { providerType: AUTH_SESSION_PROVIDER_TYPES.PHONE_CODE } });
+      await expect(list()).rejects.toMatchObject({ code: "reauthentication_required" });
+      await db.authSession.update({ where: { id: auth.id }, data: { providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD } });
+      const liveGrant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { id: identity.grantId } });
+      await db.aiDeviceGrant.update({ where: { id: liveGrant.id }, data: { expiresAt: now } });
+      expect(await list()).toEqual([]);
+      await db.aiDeviceGrant.update({ where: { id: liveGrant.id }, data: { expiresAt: liveGrant.expiresAt, revokedAt: now } });
+      expect(await list()).toEqual([]);
+      await db.aiDeviceGrant.update({ where: { id: liveGrant.id }, data: { revokedAt: null } });
+      const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: identity.connectionId } });
+      await db.memberAgentConnection.update({ where: { id: connection.id }, data: { claimDeadlineAt: now } });
+      expect(await list()).toEqual([]);
+      await db.memberAgentConnection.update({ where: { id: connection.id }, data: { claimDeadlineAt: connection.claimDeadlineAt } });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { summary: validSummary.replace("3 of 12", "13 of 12") } });
+      expect(await list()).toEqual([]);
+      const timely = await stored(ref);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { summary: validSummary, expiresAt: now } });
+      expect(await list()).toEqual([]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: timely.expiresAt } });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { route } });
+      expect(await list()).toEqual([]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute.toUpperCase() } });
+      expect(await list()).toEqual([]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute } });
+      const extras = Array.from({ length: 24 }, () => createHash("sha256").update(randomUUID()).digest("hex"));
+      const addRows = (digests: string[], rowSummary: string, createdAt: Date) =>
+        db.businessActionConfirmation.createMany({ data: digests.map(operationKeyDigest => ({
+          userId: scopedUser, workspaceId: scopedWorkspace, connectionId: identity.connectionId, grantId: identity.grantId,
+          capability: scope, route: actionRoute, operationKeyDigest, inputDigest: timely.inputDigest,
+          summary: rowSummary, reauth: true, status: "pending", createdAt, expiresAt: timely.expiresAt,
+        })) });
+      try {
+        await addRows(extras.slice(0, 6), validSummary, timely.createdAt);
+        const firstPage = await listingPage();
+        expect(firstPage.items).toHaveLength(6);
+        expect(firstPage.nextCursor).toBeTruthy();
+        const followingPage = await listingPage(firstPage.nextCursor!);
+        expect(followingPage.items).toHaveLength(1);
+        expect(followingPage.nextCursor).toBeNull();
+        expect(new Set([...firstPage.items, ...followingPage.items].map(item => item.confirmationRef)).size).toBe(7);
+
+        const newer = await databaseNow();
+        await db.businessActionConfirmation.updateMany({ where: { workspaceId: scopedWorkspace, operationKeyDigest: { in: extras.slice(0, 6) } },
+          data: { summary: "Unrecognized synthetic summary", createdAt: newer } });
+        expect((await listingPage()).items).toMatchObject([{ confirmationRef: ref }]);
+        await addRows(extras.slice(6), "Unrecognized synthetic summary", newer);
+        const emptyPage = await listingPage();
+        expect(emptyPage.items).toEqual([]);
+        expect(emptyPage.nextCursor).toBeTruthy();
+        const olderPage = await listingPage(emptyPage.nextCursor!);
+        expect(olderPage.items).toMatchObject([{ confirmationRef: ref }]);
+        expect(olderPage.nextCursor).toBeNull();
+      } finally {
+        await db.businessActionConfirmation.deleteMany({ where: { workspaceId: scopedWorkspace, operationKeyDigest: { in: extras } } });
+      }
+      await expect(async () => listingPage({ createdAt: "invalid", operationKeyDigest: "0".repeat(64) })).rejects.toMatchObject(notFound);
+      const historicalConnection = "synthetic-other-connection";
+      await db.businessActionConfirmation.createMany({ data: Array.from({ length: 768 }, () => ({
+        userId: scopedUser, workspaceId: scopedWorkspace, connectionId: historicalConnection, grantId: identity.grantId,
+        capability: scope, route: actionRoute, operationKeyDigest: createHash("sha256").update(randomUUID()).digest("hex"),
+        inputDigest: timely.inputDigest, summary: validSummary, reauth: true, status: "pending",
+        createdAt: timely.createdAt, expiresAt: timely.expiresAt,
+      })) });
+      try {
+        const select = Prisma.sql`
+          SELECT id,userId,workspaceId,connectionId,grantId,capability,route,createdAt,expiresAt,operationKeyDigest,summary
+          FROM BusinessActionConfirmation
+          WHERE connectionId IN (${identity.connectionId}) AND workspaceId = ${scopedWorkspace} AND userId = ${scopedUser}
+            AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3)
+            AND createdAt BETWEEN DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE) AND UTC_TIMESTAMP(3)
+            AND capability = ${scope} AND route = ${actionRoute} AND reauth = 1
+          ORDER BY createdAt DESC, operationKeyDigest DESC LIMIT 25`;
+        const [explanation] = await db.$queryRaw<Array<Record<string, string>>>`EXPLAIN FORMAT=JSON ${select}`;
+        const block = JSON.parse(Object.values(explanation)[0]).query_block;
+        const plan = block.ordering_operation?.table ?? block.table;
+        expect(plan.possible_keys).toContain("BusinessActionConfirmation_pending_idx");
+        expect(plan.key).toBe("BusinessActionConfirmation_pending_idx");
+        expect(plan.rows_examined_per_scan).toBeLessThanOrEqual(25);
+        const [analysis] = await db.$queryRaw<Array<Record<string, string>>>`EXPLAIN ANALYZE ${select}`;
+        expect(Object.values(analysis)[0]).toMatch(/using BusinessActionConfirmation_pending_idx[^\n]+actual time=[^\n]+rows=1 loops=1/u);
+        process.stdout.write(`protected QC list index: ${plan.key}, estimated rows ${plan.rows_examined_per_scan}, actual rows 1\n`);
+        expect(await list()).toMatchObject([{ confirmationRef: ref }]);
+      } finally {
+        await db.businessActionConfirmation.deleteMany({ where: { workspaceId: scopedWorkspace, connectionId: historicalConnection } });
+      }
 
       const post = (
         body: object, qualify: Parameters<typeof readQcDrawConfirmationForWebsite>[2], ticket = ref,
@@ -229,6 +339,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect((await post({ kind: "confirm", password }, qualify, ref, issuer, proxyHeaders)).status).toBe(200);
       expect(await stored(ref)).toMatchObject({ status: "confirmed", method: "website", confirmedSessionId: auth.id, connectionId: access.connectionId,
         grantId: caller.grantId });
+      expect(await list()).toEqual([]);
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
 
       const effects = (input: ConfirmationIntent = subject) => ({
