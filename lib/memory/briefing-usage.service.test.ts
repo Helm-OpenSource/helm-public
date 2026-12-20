@@ -1,6 +1,6 @@
 import { ObjectType, type Prisma, type BriefingSnapshot, type UsageLedger, type LLMWorkflowOperation } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
-import { getAcceptedBriefing, persistAcceptedBriefingInTransaction, readBriefingUsageReceipt } from "./briefing-usage.service";
+import { getAcceptedBriefing, persistAcceptedBriefingInTransaction, readBriefingUsageReceipt, readMeetingBriefingUsageReceipt } from "./briefing-usage.service";
 
 const operation = { id: "operation-1", workspaceId: "workspace-1", actorUserId: "actor-1", kind: "briefing",
   sourceType: "meeting", sourceId: "meeting-1", slot: "pre_meeting_brief", generation: 1, status: "prepared" } as LLMWorkflowOperation;
@@ -12,7 +12,7 @@ function fixture() {
   const snapshots: BriefingSnapshot[] = [], rows: UsageLedger[] = [];
   const tx = {
     $queryRaw: vi.fn(async () => [{ id: operation.id }]),
-    lLMWorkflowOperation: { findUnique: vi.fn(async () => operation) },
+    lLMWorkflowOperation: { findUnique: vi.fn(async (_args: Prisma.LLMWorkflowOperationFindUniqueArgs) => operation) },
     usageLedger: { findUnique: vi.fn(async ({ where }) => rows.find(row => row.operationKey === where.workspaceId_operationKey.operationKey) ?? null),
       create: vi.fn(async ({ data: value }) => { const row = { id: "usage-1", createdAt: new Date(), ...value }; rows.push(row); return row; }) },
     briefingSnapshot: { findUnique: vi.fn(async ({ where }) => snapshots.find(row => row.id === where.id) ?? null),
@@ -31,6 +31,33 @@ describe("accepted briefing usage binding", () => {
     const cached = await getAcceptedBriefing(tx, operation.workspaceId, operation.id);
     expect(cached?.usageReceipt).toMatchObject({ actorUserId: "actor-1", sourcePage: input.sourcePage, snapshotId: first.snapshot.id });
     expect(await readBriefingUsageReceipt(tx, first.snapshot)).toEqual(first.usageReceipt);
+  });
+  it("scopes the meeting-only receipt and selects only the fields needed for provenance", async () => {
+    const { tx, mock } = fixture();
+    const { snapshot, usageReceipt } = await persistAcceptedBriefingInTransaction(tx, input);
+    const { id, workspaceId, objectType, objectId, snapshotType, generatedAt, content } = snapshot;
+    const projected = { id, workspaceId, objectType, objectId, snapshotType, generatedAt, content };
+    mock.lLMWorkflowOperation.findUnique.mockClear();
+    mock.usageLedger.findUnique.mockClear();
+    expect(await readMeetingBriefingUsageReceipt(tx, projected)).toEqual(usageReceipt);
+    expect(mock.lLMWorkflowOperation.findUnique).toHaveBeenCalledExactlyOnceWith({
+      where: { id: operation.id, workspaceId, kind: "briefing", sourceType: "meeting",
+        sourceId: objectId, slot: "pre_meeting_brief", generation: 1 },
+      select: { id: true, workspaceId: true, actorUserId: true, kind: true, sourceType: true,
+        sourceId: true, slot: true, generation: true },
+    });
+    expect(mock.usageLedger.findUnique).toHaveBeenCalledExactlyOnceWith({
+      where: { workspaceId_operationKey: { workspaceId, operationKey: "briefing:" + operation.id } },
+      select: { id: true, workspaceId: true, operationKey: true, usageType: true, quantity: true,
+        reversalOfId: true, contentHash: true, userId: true, recordedAt: true, metadata: true, sourcePage: true },
+    });
+    expect(() => readMeetingBriefingUsageReceipt(tx, { ...projected, snapshotType: "other" }))
+      .toThrow("briefing_usage_binding_invalid");
+    await expect(readMeetingBriefingUsageReceipt(tx, { ...projected, objectId: "different" }))
+      .rejects.toThrow("briefing_usage_binding_invalid");
+
+    expect(await readBriefingUsageReceipt(tx, projected)).toEqual(usageReceipt);
+    expect(mock.lLMWorkflowOperation.findUnique.mock.lastCall?.[0].where).toEqual({ id: operation.id });
   });
   it("fails closed on same operation with different accepted content", async () => {
     const { tx } = fixture(); await persistAcceptedBriefingInTransaction(tx, input);
