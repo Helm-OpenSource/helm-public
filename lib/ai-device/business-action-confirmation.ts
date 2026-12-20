@@ -357,7 +357,16 @@ function requireTicketAction(row: BusinessActionConfirmation, actor: Confirmatio
   }
 }
 
-export async function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface, client: Prisma.TransactionClient = db) {
+export function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface, client: Prisma.TransactionClient = db) {
+  return readTerminalConfirmation(actor, ref, surface, client);
+}
+
+/** Internal host read using the authenticated terminal actor and the caller's read transaction. */
+export async function readSeatRosterConfirmation(actor: ConfirmationActor, ref: string, client: Prisma.TransactionClient = db) {
+  return readTerminalConfirmation(actor, ref, seatRosterSurface(), client);
+}
+
+async function readTerminalConfirmation(actor: ConfirmationActor, ref: string, surface: Surface | undefined, client: Prisma.TransactionClient) {
   requireSurface(actor, surface);
   const row = await findTicket(client, actor, ref, false);
   requireSurface(row, surface);
