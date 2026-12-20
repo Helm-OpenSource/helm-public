@@ -8,7 +8,7 @@ import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { verifyDeviceConfirmationPassword } from "@/lib/seat-device/store-authorize";
 import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation,
-  prepareBusinessActionConfirmation, readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
+  prepareBusinessActionConfirmation, prepareContactBlockReviewConfirmation, readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent,
 } from "./business-action-confirmation";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
@@ -86,6 +86,74 @@ mysql("business action confirmations against MySQL", () => {
     run(tx => consumeBusinessActionConfirmation(tx, actor, ref, intent));
   const confirm = (ref: string, password?: string) =>
     decideBusinessActionConfirmation(website, ref, { kind: "confirm", password });
+
+  it("isolates dedicated contact review preparation and commits its binding with the same ticket", async () => {
+    const scope = "protection.contact-block.review-submit";
+    const now = await databaseNow();
+    const suffix = randomUUID();
+    const workspaceId = await createBusinessWorkspace(`contact-review-${suffix}`, [scope]);
+    const applicant = await addBusinessMember(workspaceId, `contact-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const approvingAdmin = await addBusinessMember(workspaceId, `admin-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    await db.user.update({
+      where: { id: applicant.actor.userId }, data: { passwordHash: hashPassword(password), passwordSetAt: new Date(now.getTime() - 1000) },
+    });
+    const { accessToken } = await claimBusinessAccessToken(applicant, approvingAdmin, [scope], now);
+    const standing = await classifyBusinessActionAccessToken(accessToken);
+    if (!standing.ok) throw new Error("Expected fixture standing.");
+    const owner: ConfirmationActor = { ...standing, route: "contact.review_submit", capability: scope };
+    const session = await db.authSession.create({ data: {
+      userId: owner.userId, activeWorkspaceId: workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+      sessionKeyHash: randomUUID(), expiresAt: new Date(now.getTime() + 3_600_000),
+    } });
+    const web = { authSessionId: session.id, userId: owner.userId, workspaceId };
+    const bindingTable = "fixture_contact_review_binding";
+    await db.$executeRawUnsafe(`CREATE TABLE ${bindingTable} (ticket CHAR(25) PRIMARY KEY, binding JSON NOT NULL)`);
+    type BindingHost = Parameters<typeof prepareContactBlockReviewConfirmation>[4];
+    const host: BindingHost = {
+      async createBinding(tx, value) {
+        await tx.$executeRawUnsafe(`INSERT INTO ${bindingTable} (ticket,binding) VALUES (?,?)`, value.confirmationRef, JSON.stringify(value));
+      },
+      async hasBinding(tx, value) {
+        const [row] = await tx.$queryRawUnsafe<{ digest: string }[]>(`SELECT JSON_UNQUOTE(JSON_EXTRACT(binding,'$.inputDigest')) AS digest FROM ${bindingTable} WHERE ticket=?`, value.confirmationRef);
+        return row?.digest === value.inputDigest;
+      },
+    };
+    const operationKey = randomUUID();
+    const digest = "a".repeat(64);
+    const enabled = "HELM_CONTACT_BLOCK_REVIEW_DEDICATED_CONFIRMATION_ENABLED";
+    const request = (key = operationKey, bindingHost = host) =>
+      run(tx => prepareContactBlockReviewConfirmation(tx, owner, key, digest, bindingHost));
+    try {
+      vi.stubEnv(enabled, "");
+      await expect(request()).rejects.toMatchObject({ code: "not_found" });
+      vi.stubEnv(enabled, "true");
+      const old = await run(tx => prepareBusinessActionConfirmation(tx, owner, { ...operation(), reauth: true }, "Review a synthetic request."));
+      expect(await readBusinessActionConfirmationForWebsite(web, old.confirmationRef)).toMatchObject({ state: "pending" });
+      await expect(decideBusinessActionConfirmation(web, old.confirmationRef, { kind: "confirm", password }))
+        .resolves.toMatchObject({ state: "confirmed" });
+
+      const [first, replay] = await Promise.all([request(), request()]);
+      expect(first).toEqual(replay);
+      expect(first.state).toBe("pending");
+      expect(await db.$queryRawUnsafe(`SELECT ticket FROM ${bindingTable}`)).toEqual([{ ticket: first.confirmationRef }]);
+      await expect(readBusinessActionConfirmationForWebsite(web, first.confirmationRef)).rejects.toMatchObject({ code: "not_found" });
+      await expect(decideBusinessActionConfirmation(web, first.confirmationRef, { kind: "confirm", password }))
+        .rejects.toMatchObject({ code: "not_found" });
+      await expect(request(operationKey, { ...host, hasBinding: async () => false })).rejects.toMatchObject({ code: "not_found" });
+      const count = () => db.businessActionConfirmation.count({ where: { workspaceId } });
+      const beforeFailure = await count();
+      await expect(request(randomUUID(), { ...host, async createBinding(tx, value) {
+        await host.createBinding(tx, value);
+        throw new Error("fixture-binding-write-failure");
+      } })).rejects.toThrow("fixture-binding-write-failure");
+      expect(await count()).toBe(beforeFailure);
+      expect(await db.$queryRawUnsafe(`SELECT ticket FROM ${bindingTable}`)).toEqual([{ ticket: first.confirmationRef }]);
+      expect(await db.auditLog.count({ where: { targetId: first.confirmationRef, actionType: "BUSINESS_ACTION_CONFIRMATION_PREPARED" } })).toBe(1);
+    } finally {
+      vi.stubEnv(enabled, "");
+      await db.$executeRawUnsafe(`DROP TABLE ${bindingTable}`);
+    }
+  });
 
   it("reuses a pending ticket for canonical same input and refuses a conflicting key", async () => {
     const intent = operation();

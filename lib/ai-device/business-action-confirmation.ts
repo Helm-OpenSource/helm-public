@@ -61,8 +61,12 @@ export const CASE_TERM_RENEWAL_CONFIRMATION_TARGET = Object.freeze({
   capability: "cases.term.renewal",
 });
 
+const CONTACT_BLOCK_REVIEW_ROUTE = "contact.review_submit";
+const PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE = "contact.review_submit.dedicated";
+const CONTACT_BLOCK_REVIEW_CAPABILITY = "protection.contact-block.review-submit";
+
 const internalSurface = Symbol("internal-confirmation-family");
-type InternalFamily = "call_quality_draw" | "seat_roster" | "case_term_renewal";
+type InternalFamily = "call_quality_draw" | "seat_roster" | "case_term_renewal" | "contact_block_review";
 type WebsiteIntentQualification = (
   tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
 ) => Promise<ConfirmationIntent | null>;
@@ -114,6 +118,19 @@ type PrepareOptions = {
   onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>;
 };
 
+type ContactBlockReviewTicketBinding = Readonly<{
+  confirmationRef: string;
+  userId: string;
+  workspaceId: string;
+  connectionId: string;
+  inputDigest: string;
+  expiresAt: string;
+}>;
+type ContactBlockReviewBindingHost = Readonly<{
+  createBinding: (tx: Prisma.TransactionClient, binding: ContactBlockReviewTicketBinding) => Promise<void>;
+  hasBinding: (tx: Prisma.TransactionClient, binding: ContactBlockReviewTicketBinding) => Promise<boolean>;
+}>;
+
 function isInternal(surface?: Surface): surface is InternalSurface {
   return !!surface && internalSurface in surface;
 }
@@ -123,12 +140,14 @@ function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">
   const rosterKey = subject.route === SEAT_ROSTER_CONFIRMATION_TARGET.route || subject.capability === SEAT_ROSTER_CONFIRMATION_TARGET.capability;
   const renewal = CASE_TERM_RENEWAL_CONFIRMATION_TARGET;
   const renewalKey = subject.route === renewal.route || subject.capability === renewal.capability;
+  const contactReviewKey = subject.route === PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE;
   const family = isInternal(surface) ? surface[internalSurface] : undefined;
   if ((qcKey && (family !== "call_quality_draw" || subject.route !== QC_DRAW_ROUTE || subject.capability !== QC_DRAW_SCOPE)) ||
     (rosterKey && (family !== "seat_roster" || subject.route !== SEAT_ROSTER_CONFIRMATION_TARGET.route ||
       subject.capability !== SEAT_ROSTER_CONFIRMATION_TARGET.capability)) ||
     (renewalKey && (family !== "case_term_renewal" || subject.route !== renewal.route || subject.capability !== renewal.capability)) ||
-    (!qcKey && !rosterKey && !renewalKey && family)) {
+    (contactReviewKey && (family !== "contact_block_review" || subject.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY)) ||
+    (!qcKey && !rosterKey && !renewalKey && !contactReviewKey && family)) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -137,9 +156,12 @@ async function requireInternalStanding(tx: Prisma.TransactionClient, subject: Pi
   family: InternalFamily = "call_quality_draw",
 ) {
   if (family === "case_term_renewal") requireCaseTermRenewalEnabled();
+  if (family === "contact_block_review") requireContactBlockReviewEnabled();
   const membership = await tx.membership.findFirst({
     where: { workspaceId: subject.workspaceId, userId: subject.userId, status: "ACTIVE",
-      role: family === "call_quality_draw" ? { in: ["OWNER", "ADMIN"] } : "OWNER", accessScope: null },
+      role: family === "contact_block_review" ? undefined :
+        family === "call_quality_draw" ? { in: ["OWNER", "ADMIN"] } : "OWNER",
+      accessScope: null },
     select: { id: true },
   });
   if (!membership) throw new BusinessActionConfirmationError("not_found");
@@ -358,9 +380,48 @@ export async function prepareCaseTermRenewalConfirmation(
   });
 }
 
+function requireContactBlockReviewEnabled() {
+  if (process.env.HELM_CONTACT_BLOCK_REVIEW_DEDICATED_CONFIRMATION_ENABLED !== "true") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+/** Trusted server preparation only. Keep the object binding and ticket in the caller's Serializable transaction. */
+export async function prepareContactBlockReviewConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor,
+  operationKey: string, reviewDigest: string, host: ContactBlockReviewBindingHost,
+) {
+  requireContactBlockReviewEnabled();
+  if (actor.route !== CONTACT_BLOCK_REVIEW_ROUTE || actor.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY ||
+      typeof operationKey !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationKey) ||
+      typeof reviewDigest !== "string" || !/^[a-f0-9]{64}$/u.test(reviewDigest) ||
+      typeof host?.createBinding !== "function" || typeof host?.hasBinding !== "function") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const surface: InternalSurface = {
+    [internalSurface]: "contact_block_review",
+    websiteQualification: async () => false,
+  };
+  return prepareConfirmation(
+    tx, { ...actor, route: PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE },
+    { operationKey, body: { reviewDigest }, approval: { kind: "presence" }, reauth: true },
+    "Request contact block review. Existing blocks remain effective.", surface, { lock: "pending_tickets" },
+    async (row, created) => {
+      const binding = {
+        confirmationRef: row.id, userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
+        inputDigest: row.inputDigest, expiresAt: row.expiresAt.toISOString(),
+      };
+      if (created) await host.createBinding(tx, binding);
+      if (await host.hasBinding(tx, binding) !== true) throw new BusinessActionConfirmationError("not_found");
+      requireContactBlockReviewEnabled();
+    },
+  );
+}
+
 async function prepareConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string,
   surface?: Surface, options?: PrepareOptions,
+  bind?: (row: Pick<BusinessActionConfirmation, "id" | "inputDigest" | "expiresAt">, created: boolean) => Promise<void>,
 ) {
   requireSurface(actor, surface);
   const inputDigest = bindIntent(actor, intent);
@@ -389,6 +450,7 @@ async function prepareConfirmation(
     if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
       throw new BusinessActionConfirmationError("idempotency_conflict");
     }
+    await bind?.(existing, false);
     return receipt(existing, await authorizedTime(tx, authorizationExpiresAt));
   }
   const pending = await tx.businessActionConfirmation.count({
@@ -415,6 +477,7 @@ async function prepareConfirmation(
     } })
     : await tx.businessActionConfirmation.create({ data });
   await options?.onCreated?.(tx, row.id);
+  await bind?.(row, true);
   await audit(tx, row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
   return receipt(row, await authorizedTime(tx, authorizationExpiresAt));
