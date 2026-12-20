@@ -56,14 +56,19 @@ export const SEAT_ROSTER_CONFIRMATION_TARGET = Object.freeze({
   capability: "ops.seat-roster.change",
 });
 
+export const CASE_TERM_RENEWAL_CONFIRMATION_TARGET = Object.freeze({
+  route: "case-term.renewal",
+  capability: "cases.term.renewal",
+});
+
 const internalSurface = Symbol("internal-confirmation-family");
-type InternalFamily = "call_quality_draw" | "seat_roster";
+type InternalFamily = "call_quality_draw" | "seat_roster" | "case_term_renewal";
 type WebsiteIntentQualification = (
   tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
 ) => Promise<ConfirmationIntent | null>;
 export type QcDrawConfirmationQualification = WebsiteIntentQualification;
 export type SeatRosterConfirmationQualification = WebsiteIntentQualification;
-export type SeatRosterWebsiteConfirmationProof = Readonly<{
+type VerifiedWebsiteConfirmationProof = Readonly<{
   confirmationRef: string;
   authSessionId: string;
   userId: string;
@@ -74,18 +79,34 @@ export type SeatRosterWebsiteConfirmationProof = Readonly<{
   passwordVerifiedAt: Date;
   passwordSetAt: Date | null;
 }>;
+export type SeatRosterWebsiteConfirmationProof = VerifiedWebsiteConfirmationProof;
 export type SeatRosterWebsiteConfirmationHooks = Readonly<{
   qualify: SeatRosterConfirmationQualification;
   recordVerifiedConfirmation: (tx: Prisma.TransactionClient, proof: SeatRosterWebsiteConfirmationProof) => Promise<void>;
 }>;
 /** Trusted server composition supplies a Serializable transaction from its bound database client. */
-export type SeatRosterWebsiteTransactionHost = Readonly<{
+type WebsiteTransactionHost = Readonly<{
   transaction: <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => Promise<T>;
 }>;
+export type SeatRosterWebsiteTransactionHost = WebsiteTransactionHost;
+
+/** A trusted host binds the complete preview; Core binds its original operation and digest. */
+export type CaseTermRenewalConfirmationBinding = Readonly<{ operationKey: string; reviewDigest: string }>;
+export type CaseTermRenewalConfirmationQualification = (
+  tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
+) => Promise<CaseTermRenewalConfirmationBinding | null>;
+export type CaseTermRenewalWebsiteConfirmationHooks = Readonly<{
+  qualify: CaseTermRenewalConfirmationQualification;
+  recordVerifiedConfirmation: (
+    tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof & { inputDigest: string },
+  ) => Promise<void>;
+}>;
+export type CaseTermRenewalWebsiteTransactionHost = WebsiteTransactionHost;
+
 type InternalSurface = {
   [internalSurface]: InternalFamily;
   websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
-  recordVerifiedConfirmation?: SeatRosterWebsiteConfirmationHooks["recordVerifiedConfirmation"];
+  recordVerifiedConfirmation?: (tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string) => Promise<void>;
 };
 type Surface = ConfirmationSurface | InternalSurface;
 type PrepareOptions = {
@@ -100,11 +121,14 @@ function isInternal(surface?: Surface): surface is InternalSurface {
 function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">, surface?: Surface) {
   const qcKey = subject.route === QC_DRAW_ROUTE || subject.capability === QC_DRAW_SCOPE;
   const rosterKey = subject.route === SEAT_ROSTER_CONFIRMATION_TARGET.route || subject.capability === SEAT_ROSTER_CONFIRMATION_TARGET.capability;
+  const renewal = CASE_TERM_RENEWAL_CONFIRMATION_TARGET;
+  const renewalKey = subject.route === renewal.route || subject.capability === renewal.capability;
   const family = isInternal(surface) ? surface[internalSurface] : undefined;
   if ((qcKey && (family !== "call_quality_draw" || subject.route !== QC_DRAW_ROUTE || subject.capability !== QC_DRAW_SCOPE)) ||
     (rosterKey && (family !== "seat_roster" || subject.route !== SEAT_ROSTER_CONFIRMATION_TARGET.route ||
       subject.capability !== SEAT_ROSTER_CONFIRMATION_TARGET.capability)) ||
-    (!qcKey && !rosterKey && family)) {
+    (renewalKey && (family !== "case_term_renewal" || subject.route !== renewal.route || subject.capability !== renewal.capability)) ||
+    (!qcKey && !rosterKey && !renewalKey && family)) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -112,9 +136,10 @@ function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">
 async function requireInternalStanding(tx: Prisma.TransactionClient, subject: Pick<ConfirmationActor, "userId" | "workspaceId">,
   family: InternalFamily = "call_quality_draw",
 ) {
+  if (family === "case_term_renewal") requireCaseTermRenewalEnabled();
   const membership = await tx.membership.findFirst({
     where: { workspaceId: subject.workspaceId, userId: subject.userId, status: "ACTIVE",
-      role: family === "seat_roster" ? "OWNER" : { in: ["OWNER", "ADMIN"] }, accessScope: null },
+      role: family === "call_quality_draw" ? { in: ["OWNER", "ADMIN"] } : "OWNER", accessScope: null },
     select: { id: true },
   });
   if (!membership) throw new BusinessActionConfirmationError("not_found");
@@ -148,6 +173,37 @@ function seatRosterSurface(
       await requireInternalStanding(tx, ticket, "seat_roster");
       const intent = ticket.reauth ? await qualify?.(tx, ticket) : null;
       return intent != null && intent.reauth && intent.approval.kind === "presence" && matchesIntent(intent);
+    },
+  };
+}
+
+function requireCaseTermRenewalEnabled() {
+  if (process.env.HELM_CASE_TERM_RENEWAL_CONFIRMATION_ENABLED !== "true") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+function caseTermRenewalIntent({ operationKey, reviewDigest }: CaseTermRenewalConfirmationBinding): ConfirmationIntent {
+  if (typeof operationKey !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationKey) ||
+    typeof reviewDigest !== "string" || !/^[a-f0-9]{64}$/u.test(reviewDigest)) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { operationKey, body: { reviewDigest }, approval: { kind: "presence" }, reauth: true };
+}
+
+function caseTermRenewalSurface(
+  qualify?: CaseTermRenewalConfirmationQualification,
+  recordVerifiedConfirmation?: CaseTermRenewalWebsiteConfirmationHooks["recordVerifiedConfirmation"],
+): InternalSurface {
+  requireCaseTermRenewalEnabled();
+  return {
+    [internalSurface]: "case_term_renewal",
+    recordVerifiedConfirmation: recordVerifiedConfirmation &&
+      ((tx, proof, inputDigest) => recordVerifiedConfirmation(tx, { ...proof, inputDigest })),
+    async websiteQualification(tx, { matchesIntent, ...ticket }) {
+      await requireInternalStanding(tx, ticket, "case_term_renewal");
+      const binding = ticket.reauth ? await qualify?.(tx, ticket) : null;
+      return binding != null && matchesIntent(caseTermRenewalIntent(binding));
     },
   };
 }
@@ -286,6 +342,22 @@ export async function prepareSeatRosterConfirmation(
   return prepareConfirmation(tx, actor, intent, summary, surface, options);
 }
 
+/** The trusted host appends its immutable binding in the same transaction as first preparation. */
+export async function prepareCaseTermRenewalConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, binding: CaseTermRenewalConfirmationBinding,
+  onCreated: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>,
+) {
+  const surface = caseTermRenewalSurface();
+  if (typeof onCreated !== "function") throw new BusinessActionConfirmationError("not_found");
+  return prepareConfirmation(tx, actor, caseTermRenewalIntent(binding), "Review the case term renewal.", surface, {
+    lock: "pending_tickets",
+    async onCreated(tx, ref) {
+      await onCreated(tx, ref);
+      requireCaseTermRenewalEnabled();
+    },
+  });
+}
+
 async function prepareConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string,
   surface?: Surface, options?: PrepareOptions,
@@ -305,9 +377,13 @@ async function prepareConfirmation(
   }
   const now = await aiDeviceNow(tx);
   const { grantId, authorizationExpiresAt } = await connectionStanding(tx, actor, now, surface, terminalGrant(actor, surface));
-  const existing = await tx.businessActionConfirmation.findUnique({
-    where: { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } },
-  });
+  const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
+  const where = { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } };
+  const existing = renewal
+    ? await tx.businessActionConfirmation.findUnique({ where, select: {
+      id: true, connectionId: true, grantId: true, inputDigest: true, capability: true, route: true, status: true, expiresAt: true,
+    } })
+    : await tx.businessActionConfirmation.findUnique({ where });
   if (existing) {
     if (existing.connectionId !== actor.connectionId || existing.grantId !== grantId) throw new BusinessActionConfirmationError("not_found");
     if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
@@ -327,12 +403,17 @@ async function prepareConfirmation(
     }
   }
   const writeTime = await authorizedTime(tx, authorizationExpiresAt);
-  const row = await tx.businessActionConfirmation.create({ data: {
+  const data = {
     userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
     capability: actor.capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
     reauth: intent.reauth, status: "pending",
     createdAt: writeTime, expiresAt: new Date(writeTime.getTime() + PENDING_MS),
-  } });
+  };
+  const row = renewal
+    ? await tx.businessActionConfirmation.create({ data, select: {
+      id: true, workspaceId: true, userId: true, capability: true, connectionId: true, inputDigest: true, status: true, expiresAt: true,
+    } })
+    : await tx.businessActionConfirmation.create({ data });
   await options?.onCreated?.(tx, row.id);
   await audit(tx, row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
@@ -454,7 +535,7 @@ async function rereadWebsiteTicket<T extends WebsiteTicket>(
 }
 
 async function loadHostedWebsiteTicket(
-  host: SeatRosterWebsiteTransactionHost, website: WebsiteSession, ref: string, surface?: Surface,
+  host: WebsiteTransactionHost, website: WebsiteSession, ref: string, surface?: Surface,
 ) {
   // End the initial lookup before qualification so a Serializable host releases its ticket lock.
   const initial = await runWithWriteConflictRetry(() => host.transaction(tx => findTicket(tx, website, ref, false, true)));
@@ -678,6 +759,17 @@ export async function findExternalBusinessActionConfirmationForWebsite(
   }
 }
 
+export async function readCaseTermRenewalConfirmationForWebsite(
+  website: WebsiteSession, ref: string, qualify: CaseTermRenewalConfirmationQualification,
+  host: CaseTermRenewalWebsiteTransactionHost,
+) {
+  if (typeof qualify !== "function" || typeof host?.transaction !== "function") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const { row, now, deviceLabel } = await loadHostedWebsiteTicket(host, website, ref, caseTermRenewalSurface(qualify));
+  return { ...receipt(row, now), capability: row.capability, reauth: row.reauth, deviceLabel };
+}
+
 async function readWebsiteConfirmation(website: WebsiteSession, ref: string, surface?: Surface) {
   const { row, now, deviceLabel } = await loadWebsiteTicket(website, ref, surface);
   return { ...receipt(row, now), capability: row.capability, summary: row.summary, reauth: row.reauth, deviceLabel, createdAt: row.createdAt.toISOString() };
@@ -712,8 +804,18 @@ export async function decideSeatRosterConfirmationForWebsite(
   return decideWebsiteConfirmation(website, ref, decision, seatRosterSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host);
 }
 
+/** Core verifies the web session and fresh password; the named host binds the approved business intent. */
+export async function decideCaseTermRenewalConfirmationForWebsite(
+  website: WebsiteSession, ref: string, decision: Decision, hooks: CaseTermRenewalWebsiteConfirmationHooks,
+  host: CaseTermRenewalWebsiteTransactionHost,
+) {
+  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function" ||
+    typeof host?.transaction !== "function") throw new BusinessActionConfirmationError("not_found");
+  return decideWebsiteConfirmation(website, ref, decision, caseTermRenewalSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host);
+}
+
 async function decideWebsiteConfirmation(
-  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: SeatRosterWebsiteTransactionHost,
+  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost,
 ) {
   const { row: preview, now: previewedAt } = await (host ? loadHostedWebsiteTicket(host, website, ref, surface) : loadWebsiteTicket(website, ref, surface));
   requireState(preview, "pending", previewedAt);
@@ -748,7 +850,7 @@ async function decideWebsiteConfirmation(
     const decided = host
       ? await tx.businessActionConfirmation.findUniqueOrThrow({ where, select: { id: true, status: true, expiresAt: true, confirmedAt: true } })
       : await tx.businessActionConfirmation.findUniqueOrThrow({ where });
-    if (decision.kind === "confirm" && isInternal(surface) && surface[internalSurface] === "seat_roster") {
+    if (decision.kind === "confirm" && isInternal(surface) && surface[internalSurface] !== "call_quality_draw") {
       if (!surface.recordVerifiedConfirmation || !verifiedAt || !decided.confirmedAt || !row.reauth) {
         throw new BusinessActionConfirmationError("reauthentication_required");
       }
@@ -756,9 +858,10 @@ async function decideWebsiteConfirmation(
         confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId,
         connectionId: row.connectionId, grantId: row.grantId, confirmedAt: decided.confirmedAt,
         passwordVerifiedAt: verifiedAt, passwordSetAt,
-      });
+      }, row.inputDigest);
       // A host write may wait. Honor the confirmed ticket, session and grant only while all three remain current.
-      seatRosterSurface();
+      if (surface[internalSurface] === "seat_roster") seatRosterSurface();
+      else requireCaseTermRenewalEnabled();
       const finishedAt = await aiDeviceNow(tx);
       await loadWebsiteSession(tx, website, finishedAt);
       await connectionStanding(tx, row, finishedAt, surface, { grantId: row.grantId });
