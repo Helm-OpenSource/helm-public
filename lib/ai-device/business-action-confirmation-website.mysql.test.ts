@@ -170,7 +170,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         await tx.auditLog.create({ data: {
           workspaceId, userId, actor: "Fixture operator", actorType: "USER", actionType: "FIXTURE_BLOCKLIST_PROOF",
           targetType: "BusinessActionConfirmation", targetId: proof.confirmationRef, summary: "Record verified blocklist proof",
-          payload: JSON.parse(JSON.stringify(proof)) as Prisma.InputJsonValue,
+          payload: JSON.stringify(proof),
         } });
       },
     };
@@ -235,8 +235,8 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         expect(new Date(proof.executeExpiresAt) > proof.confirmedAt).toBe(true);
         const { inputDigest: _digest, executeExpiresAt: _deadline, ...storedFields } = proof;
         const saved = await tx.auditLog.findFirst({ where: { targetId: proof.confirmationRef, actionType: "FIXTURE_BLOCKLIST_PROOF" } });
-        expect(saved?.payload).toEqual(JSON.parse(JSON.stringify(storedFields)));
-        return saved !== null;
+        expect(saved?.payload && JSON.parse(saved.payload)).toEqual(JSON.parse(JSON.stringify(storedFields)));
+        return Boolean(saved?.payload);
       };
       const consume = (ref = removalRef, current = binding, caller = actor, check = checkProof) =>
         db.$transaction(tx => consumePortalBlocklistRemovalConfirmation(tx, caller, ref, current, check), { isolationLevel: "Serializable" });
@@ -265,9 +265,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect((await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: removalRef } })).status).toBe("confirmed");
       const receipt = await consume();
       expect(receipt).toEqual({ confirmationRef: removalRef, method: "website", confirmedAt: expect.any(String) });
-      expect(await db.auditLog.findFirst({ where: consumedAudit })).toMatchObject({
-        actor: "Operator terminal", payload: { capability: target.capability },
-      });
+      const consumptionEvent = await db.auditLog.findFirstOrThrow({ where: consumedAudit });
+      expect(consumptionEvent.actor).toBe("Operator terminal");
+      expect(JSON.parse(consumptionEvent.payload ?? "null")).toEqual({ capability: target.capability });
       expect(await db.auditLog.findFirst({ where: { targetId: removalRef, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } }))
         .toMatchObject({ actor: "Website member" });
       await expect(consume()).rejects.toMatchObject({ code: "confirmation_consumed" });
