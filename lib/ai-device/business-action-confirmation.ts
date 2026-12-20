@@ -78,6 +78,10 @@ export type SeatRosterWebsiteConfirmationHooks = Readonly<{
   qualify: SeatRosterConfirmationQualification;
   recordVerifiedConfirmation: (tx: Prisma.TransactionClient, proof: SeatRosterWebsiteConfirmationProof) => Promise<void>;
 }>;
+/** Trusted server composition supplies a Serializable transaction from its bound database client. */
+export type SeatRosterWebsiteTransactionHost = Readonly<{
+  transaction: <T>(work: (tx: Prisma.TransactionClient) => Promise<T>) => Promise<T>;
+}>;
 type InternalSurface = {
   [internalSurface]: InternalFamily;
   websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
@@ -410,7 +414,9 @@ function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: Websit
   }
 }
 
-async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?: Surface) {
+async function loadWebsiteTicket(
+  website: WebsiteSession, ref: string, surface?: Surface, host?: SeatRosterWebsiteTransactionHost,
+) {
   const read = async (tx: Prisma.TransactionClient, initial?: BusinessActionConfirmation) => {
     if (initial) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
@@ -425,6 +431,12 @@ async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?:
     const { deviceLabel } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
     return { row, now, deviceLabel };
   };
+  if (host) {
+    // End the initial lookup before qualification so a Serializable host releases its ticket lock.
+    const initial = await runWithWriteConflictRetry(() => host.transaction(tx => findTicket(tx, website, ref, false)));
+    requireSurface(initial, surface);
+    return runWithWriteConflictRetry(() => host.transaction(tx => read(tx, initial)));
+  }
   if (!surface?.websiteQualification) return read(db);
   const initial = await findTicket(db, website, ref, false);
   requireSurface(initial, surface);
@@ -671,19 +683,23 @@ export async function decideQcDrawConfirmationForWebsite(
 /** Core verifies the Password session and writes the host proof on the same transaction as the decision. */
 export async function decideSeatRosterConfirmationForWebsite(
   website: WebsiteSession, ref: string, decision: Decision, hooks: SeatRosterWebsiteConfirmationHooks,
+  host?: SeatRosterWebsiteTransactionHost,
 ) {
-  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function") {
+  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function"
+    || (host !== undefined && typeof host?.transaction !== "function")) {
     throw new BusinessActionConfirmationError("not_found");
   }
-  return decideWebsiteConfirmation(website, ref, decision, seatRosterSurface(hooks.qualify, hooks.recordVerifiedConfirmation));
+  return decideWebsiteConfirmation(website, ref, decision, seatRosterSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host);
 }
 
-async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: Surface) {
-  const { row: preview, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
+async function decideWebsiteConfirmation(
+  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: SeatRosterWebsiteTransactionHost,
+) {
+  const { row: preview, now: previewedAt } = await loadWebsiteTicket(website, ref, surface, host);
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
   const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
-  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+  const decide = async (tx: Prisma.TransactionClient) => {
     if (surface?.websiteQualification) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
       await requireWebsiteQualification(tx, website, preview, surface);
@@ -727,7 +743,8 @@ async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, d
     }
     await audit(tx, row, decision.kind === "confirm" ? "CONFIRMED" : "REJECTED");
     return receipt(decided, now);
-  }, TX));
+  };
+  return runWithWriteConflictRetry(() => host ? host.transaction(decide) : db.$transaction(decide, TX));
 }
 
 async function verifyWebsitePassword(userId: string, decision: Decision, now: Date) {
