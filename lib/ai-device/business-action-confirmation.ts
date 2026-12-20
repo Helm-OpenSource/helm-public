@@ -452,10 +452,65 @@ export async function cancelBusinessActionConfirmation(
   return { ...receipt(row, now), state: "cancelled" as const };
 }
 
+type BeforeConsume = (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>;
+
 /** Execute only after business replay and fresh authorization checks, in the SAME transaction as the business write. */
-export async function consumeBusinessActionConfirmation(
+export function consumeBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: ConfirmationSurface,
-  options?: { beforeConsume: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void> },
+  options?: { beforeConsume: BeforeConsume },
+) {
+  return consumeConfirmation(tx, actor, ref, intent, surface, options?.beforeConsume);
+}
+
+type QcDrawExecution<Receipt extends { operationKey: string }> = {
+  // Take the owning host's business locks and return the live intent from its authoritative sources.
+  lockAndReadIntent: (tx: Prisma.TransactionClient) => Promise<ConfirmationIntent | null>;
+  // Write the business result and its operation-key receipt on this transaction. Do not perform external effects.
+  executeAndRecord: (tx: Prisma.TransactionClient, intent: ConfirmationIntent, confirmationRef: string) => Promise<Receipt>;
+};
+
+/** Dedicated host entry. Neither callback may retain the transaction or perform effects outside it. */
+export async function executeConfirmedQcDraw<Receipt extends { operationKey: string }>(
+  actor: ConfirmationActor, ref: string, work: QcDrawExecution<Receipt>,
+) {
+  const surface = qcDrawSurface();
+  const subject = { ...actor };
+  requireSurface(subject, surface);
+  // Keep host locks before ticket and authorization locks in the transaction.
+  await connectionStanding(db, subject, await aiDeviceNow(db), surface, terminalGrant(subject, surface));
+  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    const intent = await work.lockAndReadIntent(tx);
+    if (!intent || !intent.reauth || intent.approval.kind !== "presence") {
+      throw new BusinessActionConfirmationError("binding_mismatch");
+    }
+    const operationKey = intent.operationKey;
+    const result: { receipt?: Receipt } = {};
+    const confirmation = await consumeConfirmation(tx, subject, ref, intent, surface, async (client, confirmationRef) => {
+      result.receipt = await work.executeAndRecord(client, intent, confirmationRef);
+      if (result.receipt?.operationKey !== operationKey) throw new BusinessActionConfirmationError("binding_mismatch");
+    });
+    if (!result.receipt) throw new BusinessActionConfirmationError("binding_mismatch");
+    return { confirmation, receipt: result.receipt };
+  }, TX));
+}
+
+async function consumptionDeadline(
+  tx: Prisma.TransactionClient, row: BusinessActionConfirmation, actor: ConfirmationActor, surface?: Surface,
+) {
+  const now = await aiDeviceNow(tx);
+  const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
+  requireState(row, "confirmed", now);
+  if (row.method !== "website" || !row.confirmedAt || !row.confirmedSessionId || (isInternal(surface) && !row.reauth) ||
+    (row.reauth && (!row.passwordVerifiedAt || row.passwordSetAt?.getTime() !== passwordSetAt?.getTime()))) {
+    throw new BusinessActionConfirmationError("reauthentication_required");
+  }
+  const session = row.reauth || surface ? await loadWebsiteSession(tx, { ...actor, authSessionId: row.confirmedSessionId }, now) : null;
+  return session && session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
+}
+
+async function consumeConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
+  beforeConsume?: BeforeConsume,
 ) {
   requireSurface(actor, surface);
   const row = await findTicket(tx, actor, ref, true);
@@ -464,17 +519,15 @@ export async function consumeBusinessActionConfirmation(
   if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
-  const now = await aiDeviceNow(tx);
-  const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
-  requireState(row, "confirmed", now);
-  if (row.method !== "website" || !row.confirmedAt || !row.confirmedSessionId ||
-    (row.reauth && (!row.passwordVerifiedAt || row.passwordSetAt?.getTime() !== passwordSetAt?.getTime()))) {
-    throw new BusinessActionConfirmationError("reauthentication_required");
+  let deadline = await consumptionDeadline(tx, row, actor, surface);
+  await beforeConsume?.(tx, row.id);
+  if (isInternal(surface)) {
+    // A host write may have waited. Keep the same ticket lock and revalidate current standing and session.
+    qcDrawSurface();
+    if (bindIntent(actor, intent) !== inputDigest) throw new BusinessActionConfirmationError("binding_mismatch");
+    deadline = await consumptionDeadline(tx, row, actor, surface);
   }
-  const session = row.reauth || surface ? await loadWebsiteSession(tx, { ...actor, authSessionId: row.confirmedSessionId }, now) : null;
-  const deadline = session && session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
-  await options?.beforeConsume(tx, row.id);
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
     WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
-  return { confirmationRef: row.id, confirmedAt: row.confirmedAt.toISOString(), method: row.method };
+  return { confirmationRef: row.id, confirmedAt: row.confirmedAt!.toISOString(), method: "website" as const };
 }
