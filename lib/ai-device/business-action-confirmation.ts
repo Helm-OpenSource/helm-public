@@ -47,6 +47,56 @@ export type ConfirmationSurface = Readonly<{
   websiteQualification?: (tx: Prisma.TransactionClient, ticket: WebsiteQualificationTicket) => Promise<boolean>;
 }>;
 
+const QC_DRAW_ROUTE = "call-qc.draw";
+const QC_DRAW_SCOPE = "ops.call-qc.draw";
+const internalSurface = Symbol("qc-draw-confirmation");
+export type QcDrawConfirmationQualification = (
+  tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
+) => Promise<ConfirmationIntent | null>;
+type QcDrawSurface = {
+  [internalSurface]: true;
+  websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
+};
+type Surface = ConfirmationSurface | QcDrawSurface;
+type PrepareOptions = {
+  lock: "pending_tickets";
+  onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>;
+};
+
+function isInternal(surface?: Surface): surface is QcDrawSurface {
+  return !!surface && internalSurface in surface;
+}
+
+function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">, surface?: Surface) {
+  const protectedType = subject.route === QC_DRAW_ROUTE || subject.capability === QC_DRAW_SCOPE;
+  if (protectedType !== isInternal(surface) || (protectedType &&
+    (subject.route !== QC_DRAW_ROUTE || subject.capability !== QC_DRAW_SCOPE))) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+async function requireInternalSupervisor(tx: Prisma.TransactionClient, subject: Pick<ConfirmationActor, "userId" | "workspaceId">) {
+  const membership = await tx.membership.findFirst({
+    where: { workspaceId: subject.workspaceId, userId: subject.userId, status: "ACTIVE", role: { in: ["OWNER", "ADMIN"] }, accessScope: null },
+    select: { id: true },
+  });
+  if (!membership) throw new BusinessActionConfirmationError("not_found");
+}
+
+function qcDrawSurface(qualify?: QcDrawConfirmationQualification): QcDrawSurface {
+  if (process.env.HELM_QC_DRAW_CONFIRMATION_ENABLED !== "true") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return {
+    [internalSurface]: true,
+    async websiteQualification(tx, { matchesIntent, ...ticket }) {
+      await requireInternalSupervisor(tx, ticket);
+      const intent = await qualify?.(tx, ticket);
+      return intent != null && matchesIntent(intent);
+    },
+  };
+}
+
 export type ConfirmationIntent = {
   operationKey: string;
   body: Prisma.JsonObject;
@@ -99,9 +149,9 @@ function bindIntent(actor: ConfirmationActor, intent: ConfirmationIntent) {
   return digestAiDeviceSecret(canonicalJson({ operationKey: intent.operationKey, body, approval: intent.approval, reauth: intent.reauth }));
 }
 
-function terminalGrant(actor: ConfirmationActor, surface: ConfirmationSurface | undefined, row?: BusinessActionConfirmation) {
+function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: BusinessActionConfirmation) {
   if (!surface) return { grantId: row?.grantId };
-  if (actor.externalScope !== surface.externalMemberSurface || !actor.grantId || !actor.accessDigest
+  if (actor.externalScope !== (isInternal(surface) ? null : surface.externalMemberSurface) || !actor.grantId || !actor.accessDigest
     || (row && (row.grantId !== actor.grantId || row.route !== actor.route || row.capability !== actor.capability))) {
     throw new BusinessActionConfirmationError("not_found");
   }
@@ -110,15 +160,16 @@ function terminalGrant(actor: ConfirmationActor, surface: ConfirmationSurface | 
 
 async function connectionStanding(
   tx: Prisma.TransactionClient, actor: Omit<ConfirmationActor, "route">, now: Date,
-  surface?: ConfirmationSurface, { grantId, accessDigest }: { grantId?: string; accessDigest?: string } = {},
+  surface?: Surface, { grantId, accessDigest }: { grantId?: string; accessDigest?: string } = {},
 ) {
   const config = readBusinessActionConfig();
-  if (!config || (surface && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
+  if (!config || (surface && !isInternal(surface) && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
+  if (isInternal(surface)) await requireInternalSupervisor(tx, actor);
   const connection = await tx.memberAgentConnection.findFirst({
     where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
     select: { ...businessActionStandingColumns, version: true, deviceLabel: true },
   });
-  const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface?.externalMemberSurface);
+  const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface && !isInternal(surface) ? surface.externalMemberSurface : undefined);
   const grant = standing && await tx.aiDeviceGrant.findUnique({
     where: { connectionId: actor.connectionId },
     select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true,
@@ -156,10 +207,26 @@ async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmati
 }
 
 /** Call inside the retried Serializable business transaction, after role, scope, object and version checks. */
-export async function prepareBusinessActionConfirmation(
+export function prepareBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string, surface?: ConfirmationSurface,
-  options?: { lock: "pending_tickets"; onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void> },
+  options?: PrepareOptions,
 ) {
+  return prepareConfirmation(tx, actor, intent, summary, surface, options);
+}
+
+export async function prepareQcDrawConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string, options?: PrepareOptions,
+) {
+  const surface = qcDrawSurface();
+  if (!intent.reauth || intent.approval.kind !== "presence") throw new BusinessActionConfirmationError("not_found");
+  return prepareConfirmation(tx, actor, intent, summary, surface, options ?? { lock: "pending_tickets" });
+}
+
+async function prepareConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string,
+  surface?: Surface, options?: PrepareOptions,
+) {
+  requireSurface(actor, surface);
   const inputDigest = bindIntent(actor, intent);
   const operationKeyDigest = digestAiDeviceSecret(intent.operationKey);
   if (options?.lock === "pending_tickets") {
@@ -232,7 +299,9 @@ function requireTicketAction(row: BusinessActionConfirmation, actor: Confirmatio
 }
 
 export async function readBusinessActionConfirmation(actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface, client: Prisma.TransactionClient = db) {
+  requireSurface(actor, surface);
   const row = await findTicket(client, actor, ref, false);
+  requireSurface(row, surface);
   requireTicketAction(row, actor);
   const now = await aiDeviceNow(client);
   await connectionStanding(client, row, now, surface, terminalGrant(actor, surface, row));
@@ -249,7 +318,7 @@ async function loadWebsiteSession(tx: Prisma.TransactionClient, website: Website
 }
 
 async function requireWebsiteQualification(
-  tx: Prisma.TransactionClient, website: WebsiteSession, row: BusinessActionConfirmation, surface?: ConfirmationSurface,
+  tx: Prisma.TransactionClient, website: WebsiteSession, row: BusinessActionConfirmation, surface?: Surface,
 ) {
   if (!surface?.websiteQualification) return;
   const qualified = await surface.websiteQualification(tx, {
@@ -268,7 +337,7 @@ function requireSameWebsiteTicket(initial: BusinessActionConfirmation, current: 
   }
 }
 
-async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?: ConfirmationSurface) {
+async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?: Surface) {
   const read = async (tx: Prisma.TransactionClient, initial?: BusinessActionConfirmation) => {
     if (initial) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
@@ -276,6 +345,7 @@ async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?:
       await requireWebsiteQualification(tx, website, initial, surface);
     }
     const row = await findTicket(tx, website, ref, false);
+    requireSurface(row, surface);
     if (initial) requireSameWebsiteTicket(initial, row);
     const now = await aiDeviceNow(tx);
     await loadWebsiteSession(tx, website, now);
@@ -284,10 +354,19 @@ async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?:
   };
   if (!surface?.websiteQualification) return read(db);
   const initial = await findTicket(db, website, ref, false);
+  requireSurface(initial, surface);
   return runWithWriteConflictRetry(() => db.$transaction(tx => read(tx, initial), TX));
 }
 
 export async function readBusinessActionConfirmationForWebsite(website: WebsiteSession, ref: string, surface?: ConfirmationSurface) {
+  return readWebsiteConfirmation(website, ref, surface);
+}
+
+export async function readQcDrawConfirmationForWebsite(website: WebsiteSession, ref: string, qualify: QcDrawConfirmationQualification) {
+  return readWebsiteConfirmation(website, ref, qcDrawSurface(qualify));
+}
+
+async function readWebsiteConfirmation(website: WebsiteSession, ref: string, surface?: Surface) {
   const { row, now, deviceLabel } = await loadWebsiteTicket(website, ref, surface);
   return { ...receipt(row, now), capability: row.capability, summary: row.summary, reauth: row.reauth, deviceLabel, createdAt: row.createdAt.toISOString() };
 }
@@ -300,6 +379,16 @@ type Decision = { kind: "confirm"; password?: string } | { kind: "reject" };
 
 /** The session identifiers must come from the website's authenticated session, never the posted form. */
 export async function decideBusinessActionConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: ConfirmationSurface) {
+  return decideWebsiteConfirmation(website, ref, decision, surface);
+}
+
+export async function decideQcDrawConfirmationForWebsite(
+  website: WebsiteSession, ref: string, decision: Decision, qualify: QcDrawConfirmationQualification,
+) {
+  return decideWebsiteConfirmation(website, ref, decision, qcDrawSurface(qualify));
+}
+
+async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: Surface) {
   const { row: preview, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
@@ -310,6 +399,7 @@ export async function decideBusinessActionConfirmation(website: WebsiteSession, 
       await requireWebsiteQualification(tx, website, preview, surface);
     }
     const row = await findTicket(tx, website, ref, true);
+    requireSurface(row, surface);
     if (surface?.websiteQualification) requireSameWebsiteTicket(preview, row);
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
@@ -349,7 +439,9 @@ async function verifyWebsitePassword(userId: string, decision: Decision, now: Da
 export async function cancelBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface,
 ) {
+  requireSurface(actor, surface);
   const row = await findTicket(tx, actor, ref, true);
+  requireSurface(row, surface);
   requireTicketAction(row, actor);
   const now = await aiDeviceNow(tx);
   const { authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
@@ -365,7 +457,9 @@ export async function consumeBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: ConfirmationSurface,
   options?: { beforeConsume: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void> },
 ) {
+  requireSurface(actor, surface);
   const row = await findTicket(tx, actor, ref, true);
+  requireSurface(row, surface);
   const inputDigest = bindIntent(actor, intent);
   if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
     throw new BusinessActionConfirmationError("binding_mismatch");
