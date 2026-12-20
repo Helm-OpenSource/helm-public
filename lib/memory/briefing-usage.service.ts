@@ -5,6 +5,7 @@ import { recordIdempotentUsageInTransaction } from "@/lib/billing/usage-ledger";
 
 type ReceiptReader = Pick<Prisma.TransactionClient, "usageLedger" | "lLMWorkflowOperation">;
 type Reader = ReceiptReader & Pick<Prisma.TransactionClient, "briefingSnapshot">;
+type MeetingReceiptReader = ReceiptReader & Pick<Prisma.TransactionClient, "$queryRaw">;
 type ReceiptSnapshot = Pick<BriefingSnapshot, "id" | "workspaceId" | "objectType" | "objectId" |
   "snapshotType" | "generatedAt" | "content">;
 type Input = { operationId: string; actorUserId: string; sourcePage?: string | null;
@@ -33,7 +34,21 @@ function pointer(snapshot: Pick<ReceiptSnapshot, "content">): string | null {
   return value.operationId;
 }
 
-async function readBoundBriefingUsageReceipt(client: ReceiptReader, snapshot: ReceiptSnapshot, scopeMeeting: boolean) {
+async function readScopedMeetingUsage(client: MeetingReceiptReader, workspaceId: string, operationKey: string) {
+  // The MySQL key is physically binary. Only the dedicated adapter needs an
+  // explicit textual projection, after exact comparison to the validated key.
+  const rows = await client.$queryRaw<Array<Prisma.UsageLedgerGetPayload<{ select: typeof usageReceiptSelect }>>>`
+    SELECT id, workspaceId, CAST(operationKey AS CHAR CHARACTER SET ascii) AS operationKey,
+      usageType, quantity, reversalOfId, contentHash, userId, recordedAt, metadata, sourcePage
+    FROM UsageLedger
+    WHERE workspaceId=${workspaceId} AND CAST(workspaceId AS BINARY)=CAST(${workspaceId} AS BINARY)
+      AND operationKey=CAST(${operationKey} AS BINARY)
+    LIMIT 2`;
+  if (rows.length !== 1) return fail("briefing_usage_binding_invalid");
+  return rows[0];
+}
+
+async function readBoundBriefingUsageReceipt(client: ReceiptReader, snapshot: ReceiptSnapshot, scopeMeeting?: MeetingReceiptReader) {
   const operationId = pointer(snapshot);
   if (!operationId) return null;
   const where = scopeMeeting
@@ -41,17 +56,19 @@ async function readBoundBriefingUsageReceipt(client: ReceiptReader, snapshot: Re
       sourceType: "meeting", sourceId: snapshot.objectId, slot: "pre_meeting_brief", generation: 1 }
     : { id: operationId };
   const operation = await client.lLMWorkflowOperation.findUnique({ where, select: operationReceiptSelect });
-  const row = await client.usageLedger.findUnique({
-    where: { workspaceId_operationKey: { workspaceId: snapshot.workspaceId, operationKey: key(operationId) } },
-    select: usageReceiptSelect,
-  });
+  const operationKey = key(operationId);
+  const row = scopeMeeting ? await readScopedMeetingUsage(scopeMeeting, snapshot.workspaceId, operationKey)
+    : await client.usageLedger.findUnique({
+      where: { workspaceId_operationKey: { workspaceId: snapshot.workspaceId, operationKey } },
+      select: usageReceiptSelect,
+    });
   if (!operation || operation.id !== operationId || operation.workspaceId !== snapshot.workspaceId ||
       !operation.actorUserId || operation.kind !== "briefing" || operation.sourceType !== snapshot.objectType.toLowerCase() ||
       operation.sourceId !== snapshot.objectId || operation.slot !== snapshot.snapshotType || operation.generation !== 1 ||
       !row || row.workspaceId !== snapshot.workspaceId || row.operationKey !== key(operationId) ||
       row.usageType !== UsageType.BRIEFING_GENERATION || row.quantity !== 1 || row.reversalOfId || !row.contentHash ||
       (row.userId !== null && row.userId !== operation.actorUserId) ||
-      row.recordedAt.getTime() !== snapshot.generatedAt.getTime()) fail("briefing_usage_binding_invalid");
+      !(row.recordedAt instanceof Date) || row.recordedAt.getTime() !== snapshot.generatedAt.getTime()) fail("briefing_usage_binding_invalid");
   const expected = { schema, operationId, actorUserId: operation.actorUserId, sourceType: operation.sourceType,
     sourceId: operation.sourceId, slot: operation.slot, generation: operation.generation,
     snapshotId: snapshot.id, contentHash: hash(snapshot.content) };
@@ -64,15 +81,15 @@ async function readBoundBriefingUsageReceipt(client: ReceiptReader, snapshot: Re
 
 /** Reads the persisted receipt without changing the historical lookup scope. */
 export function readBriefingUsageReceipt(client: ReceiptReader, snapshot: ReceiptSnapshot) {
-  return readBoundBriefingUsageReceipt(client, snapshot, false);
+  return readBoundBriefingUsageReceipt(client, snapshot);
 }
 
 /** Dedicated meeting planner checks the workspace, meeting and briefing slot at the SQL boundary. */
-export function readMeetingBriefingUsageReceipt(client: ReceiptReader, snapshot: ReceiptSnapshot) {
+export function readMeetingBriefingUsageReceipt(client: MeetingReceiptReader, snapshot: ReceiptSnapshot) {
   if (snapshot.objectType !== "MEETING" || snapshot.snapshotType !== "pre_meeting_brief") {
     throw new Error("briefing_usage_binding_invalid");
   }
-  return readBoundBriefingUsageReceipt(client, snapshot, true);
+  return readBoundBriefingUsageReceipt(client, snapshot, client);
 }
 
 export async function getAcceptedBriefing(client: Reader, workspaceId: string, operationId: string) {
