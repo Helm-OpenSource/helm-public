@@ -21,6 +21,7 @@ import {
   executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   consumeSeatRosterConfirmation, decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
+  PORTAL_BLOCKLIST_CONFIRMATION_TARGET, preparePortalBlocklistConfirmation, decidePortalBlocklistConfirmationForWebsite,
   SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -132,6 +133,108 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       body: JSON.stringify(body),
     }), routeContext(ref));
   }
+
+  it("binds portal blocklist preparation to the original operation and requires dedicated Password confirmation", async () => {
+    const target = PORTAL_BLOCKLIST_CONFIRMATION_TARGET;
+    const now = await databaseNow(), suffix = randomUUID();
+    const workspaceId = await createBusinessWorkspace(`blocklist-${suffix}`, [target.capability]);
+    const member = await addBusinessMember(workspaceId, `blocklist-member-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    const approver = await addBusinessMember(workspaceId, `blocklist-owner-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const userId = member.actor.userId;
+    await db.user.update({ where: { id: userId }, data: { passwordHash: hashPassword(password), passwordSetAt: now } });
+    const access = await claimBusinessAccessToken(member, approver, [target.capability], now);
+    const identity = await classifyBusinessActionAccessToken(access.accessToken);
+    if (!identity.ok) throw new Error("Fixture device authorization failed.");
+    const actor = { ...identity, ...target };
+    const makeSession = (providerType: string) => db.authSession.create({
+      data: { userId, activeWorkspaceId: workspaceId, providerType,
+        sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000) },
+    });
+    const auth = await makeSession(AUTH_SESSION_PROVIDER_TYPES.PASSWORD);
+    const nonPassword = await makeSession(AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY);
+    const website = { userId, workspaceId, authSessionId: auth.id };
+    const subject = { operationKey: randomUUID(), action: "add" as const };
+    const remove = { operationKey: subject.operationKey, action: "remove" as const, entryRef: randomUUID() };
+    const missing = { code: "not_found" };
+    const enterpriseBindingDigest = createHash("sha256").update(randomUUID()).digest("hex");
+    const prepare = (input: Parameters<typeof preparePortalBlocklistConfirmation>[2] = subject,
+      currentActor = actor, qualify: Parameters<typeof preparePortalBlocklistConfirmation>[3] = async () => enterpriseBindingDigest) => db.$transaction(
+      tx => preparePortalBlocklistConfirmation(tx, currentActor, input, qualify), { isolationLevel: "Serializable" },
+    );
+    const proofCount = () => db.auditLog.count({ where: { workspaceId, actionType: "FIXTURE_BLOCKLIST_PROOF" } });
+    const hooks: Parameters<typeof decidePortalBlocklistConfirmationForWebsite>[3] = {
+      qualify: async () => ({ intent: subject, enterpriseBindingDigest }),
+      async recordVerifiedConfirmation(tx, proof) {
+        expect(proof).toMatchObject({ userId, workspaceId, authSessionId: auth.id, connectionId: actor.connectionId, grantId: actor.grantId });
+        await tx.auditLog.create({ data: {
+          workspaceId, userId, actor: "Fixture operator", actorType: "USER", actionType: "FIXTURE_BLOCKLIST_PROOF",
+          targetType: "BusinessActionConfirmation", targetId: proof.confirmationRef, summary: "Record verified blocklist proof",
+        } });
+      },
+    };
+    const initialFlag = process.env.HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED;
+    vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", undefined);
+    try {
+      await expect(prepare()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", "true");
+      const malformed = { ...subject, unexpected: "synthetic-private-value" };
+      await expect(prepare(malformed)).rejects.toMatchObject(missing);
+      await expect(prepare(subject, actor, async () => null)).rejects.toMatchObject(missing);
+      await expect(prepare(subject, { ...actor, connectionId: randomUUID() })).rejects.toMatchObject(missing);
+      await expect(prepare(subject, { ...actor, grantId: randomUUID() })).rejects.toMatchObject(missing);
+      await expect(prepare(subject, { ...actor, workspaceId: randomUUID() })).rejects.toMatchObject(missing);
+      await expect(prepare(subject, { ...actor, accessDigest: randomUUID() })).rejects.toMatchObject(missing);
+      const ticket = await prepare();
+      const ref = ticket.confirmationRef;
+      expect(await prepare()).toEqual(ticket);
+      await expect(prepare(remove)).rejects.toMatchObject({ code: "idempotency_conflict" });
+      const intent: ConfirmationIntent = { operationKey: subject.operationKey, body: { action: subject.action },
+        approval: { kind: "presence" }, reauth: true };
+      await expect(prepareTicket(actor, intent, { externalMemberSurface: "fixture" }, "generic")).rejects.toMatchObject(missing);
+      await expect(readBusinessActionConfirmation(actor, ref)).rejects.toMatchObject(missing);
+      await expect(readBusinessActionConfirmationForWebsite(website, ref)).rejects.toMatchObject(missing);
+      await expect(decideBusinessActionConfirmation(website, ref, { kind: "confirm", password })).rejects.toMatchObject(missing);
+      const confirm = (session = website, decision: Parameters<typeof decidePortalBlocklistConfirmationForWebsite>[2] =
+        { kind: "confirm", password }, currentHooks = hooks) =>
+        decidePortalBlocklistConfirmationForWebsite(session, ref, decision, currentHooks);
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", "false");
+      await expect(confirm()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", "true");
+      await expect(confirm({ ...website, authSessionId: nonPassword.id })).rejects.toMatchObject({ code: "reauthentication_required" });
+      await expect(confirm(website, { kind: "confirm" })).rejects.toMatchObject({ code: "reauthentication_required" });
+      await expect(confirm(website, undefined, { ...hooks, qualify: async () => ({ intent: remove, enterpriseBindingDigest }) })).rejects.toMatchObject(missing);
+      await expect(confirm(website, undefined, { ...hooks, qualify: async () => ({ intent: { ...subject, operationKey: randomUUID() }, enterpriseBindingDigest }) })).rejects.toMatchObject(missing);
+      await expect(confirm(website, undefined, { ...hooks, qualify: async () =>
+        ({ intent: subject, enterpriseBindingDigest: "b".repeat(64) }) })).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
+      await expect(prepare()).rejects.toMatchObject(missing);
+      await expect(confirm()).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OWNER } });
+
+      const failing = { ...hooks, async recordVerifiedConfirmation() { throw new Error("Fixture blocklist rollback"); } };
+      await expect(confirm(website, undefined, failing)).rejects.toThrow("Fixture blocklist rollback");
+      expect(await proofCount()).toBe(0);
+      expect(await prepare()).toEqual(ticket);
+      await expect(confirm()).resolves.toMatchObject({ confirmationRef: ref, state: "confirmed" });
+      expect(await proofCount()).toBe(1);
+      await expect(db.$transaction(tx => consumeBusinessActionConfirmation(tx, actor, ref, intent))).rejects.toMatchObject(missing);
+
+      const removal = { ...remove, operationKey: randomUUID() };
+      const removalTicket = await prepare(removal);
+      const decideRemoval = (ref: string, entryRef = removal.entryRef) =>
+        decidePortalBlocklistConfirmationForWebsite(website, ref, { kind: "confirm", password },
+          { ...hooks, qualify: async () => ({ intent: { ...removal, entryRef }, enterpriseBindingDigest }) });
+      await expect(decideRemoval(removalTicket.confirmationRef, randomUUID())).rejects.toMatchObject(missing);
+      await expect(decideRemoval(removalTicket.confirmationRef)).resolves.toMatchObject({ state: "confirmed" });
+      const secondRemoval = { ...removal, operationKey: randomUUID() };
+      const revoked = await prepare(secondRemoval);
+      await db.aiDeviceGrant.update({ where: { id: actor.grantId }, data: { revokedAt: now } });
+      await expect(decidePortalBlocklistConfirmationForWebsite(website, revoked.confirmationRef, { kind: "confirm", password },
+        { ...hooks, qualify: async () => ({ intent: secondRemoval, enterpriseBindingDigest }) })).rejects.toMatchObject(missing);
+    } finally {
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", initialFlag);
+    }
+  });
 
   it("commits internal roster website proof and consumes the owner's ticket in the caller transaction", async () => {
     const target = SEAT_ROSTER_CONFIRMATION_TARGET;

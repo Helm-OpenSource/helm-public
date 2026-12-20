@@ -55,14 +55,19 @@ export const SEAT_ROSTER_CONFIRMATION_TARGET = Object.freeze({
   capability: "ops.seat-roster.change",
 });
 
+export const PORTAL_BLOCKLIST_CONFIRMATION_TARGET = Object.freeze({
+  route: "portal_blocklist.manage",
+  capability: "portal.service-account-blocklist.manage",
+});
+
 const internalSurface = Symbol("internal-confirmation-family");
-type InternalFamily = "call_quality_draw" | "seat_roster";
+type InternalFamily = "call_quality_draw" | "seat_roster" | "portal_blocklist";
 type WebsiteIntentQualification = (
   tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
 ) => Promise<ConfirmationIntent | null>;
 export type QcDrawConfirmationQualification = WebsiteIntentQualification;
 export type SeatRosterConfirmationQualification = WebsiteIntentQualification;
-export type SeatRosterWebsiteConfirmationProof = Readonly<{
+type WebsiteConfirmationProof = Readonly<{
   confirmationRef: string;
   authSessionId: string;
   userId: string;
@@ -73,10 +78,24 @@ export type SeatRosterWebsiteConfirmationProof = Readonly<{
   passwordVerifiedAt: Date;
   passwordSetAt: Date | null;
 }>;
+export type SeatRosterWebsiteConfirmationProof = WebsiteConfirmationProof;
 export type SeatRosterWebsiteConfirmationHooks = Readonly<{
   qualify: SeatRosterConfirmationQualification;
   recordVerifiedConfirmation: (tx: Prisma.TransactionClient, proof: SeatRosterWebsiteConfirmationProof) => Promise<void>;
 }>;
+export type PortalBlocklistConfirmationIntent =
+  | Readonly<{ operationKey: string; action: "add" }>
+  | Readonly<{ operationKey: string; action: "remove"; entryRef: string }>;
+export type PortalBlocklistPreparationQualification = (
+  tx: Prisma.TransactionClient, actor: Readonly<ConfirmationActor>, intent: PortalBlocklistConfirmationIntent,
+) => Promise<string | null>;
+export type PortalBlocklistWebsiteConfirmationHooks = Readonly<{
+  qualify: (
+    tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
+  ) => Promise<Readonly<{ intent: PortalBlocklistConfirmationIntent; enterpriseBindingDigest: string }> | null>;
+  recordVerifiedConfirmation: (tx: Prisma.TransactionClient, proof: WebsiteConfirmationProof) => Promise<void>;
+}>;
+
 type InternalSurface = {
   [internalSurface]: InternalFamily;
   websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
@@ -95,11 +114,15 @@ function isInternal(surface?: Surface): surface is InternalSurface {
 function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">, surface?: Surface) {
   const qcKey = subject.route === QC_DRAW_ROUTE || subject.capability === QC_DRAW_SCOPE;
   const rosterKey = subject.route === SEAT_ROSTER_CONFIRMATION_TARGET.route || subject.capability === SEAT_ROSTER_CONFIRMATION_TARGET.capability;
+  const blocklistKey = subject.route === PORTAL_BLOCKLIST_CONFIRMATION_TARGET.route ||
+    subject.capability === PORTAL_BLOCKLIST_CONFIRMATION_TARGET.capability;
   const family = isInternal(surface) ? surface[internalSurface] : undefined;
   if ((qcKey && (family !== "call_quality_draw" || subject.route !== QC_DRAW_ROUTE || subject.capability !== QC_DRAW_SCOPE)) ||
     (rosterKey && (family !== "seat_roster" || subject.route !== SEAT_ROSTER_CONFIRMATION_TARGET.route ||
       subject.capability !== SEAT_ROSTER_CONFIRMATION_TARGET.capability)) ||
-    (!qcKey && !rosterKey && family)) {
+    (blocklistKey && (family !== "portal_blocklist" || subject.route !== PORTAL_BLOCKLIST_CONFIRMATION_TARGET.route ||
+      subject.capability !== PORTAL_BLOCKLIST_CONFIRMATION_TARGET.capability)) ||
+    (!qcKey && !rosterKey && !blocklistKey && family)) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -143,6 +166,50 @@ function seatRosterSurface(
       await requireInternalStanding(tx, ticket, "seat_roster");
       const intent = ticket.reauth ? await qualify?.(tx, ticket) : null;
       return intent != null && intent.reauth && intent.approval.kind === "presence" && matchesIntent(intent);
+    },
+  };
+}
+
+const blocklistUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+function portalBlocklistIntent(input: PortalBlocklistConfirmationIntent): ConfirmationIntent {
+  if (!input || typeof input.operationKey !== "string" || !blocklistUuid.test(input.operationKey) ||
+    !Object.hasOwn(input, "operationKey") || !Object.hasOwn(input, "action")) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const keys = Reflect.ownKeys(input).length;
+  const { action, operationKey } = input;
+  if ((action === "add" && keys !== 2) ||
+    (action === "remove" && (keys !== 3 || !Object.hasOwn(input, "entryRef") ||
+      typeof input.entryRef !== "string" || !blocklistUuid.test(input.entryRef))) ||
+    (action !== "add" && action !== "remove")) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { operationKey, body: action === "add" ? { action } : { action, entryRef: input.entryRef },
+    approval: { kind: "presence" }, reauth: true };
+}
+
+// The host commits to the authoritative registration and binding generation.
+function bindPortalBlocklistEnterprise(intent: ConfirmationIntent, enterpriseBindingDigest: string | null): ConfirmationIntent {
+  if (typeof enterpriseBindingDigest !== "string" || !/^[a-f0-9]{64}$/u.test(enterpriseBindingDigest)) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { ...intent, body: { ...intent.body, enterpriseBindingDigest } };
+}
+
+function portalBlocklistSurface(hooks?: PortalBlocklistWebsiteConfirmationHooks): InternalSurface {
+  if (process.env.HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED !== "true") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return {
+    [internalSurface]: "portal_blocklist",
+    recordVerifiedConfirmation: hooks?.recordVerifiedConfirmation,
+    async websiteQualification(tx, { matchesIntent, ...ticket }) {
+      await requireInternalStanding(tx, ticket, "portal_blocklist");
+      const current = ticket.reauth ? await hooks?.qualify(tx, ticket) : null;
+      if (!current) return false;
+      const intent = portalBlocklistIntent(current.intent);
+      return matchesIntent(bindPortalBlocklistEnterprise(intent, current.enterpriseBindingDigest));
     },
   };
 }
@@ -279,6 +346,24 @@ export async function prepareSeatRosterConfirmation(
   const surface = seatRosterSurface();
   if (!intent.reauth || intent.approval.kind !== "presence") throw new BusinessActionConfirmationError("not_found");
   return prepareConfirmation(tx, actor, intent, summary, surface, options);
+}
+
+/** Dedicated preparation only. The host verifies the direct enterprise qualification in this transaction. */
+export async function preparePortalBlocklistConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, input: PortalBlocklistConfirmationIntent,
+  qualify: PortalBlocklistPreparationQualification,
+) {
+  const surface = portalBlocklistSurface();
+  requireSurface(actor, surface);
+  const intent = portalBlocklistIntent(input);
+  terminalGrant(actor, surface);
+  await requireInternalStanding(tx, actor, "portal_blocklist");
+  if (typeof qualify !== "function") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const summary = input.action === "add" ? "Review a service account blocklist addition." : "Review a service account blocklist removal.";
+  const bound = bindPortalBlocklistEnterprise(intent, await qualify(tx, actor, input));
+  return prepareConfirmation(tx, actor, bound, summary, surface, { lock: "pending_tickets" });
 }
 
 async function prepareConfirmation(
@@ -552,6 +637,16 @@ export async function decideSeatRosterConfirmationForWebsite(
   return decideWebsiteConfirmation(website, ref, decision, seatRosterSurface(hooks.qualify, hooks.recordVerifiedConfirmation));
 }
 
+/** The host qualifies the current selection and records its proof only after Core verifies the person's password. */
+export async function decidePortalBlocklistConfirmationForWebsite(
+  website: WebsiteSession, ref: string, decision: Decision, hooks: PortalBlocklistWebsiteConfirmationHooks,
+) {
+  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return decideWebsiteConfirmation(website, ref, decision, portalBlocklistSurface(hooks));
+}
+
 async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, decision: Decision, surface?: Surface) {
   const { row: preview, now: previewedAt } = await loadWebsiteTicket(website, ref, surface);
   requireState(preview, "pending", previewedAt);
@@ -583,7 +678,8 @@ async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, d
           WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`;
     requireOne(count);
     const decided = await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
-    if (decision.kind === "confirm" && isInternal(surface) && surface[internalSurface] === "seat_roster") {
+    if (decision.kind === "confirm" && isInternal(surface) &&
+      (surface[internalSurface] === "seat_roster" || surface[internalSurface] === "portal_blocklist")) {
       if (!surface.recordVerifiedConfirmation || !verifiedAt || !decided.confirmedAt || !row.reauth) {
         throw new BusinessActionConfirmationError("reauthentication_required");
       }
@@ -593,7 +689,8 @@ async function decideWebsiteConfirmation(website: WebsiteSession, ref: string, d
         passwordVerifiedAt: verifiedAt, passwordSetAt,
       });
       // A host write may wait. Honor the confirmed ticket, session and grant only while all three remain current.
-      seatRosterSurface();
+      if (surface[internalSurface] === "seat_roster") seatRosterSurface();
+      else portalBlocklistSurface();
       const finishedAt = await aiDeviceNow(tx);
       await loadWebsiteSession(tx, website, finishedAt);
       await connectionStanding(tx, row, finishedAt, surface, { grantId: row.grantId });
