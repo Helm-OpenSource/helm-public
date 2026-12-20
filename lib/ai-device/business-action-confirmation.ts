@@ -946,6 +946,37 @@ export async function consumeCaseTermRenewalConfirmation(
   return consumeConfirmation(tx, actor, ref, caseTermRenewalIntent(binding), surface, undefined, verifyProof);
 }
 
+type VerifyRenewalTargetDrift = (
+  tx: Prisma.TransactionClient, proof: RenewalConsumptionProof,
+) => Promise<"verified_target_drift" | null>;
+
+/**
+ * Server composition only. The host locks the business facts first and must prove
+ * both the original website decision and material target drift in this transaction.
+ * Return the outcome through the transaction boundary so the cancellation commits.
+ */
+export async function cancelStaleCaseTermRenewalConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, binding: CaseTermRenewalConfirmationBinding,
+  verifyTargetDrift: VerifyRenewalTargetDrift,
+) {
+  const surface = caseTermRenewalSurface();
+  if (typeof verifyTargetDrift !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { row, inputDigest } = await lockConsumptionTicket(tx, actor, ref, caseTermRenewalIntent(binding), surface);
+  const proof = renewalConsumptionProof(row, inputDigest);
+  if (await verifyTargetDrift(tx, proof) !== "verified_target_drift") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const deadline = await consumptionDeadline(tx, row, actor, surface);
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'cancelled'
+    WHERE id = ${row.id} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
+  await insertAuditLog({
+    workspaceId: row.workspaceId, actor: "Case term renewal service", actorType: "SYSTEM",
+    actionType: "BUSINESS_ACTION_CONFIRMATION_RENEWAL_INVALIDATED", targetType: "BusinessActionConfirmation",
+    targetId: row.id, summary: "Confirmed term renewal target changed",
+  }, { client: tx });
+  return { confirmationRef: row.id, state: "cancelled" as const };
+}
+
 /** A terminal receipt shows historical ticket state only. It grants no new operation. */
 export async function readCaseTermRenewalConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string,
@@ -1012,9 +1043,8 @@ async function consumptionDeadline(
   return session && session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
 }
 
-async function consumeConfirmation(
+async function lockConsumptionTicket(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
-  beforeConsume?: BeforeConsume, verifyRenewalProof?: VerifyRenewalConsumption,
 ) {
   requireSurface(actor, surface);
   const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
@@ -1033,12 +1063,27 @@ async function consumeConfirmation(
   if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
-  let deadline = originalDeadline ?? await consumptionDeadline(tx, row, actor, surface);
+  return { row, inputDigest, renewal, deadline: originalDeadline ?? await consumptionDeadline(tx, row, actor, surface) };
+}
+
+function renewalConsumptionProof(row: ConsumptionTicket, inputDigest: string): RenewalConsumptionProof {
+  if (!row.confirmedSessionId || !row.confirmedAt) throw new BusinessActionConfirmationError("not_found");
+  return {
+    confirmationRef: row.id, userId: row.userId, workspaceId: row.workspaceId, connectionId: row.connectionId,
+    grantId: row.grantId, authSessionId: row.confirmedSessionId, confirmedAt: row.confirmedAt, inputDigest,
+  };
+}
+
+async function consumeConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
+  beforeConsume?: BeforeConsume, verifyRenewalProof?: VerifyRenewalConsumption,
+) {
+  const { row, inputDigest, renewal, deadline: initialDeadline } = await lockConsumptionTicket(tx, actor, ref, intent, surface);
+  let deadline = initialDeadline;
   if (renewal) {
-    if (!verifyRenewalProof || !row.confirmedSessionId || !row.confirmedAt || !await verifyRenewalProof(tx, {
-      confirmationRef: row.id, userId: row.userId, workspaceId: row.workspaceId, connectionId: row.connectionId,
-      grantId: row.grantId, authSessionId: row.confirmedSessionId, confirmedAt: row.confirmedAt, inputDigest,
-    })) throw new BusinessActionConfirmationError("not_found");
+    if (!verifyRenewalProof || !await verifyRenewalProof(tx, renewalConsumptionProof(row, inputDigest))) {
+      throw new BusinessActionConfirmationError("not_found");
+    }
     deadline = await consumptionDeadline(tx, row, actor, surface);
   }
   await beforeConsume?.(tx, row.id);
