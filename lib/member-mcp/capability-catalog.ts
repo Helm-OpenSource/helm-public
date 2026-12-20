@@ -60,6 +60,7 @@ export const SHARED_CAPABILITY_LABELS = {
   "ops.alerts.read": "查看运营告警",
   "cases.material.list": "查看案件材料状态",
   "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
+  "ops.call-qc.readout": "查看通话质检统计",
 } as const;
 
 export type CapabilityCatalogEntry = {
