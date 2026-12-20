@@ -195,6 +195,19 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await terminalRead()).toEqual({
         confirmationRef: ref, state: "pending", expiresAt: (await stored()).expiresAt.toISOString(),
       });
+      await db.user.update({
+        where: { id: approver.actor.userId }, data: { passwordHash: hashPassword(password), passwordSetAt: now },
+      });
+      const otherAccess = await claimBusinessAccessToken(approver, member, [target.capability], now);
+      const otherActor = await classifyBusinessActionAccessToken(otherAccess.accessToken);
+      if (!otherActor.ok) throw new Error("Fixture second owner authorization failed.");
+      const otherIdentity = { ...otherActor, ...target };
+      const otherTicket = await db.$transaction(
+        tx => prepareSeatRosterConfirmation(tx, otherIdentity, { ...subject, operationKey: randomUUID() }, "Review roster changes."),
+        { isolationLevel: "Serializable" },
+      );
+      expect(await terminalRead(otherIdentity, otherTicket.confirmationRef)).toEqual(otherTicket);
+      await expect(terminalRead(otherIdentity)).rejects.toMatchObject(missing);
       await expect(readBusinessActionConfirmation(identity, ref)).rejects.toMatchObject(missing);
       await expect(terminalRead({ ...identity, connectionId: "fixture-other-connection" })).rejects.toMatchObject(missing);
       await expect(terminalRead({ ...identity, grantId: "fixture-other-grant" })).rejects.toMatchObject(missing);
@@ -220,7 +233,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await decideSeatRosterConfirmationForWebsite(session, rejectedRef, { kind: "reject" }, { ...hooks, qualify: async () => second });
       expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: rejectedRef } })).toMatchObject({ status: "rejected" });
       expect(await proofCount()).toBe(1);
-      expect((await terminalRead()).state).toBe("confirmed");
+      expect(await terminalRead()).toEqual({
+        confirmationRef: ref, state: "confirmed", expiresAt: (await stored()).expiresAt.toISOString(),
+      });
       expect((await terminalRead(identity, rejectedRef)).state).toBe("rejected");
       await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
       await expect(terminalRead()).rejects.toMatchObject(missing);
