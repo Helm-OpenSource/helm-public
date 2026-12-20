@@ -9,6 +9,7 @@ import { canonicalJson } from "@/lib/expert-capability/hashing";
 import {
   SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
+import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, readBusinessActionConfig } from "./business-action-contract";
 import { businessActionStandingColumns, readBusinessActionStanding } from "./business-action-device";
@@ -191,7 +192,7 @@ function receipt(row: Pick<BusinessActionConfirmation, "id" | "status" | "expire
   return { confirmationRef: row.id, state: stateOf(row, now), expiresAt: row.expiresAt.toISOString() };
 }
 
-function bindIntent(actor: ConfirmationActor, intent: ConfirmationIntent) {
+function bindIntent(actor: Pick<ConfirmationActor, "userId">, intent: ConfirmationIntent) {
   if (intent.approval.kind === "dual_approval") {
     const { requesterUserId } = intent.approval;
     if (typeof requesterUserId !== "string" || !requesterUserId || requesterUserId !== requesterUserId.trim()) {
@@ -402,7 +403,8 @@ async function loadWebsiteSession(tx: Prisma.TransactionClient, website: Website
 }
 
 async function requireWebsiteQualification(
-  tx: Prisma.TransactionClient, website: WebsiteSession, row: WebsiteTicket, surface?: Surface,
+  tx: Prisma.TransactionClient, website: WebsiteSession,
+  row: Pick<BusinessActionConfirmation, "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest">, surface?: Surface,
 ) {
   if (!surface?.websiteQualification) return;
   const qualified = await surface.websiteQualification(tx, {
@@ -412,7 +414,10 @@ async function requireWebsiteQualification(
   if (qualified !== true) throw new BusinessActionConfirmationError("not_found");
 }
 
-function requireSameWebsiteTicket(initial: WebsiteTicket, current: WebsiteTicket) {
+type WebsiteTicketBinding = Pick<BusinessActionConfirmation,
+  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId">;
+
+function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: WebsiteTicketBinding) {
   if (initial.id !== current.id || initial.userId !== current.userId || initial.workspaceId !== current.workspaceId ||
       initial.inputDigest !== current.inputDigest || initial.route !== current.route ||
       initial.capability !== current.capability || initial.reauth !== current.reauth ||
@@ -472,9 +477,9 @@ export async function readSeatRosterConfirmationForWebsite(
   return readWebsiteConfirmation(website, ref, seatRosterSurface(qualify));
 }
 
-const QC_DRAW_WEBSITE_LIST_LIMIT = 6;
-const QC_DRAW_WEBSITE_SCAN_LIMIT = 24;
-type QcDrawWebsiteCursor = { createdAt: string; operationKeyDigest: string };
+const WEBSITE_LIST_LIMIT = 6;
+const WEBSITE_SCAN_LIMIT = 24;
+type ConfirmationWebsiteCursor = { createdAt: string; operationKeyDigest: string };
 const qcDrawWebsiteSummary = /^Robot quality draw, week (\d{4}-\d{2}-\d{2}), ([1-9]\d{0,5}) of ([1-9]\d{0,5}) eligible calls\.(?: Operation ending ([a-f0-9]{8})\.)?$/u;
 
 function projectQcDrawWebsiteSummary(summary: string) {
@@ -488,18 +493,85 @@ function projectQcDrawWebsiteSummary(summary: string) {
   return { weekStart, sampleN, populationN, operationSuffix: operationSuffix ?? null };
 }
 
+function parseWebsiteCursor(cursor?: ConfirmationWebsiteCursor) {
+  if (!cursor) return undefined;
+  const before = new Date(cursor.createdAt);
+  if (!Number.isFinite(before.getTime()) || before.toISOString() !== cursor.createdAt
+    || !/^[a-f0-9]{64}$/u.test(cursor.operationKeyDigest)) throw new BusinessActionConfirmationError("not_found");
+  return before;
+}
+
+const websiteCandidateColumns = {
+  id: true, userId: true, workspaceId: true, connectionId: true, grantId: true, capability: true, route: true,
+  operationKeyDigest: true, reauth: true, inputDigest: true,
+} as const;
+type WebsiteCandidate = Pick<BusinessActionConfirmation, keyof typeof websiteCandidateColumns>;
+
+function websiteDiscoveryRefusal(error: unknown) {
+  return error instanceof BusinessActionConfirmationError &&
+    (error.code === "not_found" || error.code === "reauthentication_required");
+}
+
+async function scanWebsiteTickets(
+  tx: Prisma.TransactionClient, website: WebsiteSession, action: Pick<ConfirmationActor, "route" | "capability">,
+  now: Date, cursor?: ConfirmationWebsiteCursor, before?: Date,
+) {
+  const connections = await tx.memberAgentConnection.findMany({
+    where: { workspaceId: website.workspaceId, userId: website.userId, clientType: OPERATOR_CLI_CLIENT_TYPE,
+      resourceType: BUSINESS_ACTION_RESOURCE, status: ACTION_APPROVED, claimDeadlineAt: { gt: now } },
+    select: { id: true },
+  });
+  if (!connections.length) return [];
+
+  return tx.businessActionConfirmation.findMany({
+    where: { connectionId: { in: connections.map(connection => connection.id) },
+      userId: website.userId, workspaceId: website.workspaceId, route: action.route, capability: action.capability,
+      reauth: true, status: "pending", expiresAt: { gt: now }, createdAt: { gte: new Date(now.getTime() - PENDING_MS), lte: now },
+      ...(cursor && before ? { OR: [{ createdAt: { lt: before } },
+        { createdAt: before, operationKeyDigest: { lt: cursor.operationKeyDigest } }] } : {}) },
+    orderBy: [{ createdAt: "desc" }, { operationKeyDigest: "desc" }],
+    take: WEBSITE_SCAN_LIMIT + 1,
+    select: { ...websiteCandidateColumns, createdAt: true, expiresAt: true, summary: true },
+  });
+}
+
+type WebsiteListCandidate = Awaited<ReturnType<typeof scanWebsiteTickets>>[number];
+
+async function pageWebsiteTickets<T extends { expiresAt: Date }>(
+  tx: Prisma.TransactionClient, tickets: WebsiteListCandidate[], project: (ticket: WebsiteListCandidate) => Promise<T | null>,
+) {
+  const visible: T[] = [];
+  let examined = 0;
+  for (const ticket of tickets.slice(0, WEBSITE_SCAN_LIMIT)) {
+    examined++;
+    if (!/^c[a-z0-9]{24}$/u.test(ticket.id)) continue;
+    try {
+      const item = await project(ticket);
+      if (item) visible.push(item);
+      if (visible.length === WEBSITE_LIST_LIMIT) break;
+    } catch (error) {
+      if (!websiteDiscoveryRefusal(error)) throw error;
+    }
+  }
+  const returnedAt = await aiDeviceNow(tx);
+  // Continue from the last examined row, even if none could be shown.
+  const last = examined < tickets.length ? tickets[examined - 1] : null;
+  return {
+    items: visible.filter(item => item.expiresAt > returnedAt).map(item => ({ ...item, expiresAt: item.expiresAt.toISOString() })),
+    nextCursor: last ? { createdAt: last.createdAt.toISOString(), operationKeyDigest: last.operationKeyDigest } : null,
+  };
+}
+
 /** Protected website discovery. The owning host qualifies the session against its current registration.
  * Opening an individual ticket still requalifies the complete intent and password proof.
  */
 export function listQcDrawConfirmationsForWebsite(
   website: WebsiteSession,
   qualify: (tx: Prisma.TransactionClient, website: WebsiteSession) => Promise<boolean>,
-  cursor?: QcDrawWebsiteCursor,
+  cursor?: ConfirmationWebsiteCursor,
 ) {
   const surface = qcDrawSurface();
-  const before = cursor && new Date(cursor.createdAt);
-  if (cursor && (!before || !Number.isFinite(before.getTime()) || before.toISOString() !== cursor.createdAt
-    || !/^[a-f0-9]{64}$/u.test(cursor.operationKeyDigest))) throw new BusinessActionConfirmationError("not_found");
+  const before = parseWebsiteCursor(cursor);
   return runWithWriteConflictRetry(() => db.$transaction(async tx => {
     await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
     await requireInternalStanding(tx, website);
@@ -507,49 +579,103 @@ export function listQcDrawConfirmationsForWebsite(
 
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
-    const connections = await tx.memberAgentConnection.findMany({
-      where: { workspaceId: website.workspaceId, userId: website.userId, clientType: OPERATOR_CLI_CLIENT_TYPE,
-        resourceType: BUSINESS_ACTION_RESOURCE, status: ACTION_APPROVED, claimDeadlineAt: { gt: now } },
-      select: { id: true },
-    });
-    if (!connections.length) return { items: [], nextCursor: null };
-
-    const tickets = await tx.businessActionConfirmation.findMany({
-      where: { connectionId: { in: connections.map(connection => connection.id) },
-        userId: website.userId, workspaceId: website.workspaceId, route: QC_DRAW_ROUTE, capability: QC_DRAW_SCOPE,
-        reauth: true, status: "pending", expiresAt: { gt: now }, createdAt: { gte: new Date(now.getTime() - PENDING_MS), lte: now },
-        ...(cursor && before ? { OR: [{ createdAt: { lt: before } },
-          { createdAt: before, operationKeyDigest: { lt: cursor.operationKeyDigest } }] } : {}) },
-      orderBy: [{ createdAt: "desc" }, { operationKeyDigest: "desc" }],
-      take: QC_DRAW_WEBSITE_SCAN_LIMIT + 1,
-      select: { id: true, userId: true, workspaceId: true, connectionId: true, grantId: true, capability: true, route: true,
-        createdAt: true, expiresAt: true, operationKeyDigest: true, summary: true },
-    });
-    const visible = [];
-    let examined = 0;
-    for (const ticket of tickets.slice(0, QC_DRAW_WEBSITE_SCAN_LIMIT)) {
-      examined++;
+    const tickets = await scanWebsiteTickets(tx, website, { route: QC_DRAW_ROUTE, capability: QC_DRAW_SCOPE }, now, cursor, before);
+    return pageWebsiteTickets(tx, tickets, async ticket => {
       const summary = projectQcDrawWebsiteSummary(ticket.summary);
-      if (!summary || !/^c[a-z0-9]{24}$/u.test(ticket.id)) continue;
-      try {
-        requireSurface(ticket, surface);
-        const { authorizationExpiresAt } = await connectionStanding(tx, ticket, now, surface, { grantId: ticket.grantId });
-        visible.push({ confirmationRef: ticket.id, ...summary,
-          expiresAt: new Date(Math.min(ticket.expiresAt.getTime(), authorizationExpiresAt.getTime(), session.expiresAt.getTime())) });
-        if (visible.length === QC_DRAW_WEBSITE_LIST_LIMIT) break;
-      } catch (error) {
-        if (!(error instanceof BusinessActionConfirmationError) || !["not_found", "reauthentication_required"].includes(error.code)) throw error;
-      }
-    }
-    const returnedAt = await aiDeviceNow(tx);
-    // Continue after the last examined row even when this page has no visible tickets.
-    // The unique operation digest disambiguates equal timestamps without disclosing a refused ticket's reference.
-    const last = examined < tickets.length ? tickets[examined - 1] : null;
-    return {
-      items: visible.filter(item => item.expiresAt > returnedAt).map(item => ({ ...item, expiresAt: item.expiresAt.toISOString() })),
-      nextCursor: last ? { createdAt: last.createdAt.toISOString(), operationKeyDigest: last.operationKeyDigest } : null,
-    };
+      if (!summary) return null;
+      requireSurface(ticket, surface);
+      const { authorizationExpiresAt } = await connectionStanding(tx, ticket, now, surface, { grantId: ticket.grantId });
+      return { confirmationRef: ticket.id, ...summary,
+        expiresAt: new Date(Math.min(ticket.expiresAt.getTime(), authorizationExpiresAt.getTime(), session.expiresAt.getTime())) };
+    });
   }, TX));
+}
+
+type ExternalWebsiteDiscoverySurface = ConfirmationSurface & Pick<ConfirmationActor, "route" | "capability"> & {
+  websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
+};
+
+function requireExternalWebsiteDiscovery(surface: ExternalWebsiteDiscoverySurface) {
+  requireSurface(surface);
+  const registered = getRegisteredExternalMemberSurface(surface.externalMemberSurface)?.guardedBusinessActionCredential;
+  if (!surface.route || !registered?.capabilities.includes(surface.capability) ||
+      typeof surface.websiteQualification !== "function" || !readBusinessActionConfig()) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+async function readExternalWebsiteCandidate(
+  website: WebsiteSession, surface: ExternalWebsiteDiscoverySurface, initial: WebsiteCandidate,
+) {
+  if (initial.route !== surface.route || initial.capability !== surface.capability ||
+      initial.userId !== website.userId || initial.workspaceId !== website.workspaceId || !initial.reauth || !initial.grantId) return null;
+  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
+    // Acquire host object locks before reading confirmation rows in this transaction.
+    await requireWebsiteQualification(tx, website, initial, surface);
+    const ticket = await tx.businessActionConfirmation.findUnique({
+      where: { id: initial.id, userId: website.userId, workspaceId: website.workspaceId },
+      select: { ...websiteCandidateColumns, status: true, expiresAt: true },
+    });
+    if (!ticket) return null;
+    requireSameWebsiteTicket(initial, ticket);
+    const checkedAt = await aiDeviceNow(tx);
+    if (ticket.status !== "pending" || ticket.expiresAt <= checkedAt ||
+        ticket.operationKeyDigest !== initial.operationKeyDigest) return null;
+    const session = await loadWebsiteSession(tx, website, checkedAt);
+    const { deviceLabel, authorizationExpiresAt } = await connectionStanding(tx, ticket, checkedAt, surface, { grantId: ticket.grantId });
+    return { confirmationRef: ticket.id, deviceLabel,
+      expiresAt: new Date(Math.min(ticket.expiresAt.getTime(), authorizationExpiresAt.getTime(), session.expiresAt.getTime())) };
+  }, TX));
+}
+
+/** Invoke with the authenticated website session and a fixed action from server composition.
+ * The host must authorize the ticket's current object and intent inside its qualification callback.
+ */
+export async function listExternalBusinessActionConfirmationsForWebsite(
+  website: WebsiteSession, surface: ExternalWebsiteDiscoverySurface, cursor?: ConfirmationWebsiteCursor,
+) {
+  const before = parseWebsiteCursor(cursor);
+  requireExternalWebsiteDiscovery(surface);
+
+  const now = await aiDeviceNow(db);
+  await loadWebsiteSession(db, website, now);
+  // Prefetch without a transaction so the host can take its object lock before confirmation rows.
+  const tickets = await scanWebsiteTickets(db, website, surface, now, cursor, before);
+  const page = await pageWebsiteTickets(db, tickets, ticket => readExternalWebsiteCandidate(website, surface, ticket));
+  await loadWebsiteSession(db, website, await aiDeviceNow(db));
+  return page;
+}
+
+/** Resolve a protected website selection by the original operation key.
+ * The session and fixed action must come from server composition. The host qualifies the current object and intent.
+ */
+export async function findExternalBusinessActionConfirmationForWebsite(
+  website: WebsiteSession, surface: ExternalWebsiteDiscoverySurface, operationKey: string,
+) {
+  requireExternalWebsiteDiscovery(surface);
+  if (typeof operationKey !== "string" || !operationKey) throw new BusinessActionConfirmationError("not_found");
+  try {
+    await loadWebsiteSession(db, website, await aiDeviceNow(db));
+    const operationKeyDigest = digestAiDeviceSecret(operationKey);
+    const initial = await db.businessActionConfirmation.findUnique({
+      where: { workspaceId_userId_operationKeyDigest: {
+        workspaceId: website.workspaceId, userId: website.userId, operationKeyDigest,
+      } },
+      select: { ...websiteCandidateColumns, status: true },
+    });
+    if (!initial || initial.status !== "pending" || !/^c[a-z0-9]{24}$/u.test(initial.id)) {
+      throw new BusinessActionConfirmationError("not_found");
+    }
+    const selected = await readExternalWebsiteCandidate(website, surface, initial);
+    const now = await aiDeviceNow(db);
+    if (!selected || selected.expiresAt <= now) throw new BusinessActionConfirmationError("not_found");
+    await loadWebsiteSession(db, website, now);
+    return { confirmationRef: selected.confirmationRef };
+  } catch (error) {
+    if (websiteDiscoveryRefusal(error)) throw new BusinessActionConfirmationError("not_found");
+    throw error;
+  }
 }
 
 async function readWebsiteConfirmation(website: WebsiteSession, ref: string, surface?: Surface) {
