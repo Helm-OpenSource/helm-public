@@ -98,6 +98,16 @@ async function readBusinessActionCredentialStanding(
   return { identity, externalScope: member.externalScope, notAfter, generations: member.generations };
 }
 
+async function readBusinessActionIssuanceStanding(
+  tx: Prisma.TransactionClient, row: StandingConnection, audience: string, now: Date,
+) {
+  const standing = await readBusinessActionCredentialStanding(tx, row, audience, now);
+  if (!standing || standing.externalScope === null) return standing;
+  const check = getRegisteredExternalMemberSurface(standing.externalScope)?.guardedBusinessActionCredential?.check;
+  if (check && await check(tx, { userId: row.userId, workspaceId: row.workspaceId, membershipId: row.membershipId }) !== true) return null;
+  return standing;
+}
+
 // The public service boundary still defaults to internal standing. Only an
 // extension's server composition can opt in by naming its registered surface.
 export function readBusinessActionStanding(
@@ -178,7 +188,7 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
     if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
     const standing = connection && connection.version === pair.boundVersion && connection.clientType === pair.clientType
-      ? await readBusinessActionCredentialStanding(tx, connection, config.audience, now) : null;
+      ? await readBusinessActionIssuanceStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
     const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
@@ -295,7 +305,7 @@ export async function refreshBusinessActionDevice(token: string, fixtureTime?: D
   if (!config) return null;
   return rotateDeviceGrant<BusinessActionIdentity>({
     audience: config.audience,
-    standing: (tx, row, now) => readBusinessActionCredentialStanding(tx, row, config.audience, now),
+    standing: (tx, row, now) => readBusinessActionIssuanceStanding(tx, row, config.audience, now),
     ready: () => true,
     mint: mintBusinessActionSecret,
     accessTtl: BUSINESS_ACTION_ACCESS_TTL,
