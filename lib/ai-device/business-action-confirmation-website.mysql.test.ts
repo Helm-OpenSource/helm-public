@@ -22,6 +22,7 @@ import {
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   consumeSeatRosterConfirmation, decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
   PORTAL_BLOCKLIST_CONFIRMATION_TARGET, preparePortalBlocklistConfirmation, decidePortalBlocklistConfirmationForWebsite,
+  consumePortalBlocklistRemovalConfirmation,
   SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -169,6 +170,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         await tx.auditLog.create({ data: {
           workspaceId, userId, actor: "Fixture operator", actorType: "USER", actionType: "FIXTURE_BLOCKLIST_PROOF",
           targetType: "BusinessActionConfirmation", targetId: proof.confirmationRef, summary: "Record verified blocklist proof",
+          payload: JSON.parse(JSON.stringify(proof)) as Prisma.InputJsonValue,
         } });
       },
     };
@@ -226,11 +228,68 @@ mysql("operator terminal action confirmation website against MySQL", () => {
           { ...hooks, qualify: async () => ({ intent: { ...removal, entryRef }, enterpriseBindingDigest }) });
       await expect(decideRemoval(removalTicket.confirmationRef, randomUUID())).rejects.toMatchObject(missing);
       await expect(decideRemoval(removalTicket.confirmationRef)).resolves.toMatchObject({ state: "confirmed" });
+      const removalRef = removalTicket.confirmationRef;
+      const binding = { ...removal, enterpriseBindingDigest };
+      const checkProof: Parameters<typeof consumePortalBlocklistRemovalConfirmation>[4] = async (tx, proof) => {
+        expect(proof.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+        expect(new Date(proof.executeExpiresAt) > proof.confirmedAt).toBe(true);
+        const { inputDigest: _digest, executeExpiresAt: _deadline, ...storedFields } = proof;
+        const saved = await tx.auditLog.findFirst({ where: { targetId: proof.confirmationRef, actionType: "FIXTURE_BLOCKLIST_PROOF" } });
+        expect(saved?.payload).toEqual(JSON.parse(JSON.stringify(storedFields)));
+        return saved !== null;
+      };
+      const consume = (ref = removalRef, current = binding, caller = actor, check = checkProof) =>
+        db.$transaction(tx => consumePortalBlocklistRemovalConfirmation(tx, caller, ref, current, check), { isolationLevel: "Serializable" });
+      const consumedAudit = { targetId: removalRef, actionType: "BUSINESS_ACTION_CONFIRMATION_CONSUMED" };
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", "false");
+      await expect(consume()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", "true");
+      await expect(consume(removalRef, binding, { ...actor, grantId: randomUUID() })).rejects.toMatchObject(missing);
+      await expect(consume(removalRef, binding, { ...actor, connectionId: randomUUID() })).rejects.toMatchObject(missing);
+      await expect(consume(removalRef, { ...binding, operationKey: randomUUID() })).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(removalRef, { ...binding, entryRef: randomUUID() })).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(removalRef, { ...binding, enterpriseBindingDigest: "c".repeat(64) })).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(ref, binding)).rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(removalRef, binding, actor, async () => false)).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
+      await expect(consume()).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+      await expect(db.$transaction(async tx => {
+        await consumePortalBlocklistRemovalConfirmation(tx, actor, removalRef, binding, checkProof);
+        await tx.auditLog.create({ data: { workspaceId, userId, actor: "Fixture operator", actorType: "USER",
+          actionType: "FIXTURE_BLOCKLIST_REMOVE", targetType: "BusinessActionConfirmation", targetId: removalRef, summary: "Synthetic business write" } });
+        throw new Error("Fixture removal rollback");
+      }, { isolationLevel: "Serializable" })).rejects.toThrow("Fixture removal rollback");
+      expect(await db.auditLog.count({ where: { targetId: removalRef,
+        actionType: { in: [consumedAudit.actionType, "FIXTURE_BLOCKLIST_REMOVE"] } } })).toBe(0);
+      expect((await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: removalRef } })).status).toBe("confirmed");
+      const receipt = await consume();
+      expect(receipt).toEqual({ confirmationRef: removalRef, method: "website", confirmedAt: expect.any(String) });
+      expect(await db.auditLog.findFirst({ where: consumedAudit })).toMatchObject({
+        actor: "Operator terminal", payload: { capability: target.capability },
+      });
+      expect(await db.auditLog.findFirst({ where: { targetId: removalRef, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } }))
+        .toMatchObject({ actor: "Website member" });
+      await expect(consume()).rejects.toMatchObject({ code: "confirmation_consumed" });
+      expect(await db.auditLog.count({ where: consumedAudit })).toBe(1);
+
       const secondRemoval = { ...removal, operationKey: randomUUID() };
       const revoked = await prepare(secondRemoval);
+      await decidePortalBlocklistConfirmationForWebsite(website, revoked.confirmationRef, { kind: "confirm", password },
+        { ...hooks, qualify: async () => ({ intent: secondRemoval, enterpriseBindingDigest }) });
+      const alreadyExpired = { ...removal, operationKey: randomUUID() };
+      const expiredTicket = await prepare(alreadyExpired);
+      await decidePortalBlocklistConfirmationForWebsite(website, expiredTicket.confirmationRef, { kind: "confirm", password },
+        { ...hooks, qualify: async () => ({ intent: alreadyExpired, enterpriseBindingDigest }) });
+      await db.businessActionConfirmation.update({ where: { id: expiredTicket.confirmationRef }, data: { expiresAt: now } });
+      await expect(consume(expiredTicket.confirmationRef, { ...alreadyExpired, enterpriseBindingDigest })).rejects.toMatchObject({ code: "confirmation_expired" });
+      const pending = { ...removal, operationKey: randomUUID() };
+      const pendingTicket = await prepare(pending);
+      await expect(consume(pendingTicket.confirmationRef, { ...pending, enterpriseBindingDigest })).rejects.toMatchObject({ code: "confirmation_pending" });
       await db.aiDeviceGrant.update({ where: { id: actor.grantId }, data: { revokedAt: now } });
-      await expect(decidePortalBlocklistConfirmationForWebsite(website, revoked.confirmationRef, { kind: "confirm", password },
-        { ...hooks, qualify: async () => ({ intent: secondRemoval, enterpriseBindingDigest }) })).rejects.toMatchObject(missing);
+      await expect(consume(revoked.confirmationRef, { ...secondRemoval, enterpriseBindingDigest })).rejects.toMatchObject(missing);
+      await expect(decidePortalBlocklistConfirmationForWebsite(website, pendingTicket.confirmationRef, { kind: "confirm", password },
+        { ...hooks, qualify: async () => ({ intent: pending, enterpriseBindingDigest }) })).rejects.toMatchObject(missing);
     } finally {
       vi.stubEnv("HELM_PORTAL_BLOCKLIST_CONFIRMATION_ENABLED", initialFlag);
     }

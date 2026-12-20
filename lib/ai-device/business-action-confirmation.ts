@@ -311,13 +311,13 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
   return now;
 }
 
-async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmation, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
+async function audit(tx: Prisma.TransactionClient, row: BusinessActionConfirmation, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CONSUMED") {
   await insertAuditLog({
-    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
+    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" || action === "CONSUMED" ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
     targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
     payload: {
-      capability: row.capability, connectionId: row.connectionId,
+      capability: row.capability, ...(action !== "CONSUMED" ? { connectionId: row.connectionId } : {}),
       ...(action === "PREPARED" ? { inputDigest: row.inputDigest } : {}),
     },
   }, { client: tx });
@@ -749,6 +749,51 @@ export async function consumeSeatRosterConfirmation(
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
   return consumeConfirmation(tx, actor, ref, intent, surface);
+}
+
+export type PortalBlocklistRemovalConsumptionProof = Readonly<WebsiteConfirmationProof & {
+  inputDigest: string;
+  executeExpiresAt: string;
+}>;
+
+type PortalBlocklistRemovalBinding = Extract<PortalBlocklistConfirmationIntent, { action: "remove" }> &
+  Readonly<{ enterpriseBindingDigest: string }>;
+
+/** The host locks the authoritative entry and enterprise first, then commits consumption and its removal together. */
+export async function consumePortalBlocklistRemovalConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, binding: PortalBlocklistRemovalBinding,
+  verifyProof: (tx: Prisma.TransactionClient, proof: PortalBlocklistRemovalConsumptionProof) => Promise<boolean>,
+) {
+  const surface = portalBlocklistSurface();
+  const subject = { ...actor };
+  requireSurface(subject, surface);
+  if (!binding || Reflect.ownKeys(binding).length !== 4 || binding.action !== "remove" ||
+    !Object.hasOwn(binding, "action") || !Object.hasOwn(binding, "operationKey") ||
+    !Object.hasOwn(binding, "entryRef") || !Object.hasOwn(binding, "enterpriseBindingDigest") ||
+    typeof verifyProof !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { operationKey, entryRef, enterpriseBindingDigest } = binding;
+  const intent = bindPortalBlocklistEnterprise(portalBlocklistIntent({ operationKey, action: "remove", entryRef }), enterpriseBindingDigest);
+  const row = await findTicket(tx, subject, ref, true);
+  requireSurface(row, surface);
+  await consumptionDeadline(tx, row, subject, surface);
+  const inputDigest = bindIntent(subject, intent);
+  if (row.inputDigest !== inputDigest) throw new BusinessActionConfirmationError("binding_mismatch");
+
+  const { confirmedAt, confirmedSessionId, passwordVerifiedAt, passwordSetAt } = row;
+  if (!confirmedAt || !confirmedSessionId || !passwordVerifiedAt || passwordVerifiedAt > confirmedAt ||
+    await verifyProof(tx, {
+      confirmationRef: row.id, authSessionId: confirmedSessionId, userId: row.userId, workspaceId: row.workspaceId,
+      connectionId: row.connectionId, grantId: row.grantId, confirmedAt, passwordVerifiedAt, passwordSetAt,
+      inputDigest, executeExpiresAt: row.expiresAt.toISOString(),
+    }) !== true) throw new BusinessActionConfirmationError("not_found");
+
+  await audit(tx, row, "CONSUMED");
+  // Recheck standing and the switch after the host proof read or audit lock wait.
+  portalBlocklistSurface();
+  const deadline = await consumptionDeadline(tx, row, subject, surface);
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
+    WHERE id = ${row.id} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
+  return { confirmationRef: row.id, confirmedAt: confirmedAt.toISOString(), method: "website" as const };
 }
 
 type QcDrawExecution<Receipt extends { operationKey: string }> = {
