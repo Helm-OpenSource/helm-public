@@ -61,8 +61,12 @@ export const CASE_TERM_RENEWAL_CONFIRMATION_TARGET = Object.freeze({
   capability: "cases.term.renewal",
 });
 
+const CONTACT_BLOCK_REVIEW_ROUTE = "contact.review_submit";
+const PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE = "contact.review_submit.dedicated";
+const CONTACT_BLOCK_REVIEW_CAPABILITY = "protection.contact-block.review-submit";
+
 const internalSurface = Symbol("internal-confirmation-family");
-type InternalFamily = "call_quality_draw" | "seat_roster" | "case_term_renewal";
+type InternalFamily = "call_quality_draw" | "seat_roster" | "case_term_renewal" | "contact_block_review";
 type WebsiteIntentQualification = (
   tx: Prisma.TransactionClient, ticket: Omit<WebsiteQualificationTicket, "matchesIntent">,
 ) => Promise<ConfirmationIntent | null>;
@@ -103,16 +107,48 @@ export type CaseTermRenewalWebsiteConfirmationHooks = Readonly<{
 }>;
 export type CaseTermRenewalWebsiteTransactionHost = WebsiteTransactionHost;
 
+export type ContactBlockReviewWebsiteQualification = (
+  tx: Prisma.TransactionClient,
+  ticket: Pick<WebsiteQualificationTicket, "confirmationRef" | "authSessionId" | "userId" | "workspaceId"> & {
+    connectionId: string; prepareExpiresAt: string | null; executeExpiresAt: string | null;
+  },
+) => Promise<Readonly<{ operationKey: string; reviewDigest: string }> | null>;
+type ContactReviewDeadlines = { prepareExpiresAt: string; executeExpiresAt: string };
+export type ContactBlockReviewWebsiteHooks = Readonly<{
+  qualify: ContactBlockReviewWebsiteQualification;
+  recordVerifiedConfirmation: (
+    tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof & ContactReviewDeadlines & { inputDigest: string },
+  ) => Promise<void>;
+}>;
+type WebsiteQualificationRow = Pick<BusinessActionConfirmation,
+  "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest" | "connectionId"> &
+  Partial<Pick<BusinessActionConfirmation, "expiresAt" | "status">>;
+
 type InternalSurface = {
   [internalSurface]: InternalFamily;
-  websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
-  recordVerifiedConfirmation?: (tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string) => Promise<void>;
+  websiteQualification: (tx: Prisma.TransactionClient, ticket: WebsiteQualificationTicket, row: WebsiteQualificationRow) => Promise<boolean>;
+  recordVerifiedConfirmation?: (
+    tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string, deadlines: ContactReviewDeadlines,
+  ) => Promise<void>;
 };
 type Surface = ConfirmationSurface | InternalSurface;
 type PrepareOptions = {
   lock: "pending_tickets";
   onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>;
 };
+
+type ContactBlockReviewTicketBinding = Readonly<{
+  confirmationRef: string;
+  userId: string;
+  workspaceId: string;
+  connectionId: string;
+  inputDigest: string;
+  expiresAt: string;
+}>;
+type ContactBlockReviewBindingHost = Readonly<{
+  createBinding: (tx: Prisma.TransactionClient, binding: ContactBlockReviewTicketBinding) => Promise<void>;
+  hasBinding: (tx: Prisma.TransactionClient, binding: ContactBlockReviewTicketBinding) => Promise<boolean>;
+}>;
 
 function isInternal(surface?: Surface): surface is InternalSurface {
   return !!surface && internalSurface in surface;
@@ -123,12 +159,14 @@ function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">
   const rosterKey = subject.route === SEAT_ROSTER_CONFIRMATION_TARGET.route || subject.capability === SEAT_ROSTER_CONFIRMATION_TARGET.capability;
   const renewal = CASE_TERM_RENEWAL_CONFIRMATION_TARGET;
   const renewalKey = subject.route === renewal.route || subject.capability === renewal.capability;
+  const contactReviewKey = subject.route === PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE;
   const family = isInternal(surface) ? surface[internalSurface] : undefined;
   if ((qcKey && (family !== "call_quality_draw" || subject.route !== QC_DRAW_ROUTE || subject.capability !== QC_DRAW_SCOPE)) ||
     (rosterKey && (family !== "seat_roster" || subject.route !== SEAT_ROSTER_CONFIRMATION_TARGET.route ||
       subject.capability !== SEAT_ROSTER_CONFIRMATION_TARGET.capability)) ||
     (renewalKey && (family !== "case_term_renewal" || subject.route !== renewal.route || subject.capability !== renewal.capability)) ||
-    (!qcKey && !rosterKey && !renewalKey && family)) {
+    (contactReviewKey && (family !== "contact_block_review" || subject.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY)) ||
+    (!qcKey && !rosterKey && !renewalKey && !contactReviewKey && family)) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -137,9 +175,12 @@ async function requireInternalStanding(tx: Prisma.TransactionClient, subject: Pi
   family: InternalFamily = "call_quality_draw",
 ) {
   if (family === "case_term_renewal") requireCaseTermRenewalEnabled();
+  if (family === "contact_block_review") requireContactBlockReviewEnabled();
   const membership = await tx.membership.findFirst({
     where: { workspaceId: subject.workspaceId, userId: subject.userId, status: "ACTIVE",
-      role: family === "call_quality_draw" ? { in: ["OWNER", "ADMIN"] } : "OWNER", accessScope: null },
+      role: family === "contact_block_review" ? undefined :
+        family === "call_quality_draw" ? { in: ["OWNER", "ADMIN"] } : "OWNER",
+      accessScope: null },
     select: { id: true },
   });
   if (!membership) throw new BusinessActionConfirmationError("not_found");
@@ -305,9 +346,9 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
   return now;
 }
 
-async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
+async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CONSUMED") {
   await insertAuditLog({
-    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
+    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" || action === "CONSUMED" ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
     targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
     payload: {
@@ -358,9 +399,82 @@ export async function prepareCaseTermRenewalConfirmation(
   });
 }
 
+function requireContactBlockReviewEnabled() {
+  if (process.env.HELM_CONTACT_BLOCK_REVIEW_DEDICATED_CONFIRMATION_ENABLED !== "true") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+}
+
+function contactBlockReviewIntent(operationKey: string, reviewDigest: string): ConfirmationIntent {
+  if (typeof operationKey !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationKey) ||
+      typeof reviewDigest !== "string" || !/^[a-f0-9]{64}$/u.test(reviewDigest)) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { operationKey, body: { reviewDigest }, approval: { kind: "presence" }, reauth: true };
+}
+
+function contactReviewWebsiteDeadlines(row: Pick<BusinessActionConfirmation, "status" | "expiresAt">) {
+  const execution = row.status === "confirmed" || row.status === "consumed";
+  return {
+    prepareExpiresAt: execution ? null : row.expiresAt.toISOString(),
+    executeExpiresAt: execution ? row.expiresAt.toISOString() : null,
+  };
+}
+
+function contactReviewWebsiteSurface(
+  qualify: ContactBlockReviewWebsiteQualification, record?: ContactBlockReviewWebsiteHooks["recordVerifiedConfirmation"],
+): InternalSurface {
+  requireContactBlockReviewEnabled();
+  return {
+    [internalSurface]: "contact_block_review",
+    recordVerifiedConfirmation: record && ((tx, proof, inputDigest, deadlines) => record(tx, { ...proof, ...deadlines, inputDigest })),
+    async websiteQualification(tx, ticket, row) {
+      await requireInternalStanding(tx, ticket, "contact_block_review");
+      if (!ticket.reauth || !row.status || !row.expiresAt) return false;
+      const binding = await qualify(tx, {
+        confirmationRef: ticket.confirmationRef, authSessionId: ticket.authSessionId,
+        userId: ticket.userId, workspaceId: ticket.workspaceId, connectionId: row.connectionId,
+        ...contactReviewWebsiteDeadlines({ status: row.status, expiresAt: row.expiresAt }),
+      });
+      return binding !== null && ticket.matchesIntent(contactBlockReviewIntent(binding.operationKey, binding.reviewDigest));
+    },
+  };
+}
+
+/** Trusted server preparation only. Keep the object binding and ticket in the caller's Serializable transaction. */
+export async function prepareContactBlockReviewConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor,
+  operationKey: string, reviewDigest: string, host: ContactBlockReviewBindingHost,
+) {
+  requireContactBlockReviewEnabled();
+  if (actor.route !== CONTACT_BLOCK_REVIEW_ROUTE || actor.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY ||
+      typeof host?.createBinding !== "function" || typeof host?.hasBinding !== "function") {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const surface: InternalSurface = {
+    [internalSurface]: "contact_block_review",
+    websiteQualification: async () => false,
+  };
+  return prepareConfirmation(
+    tx, { ...actor, route: PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE },
+    contactBlockReviewIntent(operationKey, reviewDigest),
+    "Request contact block review. Existing blocks remain effective.", surface, { lock: "pending_tickets" },
+    async (row, created) => {
+      const binding = {
+        confirmationRef: row.id, userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
+        inputDigest: row.inputDigest, expiresAt: row.expiresAt.toISOString(),
+      };
+      if (created) await host.createBinding(tx, binding);
+      if (await host.hasBinding(tx, binding) !== true) throw new BusinessActionConfirmationError("not_found");
+      requireContactBlockReviewEnabled();
+    },
+  );
+}
+
 async function prepareConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string,
   surface?: Surface, options?: PrepareOptions,
+  bind?: (row: Pick<BusinessActionConfirmation, "id" | "inputDigest" | "expiresAt">, created: boolean) => Promise<void>,
 ) {
   requireSurface(actor, surface);
   const inputDigest = bindIntent(actor, intent);
@@ -389,6 +503,7 @@ async function prepareConfirmation(
     if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
       throw new BusinessActionConfirmationError("idempotency_conflict");
     }
+    await bind?.(existing, false);
     return receipt(existing, await authorizedTime(tx, authorizationExpiresAt));
   }
   const pending = await tx.businessActionConfirmation.count({
@@ -415,6 +530,7 @@ async function prepareConfirmation(
     } })
     : await tx.businessActionConfirmation.create({ data });
   await options?.onCreated?.(tx, row.id);
+  await bind?.(row, true);
   await audit(tx, row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
   return receipt(row, await authorizedTime(tx, authorizationExpiresAt));
@@ -485,24 +601,30 @@ async function loadWebsiteSession(tx: Prisma.TransactionClient, website: Website
 
 async function requireWebsiteQualification(
   tx: Prisma.TransactionClient, website: WebsiteSession,
-  row: Pick<BusinessActionConfirmation, "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest">, surface?: Surface,
+  row: WebsiteQualificationRow, surface?: Surface,
 ) {
   if (!surface?.websiteQualification) return;
-  const qualified = await surface.websiteQualification(tx, {
+  const ticket: WebsiteQualificationTicket = {
     confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId, route: row.route,
     capability: row.capability, reauth: row.reauth, matchesIntent: intent => bindIntent(row, intent) === row.inputDigest,
-  });
+  };
+  const qualified = isInternal(surface)
+    ? await surface.websiteQualification(tx, ticket, row)
+    : await surface.websiteQualification!(tx, ticket);
   if (qualified !== true) throw new BusinessActionConfirmationError("not_found");
 }
 
 type WebsiteTicketBinding = Pick<BusinessActionConfirmation,
-  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId">;
+  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId"> &
+  Partial<Pick<BusinessActionConfirmation, "status" | "expiresAt">>;
 
 function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: WebsiteTicketBinding) {
   if (initial.id !== current.id || initial.userId !== current.userId || initial.workspaceId !== current.workspaceId ||
       initial.inputDigest !== current.inputDigest || initial.route !== current.route ||
       initial.capability !== current.capability || initial.reauth !== current.reauth ||
-      initial.connectionId !== current.connectionId || initial.grantId !== current.grantId) {
+      initial.connectionId !== current.connectionId || initial.grantId !== current.grantId ||
+      (initial.route === PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE &&
+        (initial.status !== current.status || initial.expiresAt?.getTime() !== current.expiresAt?.getTime()))) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -814,6 +936,25 @@ export async function decideCaseTermRenewalConfirmationForWebsite(
   return decideWebsiteConfirmation(website, ref, decision, caseTermRenewalSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host);
 }
 
+export async function readContactBlockReviewConfirmationForWebsite(
+  website: WebsiteSession, ref: string, qualify: ContactBlockReviewWebsiteQualification, host: WebsiteTransactionHost,
+) {
+  if (typeof qualify !== "function" || typeof host?.transaction !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { row, now } = await loadHostedWebsiteTicket(host, website, ref, contactReviewWebsiteSurface(qualify));
+  return { confirmationRef: row.id, state: stateOf(row, now), ...contactReviewWebsiteDeadlines(row) };
+}
+
+export async function decideContactBlockReviewConfirmationForWebsite(
+  website: WebsiteSession, ref: string, decision: Decision, hooks: ContactBlockReviewWebsiteHooks, host: WebsiteTransactionHost,
+) {
+  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function" ||
+      typeof host?.transaction !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { confirmationRef, state, expiresAt } = await decideWebsiteConfirmation(
+    website, ref, decision, contactReviewWebsiteSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host,
+  );
+  return { confirmationRef, state, prepareExpiresAt: state === "confirmed" ? null : expiresAt, executeExpiresAt: state === "confirmed" ? expiresAt : null };
+}
+
 async function decideWebsiteConfirmation(
   website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost,
 ) {
@@ -837,9 +978,12 @@ async function decideWebsiteConfirmation(
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
     const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
+    const executeDeadline = isInternal(surface) && surface[internalSurface] === "contact_block_review"
+      ? Prisma.sql`LEAST(DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), ${deadline})`
+      : Prisma.sql`DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE)`;
     const count = decision.kind === "confirm"
       ? await tx.$executeRaw`UPDATE BusinessActionConfirmation
-          SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE),
+          SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = ${executeDeadline},
               confirmedSessionId = ${website.authSessionId}, method = 'website',
               passwordVerifiedAt = ${verifiedAt}, passwordSetAt = ${row.reauth ? passwordSetAt : null}
           WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`
@@ -858,9 +1002,10 @@ async function decideWebsiteConfirmation(
         confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId,
         connectionId: row.connectionId, grantId: row.grantId, confirmedAt: decided.confirmedAt,
         passwordVerifiedAt: verifiedAt, passwordSetAt,
-      }, row.inputDigest);
+      }, row.inputDigest, { prepareExpiresAt: row.expiresAt.toISOString(), executeExpiresAt: decided.expiresAt.toISOString() });
       // A host write may wait. Honor the confirmed ticket, session and grant only while all three remain current.
       if (surface[internalSurface] === "seat_roster") seatRosterSurface();
+      else if (surface[internalSurface] === "contact_block_review") requireContactBlockReviewEnabled();
       else requireCaseTermRenewalEnabled();
       const finishedAt = await aiDeviceNow(tx);
       await loadWebsiteSession(tx, website, finishedAt);
@@ -921,6 +1066,44 @@ export async function consumeSeatRosterConfirmation(
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
   return consumeConfirmation(tx, actor, ref, intent, surface);
+}
+
+export type ContactBlockReviewConsumptionProof = Readonly<VerifiedWebsiteConfirmationProof & {
+  inputDigest: string;
+  executeExpiresAt: string;
+}>;
+
+/** The trusted host must lock and qualify the original case first and commit business and consumption together. */
+export async function consumeContactBlockReviewConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string,
+  binding: Readonly<{ operationKey: string; reviewDigest: string }>,
+  verifyProof: (tx: Prisma.TransactionClient, proof: ContactBlockReviewConsumptionProof) => Promise<boolean>,
+) {
+  requireContactBlockReviewEnabled();
+  if (actor.route !== CONTACT_BLOCK_REVIEW_ROUTE || actor.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY ||
+      typeof verifyProof !== "function") throw new BusinessActionConfirmationError("not_found");
+  const surface: InternalSurface = {
+    [internalSurface]: "contact_block_review",
+    websiteQualification: async () => false,
+  };
+  const subject = { ...actor, route: PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE };
+  const { row, inputDigest } = await lockConsumptionTicket(
+    tx, subject, ref, contactBlockReviewIntent(binding.operationKey, binding.reviewDigest), surface,
+  );
+  const { confirmedAt, confirmedSessionId, passwordVerifiedAt, passwordSetAt } = row;
+  if (!confirmedAt || !confirmedSessionId || !passwordVerifiedAt || passwordVerifiedAt > confirmedAt ||
+      await verifyProof(tx, {
+        confirmationRef: row.id, userId: row.userId, workspaceId: row.workspaceId, connectionId: row.connectionId,
+        grantId: row.grantId, authSessionId: confirmedSessionId, confirmedAt, passwordVerifiedAt, passwordSetAt,
+        inputDigest, executeExpiresAt: row.expiresAt.toISOString(),
+      }) !== true) throw new BusinessActionConfirmationError("not_found");
+
+  // The final conditional update also fences a wait while writing the audit.
+  await audit(tx, row, "CONSUMED");
+  const deadline = await consumptionDeadline(tx, row, subject, surface);
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
+    WHERE id = ${row.id} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
+  return { confirmationRef: row.id, confirmedAt: confirmedAt.toISOString(), method: "website" as const };
 }
 
 type RenewalConsumptionProof = Readonly<{
@@ -1142,8 +1325,9 @@ async function lockConsumptionTicket(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
 ) {
   requireSurface(actor, surface);
-  const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
-  const row = renewal
+  const family = isInternal(surface) ? surface[internalSurface] : undefined;
+  const renewal = family === "case_term_renewal";
+  const row = renewal || family === "contact_block_review"
     ? {
       ...await findTicket(tx, actor, ref, true, true),
       ...await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref }, select: consumptionProofSelect }),
