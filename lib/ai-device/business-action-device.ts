@@ -6,7 +6,7 @@ import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
-import { decideDevicePairing, lookupDevicePairing, type PairingFamily } from "./binding";
+import { decideDevicePairing, lookupDevicePairing, type PairingAccessCheck, type PairingFamily } from "./binding";
 import {
   ACTION_APPROVED,
   ACTION_REQUESTED,
@@ -128,16 +128,19 @@ const BUSINESS_ACTION: PairingFamily = {
 
 type BindingInput = Parameters<typeof lookupDevicePairing>[1];
 
-export function lookupBusinessActionPairing(input: BindingInput) {
-  return lookupDevicePairing(BUSINESS_ACTION, input);
+/** Lets a deployed extension require support before opening its pairing surface. */
+export const BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK = true;
+
+export function lookupBusinessActionPairing(input: BindingInput, checkAccess?: PairingAccessCheck) {
+  return lookupDevicePairing(BUSINESS_ACTION, input, checkAccess);
 }
 
-export function bindBusinessActionPairing(input: BindingInput & { pairingId: string; password: string }) {
-  return decideDevicePairing(BUSINESS_ACTION, input, { kind: "bind", password: input.password });
+export function bindBusinessActionPairing(input: BindingInput & { pairingId: string; password: string }, checkAccess?: PairingAccessCheck) {
+  return decideDevicePairing(BUSINESS_ACTION, input, { kind: "bind", password: input.password }, checkAccess);
 }
 
-export function rejectBusinessActionPairing(input: BindingInput & { pairingId: string }) {
-  return decideDevicePairing(BUSINESS_ACTION, input, { kind: "reject" });
+export function rejectBusinessActionPairing(input: BindingInput & { pairingId: string }, checkAccess?: PairingAccessCheck) {
+  return decideDevicePairing(BUSINESS_ACTION, input, { kind: "reject" }, checkAccess);
 }
 
 export type BusinessActionGrantAnswer = {
