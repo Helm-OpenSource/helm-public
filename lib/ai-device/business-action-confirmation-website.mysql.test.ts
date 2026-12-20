@@ -18,7 +18,7 @@ import {
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
-  executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
+  executeConfirmedQcDraw, listExternalBusinessActionConfirmationsForWebsite, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -697,7 +697,8 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const register = (surface: typeof first, capabilities: readonly string[] = [capability]) => {
       const { externalMemberSurface: scope } = surface;
       registerPackContributions(scope, { externalMemberSurfaces: [{
-        scope, landingPath: `/fixture/${scope}`, pathPrefixes: [`/fixture/${scope}`], businessActionCapabilities: capabilities,
+        scope, landingPath: `/fixture/${scope}`, pathPrefixes: [`/fixture/${scope}`],
+        guardedBusinessActionCredential: { capabilities, check: async () => true },
       }] });
     };
     const open = async (surface: typeof first, source: string) => {
@@ -745,6 +746,50 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       const ref = prepared.confirmationRef;
       expect(prepared.state).toBe("pending");
       expect(await prepareTicket(a.actor, action, first)).toEqual(prepared);
+      const anotherAction = intent();
+      const another = await prepareTicket(a.actor, anotherAction, first);
+      const foreign = await prepareTicket(b.actor, intent(), second);
+      const firstTicket = await stored(ref);
+      await db.businessActionConfirmation.update({ where: { id: another.confirmationRef }, data: { createdAt: firstTicket.createdAt } });
+
+      const session = { authSessionId: a.sessionId, userId, workspaceId: a.actor.workspaceId };
+      const qualification = vi.fn<Parameters<typeof listExternalBusinessActionConfirmationsForWebsite>[1]["websiteQualification"]>(
+        async (_tx, candidate) => candidate.authSessionId === a.sessionId &&
+          [action, anotherAction].some(value => candidate.matchesIntent(value)),
+      );
+      const listSurface = { ...first, route, capability, websiteQualification: qualification };
+      const auditCount = await db.auditLog.count({ where: { targetId: ref } });
+      const page = await listExternalBusinessActionConfirmationsForWebsite(session, listSurface);
+      expect(await stored(ref)).toEqual(firstTicket);
+      expect(await db.auditLog.count({ where: { targetId: ref } })).toBe(auditCount);
+      expect(page.nextCursor).toBeNull();
+      expect(page.items).toHaveLength(2);
+      expect(page.items.map(item => item.confirmationRef)).toEqual(expect.arrayContaining([ref, another.confirmationRef]));
+      for (const item of page.items) {
+        expect(item).toEqual({ confirmationRef: expect.any(String), deviceLabel: "Fixture terminal", expiresAt: expect.any(String) });
+      }
+      const newest = await stored(page.items[0].confirmationRef);
+      const next = await listExternalBusinessActionConfirmationsForWebsite(session, listSurface, {
+        createdAt: newest.createdAt.toISOString(), operationKeyDigest: newest.operationKeyDigest,
+      });
+      expect(next.items).toEqual(page.items.slice(1));
+      expect(qualification.mock.calls.some(([, candidate]) => candidate.confirmationRef === foreign.confirmationRef)).toBe(false);
+      await expect(listExternalBusinessActionConfirmationsForWebsite({ ...session, workspaceId: b.actor.workspaceId }, listSurface))
+        .rejects.toMatchObject({ code: "reauthentication_required" });
+      await expect(listExternalBusinessActionConfirmationsForWebsite(session, { ...listSurface, websiteQualification: undefined! }))
+        .rejects.toMatchObject(notFound);
+      await expect(listExternalBusinessActionConfirmationsForWebsite(session, { ...listSurface, externalMemberSurface: "unregistered" }))
+        .rejects.toMatchObject(notFound);
+      await expect(listExternalBusinessActionConfirmationsForWebsite(session, { ...listSurface, websiteQualification: async () => {
+        throw new Error("fixture database failure");
+      } })).rejects.toThrow("fixture database failure");
+      expect(await listExternalBusinessActionConfirmationsForWebsite(session, { ...listSurface, websiteQualification: async () => false }))
+        .toEqual({ items: [], nextCursor: null });
+      await db.businessActionConfirmation.update({ where: { id: another.confirmationRef }, data: { grantId: b.actor.grantId } });
+      expect((await listExternalBusinessActionConfirmationsForWebsite(session, listSurface)).items.map(item => item.confirmationRef))
+        .toEqual([ref]);
+      await transact(tx => cancelBusinessActionConfirmation(tx, b.actor, foreign.confirmationRef, second));
+
       await expect(prepareTicket(a.actor, intent())).rejects.toMatchObject(notFound);
       await expect(prepareTicket(a.actor, intent(), second)).rejects.toMatchObject(notFound);
       await expect(prepareTicket(a.actor, {
@@ -832,6 +877,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         await expect(readBusinessActionConfirmationForWebsite(website, unbound.confirmationRef, guarded)).rejects.toMatchObject(notFound);
         expect(await readBusinessActionConfirmationForWebsite(website, bound.confirmationRef, guarded))
           .toMatchObject({ state: "pending", summary });
+        const listBound = async () => (await listExternalBusinessActionConfirmationsForWebsite(website, { ...guarded, route, capability }))
+          .items.map(item => item.confirmationRef);
+        expect(await listBound()).toEqual([bound.confirmationRef]);
         const auditBefore = await db.auditLog.count({ where: { targetId: bound.confirmationRef } });
         let checks = 0;
         const changeBeforeDecision: ConfirmationSurface = { ...first, websiteQualification: async (tx, candidate) => {
@@ -845,6 +893,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         expect((await stored(bound.confirmationRef)).status).toBe("pending");
         expect(await db.auditLog.count({ where: { targetId: bound.confirmationRef } })).toBe(auditBefore);
         await expect(readBusinessActionConfirmationForWebsite(website, bound.confirmationRef, guarded)).rejects.toMatchObject(notFound);
+        expect(await listBound()).toEqual([]);
 
         await db.$executeRaw`UPDATE FixtureConfirmationTarget SET version = 1 WHERE confirmationRef = ${bound.confirmationRef}`;
         expect(await (await post(guarded, bound.confirmationRef, { kind: "confirm", password })).json()).toEqual({ state: "confirmed" });
