@@ -3,7 +3,7 @@ import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { db } from "@/lib/db";
-import { __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
+import { __resetPackRegistryForTest, getRegisteredExternalMemberSurface, registerPackContributions, type ExternalMemberSurfaceContribution } from "@/lib/extensions/registry-contract";
 import { decideMemberAgentConnection, requestMemberAgentConnection, revokeMemberAgentConnection, serializeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
 import { loadMemberContext } from "@/lib/seat-device/store-authorize";
 import { bindAiDevicePairing, lookupAiDevicePairing } from "./binding";
@@ -32,10 +32,14 @@ const archive = "fixture.record.archive";
 const offered = [read, update, list, archive];
 const password = `Fixture-${randomUUID()}`;
 
-function registerSurface(capabilities?: readonly string[], scope = surface) {
+function registerSurface(
+  capabilities?: readonly string[],
+  scope = surface,
+  check?: NonNullable<ExternalMemberSurfaceContribution["guardedBusinessActionCredential"]>["check"],
+) {
   registerPackContributions(`fixture-pack-${scope}`, { externalMemberSurfaces: [{
     scope, landingPath: `/fixture-ext/${scope}`, pathPrefixes: [`/fixture-ext/${scope}`],
-    businessActionCapabilities: capabilities,
+    ...(check && capabilities ? { guardedBusinessActionCredential: { capabilities, check } } : { businessActionCapabilities: capabilities }),
   }] });
 }
 
@@ -189,6 +193,45 @@ mysql("external member business action standing against MySQL", () => {
     __resetPackRegistryForTest();
     await expect(claimBusinessActionDevice(pair.pollSecret, at(2))).resolves.toEqual({ status: "expired" });
     expect(await db.aiDeviceGrant.count({ where: { connectionId: id } })).toBe(0);
+  });
+
+  it("checks current extension eligibility when issuing or renewing a credential", async () => {
+    const id = await approveExternalFixture();
+    const where = { id: operator.membershipId };
+    const check: NonNullable<ExternalMemberSurfaceContribution["guardedBusinessActionCredential"]>["check"] = async (tx, subject) => {
+      expect(tx).not.toBe(db);
+      expect(subject).toEqual({ workspaceId, membershipId: operator.membershipId, userId: operator.actor.userId });
+      const membership = await tx.membership.findUniqueOrThrow({ where: { id: subject.membershipId }, select: { groupTag: true } });
+      return membership.groupTag === "eligible-fixture";
+    };
+    registerSurface([read], surface, check);
+    const { pair } = await bind(id);
+    expect(await claimBusinessActionDevice(pair.pollSecret, at(2))).toEqual({ status: "expired" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: id } })).toBe(0);
+
+    await db.membership.update({ where, data: { groupTag: "eligible-fixture" } });
+    const grant = await claim(id);
+    const renewed = await refreshBusinessActionDevice(grant.refreshToken, at(3));
+    if (!renewed) throw new Error("Expected a renewed fixture credential.");
+    const before = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: id } });
+    await db.membership.update({ where, data: { groupTag: null } });
+    expect(await refreshBusinessActionDevice(renewed.refreshToken, at(14))).toBeNull();
+    expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: id } })).toEqual(before);
+  });
+
+  it("keeps the browser surface available when the guarded offer is invalid", async () => {
+    const id = await approveExternalFixture();
+    const prefix = `/fixture-ext/${surface}`;
+    const paths = { scope: surface, landingPath: prefix, pathPrefixes: [prefix] };
+    for (const contribution of [
+      { ...paths, guardedBusinessActionCredential: { capabilities: [read] } },
+      { ...paths, businessActionCapabilities: [read], guardedBusinessActionCredential: { capabilities: [read], check: async () => true } },
+    ]) {
+      __resetPackRegistryForTest();
+      registerPackContributions("fixture-pack", { externalMemberSurfaces: [contribution as ExternalMemberSurfaceContribution] });
+      expect(getRegisteredExternalMemberSurface(surface)).toEqual(paths);
+      await expect(lookup(id)).rejects.toMatchObject({ code: "forbidden" });
+    }
   });
 
   it("removes narrowed capabilities on the next read and refuses an empty intersection", async () => {
