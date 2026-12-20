@@ -260,7 +260,7 @@ function bindIntent(actor: Pick<ConfirmationActor, "userId">, intent: Confirmati
   return digestAiDeviceSecret(canonicalJson({ operationKey: intent.operationKey, body, approval: intent.approval, reauth: intent.reauth }));
 }
 
-function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: BusinessActionConfirmation) {
+function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: Pick<BusinessActionConfirmation, "grantId" | "route" | "capability">) {
   if (!surface) return { grantId: row?.grantId };
   if (actor.externalScope !== (isInternal(surface) ? null : surface.externalMemberSurface) || !actor.grantId || !actor.accessDigest
     || (row && (row.grantId !== actor.grantId || row.route !== actor.route || row.capability !== actor.capability))) {
