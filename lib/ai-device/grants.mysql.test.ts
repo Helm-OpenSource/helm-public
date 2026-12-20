@@ -8,7 +8,7 @@ import {
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
-import { readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
+import { CALL_QC_READOUT_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
 import { readApprovalMembership, readApprovalProjection } from "./approval-projection";
 
@@ -314,7 +314,9 @@ mysql("shared AI grant persistence", () => {
   it.each([
     ["cases.material.list", "查看案件材料状态"],
     ["seat.call-note.list", "查看通话记录列表（不含录音和催记正文）"],
+    [CALL_QC_READOUT_SCOPE, "查看通话质检统计"],
   ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
+    const managerOnly = optedInScope === CALL_QC_READOUT_SCOPE;
     const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
     const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
     const user = await db.user.create({ data: {
@@ -329,17 +331,21 @@ mysql("shared AI grant persistence", () => {
       userId: member.userId, activeWorkspaceId: workspaceId, providerType: "PASSWORD",
       sessionKeyHash: digestAiDeviceSecret(`scope-fixture-${optedInScope}-${suffix}`), expiresAt: new Date(now.getTime() + 3600_000),
     } });
-    const request = (scopeIds: string[]) => requestMemberAgentConnection({
-      workspaceId, membershipId: membership.id, actor: member, clientType: "codex", deviceLabel: "Managed test device",
+    const request = (scopeIds: string[], role: WorkspaceRole = member.role) => requestMemberAgentConnection({
+      workspaceId, membershipId: membership.id, actor: { ...member, role }, clientType: "codex", deviceLabel: "Managed test device",
       resourceType: "shared_business_read", scopeIds, now,
     });
     const readCatalog = async () => {
-      const current = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
+      const [current, currentMember] = await Promise.all([
+        db.workspace.findUniqueOrThrow({ where: { id: workspaceId } }),
+        db.membership.findUniqueOrThrow({ where: { id: membership.id } }),
+      ]);
       return listMyCapabilityCatalog(
-        { ...membership, workspace: current }, [], readSharedBusinessDestinationPolicies(current.featureFlagsJson),
+        { ...currentMember, workspace: current }, [], readSharedBusinessDestinationPolicies(current.featureFlagsJson),
         now, readOfferedSharedScopes(current.featureFlagsJson),
       );
     };
+    const setRole = (role: WorkspaceRole) => db.membership.update({ where: { id: membership.id }, data: { role } });
     const restorePolicy = () => db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
     const revoke = new Set<string>();
     try {
@@ -351,6 +357,19 @@ mysql("shared AI grant persistence", () => {
         sharedBusinessAiPolicyScopes: [optedInScope],
       }) } });
 
+      if (managerOnly) {
+        await expect(request([optedInScope], WorkspaceRole.OWNER)).rejects.toMatchObject({ code: "FORBIDDEN" });
+        expect((await readCatalog()).shared.some(({ id }) => id === optedInScope)).toBe(false);
+        await setRole(WorkspaceRole.OWNER);
+        const pending = await request([optedInScope]);
+        revoke.add(pending.id);
+        await setRole(WorkspaceRole.MEMBER);
+        await expect(decideMemberAgentConnection({ workspaceId, connectionId: pending.id, decision: "approve", actor, now }))
+          .rejects.toMatchObject({ code: "FORBIDDEN" });
+        await revokeMemberAgentConnection({ workspaceId, connectionId: pending.id, actor, now });
+        revoke.delete(pending.id);
+        await setRole(WorkspaceRole.ADMIN);
+      }
       expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)).toMatchObject({ label, state: "unapproved" });
       const unrelated = await request(["identity.read"]);
       revoke.add(unrelated.id);
@@ -367,7 +386,9 @@ mysql("shared AI grant persistence", () => {
         };
         expect(await claimAiDevice(pair.pollSecret, now)).toMatchObject({ status: "pending" });
         await expect(lookupAiDevicePairing(binding)).rejects.toMatchObject({ code: "forbidden" });
-        await expect(decideMemberAgentConnection({ ...decision, actor: member })).rejects.toMatchObject({ code: "FORBIDDEN" });
+        if (!managerOnly) {
+          await expect(decideMemberAgentConnection({ ...decision, actor: member })).rejects.toMatchObject({ code: "FORBIDDEN" });
+        }
         await decideMemberAgentConnection({ ...decision, actor });
         await expect(lookupAiDevicePairing({ ...binding, workspaceId: "unrelated-fixture-workspace" }))
           .rejects.toMatchObject({ code: "forbidden" });
@@ -390,6 +411,13 @@ mysql("shared AI grant persistence", () => {
       const mixed = await approveAndClaim(["identity.read", optedInScope]);
       expect((await readCatalog()).shared.find(({ id }) => id === optedInScope)?.state).toBe("approved");
       const scopeOnly = await approveAndClaim([optedInScope]);
+      if (managerOnly) {
+        await setRole(WorkspaceRole.MEMBER);
+        expect((await readCatalog()).shared.some(({ id }) => id === optedInScope)).toBe(false);
+        expect((await readAiDeviceIdentity(mixed.accessToken, afterPoll))?.scopes).toEqual(["identity.read"]);
+        expect(await readAiDeviceIdentity(scopeOnly.accessToken, afterPoll)).toBeNull();
+        await setRole(WorkspaceRole.ADMIN);
+      }
       const revoked = await approveAndClaim([optedInScope]);
       await revokeMemberAgentConnection({ workspaceId, connectionId: revoked.connectionId, actor, now: afterPoll });
       revoke.delete(revoked.connectionId);

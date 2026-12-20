@@ -24,6 +24,7 @@ import {
   readSharedBusinessDestinationPolicies,
   readStoredSharedBusinessScopes,
   sharedApprovalInMembership,
+  sharedScopeAllowedForRole,
   sharedScopesSchema,
 } from "@/lib/ai-device/access-contract";
 import {
@@ -183,8 +184,9 @@ async function loadWorkspaceFlags(workspaceId: string, reader: Prisma.Transactio
 }
 
 // A workspace-gated read scope must be on the workspace policy when it is asked for and when it is approved.
-function requireOfferedSharedScopes(flags: Awaited<ReturnType<typeof loadWorkspaceFlags>>, scopes: readonly string[]) {
-  if (scopes.some((scope) => !flags.sharedOfferedScopes.includes(scope as (typeof flags.sharedOfferedScopes)[number]))) {
+function requireOfferedSharedScopes(flags: Awaited<ReturnType<typeof loadWorkspaceFlags>>, scopes: readonly string[], role: WorkspaceRole | null) {
+  if (scopes.some((scope) => !flags.sharedOfferedScopes.includes(scope as (typeof flags.sharedOfferedScopes)[number])
+    || !sharedScopeAllowedForRole(scope, role))) {
     throw new MemberAgentConnectionError("FORBIDDEN", "The workspace does not offer every requested read-only capability");
   }
 }
@@ -368,7 +370,7 @@ export async function requestMemberAgentConnection(input: {
         if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid read-only capabilities");
         destinationPolicyRef = flags.sharedDestinationPolicies[client] ?? null;
         if (!destinationPolicyRef) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Shared access is not enabled for this client");
-        requireOfferedSharedScopes(flags, parsed.data);
+        requireOfferedSharedScopes(flags, parsed.data, applicant.role);
         scopes = parsed.data;
       } else {
         if (resourceType !== MEMBER_COLLABORATION_RESOURCE || input.scopeIds !== undefined) {
@@ -473,7 +475,7 @@ export async function decideMemberAgentConnection(input: {
         if (shared && (!row.destinationPolicyRef || flags.sharedDestinationPolicies[client] !== row.destinationPolicyRef || !connectionScopes(row).length)) {
           throw new MemberAgentConnectionError("FORBIDDEN", "The shared access policy no longer matches the request");
         }
-        if (shared) requireOfferedSharedScopes(flags, connectionScopes(row));
+        if (shared) requireOfferedSharedScopes(flags, connectionScopes(row), target.role);
       }
     }
     const result = await tx.memberAgentConnection.updateMany({
@@ -818,8 +820,10 @@ export async function listMyCapabilityCatalog(
       : await readRegisteredBusinessCapabilityLabel(member, member.workspace, id);
     return label === undefined ? null : { id, label, state: "unapproved" };
   }))).filter((entry) => entry !== null);
+  const sharedRole = member.status === MembershipStatus.ACTIVE && member.workspace.status === "ACTIVE"
+    && member.workspace.id === member.workspaceId && externalScopeOf(member) === null ? member.role : null;
   const shared = Object.keys(sharedDestinations).length
-    ? sharedOffered.filter((id) => Object.hasOwn(SHARED_CAPABILITY_LABELS, id))
+    ? sharedOffered.filter((id) => Object.hasOwn(SHARED_CAPABILITY_LABELS, id) && sharedScopeAllowedForRole(id, sharedRole))
       .map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id as keyof typeof SHARED_CAPABILITY_LABELS], state: "unapproved" as CapabilityCatalogEntry["state"] }))
     : [];
   if (business.length === 0 && shared.length === 0) return { business, shared };
