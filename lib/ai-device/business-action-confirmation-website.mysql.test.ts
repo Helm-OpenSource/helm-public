@@ -267,20 +267,23 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         createdAt: timely.createdAt, expiresAt: timely.expiresAt,
       })) });
       try {
-        const [explanation] = await db.$queryRaw<Array<Record<string, string>>>`
-          EXPLAIN FORMAT=JSON SELECT id,userId,workspaceId,connectionId,grantId,capability,route,createdAt,expiresAt,operationKeyDigest,summary
+        const select = Prisma.sql`
+          SELECT id,userId,workspaceId,connectionId,grantId,capability,route,createdAt,expiresAt,operationKeyDigest,summary
           FROM BusinessActionConfirmation
           WHERE connectionId IN (${identity.connectionId}) AND workspaceId = ${scopedWorkspace} AND userId = ${scopedUser}
             AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3)
             AND createdAt BETWEEN DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE) AND UTC_TIMESTAMP(3)
             AND capability = ${scope} AND route = ${actionRoute} AND reauth = 1
           ORDER BY createdAt DESC, operationKeyDigest DESC LIMIT 25`;
+        const [explanation] = await db.$queryRaw<Array<Record<string, string>>>`EXPLAIN FORMAT=JSON ${select}`;
         const block = JSON.parse(Object.values(explanation)[0]).query_block;
         const plan = block.ordering_operation?.table ?? block.table;
         expect(plan.possible_keys).toContain("BusinessActionConfirmation_pending_idx");
         expect(plan.key).toBe("BusinessActionConfirmation_pending_idx");
-        expect(plan.rows_examined_per_scan).toBeLessThan(25);
-        console.info("protected QC list index", plan.key, "estimated rows", plan.rows_examined_per_scan);
+        expect(plan.rows_examined_per_scan).toBeLessThanOrEqual(25);
+        const [analysis] = await db.$queryRaw<Array<Record<string, string>>>`EXPLAIN ANALYZE ${select}`;
+        expect(Object.values(analysis)[0]).toMatch(/using BusinessActionConfirmation_pending_idx[^\n]+actual time=[^\n]+rows=1 loops=1/u);
+        process.stdout.write(`protected QC list index: ${plan.key}, estimated rows ${plan.rows_examined_per_scan}, actual rows 1\n`);
         expect(await list()).toMatchObject([{ confirmationRef: ref }]);
       } finally {
         await db.businessActionConfirmation.deleteMany({ where: { workspaceId: scopedWorkspace, connectionId: historicalConnection } });
