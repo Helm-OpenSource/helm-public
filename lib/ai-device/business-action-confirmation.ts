@@ -12,7 +12,7 @@ import {
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, readBusinessActionConfig } from "./business-action-contract";
-import { businessActionStandingColumns, readBusinessActionStanding } from "./business-action-device";
+import { businessActionStandingColumns, classifyBusinessActionAccessToken, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
 import { sameGenerations } from "./grants";
@@ -989,6 +989,58 @@ export async function readCaseTermRenewalConfirmation(
   const now = await aiDeviceNow(tx);
   await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
   return receipt(row, now);
+}
+
+const batchTermResultCapability = "cases.term.result";
+const batchTermTicketTarget = { route: "case_term_plan.execute", capability: "cases.term.manage" };
+type BatchTermReader = Pick<ConfirmationActor, "userId" | "workspaceId" | "connectionId">;
+
+/** Unmounted D86 read. The host authorizes the original frozen plan in this same transaction. */
+export async function readOriginalBatchTermConfirmation(
+  tx: Prisma.TransactionClient,
+  input: { enabled?: boolean; accessToken: string; operationKey: string },
+  readAuthorizedPlan: (tx: Prisma.TransactionClient, subject: BatchTermReader, operationKey: string) =>
+    Promise<{ confirmationRef: string; planDigest: string } | null>,
+): Promise<{ state: State; expiresAt: string } | null> {
+  if (input.enabled !== true || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.operationKey)) {
+    return null;
+  }
+  const caller = await classifyBusinessActionAccessToken(input.accessToken, { client: tx });
+  if (!caller.ok || caller.externalScope !== null || !caller.scopes.includes(batchTermResultCapability)) return null;
+
+  const subject = { userId: caller.userId, workspaceId: caller.workspaceId, connectionId: caller.connectionId };
+  const plan = await readAuthorizedPlan(tx, subject, input.operationKey);
+  if (!plan || !/^[0-9a-f]{64}$/u.test(plan.planDigest) || !plan.confirmationRef || plan.confirmationRef.length > 191) return null;
+
+  const operationKeyDigest = digestAiDeviceSecret(input.operationKey);
+  const inputDigest = bindIntent(subject, {
+    operationKey: input.operationKey,
+    body: { action: "case_term_plan", planDigest: plan.planDigest },
+    approval: { kind: "presence" },
+    reauth: true,
+  });
+  const row = await tx.businessActionConfirmation.findUnique({
+    where: { workspaceId_userId_operationKeyDigest: { workspaceId: subject.workspaceId, userId: subject.userId, operationKeyDigest } },
+    select: {
+      id: true, userId: true, workspaceId: true, connectionId: true, operationKeyDigest: true,
+      inputDigest: true, route: true, capability: true, reauth: true, status: true, expiresAt: true,
+    },
+  });
+  if (!row || row.id !== plan.confirmationRef || row.userId !== subject.userId || row.workspaceId !== subject.workspaceId ||
+      row.connectionId !== subject.connectionId || row.operationKeyDigest !== operationKeyDigest || row.inputDigest !== inputDigest ||
+      row.route !== batchTermTicketTarget.route || row.capability !== batchTermTicketTarget.capability || !row.reauth) return null;
+
+  const now = await aiDeviceNow(tx);
+  const current = await classifyBusinessActionAccessToken(input.accessToken, { client: tx, now });
+  if (!current.ok || current.externalScope !== null || current.userId !== subject.userId || current.workspaceId !== subject.workspaceId ||
+      current.connectionId !== subject.connectionId || current.grantId !== caller.grantId ||
+      !current.scopes.includes(batchTermResultCapability)) return null;
+  try {
+    return { state: stateOf(row, now), expiresAt: row.expiresAt.toISOString() };
+  } catch (error) {
+    if (error instanceof BusinessActionConfirmationError && error.code === "state_conflict") return null;
+    throw error;
+  }
 }
 
 type QcDrawExecution<Receipt extends { operationKey: string }> = {

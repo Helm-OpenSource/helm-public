@@ -9,6 +9,7 @@ import { verifyDeviceConfirmationPassword } from "@/lib/seat-device/store-author
 import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation,
   prepareBusinessActionConfirmation, readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
+  readOriginalBatchTermConfirmation,
   type ConfirmationActor, type ConfirmationIntent,
 } from "./business-action-confirmation";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
@@ -98,6 +99,43 @@ mysql("business action confirmations against MySQL", () => {
     expect(await db.auditLog.count({ where: { targetId: first.confirmationRef, actionType: "BUSINESS_ACTION_CONFIRMATION_PREPARED" } })).toBe(1);
     await cancel(first.confirmationRef);
     expect(await prepare(intent)).toMatchObject({ state: "cancelled", confirmationRef: first.confirmationRef });
+  });
+
+  it("reads only an authorized historical batch ticket with a live result-only grant", async () => {
+    const resultScope = "cases.term.result", executeScope = "cases.term.manage";
+    const now = await databaseNow();
+    const workspaceId = await createBusinessWorkspace(`batch-result-${randomUUID()}`, [resultScope, executeScope]);
+    const owner = await addBusinessMember(workspaceId, `owner-${randomUUID()}@example.test`, WorkspaceRole.OWNER, now);
+    const admin = await addBusinessMember(workspaceId, `admin-${randomUUID()}@example.test`, WorkspaceRole.ADMIN, now);
+    const device = await claimBusinessAccessToken(owner, admin, [resultScope, executeScope], now);
+    const other = await claimBusinessAccessToken(admin, owner, [resultScope], now);
+    const operationKey = randomUUID(), planDigest = "a".repeat(64);
+    const pending = await run(tx => prepareBusinessActionConfirmation(tx, {
+      workspaceId, userId: owner.actor.userId, connectionId: device.connectionId,
+      capability: executeScope, route: "case_term_plan.execute",
+    }, { operationKey, body: { action: "case_term_plan", planDigest }, approval: { kind: "presence" }, reauth: true },
+    "Synthetic pending case term plan"));
+    const binding = { confirmationRef: pending.confirmationRef, planDigest };
+    await db.workspace.update({ where: { id: workspaceId }, data: {
+      featureFlagsJson: JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: [resultScope] }),
+    } });
+    expect(await classifyBusinessActionAccessToken(device.accessToken)).toMatchObject({ ok: true, scopes: [resultScope] });
+    const qualify = vi.fn(async () => binding);
+    const read = (options = {}, load = qualify) => run(tx => readOriginalBatchTermConfirmation(tx, {
+      enabled: true, accessToken: device.accessToken, operationKey, ...options,
+    }, load));
+    await expect(read({ enabled: false })).resolves.toBeNull();
+    expect(qualify).not.toHaveBeenCalled();
+    await expect(read()).resolves.toEqual({ state: "pending", expiresAt: pending.expiresAt });
+    expect(qualify.mock.calls).toHaveLength(1);
+    await expect(read({ accessToken: other.accessToken })).resolves.toBeNull();
+    await expect(read({ operationKey: randomUUID() })).resolves.toBeNull();
+    await expect(read({}, vi.fn(async () => ({ ...binding, planDigest: "b".repeat(64) })))).resolves.toBeNull();
+    await db.aiDeviceGrant.update({ where: { connectionId: device.connectionId }, data: { revokedAt: now } });
+    qualify.mockClear();
+    await expect(read()).resolves.toBeNull();
+    expect(qualify).not.toHaveBeenCalled();
+    expect(await db.businessActionConfirmation.findUnique({ where: { id: pending.confirmationRef } })).toMatchObject({ status: "pending" });
   });
 
   it("admits only five pending tickets even when creates race", async () => {
