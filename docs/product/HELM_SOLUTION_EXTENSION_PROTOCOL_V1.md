@@ -377,6 +377,10 @@ An extension requiring per-action confirmation passes a fixed `{ externalMemberS
 
 Extension server code may supply an additional eligibility check for external business connection requests and business device pairing. It reads current business eligibility using the transaction client supplied by Core. A false result rejects the request in that transaction. Core continues enforcing its connection, pairing and password-session requirements. Before enabling an entry point that relies on the check, the extension must verify that the runtime provides `BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK`.
 
+已登记的外部成员面可用 `guardedBusinessActionCredential` 一并登记能力和只读资格检查。依赖检查的能力只放在此处，旧运行版本会忽略整项登记。首次领证或续证时，Core 完成自身资格检查后，在签发事务内传入当前用户、工作区、成员引用和事务客户端。扩展只在业务资格有效时返回真，不保存传入的事务客户端。未获准的首次领证不会创建凭据，未获准的续证不会刷新凭据。业务交易仍须在办理事务内复核当前资格及对象权限。
+
+A registered external member surface may provide its capabilities with a read-only eligibility check through `guardedBusinessActionCredential`. Such a surface lists its capabilities only in that field, which older runtimes ignore entirely. After its own eligibility checks, Core passes the current user, workspace and membership references with the transaction client before issuing or renewing the credential. The extension returns true only for active business eligibility and does not retain the client. A denied claim creates no credential and a denied renewal leaves the grant unchanged. The business transaction checks current eligibility and access to its target.
+
 坐席客户端设备被撤销后，Core 可以通知一个观察者，由扩展在组合根用 `registerSeatDeviceRevocationObserver` 登记。只允许登记一次：同一个函数重复登记不报错，另一个函数登记会报错。没有登记时，撤销与原来完全相同。
 
 - 何时调用：每条把设备置为已撤销的路径（设备用刷新令牌自撤、成员或管理员撤销、刷新时发现令牌复用或成员已失效、客户端取消一台从未使用过的设备），都在各自事务提交之后调用观察者一次，传入本次被撤销的设备列表；在调用方事务里批量撤销时，由调用方在提交后通知（见下条）。事务回滚或被重试的那次尝试不会通知。
