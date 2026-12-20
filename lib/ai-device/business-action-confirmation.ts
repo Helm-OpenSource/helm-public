@@ -348,7 +348,7 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
 
 async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CONSUMED") {
   await insertAuditLog({
-    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
+    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" || action === "CONSUMED" ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
     targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
     payload: {

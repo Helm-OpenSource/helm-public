@@ -227,7 +227,10 @@ mysql("business action confirmations against MySQL", () => {
       const confirmed = { confirmationRef: ref, state: "confirmed", prepareExpiresAt: null, executeExpiresAt: session.expiresAt.toISOString() };
       await expect(confirm()).resolves.toEqual(confirmed);
       await expect(read()).resolves.toEqual(confirmed);
-      expect(await db.auditLog.count({ where: { targetId: ref, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } })).toBe(1);
+      expect(await db.auditLog.findMany({
+        where: { targetId: ref, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" },
+        select: { actor: true, actorType: true, userId: true },
+      })).toEqual([{ actor: "Website member", actorType: "USER", userId: standing.userId }]);
       const rejectKey = randomUUID();
       const reject = await preparePrivate(rejectKey);
       await expect(decideContactBlockReviewConfirmationForWebsite(website, reject.confirmationRef, { kind: "reject" }, {
@@ -237,7 +240,10 @@ mysql("business action confirmations against MySQL", () => {
         },
         async recordVerifiedConfirmation() { throw Error("Rejection must not write a confirmation proof."); },
       }, host)).resolves.toEqual({ confirmationRef: reject.confirmationRef, state: "rejected", prepareExpiresAt: reject.expiresAt, executeExpiresAt: null });
-      expect(await db.auditLog.count({ where: { targetId: reject.confirmationRef, actionType: "BUSINESS_ACTION_CONFIRMATION_REJECTED" } })).toBe(1);
+      expect(await db.auditLog.findMany({
+        where: { targetId: reject.confirmationRef, actionType: "BUSINESS_ACTION_CONFIRMATION_REJECTED" },
+        select: { actor: true, actorType: true, userId: true },
+      })).toEqual([{ actor: "Website member", actorType: "USER", userId: standing.userId }]);
 
       const verify = async (tx: Prisma.TransactionClient, proof: ContactBlockReviewConsumptionProof) => {
         const [row] = await tx.$queryRaw<Array<{ recorded: string }>>`SELECT CAST(recorded AS CHAR) recorded
@@ -259,12 +265,15 @@ mysql("business action confirmations against MySQL", () => {
         await tx.$executeRaw`UPDATE fixture_contact_decision SET recorded=NULL WHERE ref=${ref}`;
         throw Error("fixture-business-write");
       })).rejects.toThrow("fixture-business-write");
-      const consumedAudits = () => db.auditLog.count({ where: { targetId: ref, actionType: "BUSINESS_ACTION_CONFIRMATION_CONSUMED" } });
-      expect(await consumedAudits()).toBe(0);
+      const consumedAudits = () => db.auditLog.findMany({
+        where: { targetId: ref, actionType: "BUSINESS_ACTION_CONFIRMATION_CONSUMED" },
+        select: { actor: true, actorType: true, userId: true },
+      });
+      expect(await consumedAudits()).toEqual([]);
       expect(await db.businessActionConfirmation.findUnique({ where: { id: ref } })).toMatchObject({ status: "confirmed" });
       await expect(consume()).resolves.toMatchObject({ confirmationRef: ref, method: "website" });
       await expect(consume()).rejects.toMatchObject({ code: "confirmation_consumed" });
-      expect(await consumedAudits()).toBe(1);
+      expect(await consumedAudits()).toEqual([{ actor: "Operator terminal", actorType: "USER", userId: standing.userId }]);
     } finally {
       vi.stubEnv(flag, "");
       await db.$executeRaw`DROP TABLE fixture_contact_decision`;
