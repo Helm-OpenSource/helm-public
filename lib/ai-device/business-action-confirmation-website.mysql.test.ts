@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Prisma, WorkspaceRole } from "@prisma/client";
+import { Prisma, PrismaClient, WorkspaceRole } from "@prisma/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import Page from "@/app/operator-device/confirmations/[confirmationRef]/page";
@@ -21,7 +21,7 @@ import {
   executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   consumeSeatRosterConfirmation, decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
-  SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
+  SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks, type SeatRosterWebsiteTransactionHost,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
 import { handleBusinessActionConfirmationWebsiteRequest, handleQcDrawConfirmationWebsiteRequest } from "./website-routes";
@@ -165,8 +165,19 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const missing = { code: "not_found" };
     const proofCount = () => db.auditLog.count({ where: { workspaceId, actionType: "FIXTURE_ROSTER_PROOF" } });
     const qualify = async () => subject;
+    const hostClient = new PrismaClient({ datasources: { db: { url: databaseUrl! } } });
+    const hostedTransactions = new WeakSet<Prisma.TransactionClient>();
+    let hostedRuns = 0;
+    const host: SeatRosterWebsiteTransactionHost = {
+      transaction: work => hostClient.$transaction(async tx => {
+        hostedRuns++;
+        hostedTransactions.add(tx);
+        return work(tx);
+      }, { isolationLevel: "Serializable" }),
+    };
     let failProofWrite = true;
     const recordVerifiedConfirmation: SeatRosterWebsiteConfirmationHooks["recordVerifiedConfirmation"] = async (tx, proof) => {
+      expect(hostedTransactions.has(tx)).toBe(true);
       const ticket = await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: proof.confirmationRef } });
       expect(ticket).toMatchObject({ status: "confirmed", confirmedAt: proof.confirmedAt, confirmedSessionId: auth.id });
       expect(proof).toEqual({
@@ -220,15 +231,31 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
       await expect(readBusinessActionConfirmationForWebsite(session, ref)).rejects.toMatchObject(missing);
       await expect(readSeatRosterConfirmationForWebsite(session, ref, async () => null)).rejects.toMatchObject(missing);
-      await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks))
+      await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks, host))
         .rejects.toThrow("Fixture proof persistence failure");
       expect(await stored()).toMatchObject({ status: "pending", confirmedSessionId: null });
       expect(await proofCount()).toBe(0);
 
       failProofWrite = false;
-      await decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks);
+      await decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks, host);
       expect(await stored()).toMatchObject({ status: "confirmed", confirmedSessionId: auth.id });
       await readSeatRosterConfirmationForWebsite(session, ref, qualify);
+      expect(await proofCount()).toBe(1);
+
+      expect(hostedRuns).toBe(4);
+      const removal: ConfirmationIntent = {
+        ...subject, operationKey: subject.operationKey + ":full-removal",
+        body: { ...subject.body, stage: "full-removal" },
+      };
+      const { confirmationRef: removalRef } = await prepare(removal);
+      await expect(decideSeatRosterConfirmationForWebsite(session, removalRef, { kind: "confirm", password }, hooks, host))
+        .rejects.toMatchObject(missing);
+      expect((await terminalRead(identity, removalRef)).state).toBe("pending");
+      await expect(decideSeatRosterConfirmationForWebsite(session, otherTicket.confirmationRef,
+        { kind: "confirm", password }, hooks, host)).rejects.toMatchObject(missing);
+      await db.$executeRaw`UPDATE BusinessActionConfirmation SET expiresAt=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE id=${removalRef}`;
+      await expect(decideSeatRosterConfirmationForWebsite(session, removalRef, { kind: "confirm", password },
+        { ...hooks, qualify: async () => removal }, host)).rejects.toMatchObject({ code: "confirmation_expired" });
       expect(await proofCount()).toBe(1);
 
       const second = { ...subject, operationKey: randomUUID() };
@@ -267,6 +294,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect(await consume()).toEqual(consumed);
       expect((await terminalRead()).state).toBe("consumed");
     } finally {
+      await hostClient.$disconnect();
       vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", originalFlag);
     }
   }, 30_000);
@@ -309,6 +337,15 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await expect(prepare({ ...intent(), reauth: false })).rejects.toMatchObject(notFound);
       const subject = intent();
       const { confirmationRef: ref } = await prepare(subject);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
+      try {
+        await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, {
+          qualify: async () => subject,
+          recordVerifiedConfirmation: async () => { throw new Error("Wrong family reached host proof"); },
+        }, { transaction })).rejects.toMatchObject(notFound);
+      } finally {
+        vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", undefined);
+      }
       cookie.sessionKey = key;
       cookie.workspaceId = scopedWorkspace;
       await expect(Page(routeContext(ref))).rejects.toMatchObject({ digest: "NEXT_HTTP_ERROR_FALLBACK;404" });
