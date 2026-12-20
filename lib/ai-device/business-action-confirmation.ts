@@ -995,13 +995,49 @@ const batchTermResultCapability = "cases.term.result";
 const batchTermTicketTarget = { route: "case_term_plan.execute", capability: "cases.term.manage" };
 type BatchTermReader = Pick<ConfirmationActor, "userId" | "workspaceId" | "connectionId">;
 
+type HistoricalBatchTermProof = Readonly<{
+  confirmedSessionId: string;
+  proofCheckedAt: Date;
+  proofPasswordSetAt: Date | null;
+  consumedAt: Date;
+}>;
+type AuthorizedBatchTermPlan = {
+  confirmationRef: string;
+  planDigest: string;
+  // Supplied only from the locked frozen plan in browser-review state "confirmed".
+  historicalBrowserProof?: HistoricalBatchTermProof;
+};
+const batchTermBrowserTicketSelect = {
+  method: true, confirmedAt: true, confirmedSessionId: true, passwordVerifiedAt: true, passwordSetAt: true,
+} as const satisfies Prisma.BusinessActionConfirmationSelect;
+
+async function hasHistoricalBatchTermProof(
+  tx: Prisma.TransactionClient, ref: string, subject: BatchTermReader,
+  proof: HistoricalBatchTermProof, expiresAt: Date, now: Date,
+) {
+  const { confirmedSessionId, proofCheckedAt, proofPasswordSetAt, consumedAt } = proof;
+  if (!confirmedSessionId || !(proofCheckedAt <= consumedAt && consumedAt < expiresAt && consumedAt <= now)) return false;
+  const ticket = await tx.businessActionConfirmation.findUnique({ where: { id: ref }, select: batchTermBrowserTicketSelect });
+  if (ticket?.method !== "website" || ticket.confirmedSessionId !== confirmedSessionId ||
+      !ticket.confirmedAt || !ticket.passwordVerifiedAt ||
+      !(proofCheckedAt <= ticket.passwordVerifiedAt && ticket.passwordVerifiedAt <= ticket.confirmedAt && ticket.confirmedAt <= consumedAt) ||
+      (ticket.passwordSetAt?.getTime() ?? null) !== (proofPasswordSetAt?.getTime() ?? null)) return false;
+  const session = await tx.authSession.findUnique({
+    where: { id: confirmedSessionId },
+    select: { id: true, userId: true, activeWorkspaceId: true, providerType: true, revokedAt: true, expiresAt: true },
+  });
+  return session?.id === confirmedSessionId && session.userId === subject.userId && session.activeWorkspaceId === subject.workspaceId &&
+    session.providerType === AUTH_SESSION_PROVIDER_TYPES.PASSWORD && consumedAt < session.expiresAt &&
+    (session.revokedAt === null || consumedAt < session.revokedAt);
+}
+
 /** Unmounted D86 read. The host authorizes the original frozen plan in this same transaction. */
 export async function readOriginalBatchTermConfirmation(
   tx: Prisma.TransactionClient,
   input: { enabled?: boolean; accessToken: string; operationKey: string },
   readAuthorizedPlan: (tx: Prisma.TransactionClient, subject: BatchTermReader, operationKey: string) =>
-    Promise<{ confirmationRef: string; planDigest: string } | null>,
-): Promise<{ state: State; expiresAt: string } | null> {
+    Promise<AuthorizedBatchTermPlan | null>,
+): Promise<{ state: State; expiresAt: string; settledBrowserProof?: true } | null> {
   if (input.enabled !== true || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(input.operationKey)) {
     return null;
   }
@@ -1036,7 +1072,14 @@ export async function readOriginalBatchTermConfirmation(
       current.connectionId !== subject.connectionId || current.grantId !== caller.grantId ||
       !current.scopes.includes(batchTermResultCapability)) return null;
   try {
-    return { state: stateOf(row, now), expiresAt: row.expiresAt.toISOString() };
+    const state = stateOf(row, now);
+    const result = { state, expiresAt: row.expiresAt.toISOString() };
+    // This proves the historical browser binding, not that any business group succeeded.
+    if (state === "consumed" && plan.historicalBrowserProof &&
+        await hasHistoricalBatchTermProof(tx, row.id, subject, plan.historicalBrowserProof, row.expiresAt, now)) {
+      return { ...result, settledBrowserProof: true };
+    }
+    return result;
   } catch (error) {
     if (error instanceof BusinessActionConfirmationError && error.code === "state_conflict") return null;
     throw error;

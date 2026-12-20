@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { MembershipStatus, Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { hashPassword } from "@/lib/auth/formal-auth";
@@ -107,14 +108,17 @@ mysql("business action confirmations against MySQL", () => {
     const workspaceId = await createBusinessWorkspace(`batch-result-${randomUUID()}`, [resultScope, executeScope]);
     const owner = await addBusinessMember(workspaceId, `owner-${randomUUID()}@example.test`, WorkspaceRole.OWNER, now);
     const admin = await addBusinessMember(workspaceId, `admin-${randomUUID()}@example.test`, WorkspaceRole.ADMIN, now);
+    const passwordSetAt = new Date(now.getTime() - 1_000);
+    await db.user.update({ where: { id: owner.actor.userId }, data: { passwordHash: hashPassword(password), passwordSetAt } });
     const device = await claimBusinessAccessToken(owner, admin, [resultScope, executeScope], now);
     const other = await claimBusinessAccessToken(admin, owner, [resultScope], now);
     const operationKey = randomUUID(), planDigest = "a".repeat(64);
-    const pending = await run(tx => prepareBusinessActionConfirmation(tx, {
+    const writer = {
       workspaceId, userId: owner.actor.userId, connectionId: device.connectionId,
       capability: executeScope, route: "case_term_plan.execute",
-    }, { operationKey, body: { action: "case_term_plan", planDigest }, approval: { kind: "presence" }, reauth: true },
-    "Synthetic pending case term plan"));
+    };
+    const intent: ConfirmationIntent = { operationKey, body: { action: "case_term_plan", planDigest }, approval: { kind: "presence" }, reauth: true };
+    const pending = await run(tx => prepareBusinessActionConfirmation(tx, writer, intent, "Synthetic pending case term plan"));
     const binding = { confirmationRef: pending.confirmationRef, planDigest };
     await db.workspace.update({ where: { id: workspaceId }, data: {
       featureFlagsJson: JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: [resultScope] }),
@@ -131,12 +135,47 @@ mysql("business action confirmations against MySQL", () => {
     await expect(read({ accessToken: other.accessToken })).resolves.toBeNull();
     await expect(read({ operationKey: randomUUID() })).resolves.toBeNull();
     await expect(read({}, vi.fn(async () => ({ ...binding, planDigest: "b".repeat(64) })))).resolves.toBeNull();
+    await db.workspace.update({ where: { id: workspaceId }, data: {
+      featureFlagsJson: JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: [resultScope, executeScope] }),
+    } });
+    const session = await db.authSession.create({ data: {
+      userId: writer.userId, activeWorkspaceId: workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+      sessionKeyHash: randomUUID(), expiresAt: new Date(now.getTime() + 60_000),
+    } });
+    const proofCheckedAt = await databaseNow();
+    const expiresAt = new Date(proofCheckedAt.getTime() + 2_500);
+    await decideBusinessActionConfirmation({ userId: writer.userId, workspaceId, authSessionId: session.id },
+      pending.confirmationRef, { kind: "confirm", password });
+    await db.businessActionConfirmation.update({ where: { id: pending.confirmationRef }, data: { expiresAt } });
+    const consumedAt = await run(async tx => {
+      await consumeBusinessActionConfirmation(tx, writer, pending.confirmationRef, intent);
+      const [sample] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+      return sample.now;
+    });
+    await db.workspace.update({ where: { id: workspaceId }, data: {
+      featureFlagsJson: JSON.stringify({ memberMcp: true, businessActionAccess: true, businessActionCapabilities: [resultScope] }),
+    } });
+    const proof = { confirmedSessionId: session.id, proofCheckedAt, proofPasswordSetAt: passwordSetAt as Date | null, consumedAt };
+    const consumed = { state: "consumed", expiresAt: expiresAt.toISOString() };
+    await expect(read()).resolves.toEqual(consumed);
+    const withProof = (historicalBrowserProof: typeof proof) => vi.fn(async () => ({ ...binding, historicalBrowserProof }));
+    for (const wrong of [
+      { ...proof, confirmedSessionId: randomUUID() },
+      { ...proof, proofCheckedAt: new Date(consumedAt.getTime() + 1) },
+      { ...proof, proofPasswordSetAt: null },
+      { ...proof, consumedAt: expiresAt },
+    ]) await expect(read({}, withProof(wrong))).resolves.toEqual(consumed);
+    const valid = withProof(proof);
+    await expect(read({}, valid)).resolves.toEqual({ ...consumed, settledBrowserProof: true });
+    await delay(Math.max(0, expiresAt.getTime() - (await databaseNow()).getTime() + 10));
+    expect((await databaseNow()).getTime()).toBeGreaterThanOrEqual(expiresAt.getTime());
+    await expect(read({}, valid)).resolves.toEqual({ ...consumed, settledBrowserProof: true });
     await db.aiDeviceGrant.update({ where: { connectionId: device.connectionId }, data: { revokedAt: now } });
     qualify.mockClear();
     await expect(read()).resolves.toBeNull();
     expect(qualify).not.toHaveBeenCalled();
-    expect(await db.businessActionConfirmation.findUnique({ where: { id: pending.confirmationRef } })).toMatchObject({ status: "pending" });
-  });
+    expect(await db.businessActionConfirmation.findUnique({ where: { id: pending.confirmationRef } })).toMatchObject({ status: "consumed" });
+  }, 15_000);
 
   it("admits only five pending tickets even when creates race", async () => {
     const batch = await Promise.allSettled(Array.from({ length: 8 }, () => prepare()));
