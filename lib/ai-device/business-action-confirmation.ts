@@ -377,9 +377,13 @@ async function prepareConfirmation(
   }
   const now = await aiDeviceNow(tx);
   const { grantId, authorizationExpiresAt } = await connectionStanding(tx, actor, now, surface, terminalGrant(actor, surface));
-  const existing = await tx.businessActionConfirmation.findUnique({
-    where: { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } },
-  });
+  const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
+  const where = { workspaceId_userId_operationKeyDigest: { userId: actor.userId, workspaceId: actor.workspaceId, operationKeyDigest } };
+  const existing = renewal
+    ? await tx.businessActionConfirmation.findUnique({ where, select: {
+      id: true, connectionId: true, grantId: true, inputDigest: true, capability: true, route: true, status: true, expiresAt: true,
+    } })
+    : await tx.businessActionConfirmation.findUnique({ where });
   if (existing) {
     if (existing.connectionId !== actor.connectionId || existing.grantId !== grantId) throw new BusinessActionConfirmationError("not_found");
     if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
@@ -399,12 +403,17 @@ async function prepareConfirmation(
     }
   }
   const writeTime = await authorizedTime(tx, authorizationExpiresAt);
-  const row = await tx.businessActionConfirmation.create({ data: {
+  const data = {
     userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
     capability: actor.capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
     reauth: intent.reauth, status: "pending",
     createdAt: writeTime, expiresAt: new Date(writeTime.getTime() + PENDING_MS),
-  } });
+  };
+  const row = renewal
+    ? await tx.businessActionConfirmation.create({ data, select: {
+      id: true, workspaceId: true, userId: true, capability: true, connectionId: true, inputDigest: true, status: true, expiresAt: true,
+    } })
+    : await tx.businessActionConfirmation.create({ data });
   await options?.onCreated?.(tx, row.id);
   await audit(tx, row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
