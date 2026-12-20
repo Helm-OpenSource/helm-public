@@ -12,6 +12,7 @@ import {
   type ConfirmationActor, type ConfirmationIntent,
   type ContactBlockReviewWebsiteHooks, type ContactBlockReviewWebsiteQualification,
   readContactBlockReviewConfirmationForWebsite, decideContactBlockReviewConfirmationForWebsite,
+  consumeContactBlockReviewConfirmation, type ContactBlockReviewConsumptionProof,
 } from "./business-action-confirmation";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import {
@@ -157,7 +158,7 @@ mysql("business action confirmations against MySQL", () => {
     }
   });
 
-  it("decides private contact review only with the same current website binding and records distinct deadlines", async () => {
+  it("decides and consumes private contact review only with the same current website binding and distinct deadlines", async () => {
     const capability = "protection.contact-block.review-submit";
     const flag = "HELM_CONTACT_BLOCK_REVIEW_DEDICATED_CONFIRMATION_ENABLED";
     const suffix = randomUUID(), now = await databaseNow();
@@ -203,7 +204,7 @@ mysql("business action confirmations against MySQL", () => {
         expect(proof.authSessionId).toBe(session.id);
         expect(proof.prepareExpiresAt).toBe(prepared.expiresAt);
         expect(proof.executeExpiresAt).toBe(session.expiresAt.toISOString());
-        await tx.$executeRaw`UPDATE fixture_contact_decision SET recorded=${JSON.stringify({ executeExpiresAt: proof.executeExpiresAt })} WHERE ref=${ref}`;
+        await tx.$executeRaw`UPDATE fixture_contact_decision SET recorded=${JSON.stringify(proof)} WHERE ref=${ref}`;
       } };
       const confirm = (currentHooks = hooks) => decideContactBlockReviewConfirmationForWebsite(website, ref, { kind: "confirm", password }, currentHooks, host);
       vi.stubEnv(flag, "");
@@ -237,6 +238,33 @@ mysql("business action confirmations against MySQL", () => {
         async recordVerifiedConfirmation() { throw Error("Rejection must not write a confirmation proof."); },
       }, host)).resolves.toEqual({ confirmationRef: reject.confirmationRef, state: "rejected", prepareExpiresAt: reject.expiresAt, executeExpiresAt: null });
       expect(await db.auditLog.count({ where: { targetId: reject.confirmationRef, actionType: "BUSINESS_ACTION_CONFIRMATION_REJECTED" } })).toBe(1);
+
+      const verify = async (tx: Prisma.TransactionClient, proof: ContactBlockReviewConsumptionProof) => {
+        const [row] = await tx.$queryRaw<Array<{ recorded: string }>>`SELECT CAST(recorded AS CHAR) recorded
+          FROM fixture_contact_decision WHERE ref=${proof.confirmationRef} FOR SHARE`;
+        const stored = row && JSON.parse(row.recorded);
+        return Boolean(stored) && Object.entries(JSON.parse(JSON.stringify(proof))).every(([key, value]) => stored[key] === value);
+      };
+      const subject = { ...standing, route: "contact.review_submit", capability };
+      const bound = { operationKey, reviewDigest };
+      const consume = (proof = verify) => run(tx => consumeContactBlockReviewConfirmation(tx, subject, ref, bound, proof));
+      vi.stubEnv(flag, "");
+      await expect(consume()).rejects.toMatchObject({ code: "not_found" });
+      vi.stubEnv(flag, "true");
+      await expect(run(tx => consumeContactBlockReviewConfirmation(tx, subject, ref, { ...bound, operationKey: randomUUID() }, verify)))
+        .rejects.toMatchObject({ code: "binding_mismatch" });
+      await expect(consume(async () => false)).rejects.toMatchObject({ code: "not_found" });
+      await expect(run(async tx => {
+        await consumeContactBlockReviewConfirmation(tx, subject, ref, bound, verify);
+        await tx.$executeRaw`UPDATE fixture_contact_decision SET recorded=NULL WHERE ref=${ref}`;
+        throw Error("fixture-business-write");
+      })).rejects.toThrow("fixture-business-write");
+      const consumedAudits = () => db.auditLog.count({ where: { targetId: ref, actionType: "BUSINESS_ACTION_CONFIRMATION_CONSUMED" } });
+      expect(await consumedAudits()).toBe(0);
+      expect(await db.businessActionConfirmation.findUnique({ where: { id: ref } })).toMatchObject({ status: "confirmed" });
+      await expect(consume()).resolves.toMatchObject({ confirmationRef: ref, method: "website" });
+      await expect(consume()).rejects.toMatchObject({ code: "confirmation_consumed" });
+      expect(await consumedAudits()).toBe(1);
     } finally {
       vi.stubEnv(flag, "");
       await db.$executeRaw`DROP TABLE fixture_contact_decision`;

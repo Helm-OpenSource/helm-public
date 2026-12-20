@@ -346,7 +346,7 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
   return now;
 }
 
-async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED") {
+async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CONSUMED") {
   await insertAuditLog({
     workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
@@ -1068,6 +1068,44 @@ export async function consumeSeatRosterConfirmation(
   return consumeConfirmation(tx, actor, ref, intent, surface);
 }
 
+export type ContactBlockReviewConsumptionProof = Readonly<VerifiedWebsiteConfirmationProof & {
+  inputDigest: string;
+  executeExpiresAt: string;
+}>;
+
+/** The trusted host must lock and qualify the original case first and commit business and consumption together. */
+export async function consumeContactBlockReviewConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string,
+  binding: Readonly<{ operationKey: string; reviewDigest: string }>,
+  verifyProof: (tx: Prisma.TransactionClient, proof: ContactBlockReviewConsumptionProof) => Promise<boolean>,
+) {
+  requireContactBlockReviewEnabled();
+  if (actor.route !== CONTACT_BLOCK_REVIEW_ROUTE || actor.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY ||
+      typeof verifyProof !== "function") throw new BusinessActionConfirmationError("not_found");
+  const surface: InternalSurface = {
+    [internalSurface]: "contact_block_review",
+    websiteQualification: async () => false,
+  };
+  const subject = { ...actor, route: PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE };
+  const { row, inputDigest } = await lockConsumptionTicket(
+    tx, subject, ref, contactBlockReviewIntent(binding.operationKey, binding.reviewDigest), surface,
+  );
+  const { confirmedAt, confirmedSessionId, passwordVerifiedAt, passwordSetAt } = row;
+  if (!confirmedAt || !confirmedSessionId || !passwordVerifiedAt || passwordVerifiedAt > confirmedAt ||
+      await verifyProof(tx, {
+        confirmationRef: row.id, userId: row.userId, workspaceId: row.workspaceId, connectionId: row.connectionId,
+        grantId: row.grantId, authSessionId: confirmedSessionId, confirmedAt, passwordVerifiedAt, passwordSetAt,
+        inputDigest, executeExpiresAt: row.expiresAt.toISOString(),
+      }) !== true) throw new BusinessActionConfirmationError("not_found");
+
+  // The final conditional update also fences a wait while writing the audit.
+  await audit(tx, row, "CONSUMED");
+  const deadline = await consumptionDeadline(tx, row, subject, surface);
+  requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
+    WHERE id = ${row.id} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
+  return { confirmationRef: row.id, confirmedAt: confirmedAt.toISOString(), method: "website" as const };
+}
+
 type RenewalConsumptionProof = Readonly<{
   confirmationRef: string;
   userId: string;
@@ -1192,8 +1230,9 @@ async function lockConsumptionTicket(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: Surface,
 ) {
   requireSurface(actor, surface);
-  const renewal = isInternal(surface) && surface[internalSurface] === "case_term_renewal";
-  const row = renewal
+  const family = isInternal(surface) ? surface[internalSurface] : undefined;
+  const renewal = family === "case_term_renewal";
+  const row = renewal || family === "contact_block_review"
     ? {
       ...await findTicket(tx, actor, ref, true, true),
       ...await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref }, select: consumptionProofSelect }),
