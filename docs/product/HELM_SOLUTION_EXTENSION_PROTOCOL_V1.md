@@ -373,6 +373,10 @@ External member landing takes precedence over deployment home and Core onboardin
 
 An extension requiring per-action confirmation passes a fixed `{ externalMemberSurface }` from its server composition. Its terminal caller uses the identity and current credential classified for that same surface and rechecks role, object and version in the business transaction. The extension website uses a valid password session on a registered path to display, confirm or reject a member's own ticket. The website records the decision, and the server consumes the ticket in the same transaction as the business write when the terminal resubmits the same action. Missing registration or approved capability closes the surface. Public Core confirmation entries remain internal-only.
 
+扩展的服务端可为外部业务连接申请及业务设备配对传入额外资格检查。检查在 Core 的同一事务内执行，使用传入的事务客户端读取当前业务资格，返回假时拒绝此次办理。Core 仍执行原有的连接资格、配对与口令会话检查。依赖事务内检查的扩展须先确认运行版本提供 `BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK`，再开放对应入口。
+
+Extension server code may supply an additional eligibility check for external business connection requests and business device pairing. It reads current business eligibility using the transaction client supplied by Core. A false result rejects the request in that transaction. Core continues enforcing its connection, pairing and password-session requirements. Before enabling an entry point that relies on the check, the extension must verify that the runtime provides `BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK`.
+
 坐席客户端设备被撤销后，Core 可以通知一个观察者，由扩展在组合根用 `registerSeatDeviceRevocationObserver` 登记。只允许登记一次：同一个函数重复登记不报错，另一个函数登记会报错。没有登记时，撤销与原来完全相同。
 
 - 何时调用：每条把设备置为已撤销的路径（设备用刷新令牌自撤、成员或管理员撤销、刷新时发现令牌复用或成员已失效、客户端取消一台从未使用过的设备），都在各自事务提交之后调用观察者一次，传入本次被撤销的设备列表；在调用方事务里批量撤销时，由调用方在提交后通知（见下条）。事务回滚或被重试的那次尝试不会通知。
