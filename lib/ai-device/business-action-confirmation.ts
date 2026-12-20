@@ -400,13 +400,14 @@ export function listQcDrawConfirmationsForWebsite(
         reauth: true, status: "pending", expiresAt: { gt: now }, createdAt: { gte: new Date(now.getTime() - PENDING_MS), lte: now } },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: QC_DRAW_WEBSITE_LIST_LIMIT,
-      select: { id: true, userId: true, workspaceId: true, connectionId: true, grantId: true, capability: true, expiresAt: true, summary: true },
+      select: { id: true, userId: true, workspaceId: true, connectionId: true, grantId: true, capability: true, route: true, expiresAt: true, summary: true },
     });
     const visible = [];
     for (const ticket of tickets) {
       const summary = projectQcDrawWebsiteSummary(ticket.summary);
       if (!summary || !/^c[a-z0-9]{24}$/u.test(ticket.id)) continue;
       try {
+        requireSurface(ticket, surface);
         const { authorizationExpiresAt } = await connectionStanding(tx, ticket, now, surface, { grantId: ticket.grantId });
         visible.push({ confirmationRef: ticket.id, ...summary,
           expiresAt: new Date(Math.min(ticket.expiresAt.getTime(), authorizationExpiresAt.getTime(), session.expiresAt.getTime())) });

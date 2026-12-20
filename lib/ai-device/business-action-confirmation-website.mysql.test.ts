@@ -222,6 +222,8 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { expiresAt: timely.expiresAt } });
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { route } });
       expect(await list()).toEqual([]);
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute.toUpperCase() } });
+      expect(await list()).toEqual([]);
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute } });
       const extras = Array.from({ length: 6 }, () => createHash("sha256").update(randomUUID()).digest("hex"));
       await db.businessActionConfirmation.createMany({ data: extras.map(operationKeyDigest => ({
