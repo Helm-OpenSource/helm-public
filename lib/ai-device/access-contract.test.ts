@@ -39,13 +39,13 @@ describe("AI access request contract", () => {
   it("offers additional named read scopes only by explicit workspace policy", () => {
     expect(SHARED_BUSINESS_SCOPES).toContain("ops.lines.read");
     expect(POLICY_SHARED_SCOPES).toEqual(["diag.production.read", "tenant.analytics.read", "ops.alerts.read", "cases.material.list",
-      "seat.call-note.list", "ops.call-qc.readout"]);
+      "seat.call-note.list", "ops.call-qc.readout", "imports.template.read"]);
     expect(POLICY_SHARED_SCOPES.some((scope) => (SHARED_BUSINESS_SCOPES as readonly string[]).includes(scope))).toBe(false);
     const policy = { sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" } };
     expect(readOfferedSharedScopes(JSON.stringify(policy))).toEqual([...SHARED_BUSINESS_SCOPES]);
     expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: ["ops.alerts.read", "diag.production.read"] })))
       .toEqual([...SHARED_BUSINESS_SCOPES, "diag.production.read", "ops.alerts.read"]);
-    for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE]) {
+    for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE, "imports.template.read"]) {
       const offered = [...SHARED_BUSINESS_SCOPES, scope];
       expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: [scope] }))).toEqual(offered);
       expect(effectiveSharedScopes(["ops.alerts.read"], offered)).toEqual([]);

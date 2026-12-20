@@ -315,6 +315,7 @@ mysql("shared AI grant persistence", () => {
     ["cases.material.list", "查看案件材料状态"],
     ["seat.call-note.list", "查看通话记录列表（不含录音和催记正文）"],
     [CALL_QC_READOUT_SCOPE, "查看通话质检统计"],
+    ["imports.template.read", "下载导入模板"],
   ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
     const managerOnly = optedInScope === CALL_QC_READOUT_SCOPE;
     const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
