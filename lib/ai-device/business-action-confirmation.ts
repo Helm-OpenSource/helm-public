@@ -107,10 +107,29 @@ export type CaseTermRenewalWebsiteConfirmationHooks = Readonly<{
 }>;
 export type CaseTermRenewalWebsiteTransactionHost = WebsiteTransactionHost;
 
+export type ContactBlockReviewWebsiteQualification = (
+  tx: Prisma.TransactionClient,
+  ticket: Pick<WebsiteQualificationTicket, "confirmationRef" | "authSessionId" | "userId" | "workspaceId"> & {
+    connectionId: string; prepareExpiresAt: string | null; executeExpiresAt: string | null;
+  },
+) => Promise<Readonly<{ operationKey: string; reviewDigest: string }> | null>;
+type ContactReviewDeadlines = { prepareExpiresAt: string; executeExpiresAt: string };
+export type ContactBlockReviewWebsiteHooks = Readonly<{
+  qualify: ContactBlockReviewWebsiteQualification;
+  recordVerifiedConfirmation: (
+    tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof & ContactReviewDeadlines & { inputDigest: string },
+  ) => Promise<void>;
+}>;
+type WebsiteQualificationRow = Pick<BusinessActionConfirmation,
+  "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest" | "connectionId"> &
+  Partial<Pick<BusinessActionConfirmation, "expiresAt" | "status">>;
+
 type InternalSurface = {
   [internalSurface]: InternalFamily;
-  websiteQualification: NonNullable<ConfirmationSurface["websiteQualification"]>;
-  recordVerifiedConfirmation?: (tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string) => Promise<void>;
+  websiteQualification: (tx: Prisma.TransactionClient, ticket: WebsiteQualificationTicket, row: WebsiteQualificationRow) => Promise<boolean>;
+  recordVerifiedConfirmation?: (
+    tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string, deadlines: ContactReviewDeadlines,
+  ) => Promise<void>;
 };
 type Surface = ConfirmationSurface | InternalSurface;
 type PrepareOptions = {
@@ -386,6 +405,42 @@ function requireContactBlockReviewEnabled() {
   }
 }
 
+function contactBlockReviewIntent(operationKey: string, reviewDigest: string): ConfirmationIntent {
+  if (typeof operationKey !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationKey) ||
+      typeof reviewDigest !== "string" || !/^[a-f0-9]{64}$/u.test(reviewDigest)) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { operationKey, body: { reviewDigest }, approval: { kind: "presence" }, reauth: true };
+}
+
+function contactReviewWebsiteDeadlines(row: Pick<BusinessActionConfirmation, "status" | "expiresAt">) {
+  const execution = row.status === "confirmed" || row.status === "consumed";
+  return {
+    prepareExpiresAt: execution ? null : row.expiresAt.toISOString(),
+    executeExpiresAt: execution ? row.expiresAt.toISOString() : null,
+  };
+}
+
+function contactReviewWebsiteSurface(
+  qualify: ContactBlockReviewWebsiteQualification, record?: ContactBlockReviewWebsiteHooks["recordVerifiedConfirmation"],
+): InternalSurface {
+  requireContactBlockReviewEnabled();
+  return {
+    [internalSurface]: "contact_block_review",
+    recordVerifiedConfirmation: record && ((tx, proof, inputDigest, deadlines) => record(tx, { ...proof, ...deadlines, inputDigest })),
+    async websiteQualification(tx, ticket, row) {
+      await requireInternalStanding(tx, ticket, "contact_block_review");
+      if (!ticket.reauth || !row.status || !row.expiresAt) return false;
+      const binding = await qualify(tx, {
+        confirmationRef: ticket.confirmationRef, authSessionId: ticket.authSessionId,
+        userId: ticket.userId, workspaceId: ticket.workspaceId, connectionId: row.connectionId,
+        ...contactReviewWebsiteDeadlines({ status: row.status, expiresAt: row.expiresAt }),
+      });
+      return binding !== null && ticket.matchesIntent(contactBlockReviewIntent(binding.operationKey, binding.reviewDigest));
+    },
+  };
+}
+
 /** Trusted server preparation only. Keep the object binding and ticket in the caller's Serializable transaction. */
 export async function prepareContactBlockReviewConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor,
@@ -393,8 +448,6 @@ export async function prepareContactBlockReviewConfirmation(
 ) {
   requireContactBlockReviewEnabled();
   if (actor.route !== CONTACT_BLOCK_REVIEW_ROUTE || actor.capability !== CONTACT_BLOCK_REVIEW_CAPABILITY ||
-      typeof operationKey !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationKey) ||
-      typeof reviewDigest !== "string" || !/^[a-f0-9]{64}$/u.test(reviewDigest) ||
       typeof host?.createBinding !== "function" || typeof host?.hasBinding !== "function") {
     throw new BusinessActionConfirmationError("not_found");
   }
@@ -404,7 +457,7 @@ export async function prepareContactBlockReviewConfirmation(
   };
   return prepareConfirmation(
     tx, { ...actor, route: PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE },
-    { operationKey, body: { reviewDigest }, approval: { kind: "presence" }, reauth: true },
+    contactBlockReviewIntent(operationKey, reviewDigest),
     "Request contact block review. Existing blocks remain effective.", surface, { lock: "pending_tickets" },
     async (row, created) => {
       const binding = {
@@ -548,24 +601,30 @@ async function loadWebsiteSession(tx: Prisma.TransactionClient, website: Website
 
 async function requireWebsiteQualification(
   tx: Prisma.TransactionClient, website: WebsiteSession,
-  row: Pick<BusinessActionConfirmation, "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest">, surface?: Surface,
+  row: WebsiteQualificationRow, surface?: Surface,
 ) {
   if (!surface?.websiteQualification) return;
-  const qualified = await surface.websiteQualification(tx, {
+  const ticket: WebsiteQualificationTicket = {
     confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId, route: row.route,
     capability: row.capability, reauth: row.reauth, matchesIntent: intent => bindIntent(row, intent) === row.inputDigest,
-  });
+  };
+  const qualified = isInternal(surface)
+    ? await surface.websiteQualification(tx, ticket, row)
+    : await surface.websiteQualification!(tx, ticket);
   if (qualified !== true) throw new BusinessActionConfirmationError("not_found");
 }
 
 type WebsiteTicketBinding = Pick<BusinessActionConfirmation,
-  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId">;
+  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId"> &
+  Partial<Pick<BusinessActionConfirmation, "status" | "expiresAt">>;
 
 function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: WebsiteTicketBinding) {
   if (initial.id !== current.id || initial.userId !== current.userId || initial.workspaceId !== current.workspaceId ||
       initial.inputDigest !== current.inputDigest || initial.route !== current.route ||
       initial.capability !== current.capability || initial.reauth !== current.reauth ||
-      initial.connectionId !== current.connectionId || initial.grantId !== current.grantId) {
+      initial.connectionId !== current.connectionId || initial.grantId !== current.grantId ||
+      (initial.route === PRIVATE_CONTACT_BLOCK_REVIEW_ROUTE &&
+        (initial.status !== current.status || initial.expiresAt?.getTime() !== current.expiresAt?.getTime()))) {
     throw new BusinessActionConfirmationError("not_found");
   }
 }
@@ -877,6 +936,25 @@ export async function decideCaseTermRenewalConfirmationForWebsite(
   return decideWebsiteConfirmation(website, ref, decision, caseTermRenewalSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host);
 }
 
+export async function readContactBlockReviewConfirmationForWebsite(
+  website: WebsiteSession, ref: string, qualify: ContactBlockReviewWebsiteQualification, host: WebsiteTransactionHost,
+) {
+  if (typeof qualify !== "function" || typeof host?.transaction !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { row, now } = await loadHostedWebsiteTicket(host, website, ref, contactReviewWebsiteSurface(qualify));
+  return { confirmationRef: row.id, state: stateOf(row, now), ...contactReviewWebsiteDeadlines(row) };
+}
+
+export async function decideContactBlockReviewConfirmationForWebsite(
+  website: WebsiteSession, ref: string, decision: Decision, hooks: ContactBlockReviewWebsiteHooks, host: WebsiteTransactionHost,
+) {
+  if (typeof hooks?.qualify !== "function" || typeof hooks.recordVerifiedConfirmation !== "function" ||
+      typeof host?.transaction !== "function") throw new BusinessActionConfirmationError("not_found");
+  const { confirmationRef, state, expiresAt } = await decideWebsiteConfirmation(
+    website, ref, decision, contactReviewWebsiteSurface(hooks.qualify, hooks.recordVerifiedConfirmation), host,
+  );
+  return { confirmationRef, state, prepareExpiresAt: state === "confirmed" ? null : expiresAt, executeExpiresAt: state === "confirmed" ? expiresAt : null };
+}
+
 async function decideWebsiteConfirmation(
   website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost,
 ) {
@@ -900,9 +978,12 @@ async function decideWebsiteConfirmation(
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
     const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
+    const executeDeadline = isInternal(surface) && surface[internalSurface] === "contact_block_review"
+      ? Prisma.sql`LEAST(DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), ${deadline})`
+      : Prisma.sql`DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE)`;
     const count = decision.kind === "confirm"
       ? await tx.$executeRaw`UPDATE BusinessActionConfirmation
-          SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE),
+          SET status = 'confirmed', confirmedAt = UTC_TIMESTAMP(3), expiresAt = ${executeDeadline},
               confirmedSessionId = ${website.authSessionId}, method = 'website',
               passwordVerifiedAt = ${verifiedAt}, passwordSetAt = ${row.reauth ? passwordSetAt : null}
           WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`
@@ -921,9 +1002,10 @@ async function decideWebsiteConfirmation(
         confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId,
         connectionId: row.connectionId, grantId: row.grantId, confirmedAt: decided.confirmedAt,
         passwordVerifiedAt: verifiedAt, passwordSetAt,
-      }, row.inputDigest);
+      }, row.inputDigest, { prepareExpiresAt: row.expiresAt.toISOString(), executeExpiresAt: decided.expiresAt.toISOString() });
       // A host write may wait. Honor the confirmed ticket, session and grant only while all three remain current.
       if (surface[internalSurface] === "seat_roster") seatRosterSurface();
+      else if (surface[internalSurface] === "contact_block_review") requireContactBlockReviewEnabled();
       else requireCaseTermRenewalEnabled();
       const finishedAt = await aiDeviceNow(tx);
       await loadWebsiteSession(tx, website, finishedAt);
