@@ -20,6 +20,8 @@ import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
   executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
+  decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
+  SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
 import { handleBusinessActionConfirmationWebsiteRequest, handleQcDrawConfirmationWebsiteRequest } from "./website-routes";
@@ -130,6 +132,84 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       body: JSON.stringify(body),
     }), routeContext(ref));
   }
+
+  it("commits internal roster website proof with the current owner confirmation", async () => {
+    const target = SEAT_ROSTER_CONFIRMATION_TARGET;
+    const now = await databaseNow(), suffix = randomUUID();
+    const workspaceId = await createBusinessWorkspace(`seat-roster-${suffix}`, [target.capability]);
+    const member = await addBusinessMember(workspaceId, `roster-member-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const approver = await addBusinessMember(workspaceId, `roster-approver-${suffix}@example.test`, WorkspaceRole.OWNER, now);
+    const userId = member.actor.userId;
+    await db.user.update({
+      where: { id: userId }, data: { passwordHash: hashPassword(password), passwordSetAt: now },
+    });
+    const access = await claimBusinessAccessToken(member, approver, [target.capability], now);
+    const actor = await classifyBusinessActionAccessToken(access.accessToken);
+    if (!actor.ok) throw new Error("Fixture device authorization failed.");
+    const key = randomUUID();
+    const auth = await db.authSession.create({
+      data: { userId, activeWorkspaceId: workspaceId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        sessionKeyHash: createHash("sha256").update(key).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000) },
+    });
+    cookie.sessionKey = key;
+    cookie.workspaceId = workspaceId;
+    const session = await getCurrentBusinessActionConfirmationSessionOrNull();
+    if (!session) throw new Error("Fixture password session failed.");
+    const subject: ConfirmationIntent = {
+      operationKey: randomUUID(), body: { revision: "fixture-1" }, approval: { kind: "presence" }, reauth: true,
+    };
+    const prepare = (intent = subject) => db.$transaction(
+      tx => prepareSeatRosterConfirmation(tx, { ...actor, ...target }, intent, "Review roster changes."),
+      { isolationLevel: "Serializable" },
+    );
+    const missing = { code: "not_found" };
+    const proofCount = () => db.auditLog.count({ where: { workspaceId, actionType: "FIXTURE_ROSTER_PROOF" } });
+    const qualify = async () => subject;
+    let failProofWrite = true;
+    const recordVerifiedConfirmation: SeatRosterWebsiteConfirmationHooks["recordVerifiedConfirmation"] = async (tx, proof) => {
+      const ticket = await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: proof.confirmationRef } });
+      expect(ticket).toMatchObject({ status: "confirmed", confirmedAt: proof.confirmedAt, confirmedSessionId: auth.id });
+      expect(proof).toEqual({
+        confirmationRef: ticket.id, authSessionId: auth.id, userId, workspaceId,
+        connectionId: actor.connectionId, grantId: actor.grantId, confirmedAt: ticket.confirmedAt,
+        passwordVerifiedAt: expect.any(Date), passwordSetAt: now,
+      });
+      await tx.auditLog.create({ data: {
+        workspaceId, userId, actor: "Fixture owner", actorType: "USER", actionType: "FIXTURE_ROSTER_PROOF",
+        targetType: "BusinessActionConfirmation", targetId: proof.confirmationRef, summary: "Record verified roster proof",
+      } });
+      if (failProofWrite) throw new Error("Fixture proof persistence failure");
+    };
+    const hooks = { qualify, recordVerifiedConfirmation };
+    const originalFlag = process.env.HELM_SEAT_ROSTER_CONFIRMATION_ENABLED;
+    vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "false");
+    try {
+      await expect(prepare()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
+      const { confirmationRef: ref } = await prepare();
+      const stored = () => db.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
+      await expect(readBusinessActionConfirmationForWebsite(session, ref)).rejects.toMatchObject(missing);
+      await expect(readSeatRosterConfirmationForWebsite(session, ref, async () => null)).rejects.toMatchObject(missing);
+      await expect(decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks))
+        .rejects.toThrow("Fixture proof persistence failure");
+      expect(await stored()).toMatchObject({ status: "pending", confirmedSessionId: null });
+      expect(await proofCount()).toBe(0);
+
+      failProofWrite = false;
+      await decideSeatRosterConfirmationForWebsite(session, ref, { kind: "confirm", password }, hooks);
+      expect(await stored()).toMatchObject({ status: "confirmed", confirmedSessionId: auth.id });
+      await readSeatRosterConfirmationForWebsite(session, ref, qualify);
+      expect(await proofCount()).toBe(1);
+
+      const second = { ...subject, operationKey: randomUUID() };
+      const { confirmationRef: rejectedRef } = await prepare(second);
+      await decideSeatRosterConfirmationForWebsite(session, rejectedRef, { kind: "reject" }, { ...hooks, qualify: async () => second });
+      expect(await db.businessActionConfirmation.findUniqueOrThrow({ where: { id: rejectedRef } })).toMatchObject({ status: "rejected" });
+      expect(await proofCount()).toBe(1);
+    } finally {
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", originalFlag);
+    }
+  }, 30_000);
 
   it("keeps protected internal confirmations out of generic endpoints and rechecks the dedicated website decision", async () => {
     const scope = "ops.call-qc.draw", actionRoute = "call-qc.draw";
