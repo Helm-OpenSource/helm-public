@@ -20,7 +20,7 @@ import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
   executeConfirmedQcDraw, listQcDrawConfirmationsForWebsite, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
-  decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
+  consumeSeatRosterConfirmation, decideSeatRosterConfirmationForWebsite, prepareSeatRosterConfirmation, readSeatRosterConfirmation, readSeatRosterConfirmationForWebsite,
   SEAT_ROSTER_CONFIRMATION_TARGET, type SeatRosterWebsiteConfirmationHooks,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -133,7 +133,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     }), routeContext(ref));
   }
 
-  it("commits internal roster website proof with the current owner confirmation", async () => {
+  it("commits internal roster website proof and consumes the owner's ticket in the caller transaction", async () => {
     const target = SEAT_ROSTER_CONFIRMATION_TARGET;
     const now = await databaseNow(), suffix = randomUUID();
     const workspaceId = await createBusinessWorkspace(`seat-roster-${suffix}`, [target.capability]);
@@ -192,6 +192,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       const terminalRead = (subject = identity, reference = ref) => db.$transaction(
         tx => readSeatRosterConfirmation(subject, reference, tx), { isolationLevel: "Serializable" },
       );
+      const consume = (actor = identity, intent = subject) => db.$transaction(
+        tx => consumeSeatRosterConfirmation(tx, actor, ref, intent), { isolationLevel: "Serializable" },
+      );
       expect(await terminalRead()).toEqual({
         confirmationRef: ref, state: "pending", expiresAt: (await stored()).expiresAt.toISOString(),
       });
@@ -237,8 +240,32 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         confirmationRef: ref, state: "confirmed", expiresAt: (await stored()).expiresAt.toISOString(),
       });
       expect((await terminalRead(identity, rejectedRef)).state).toBe("rejected");
+      await expect(db.$transaction(
+        tx => consumeBusinessActionConfirmation(tx, identity, ref, subject), { isolationLevel: "Serializable" },
+      )).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "false");
+      await expect(consume()).rejects.toMatchObject(missing);
+      vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", "true");
+      await expect(consume(otherIdentity)).rejects.toMatchObject(missing);
+      await expect(consume({ ...identity, grantId: "fixture-other-grant" })).rejects.toMatchObject(missing);
+      await expect(consume(identity, { ...subject, body: { revision: "fixture-2" } }))
+        .rejects.toMatchObject({ code: "binding_mismatch" });
       await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
       await expect(terminalRead()).rejects.toMatchObject(missing);
+      await expect(consume()).rejects.toMatchObject(missing);
+      await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OWNER } });
+
+      const confirmed = await terminalRead();
+      const consumed = { confirmationRef: ref, confirmedAt: (await stored()).confirmedAt?.toISOString(), method: "website" };
+      const rollback = new Error("Fixture business write rolled back");
+      await expect(db.$transaction(async tx => {
+        expect(await consumeSeatRosterConfirmation(tx, identity, ref, subject)).toEqual(consumed);
+        expect((await readSeatRosterConfirmation(identity, ref, tx)).state).toBe("consumed");
+        throw rollback;
+      }, { isolationLevel: "Serializable" })).rejects.toBe(rollback);
+      expect(await terminalRead()).toEqual(confirmed);
+      expect(await consume()).toEqual(consumed);
+      expect((await terminalRead()).state).toBe("consumed");
     } finally {
       vi.stubEnv("HELM_SEAT_ROSTER_CONFIRMATION_ENABLED", originalFlag);
     }

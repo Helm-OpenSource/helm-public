@@ -643,6 +643,17 @@ export function consumeBusinessActionConfirmation(
   return consumeConfirmation(tx, actor, ref, intent, surface, options?.beforeConsume);
 }
 
+/** Consume one roster ticket after host validation, inside the caller's Serializable business transaction. */
+export async function consumeSeatRosterConfirmation(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent,
+) {
+  const surface = seatRosterSurface();
+  if (!intent.reauth || intent.approval.kind !== "presence") {
+    throw new BusinessActionConfirmationError("binding_mismatch");
+  }
+  return consumeConfirmation(tx, actor, ref, intent, surface);
+}
+
 type QcDrawExecution<Receipt extends { operationKey: string }> = {
   // Take the owning host's business locks and return the live intent from its authoritative sources.
   lockAndReadIntent: (tx: Prisma.TransactionClient) => Promise<ConfirmationIntent | null>;
@@ -696,11 +707,15 @@ async function consumeConfirmation(
   requireSurface(actor, surface);
   const row = await findTicket(tx, actor, ref, true);
   requireSurface(row, surface);
+  // Check current standing before reporting an intent mismatch for a roster ticket.
+  const rosterDeadline = isInternal(surface) && surface[internalSurface] === "seat_roster"
+    ? await consumptionDeadline(tx, row, actor, surface)
+    : undefined;
   const inputDigest = bindIntent(actor, intent);
   if (row.route !== actor.route || row.capability !== actor.capability || row.inputDigest !== inputDigest) {
     throw new BusinessActionConfirmationError("binding_mismatch");
   }
-  let deadline = await consumptionDeadline(tx, row, actor, surface);
+  let deadline = rosterDeadline ?? await consumptionDeadline(tx, row, actor, surface);
   await beforeConsume?.(tx, row.id);
   if (isInternal(surface) && surface[internalSurface] === "call_quality_draw") {
     // A host write may have waited. Keep the same ticket lock and revalidate current standing and session.
