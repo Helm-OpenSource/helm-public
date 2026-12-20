@@ -189,6 +189,16 @@ describe("CAIO Pro initialization gate G0", () => {
     expect(assessment.failures).toContain("asset_state_incomplete");
   });
 
+  it("keeps the evaluator unchanged: a raw confirmed asset is not ready (only the projection normalizes it)", () => {
+    const input = readyInput();
+    input.assets[0].inventoryStatus = "confirmed";
+
+    const assessment = computeCaioInitializationAssessment(input);
+
+    expect(assessment.decision).toBe("not_ready");
+    expect(assessment.failures).toContain("asset_state_incomplete");
+  });
+
   it("does not infer complete inventory from an empty catalog", () => {
     const input = readyInput();
     input.assets = [];

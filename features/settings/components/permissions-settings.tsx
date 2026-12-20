@@ -1,14 +1,14 @@
 "use client";
 
 import { Collapse } from "antd";
-import { DownOutlined } from "@ant-design/icons";
+
 import { Checkbox } from "antd";
 import {
-  Avatar, Badge as AntBadge, Button as AntButton, ConfigProvider, Dropdown,
+  Avatar, Badge as AntBadge, Button as AntButton, ConfigProvider,
   Input as AntInput, Modal, Select as AntSelect, Table, Tabs, Tag,
   type TableColumnsType,
 } from "antd";
-import { PasswordManagementPanel } from "@/features/auth/password-management-panel";
+import { ResetMemberPanel } from "@/features/auth/reset-member-panel";
 import { MemberActivationAdmin } from "@/features/auth/member-activation-admin";
 
 import {
@@ -93,7 +93,7 @@ type PermissionsRoleGuideCardProps = {
 };
 
 type TeamPermissionsCardProps = {
-  passwordResetMemberIds?: string[];
+  managedReset?: boolean;
   activationMemberIds?: string[];
   activeMembershipRole: SettingsActiveMembershipRole;
   activeOwnerCount: number;
@@ -423,7 +423,7 @@ export function PermissionsRoleGuideCard({
 const subscribeToHydration = () => () => {};
 
 export function TeamPermissionsCard({
-  passwordResetMemberIds = [],
+  managedReset = false,
   activationMemberIds = [],
   activeMembershipRole,
   activeOwnerCount,
@@ -450,6 +450,7 @@ export function TeamPermissionsCard({
 }: TeamPermissionsCardProps) {
   // The modal actions cannot handle clicks until the member table hydrates.
   const credentialActionsReady = useSyncExternalStore(subscribeToHydration, () => true, () => false);
+  const [managedOpen, setManagedOpen] = useState(false);
   const [credentialAction, setCredentialAction] = useState<{
     kind: "reset" | "activate";
     member: SettingsMembership;
@@ -953,31 +954,20 @@ export function TeamPermissionsCard({
       render: (_, member) => <AntBadge status={member.status === "ACTIVE" ? "success" : member.status === "INVITED" ? "warning" : "default"} text={memberStatusLabels[member.status]} />,
     },
     ...(canManageMembers ? [{
-      key: "actions", title: english ? "Actions" : "操作", align: "right" as const, width: english ? 230 : 200,
+      key: "actions", title: english ? "Actions" : "操作", align: "right" as const, width: activationMemberIds.length ? (english ? 410 : 320) : (english ? 265 : 220),
       render: (_: unknown, member: SettingsMembership) => (
         <div className="flex items-center justify-end gap-2 whitespace-nowrap">
-          {passwordResetMemberIds.includes(member.id) && (
-            <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "reset", member })}>
-              {english ? "Reset password" : "重置密码"}
-            </AntButton>
-          )}
+          <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "reset", member })}>
+            {english ? "Reset password" : "重置密码"}
+          </AntButton>
           {activationMemberIds.includes(member.id) && (
             <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "activate", member })}>
               {english ? "First activation" : "首次激活"}
             </AntButton>
           )}
-          <Dropdown trigger={["click"]} menu={{ items: [{
-            key: "edit", label: english ? "Edit member" : "编辑成员", onClick: () => setEditingId(member.id),
-          }] }}>
-            <AntButton
-              aria-label={english ? "More actions" : "更多操作"}
-              icon={<DownOutlined aria-hidden />}
-              iconPlacement="end"
-              style={{ width: 80, flexShrink: 0 }}
-            >
-              {english ? "More" : "更多"}
-            </AntButton>
-          </Dropdown>
+          <AntButton onClick={() => setEditingId(member.id)}>
+            {english ? "Edit member" : "编辑成员"}
+          </AntButton>
         </div>
       ),
     }] : []),
@@ -994,6 +984,9 @@ export function TeamPermissionsCard({
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
                 <div className="flex flex-wrap items-center gap-2">
+                  {managedReset && <AntButton onClick={() => setManagedOpen(true)}>
+                    {english ? "Cross-workspace reset" : "跨工作区重置密码"}
+                  </AntButton>}
                   <AntInput allowClear aria-label={english ? "Search members" : "搜索成员"}
                     style={{ width: 228 }} value={memberSearch} onChange={event => setMemberSearch(event.target.value)}
                     placeholder={english ? "Name, email or group" : "搜索姓名、邮箱或分组"} />
@@ -1115,14 +1108,18 @@ export function TeamPermissionsCard({
         open={canManageMembers && !!editingMember} footer={null} destroyOnHidden onCancel={() => setEditingId(null)}>
         {editingMember && renderMemberEditor(editingMember)}
       </Modal>
+      {managedReset && canManageMembers && <Modal open={managedOpen} destroyOnHidden footer={null}
+        title={english ? "Cross-workspace reset" : "跨工作区重置密码"} onCancel={() => setManagedOpen(false)}>
+        {managedOpen && <ResetMemberPanel english={english} />}
+      </Modal>}
       <Modal open={credentialAction !== null} destroyOnHidden footer={null}
         onCancel={() => setCredentialAction(null)}
         title={credentialAction?.kind === "activate"
           ? (english ? "First activation" : "成员首次激活")
           : (english ? "Reset member password" : "重置成员密码")}>
         {credentialAction?.kind === "reset" && (
-          <PasswordManagementPanel english={english}
-            account={credentialAction.member.user.email} membershipId={credentialAction.member.id} />
+          <ResetMemberPanel english={english}
+            key={credentialAction.member.id} membershipId={credentialAction.member.id} />
         )}
         {credentialAction?.kind === "activate" && (
           <MemberActivationAdmin fixedMember members={[{ id: credentialAction.member.id, email: credentialAction.member.user.email }]} />

@@ -25,6 +25,13 @@ function overview(businessOn: boolean) {
       row("other-live-terminal", "member", "business_action", "approved"),
     ] },
     canManageApprovers: false, grants: null, groupTags: null, members: null, needsHuman: null,
+    // The shared request form lists only what the workspace offers now (the API's capability catalogue).
+    capabilityCatalog: { business: [], shared: [
+      ["identity.read", "查看接入身份"], ["principal.read", "查询本金"], ["ops.followup.read", "查询案件跟进"],
+      ["management.report.read", "查看管理报告"], ["ops.lines.read", "查询线路外呼提交量"],
+      ["cases.assigned-counts.read", "查看本人分派案件数"], ["finance.wallet-summary.read", "查看计费钱包余额"],
+      ["bd.my-opportunities.read", "查看本人商机"], ["seat.dial-status.read", "查看坐席拨号状态"],
+    ].map(([id, label]) => ({ id, label, state: "unapproved" as const })) },
   };
 }
 
@@ -121,7 +128,7 @@ describe("member connection settings", () => {
       await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
       const labels = Array.from(form.querySelectorAll("fieldset label"));
       expect(labels.map((label) => label.textContent)).toEqual([
-        "查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查看线路外呼计数",
+        "查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量",
         "查看本人分派案件数", "查看计费钱包余额", "查看本人商机", "查看坐席拨号状态",
       ]);
       expect(labels.filter((label) => label.querySelector<HTMLInputElement>("input")!.checked)
@@ -211,6 +218,30 @@ describe("member connection settings", () => {
       expect(scope("查看管理报告").checked).toBe(false);
       expect(scope("查看接入身份").checked).toBe(true);
       expect(device.value).toBe("");
+    } finally {
+      await view.done();
+    }
+  });
+
+  it("offers in the shared request form only the scopes the workspace offers now", async () => {
+    const data = overview(true);
+    data.capabilityCatalog.shared = [
+      ...data.capabilityCatalog.shared,
+      { id: "ops.alerts.read", label: "查看运营告警", state: "unapproved" as const },
+      { id: "cases.material.list", label: "查看案件材料状态", state: "unapproved" as const },
+      { id: "seat.call-note.list", label: "查看通话记录列表（不含录音和催记正文）", state: "unapproved" as const },
+    ];
+    const view = await render(true, data);
+    try {
+      const form = view.container.querySelector("form")!;
+      await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
+      const offered = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent);
+      expect(offered).toEqual([
+        "查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量",
+        "查看本人分派案件数", "查看计费钱包余额", "查看本人商机", "查看坐席拨号状态",
+        "查看运营告警", "查看案件材料状态", "查看通话记录列表（不含录音和催记正文）",
+      ]);
+      expect(offered).not.toContain("查询租户案件快照");
     } finally {
       await view.done();
     }

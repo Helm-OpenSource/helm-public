@@ -46,6 +46,9 @@ npm run check:public-release
 
 ## 评审与合并纪律 / Review And Merge Discipline
 
+- [ ] 可独立合入、独立验收、独立回滚；生产代码行数：____。超过约 800 行时已说明不拆理由并完成分段评审。
+      Independently mergeable, verifiable and reversible. Record production lines above; for changes over roughly 800 production lines, explain the scope and review in sections.
+
 - [ ] 本 PR 通过 PR audit trail 合入；不会直接 push 到 `main` / `develop` 等受保护分支。
       This PR will merge through the PR audit trail; it will not be pushed directly to protected branches such as `main` or `develop`.
 - [ ] 合入路径是二次评审通过，或 PR body 顶端已有 `Break-glass merge intended: <reason>` 并在 Owner Gate 写明 receipt。

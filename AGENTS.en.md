@@ -186,6 +186,8 @@ Default expectations:
 - After implementation, sync docs, guards, tests, and self-checks
 - Close with a freeze or sprint report
 
+**PR scope.** Group each PR into a unit that can be merged, accepted and reverted independently. Do not split just to meet a line or file count. Count production code only, excluding tests, generated files, scan baselines, marker lists and fixtures. Above roughly 800 lines, explain why the change belongs together and review it in sections. Keep changes to production hosts, permissions, migrations or ACLs small and require security review.
+
 ## 9.1 Multi-agent Parallel Work Governance
 
 All subsequent Codex / Claude / other-agent parallel tasks must establish
@@ -244,6 +246,8 @@ Use this workflow for accepted work that needs a handoff to another person, mach
 2. Start from the primary issue. Use your own account to check the applicable rules, latest decisions, working tree, and remote commit before stating the first action you can take. Report missing access or conflicting evidence; do not borrow accounts or guess the status.
 3. Track merged code, executed tests, built artifacts, deployment, configuration and data readiness, actual availability, and outcomes separately. Handoff acknowledgment, tests with substitutes, and older artifacts do not replace runtime acceptance or grant additional authority.
 4. Post only public-safe handoff information here. Do not share private links, raw conversations, credentials, customer data, or recordings. Keep nonpublic handoffs in authorized private channels without references in public issues, PRs, or commits. Follow [SECURITY.en.md](SECURITY.en.md) for security reports.
+
+For reusable lessons, check for an existing issue or regression test first. Propose public reproduction conditions, impact, correction and verification only when safe to disclose. Changing rules requires maintainer review. No routine report is needed.
 
 ## 10. Unified Verification Commands
 

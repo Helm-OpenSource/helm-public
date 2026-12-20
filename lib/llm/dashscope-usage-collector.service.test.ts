@@ -66,7 +66,8 @@ beforeEach(() => {
     row: { id: "decision-1", dispatchClaimHash: HASH_B, dispatchRuntimeHash: HASH_C, dispatchLeaseExpiresAt: new Date(NOW.getTime() + 45_000) },
     decision: { projectedPayloadHash: HASH_A, routeRef: ROUTE.routeId, routeSnapshot: ROUTE },
     runtime: { adapterRegistrationHash: REGISTRATION.contentHash, endpointFingerprint: HASH_B },
-    ledger: { state: "reserved", priceBookRef: "price-1", priceBookHash: HASH_A, fxSnapshotRef: "fx-1", fxSnapshotHash: HASH_B, quoteHash: HASH_C },
+    // A USD budget with a CNY price settles through the FX record locked at issuance.
+    ledger: { state: "reserved", budgetCurrency: "USD", priceBookRef: "price-1", priceBookHash: HASH_A, fxSnapshotRef: "fx-1", fxSnapshotHash: HASH_B, quoteHash: HASH_C },
   };
   state.record = { price: { envelope: { version: ROUTE.pricingVersion, validUntil: FAR.toISOString(), payload: PRICE }, grant: { validUntil: FAR } },
     fx: { envelope: { version: "fx-1", validUntil: FAR.toISOString(), payload: FX }, grant: { validUntil: FAR } } };
@@ -81,7 +82,7 @@ describe("governed DashScope usage collector", () => {
     expect(capture.leaseRemainingMs).toBe(45_000);
     const [requestBytes, responseBytes] = [request(), response()];
     const recorded = await capture.record({ requestBytes, responseBytes, output: OUTPUT });
-    const charge = computeMaximumCharge(PRICE, FX, BigInt(1_000), BigInt(200));
+    const charge = computeMaximumCharge(PRICE, FX, BigInt(1_000), BigInt(200), "USD");
     expect(charge).toBe(BigInt(2_640));
     expect(recorded).toEqual({ providerRequestRef: "chatcmpl-1", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 2_640 });
     const [id, workspaceId, decisionId, key, grantId, json, digest, signature] = writes[0] as string[];
@@ -93,6 +94,14 @@ describe("governed DashScope usage collector", () => {
       promptTokens: 1_000, completionTokens: 200, capturedAt: NOW.toISOString(), requestDisposition: "accepted", outcome: "success" });
     expect(digest).toBe(authorityHash(evidence));
     expect(canonicalAuthorityJson(evidence)).toBe(json);
+  });
+
+  it("refuses to settle a ledger row whose currencies would need a conversion it does not hold", async () => {
+    state.claim.ledger = { ...(state.claim.ledger as Record<string, unknown>), budgetCurrency: "CNY" };
+    const writes: unknown[][] = [];
+    const capture = await (await collector(fakeClient(writes))).prepare(CALL);
+    await expect(capture.record({ requestBytes: request(), responseBytes: response(), output: OUTPUT })).rejects.toThrow("fx_unexpected");
+    expect(writes).toEqual([]);
   });
 
   it("accepts the family model id when that is what was sent", async () => {

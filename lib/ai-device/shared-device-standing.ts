@@ -4,7 +4,10 @@ import { MembershipStatus, type Prisma } from "@prisma/client";
 import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { readMemberMcpWorkspaceFlags, type MemberMcpClientType } from "@/lib/member-mcp/contract";
-import { SHARED_BUSINESS_READ_RESOURCE, readSharedBusinessAccessPolicy, readStoredSharedBusinessScopes, sharedApprovalInMembership } from "./access-contract";
+import {
+  CALL_QC_READOUT_SCOPE, SHARED_BUSINESS_READ_RESOURCE, effectiveSharedScopes, readSharedBusinessAccessPolicy,
+  readStoredSharedBusinessScopes, sharedApprovalInMembership, sharedScopeAllowedForRole,
+} from "./access-contract";
 import type { AiDeviceIdentity } from "./device-contract";
 
 export const sharedDeviceStandingSelect = {
@@ -57,13 +60,20 @@ export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row
   const flags = readMemberMcpWorkspaceFlags(member.featureFlagsJson);
   const policy = readSharedBusinessAccessPolicy(member.featureFlagsJson);
   const client = row.clientType as MemberMcpClientType;
-  const scopes = readStoredSharedBusinessScopes(row.scopesJson);
+  // Approved scopes the workspace no longer offers drop out here, so every
+  // claim, refresh and introspection sees the narrowed set at once.
+  const scopes = policy ? effectiveSharedScopes(readStoredSharedBusinessScopes(row.scopesJson), policy.offeredScopes) : [];
   if (!flags.enabled || !flags.approvedClients.includes(client) || !policy ||
     policy.destinations[client] !== row.destinationPolicyRef || scopes.length === 0 ||
     (policy.notAfter && policy.notAfter <= now)) return null;
+  // Only the role-restricted shared scope needs another membership column read.
+  const membership = scopes.includes(CALL_QC_READOUT_SCOPE)
+    ? await tx.membership.findUnique({ where: { id: row.membershipId }, select: { role: true } }) : null;
+  const liveScopes = scopes.filter((scope) => sharedScopeAllowedForRole(scope, membership?.role ?? null));
+  if (liveScopes.length === 0) return null;
   const identity: AiDeviceIdentity = {
     subjectId: row.userId, workspaceId: row.workspaceId, membershipId: row.membershipId,
-    connectionId: row.id, audience, scopes, destinationPolicyRef: row.destinationPolicyRef,
+    connectionId: row.id, audience, scopes: liveScopes, destinationPolicyRef: row.destinationPolicyRef,
   };
   return {
     identity, notAfter: policy.notAfter?.getTime() ?? Number.POSITIVE_INFINITY,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SHARED_APPROVED, SHARED_REQUESTED } from "@/lib/ai-device/access-contract";
+import { SHARED_APPROVED, SHARED_REQUESTED, readOfferedSharedScopes } from "@/lib/ai-device/access-contract";
 import { ACTION_APPROVED, ACTION_REQUESTED, BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA } from "@/lib/ai-device/business-action-contract";
 import {
   __resetPackRegistryForTest, registerPackContributions, type BusinessCapabilityLabelMember,
@@ -101,7 +101,9 @@ describe("Core business capability catalog", () => {
 
 describe("shared read capability catalog", () => {
   it("labels the five gateway scopes and reflects only matching destination approvals", async () => {
+    const destinations = { codex: "fixture.managed.v1" };
     expect(await listMyCapabilityCatalog(member, [], {}, now)).toEqual({ business: [], shared: [] });
+    expect(await listMyCapabilityCatalog(member, [], destinations, now)).toEqual({ business: [], shared: [] });
     expect(findMany).not.toHaveBeenCalled();
 
     const connection = (id: string, status: string, destinationPolicyRef = "fixture.managed.v1") => ({
@@ -114,10 +116,13 @@ describe("shared read capability catalog", () => {
       connection("finance.wallet-summary.read", SHARED_APPROVED, "fixture.retired.v1"),
     ]);
 
-    const { shared } = await listMyCapabilityCatalog(member, [], { codex: "fixture.managed.v1" }, now);
+    const offered = readOfferedSharedScopes(JSON.stringify({
+      sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: destinations,
+    }));
+    const { shared } = await listMyCapabilityCatalog(member, [], destinations, now, offered);
     expect(shared).toHaveLength(9);
     expect(shared.slice(4)).toEqual([
-      { id: "ops.lines.read", label: "查看线路外呼计数", state: "approved" },
+      { id: "ops.lines.read", label: "查询线路外呼提交量", state: "approved" },
       { id: "cases.assigned-counts.read", label: "查看本人分派案件数", state: "pending" },
       { id: "finance.wallet-summary.read", label: "查看计费钱包余额", state: "unapproved" },
       { id: "bd.my-opportunities.read", label: "查看本人商机", state: "unapproved" },
@@ -191,5 +196,22 @@ describe("pack business capability catalog", () => {
     expect(await listMyCapabilityCatalog(member, [capability, "platform.blocker.references", "fixture.unknown"], {}, now)).toEqual({
       business: [{ id: "platform.blocker.references", label: "查看阻碍引用", state: "unapproved" }], shared: [],
     });
+  });
+
+  it("offers shared read capabilities only as the workspace policy lists them", async () => {
+    findMany.mockResolvedValue([{
+      resourceType: "shared_business_read", clientType: "codex", destinationPolicyRef: "fixture.managed.v1",
+      scopesJson: JSON.stringify(["identity.read", "diag.production.read"]), claimDeadlineAt: new Date("2026-12-17T00:00:00Z"),
+      expiresAt: null, status: "shared_approved",
+    }]);
+    const destinations = { codex: "fixture.managed.v1" };
+    const { shared } = await listMyCapabilityCatalog(member, [], destinations, now,
+      ["identity.read", "principal.read", "diag.production.read", "unregistered.scope.read"]);
+    expect(shared).toEqual([
+      { id: "identity.read", label: "查看接入身份", state: "approved" },
+      { id: "principal.read", label: "查询本金", state: "unapproved" },
+      { id: "diag.production.read", label: "生产诊断读取（绑定时必须输入登录密码）", state: "approved" },
+    ]);
+    expect((await listMyCapabilityCatalog(member, [], destinations, now)).shared).toEqual([]);
   });
 });

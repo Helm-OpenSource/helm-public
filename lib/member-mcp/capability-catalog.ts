@@ -54,11 +54,17 @@ export const SHARED_CAPABILITY_LABELS = {
   "principal.read": "查询本金",
   "ops.followup.read": "查询案件跟进",
   "management.report.read": "查看管理报告",
-  "ops.lines.read": "查看线路外呼计数",
+  "ops.lines.read": "查询线路外呼提交量",
   "cases.assigned-counts.read": "查看本人分派案件数",
   "finance.wallet-summary.read": "查看计费钱包余额",
   "bd.my-opportunities.read": "查看本人商机",
   "seat.dial-status.read": "查看坐席拨号状态",
+  "diag.production.read": "生产诊断读取（绑定时必须输入登录密码）",
+  "tenant.analytics.read": "查询租户案件快照",
+  "ops.alerts.read": "查看运营告警",
+  "cases.material.list": "查看案件材料状态",
+  "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
+  "ops.call-qc.readout": "查看通话质检统计",
 } as const;
 
 export type CapabilityCatalogEntry = {

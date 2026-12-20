@@ -20,6 +20,9 @@ const COST_PROFILES: CostProfile[] = [
   // qwen3.8-max and qwen3.7-max use the CNY list price directly (cn-beijing
   // 2026-10-31: 12/36 CNY per 1M tokens), not a round trip through USD, which
   // came out about 1% low (1188/3565).
+  // qwen4-max uses the CNY list price directly as well (cn-beijing 2026-12-17:
+  // 10/30 CNY per 1M tokens, single 0-1M tier).
+  { provider: "qwen", model: "qwen4-max", promptMinorUnitPerMillionTokens: 1000, completionMinorUnitPerMillionTokens: 3000 },
   { provider: "qwen", model: "qwen3.8-max", promptMinorUnitPerMillionTokens: 1200, completionMinorUnitPerMillionTokens: 3600 },
   { provider: "qwen", model: "qwen3.7-max", promptMinorUnitPerMillionTokens: 1200, completionMinorUnitPerMillionTokens: 3600 },
   // TODO: qwen3.7-plus / qwen3.7-flash below are still USD list prices (read
