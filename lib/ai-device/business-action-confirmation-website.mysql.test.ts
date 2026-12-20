@@ -181,7 +181,9 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
 
       const qualifyList = vi.fn<Parameters<typeof listQcDrawConfirmationsForWebsite>[1]>(async (_tx, subject) => subject.workspaceId === scopedWorkspace);
-      const list = () => listQcDrawConfirmationsForWebsite(session, qualifyList);
+      const listingPage = (cursor?: Parameters<typeof listQcDrawConfirmationsForWebsite>[2]) =>
+        listQcDrawConfirmationsForWebsite(session, qualifyList, cursor);
+      const list = async () => (await listingPage()).items;
       const validSummary = "Robot quality draw, week 2026-12-14, 3 of 12 eligible calls.";
       expect(await list()).toEqual([]);
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { summary: validSummary } });
@@ -194,8 +196,8 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         userId: owner.actor.userId, activeWorkspaceId: scopedWorkspace, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
         sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: auth.expiresAt,
       } });
-      expect(await listQcDrawConfirmationsForWebsite({ ...session, userId: owner.actor.userId,
-        authSessionId: otherSupervisorSession.id }, qualifyList)).toEqual([]);
+      expect((await listQcDrawConfirmationsForWebsite({ ...session, userId: owner.actor.userId,
+        authSessionId: otherSupervisorSession.id }, qualifyList)).items).toEqual([]);
       await expect(listQcDrawConfirmationsForWebsite({ ...session, workspaceId: otherWorkspaceId }, qualifyList))
         .rejects.toMatchObject({ code: "reauthentication_required" });
       await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
@@ -225,16 +227,63 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute.toUpperCase() } });
       expect(await list()).toEqual([]);
       await db.businessActionConfirmation.update({ where: { id: ref }, data: { route: actionRoute } });
-      const extras = Array.from({ length: 6 }, () => createHash("sha256").update(randomUUID()).digest("hex"));
-      await db.businessActionConfirmation.createMany({ data: extras.map(operationKeyDigest => ({
-        userId: scopedUser, workspaceId: scopedWorkspace, connectionId: identity.connectionId, grantId: identity.grantId,
-        capability: scope, route: actionRoute, operationKeyDigest, inputDigest: timely.inputDigest,
-        summary: validSummary, reauth: true, status: "pending", createdAt: timely.createdAt, expiresAt: timely.expiresAt,
-      })) });
+      const extras = Array.from({ length: 24 }, () => createHash("sha256").update(randomUUID()).digest("hex"));
+      const addRows = (digests: string[], rowSummary: string, createdAt: Date) =>
+        db.businessActionConfirmation.createMany({ data: digests.map(operationKeyDigest => ({
+          userId: scopedUser, workspaceId: scopedWorkspace, connectionId: identity.connectionId, grantId: identity.grantId,
+          capability: scope, route: actionRoute, operationKeyDigest, inputDigest: timely.inputDigest,
+          summary: rowSummary, reauth: true, status: "pending", createdAt, expiresAt: timely.expiresAt,
+        })) });
       try {
-        expect(await list()).toHaveLength(6);
+        await addRows(extras.slice(0, 6), validSummary, timely.createdAt);
+        const firstPage = await listingPage();
+        expect(firstPage.items).toHaveLength(6);
+        expect(firstPage.nextCursor).toBeTruthy();
+        const followingPage = await listingPage(firstPage.nextCursor!);
+        expect(followingPage.items).toHaveLength(1);
+        expect(followingPage.nextCursor).toBeNull();
+        expect(new Set([...firstPage.items, ...followingPage.items].map(item => item.confirmationRef)).size).toBe(7);
+
+        const newer = await databaseNow();
+        await db.businessActionConfirmation.updateMany({ where: { workspaceId: scopedWorkspace, operationKeyDigest: { in: extras.slice(0, 6) } },
+          data: { summary: "Unrecognized synthetic summary", createdAt: newer } });
+        expect((await listingPage()).items).toMatchObject([{ confirmationRef: ref }]);
+        await addRows(extras.slice(6), "Unrecognized synthetic summary", newer);
+        const emptyPage = await listingPage();
+        expect(emptyPage.items).toEqual([]);
+        expect(emptyPage.nextCursor).toBeTruthy();
+        const olderPage = await listingPage(emptyPage.nextCursor!);
+        expect(olderPage.items).toMatchObject([{ confirmationRef: ref }]);
+        expect(olderPage.nextCursor).toBeNull();
       } finally {
         await db.businessActionConfirmation.deleteMany({ where: { workspaceId: scopedWorkspace, operationKeyDigest: { in: extras } } });
+      }
+      await expect(async () => listingPage({ createdAt: "invalid", operationKeyDigest: "0".repeat(64) })).rejects.toMatchObject(notFound);
+      const historicalConnection = "synthetic-other-connection";
+      await db.businessActionConfirmation.createMany({ data: Array.from({ length: 768 }, () => ({
+        userId: scopedUser, workspaceId: scopedWorkspace, connectionId: historicalConnection, grantId: identity.grantId,
+        capability: scope, route: actionRoute, operationKeyDigest: createHash("sha256").update(randomUUID()).digest("hex"),
+        inputDigest: timely.inputDigest, summary: validSummary, reauth: true, status: "pending",
+        createdAt: timely.createdAt, expiresAt: timely.expiresAt,
+      })) });
+      try {
+        const [explanation] = await db.$queryRaw<Array<Record<string, string>>>`
+          EXPLAIN FORMAT=JSON SELECT id,userId,workspaceId,connectionId,grantId,capability,route,createdAt,expiresAt,operationKeyDigest,summary
+          FROM BusinessActionConfirmation
+          WHERE connectionId IN (${identity.connectionId}) AND workspaceId = ${scopedWorkspace} AND userId = ${scopedUser}
+            AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3)
+            AND createdAt BETWEEN DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE) AND UTC_TIMESTAMP(3)
+            AND capability = ${scope} AND route = ${actionRoute} AND reauth = 1
+          ORDER BY createdAt DESC, operationKeyDigest DESC LIMIT 25`;
+        const block = JSON.parse(Object.values(explanation)[0]).query_block;
+        const plan = block.ordering_operation?.table ?? block.table;
+        expect(plan.possible_keys).toContain("BusinessActionConfirmation_pending_idx");
+        expect(plan.key).toBe("BusinessActionConfirmation_pending_idx");
+        expect(plan.rows_examined_per_scan).toBeLessThan(25);
+        console.info("protected QC list index", plan.key, "estimated rows", plan.rows_examined_per_scan);
+        expect(await list()).toMatchObject([{ confirmationRef: ref }]);
+      } finally {
+        await db.businessActionConfirmation.deleteMany({ where: { workspaceId: scopedWorkspace, connectionId: historicalConnection } });
       }
 
       const post = (
