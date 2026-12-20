@@ -179,10 +179,13 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await expect(transaction(tx => cancelBusinessActionConfirmation(tx, identity, ref))).rejects.toMatchObject(notFound);
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
 
-      const post = (body: object, qualify: Parameters<typeof readQcDrawConfirmationForWebsite>[2], ticket = ref) =>
+      const post = (
+        body: object, qualify: Parameters<typeof readQcDrawConfirmationForWebsite>[2], ticket = ref,
+        urlOrigin = issuer, headers: Record<string, string> = { origin: issuer, "sec-fetch-site": "same-origin" },
+      ) =>
         handleQcDrawConfirmationWebsiteRequest(new Request(
-          `${issuer}/api/settings/operator-device/confirmations/call-quality-draw/${ticket}`, {
-            method: "POST", headers: { origin: issuer, "sec-fetch-site": "same-origin", "content-type": "application/json" }, body: JSON.stringify(body),
+          `${urlOrigin}/api/settings/operator-device/confirmations/call-quality-draw/${ticket}`, {
+            method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body),
           },
         ), ticket, getCurrentBusinessActionConfirmationSessionOrNull, qualify);
       const qualify = vi.fn(async () => subject);
@@ -190,6 +193,19 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       expect((await post({ kind: "confirm", password }, qualify)).status).toBe(404);
       expect(qualify).not.toHaveBeenCalled();
       vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "true");
+      const browserHeaders = { origin: issuer, "sec-fetch-site": "same-origin" };
+      const proxyHeaders = { ...browserHeaders, "x-forwarded-host": "issuer.example.test", "x-forwarded-proto": "https" };
+      for (const requestOrigin of ["https://wrong.example.test", "http://issuer.example.test"]) {
+        expect((await post({ kind: "confirm", password }, qualify, ref, requestOrigin, proxyHeaders)).status).toBe(403);
+      }
+      const rejectedRequests: Record<string, string>[] = [
+        { origin: issuer }, { "sec-fetch-site": "same-origin" }, { ...browserHeaders, authorization: "Bearer fixture" },
+      ];
+      for (const rejectedHeaders of rejectedRequests) {
+        expect((await post({ kind: "confirm", password }, qualify, ref, issuer, rejectedHeaders)).status).toBe(403);
+      }
+      expect(qualify).not.toHaveBeenCalled();
+      expect((await stored(ref)).status).toBe("pending");
       expect(await readQcDrawConfirmationForWebsite(session, ref, qualify)).toMatchObject({ state: "pending", capability: scope });
       expect((await post({ kind: "confirm", password, workspaceId: scopedWorkspace }, qualify)).status).toBe(400);
       cookie.sessionKey = otherUserKey;
@@ -210,7 +226,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       } finally {
         await db.membership.update({ where: { id: member.membershipId }, data: { role: WorkspaceRole.ADMIN } });
       }
-      expect((await post({ kind: "confirm", password }, qualify)).status).toBe(200);
+      expect((await post({ kind: "confirm", password }, qualify, ref, issuer, proxyHeaders)).status).toBe(200);
       expect(await stored(ref)).toMatchObject({ status: "confirmed", method: "website", confirmedSessionId: auth.id, connectionId: access.connectionId,
         grantId: caller.grantId });
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);

@@ -111,18 +111,21 @@ export function handleQcDrawConfirmationWebsiteRequest(
   if (process.env.HELM_QC_DRAW_CONFIRMATION_ENABLED !== "true" || request.method !== "POST"
     || url.search || url.pathname !== `/api/settings/operator-device/confirmations/call-quality-draw/${ref}`) return aiDeviceNotFound();
   return confirmationWebsiteRequest(request, ref, session, true, (actor, decision) =>
-    decideQcDrawConfirmationForWebsite(actor, ref, decision, qualify));
+    decideQcDrawConfirmationForWebsite(actor, ref, decision, qualify), true);
 }
 
 async function confirmationWebsiteRequest(
   request: Request, ref: string, session: WebsiteConfirmationSession, rejectAuthorization: boolean,
   decide: (actor: Parameters<typeof decideBusinessActionConfirmation>[0], decision: WebsiteDecision) => Promise<{ state: string }>,
+  requireRequestOrigin = false,
 ) {
   const config = readBusinessActionConfig();
   if (!config || !isBusinessActionConfirmationRef(ref)) return aiDeviceNotFound();
   const headers = new Headers({ "Cache-Control": "no-store" });
   const failure = (code: string, status: number) => Response.json({ error: { code } }, { status, headers });
-  if (!isSameOrigin(request, config.issuer) || (rejectAuthorization && request.headers.has("authorization"))) return failure("forbidden", 403);
+  const url = new URL(request.url);
+  if (!isSameOrigin(request, config.issuer) || (rejectAuthorization && request.headers.has("authorization"))
+    || (requireRequestOrigin && (url.protocol !== "https:" || url.origin !== config.issuer))) return failure("forbidden", 403);
   try {
     const actor = await session();
     if (!actor) return failure("reauthentication_required", 401);
