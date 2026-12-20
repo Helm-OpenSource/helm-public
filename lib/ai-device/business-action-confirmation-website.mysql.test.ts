@@ -18,7 +18,7 @@ import {
 import {
   BUSINESS_ACTION_CONFIRMATION_SUMMARY_MAX_CHARS,
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, decideBusinessActionConfirmation, prepareBusinessActionConfirmation,
-  prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
+  executeConfirmedQcDraw, prepareQcDrawConfirmation, readQcDrawConfirmationForWebsite,
   readBusinessActionConfirmation, readBusinessActionConfirmationForWebsite,
   type ConfirmationActor, type ConfirmationIntent, type ConfirmationSurface,
 } from "./business-action-confirmation";
@@ -231,14 +231,102 @@ mysql("operator terminal action confirmation website against MySQL", () => {
         grantId: caller.grantId });
       await expect(transaction(tx => consumeBusinessActionConfirmation(tx, identity, ref, subject))).rejects.toMatchObject(notFound);
 
+      const effects = (input: ConfirmationIntent = subject) => ({
+        async lockAndReadIntent(tx: Prisma.TransactionClient) {
+          await tx.$queryRaw`SELECT id FROM Workspace WHERE id = ${scopedWorkspace} FOR UPDATE`;
+          return input;
+        },
+        async executeAndRecord(tx: Prisma.TransactionClient) {
+          await tx.workspace.update({ where: { id: scopedWorkspace }, data: { name: "Fixture draw applied" } });
+          const receipt = await tx.auditLog.create({ data: {
+            workspaceId: scopedWorkspace, userId: scopedUser, actor: "Fixture terminal", actorType: "USER",
+            actionType: "FIXTURE_QC_DRAW_RECEIPT", targetType: "FixtureOperation", targetId: input.operationKey,
+            summary: "Recorded synthetic draw result",
+          } });
+          return { operationKey: input.operationKey, receiptId: receipt.id };
+        },
+      });
+      const originalWorkspace = await db.workspace.findUniqueOrThrow({ where: { id: scopedWorkspace }, select: { name: true } });
+      const receipts = () => db.auditLog.count({ where: { workspaceId: scopedWorkspace, actionType: "FIXTURE_QC_DRAW_RECEIPT" } });
+      await expect(executeConfirmedQcDraw({ ...identity, userId: owner.actor.userId }, ref, effects())).rejects.toMatchObject(notFound);
+      await expect(executeConfirmedQcDraw({ ...identity, connectionId: "different-connection" }, ref, effects())).rejects.toMatchObject(notFound);
+      await expect(executeConfirmedQcDraw(identity, ref, effects({ ...subject, body: { revision: "changed" } })))
+        .rejects.toMatchObject({ code: "binding_mismatch" });
+
+      const recorded = effects();
+      await expect(executeConfirmedQcDraw(identity, ref, { ...recorded, async executeAndRecord(tx) {
+        await recorded.executeAndRecord(tx);
+        throw new Error("fixture receipt failure");
+      } })).rejects.toThrow("fixture receipt failure");
+      expect((await stored(ref)).status).toBe("confirmed");
+      expect(await receipts()).toBe(0);
+      expect(await db.workspace.findUniqueOrThrow({ where: { id: scopedWorkspace }, select: { name: true } })).toEqual(originalWorkspace);
+      await expect(executeConfirmedQcDraw(identity, ref, { ...recorded, async executeAndRecord(tx) {
+        const receipt = await recorded.executeAndRecord(tx);
+        return { ...receipt, operationKey: randomUUID() };
+      } })).rejects.toMatchObject({ code: "binding_mismatch" });
+      expect(await receipts()).toBe(0);
+
+      await expect(executeConfirmedQcDraw(identity, ref, { ...recorded, async executeAndRecord(tx) {
+        const receipt = await recorded.executeAndRecord(tx);
+        await tx.authSession.update({ where: { id: auth.id }, data: { revokedAt: new Date(0) } });
+        return receipt;
+      } })).rejects.toMatchObject({ code: "reauthentication_required" });
+      expect(await receipts()).toBe(0);
+      expect((await db.authSession.findUniqueOrThrow({ where: { id: auth.id } })).revokedAt).toBeNull();
+
+      const pendingIntent = intent(), pending = await prepare(pendingIntent);
+      await expect(executeConfirmedQcDraw(identity, pending.confirmationRef, effects(pendingIntent)))
+        .rejects.toMatchObject({ code: "confirmation_pending" });
+      const expiredIntent = intent(), expired = await prepare(expiredIntent);
+      expect((await post({ kind: "confirm", password }, async () => expiredIntent, expired.confirmationRef)).status).toBe(200);
+      await db.businessActionConfirmation.update({ where: { id: expired.confirmationRef }, data: { expiresAt: new Date(0) } });
+      await expect(executeConfirmedQcDraw(identity, expired.confirmationRef, effects(expiredIntent)))
+        .rejects.toMatchObject({ code: "confirmation_expired" });
+      const withoutProof = (await stored(ref)).passwordVerifiedAt;
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { passwordVerifiedAt: null } });
+      await expect(executeConfirmedQcDraw(identity, ref, effects())).rejects.toMatchObject({ code: "reauthentication_required" });
+      await db.businessActionConfirmation.update({ where: { id: ref }, data: { passwordVerifiedAt: withoutProof } });
+      expect(await receipts()).toBe(0);
+
+      const grantBeforeWait = await db.aiDeviceGrant.findUniqueOrThrow({ where: { id: caller.grantId } });
+      let waitedAfterWrite = false;
+      await db.$executeRaw`UPDATE AiDeviceGrant SET accessExpiresAt = DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 3 SECOND) WHERE id = ${caller.grantId}`;
+      try {
+        await expect(executeConfirmedQcDraw(identity, ref, { ...recorded, async executeAndRecord(tx) {
+          const receipt = await recorded.executeAndRecord(tx);
+          await tx.$executeRaw`DO SLEEP(3.1)`;
+          waitedAfterWrite = true;
+          return receipt;
+        } })).rejects.toMatchObject(notFound);
+        expect(waitedAfterWrite).toBe(true);
+        expect(await receipts()).toBe(0);
+        expect((await stored(ref)).status).toBe("confirmed");
+      } finally {
+        await db.aiDeviceGrant.update({ where: { id: caller.grantId }, data: { accessExpiresAt: grantBeforeWait.accessExpiresAt } });
+      }
+
+      const attempts = await Promise.allSettled([executeConfirmedQcDraw(identity, ref, effects()), executeConfirmedQcDraw(identity, ref, effects())]);
+      const successes = attempts.filter(result => result.status === "fulfilled");
+      const refusals = attempts.filter(result => result.status === "rejected");
+      expect(successes).toHaveLength(1);
+      expect(successes[0]).toMatchObject({ value: { confirmation: { confirmationRef: ref, method: "website" }, receipt: { operationKey: subject.operationKey } } });
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toMatchObject({ reason: { code: "confirmation_consumed" } });
+      expect((await stored(ref)).status).toBe("consumed");
+      expect(await receipts()).toBe(1);
+      expect(await db.workspace.findUniqueOrThrow({ where: { id: scopedWorkspace }, select: { name: true } })).toEqual({ name: "Fixture draw applied" });
+
       const rejectedIntent = intent(), rejected = await prepare(rejectedIntent);
       expect((await post({ kind: "reject" }, async () => rejectedIntent, rejected.confirmationRef)).status).toBe(200);
       expect((await stored(rejected.confirmationRef)).status).toBe("rejected");
+      await expect(executeConfirmedQcDraw(identity, rejected.confirmationRef, effects(rejectedIntent)))
+        .rejects.toMatchObject({ code: "confirmation_rejected" });
       const revokedIntent = intent(), revoked = await prepare(revokedIntent);
       await endBusinessActionSession({ workspaceId: scopedWorkspace, connectionId: access.connectionId, actor: member.actor });
       expect((await post({ kind: "confirm", password }, async () => revokedIntent, revoked.confirmationRef)).status).toBe(404);
       expect((await stored(revoked.confirmationRef)).status).toBe("pending");
-      expect(await db.auditLog.count({ where: { workspaceId: scopedWorkspace, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } })).toBe(1);
+      expect(await db.auditLog.count({ where: { workspaceId: scopedWorkspace, actionType: "BUSINESS_ACTION_CONFIRMATION_CONFIRMED" } })).toBe(2);
     } finally {
       vi.stubEnv("HELM_QC_DRAW_CONFIRMATION_ENABLED", "false");
       cookie.sessionKey = ownerKey;
