@@ -1,0 +1,85 @@
+import "server-only";
+import { z } from "zod";
+import { db } from "@/lib/db";
+import type { Prisma } from "@prisma/client";
+import { confirmPrivateCredential, readBusinessActionConfirmationForWebsite } from "@/lib/ai-device/business-action-confirmation";
+import { directoryRefSql } from "@/lib/auth/member-directory";
+import { resolveReset } from "@/lib/auth/managed-reset";
+import { hashPassword, verifyPassword } from "@/lib/auth/formal-auth";
+import { passwordCommand, resetConfirmedMember } from "@/lib/auth/password-management";
+import { issueConfirmedActivation } from "@/lib/auth/member-activation.service";
+import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
+
+type Web = {userId:string;workspaceId:string;authSessionId:string};
+type Proof = Web & { until:number; capability:string; targetId:string; oldHash:string; newHash?:string };
+const issue = "account.member-activation.issue";
+const reset = "account.member.reset-password";
+const failure = () => new Error("credential_unavailable");
+
+// Isolated single-process handoff. Losing the process loses the proof, never a reason to execute again.
+const key = Symbol.for("helm.member.private-handoff.v1");
+type Slots = { proofs:Map<string,Proof>; deliveries:Map<string,Web & {token:string;until:number}> };
+const slots = ((globalThis as typeof globalThis & {[key]?: Slots})[key] ??= {proofs:new Map(), deliveries:new Map()});
+function hold<T>(map:Map<string,T>, ref:string, value:T) {
+  map.set(ref,value);
+  setTimeout(() => { if (map.get(ref)===value) map.delete(ref); },120000).unref();
+}
+export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
+  const ticket = await readBusinessActionConfirmationForWebsite(web,ref);
+  const capability = ticket.capability;
+  if (![reset,issue].includes(capability) || ticket.state !== "pending" || !ticket.reauth || slots.proofs.size>=128) throw failure();
+  const {memberRef} = z.object({memberRef:z.string().regex(/^mem:[a-f0-9]{64}$/)}).strict().parse(JSON.parse(ticket.summary.split("\n")[2]));
+  const rows = await db.$queryRaw<{id:string}[]>`SELECT m.id FROM Membership m WHERE m.workspaceId=${web.workspaceId}
+    AND m.accessScope IS NULL AND ${directoryRefSql}=${memberRef}`;
+  if (rows.length!==1) throw failure();
+  const targetId=rows[0].id;
+  const admin=await db.user.findUniqueOrThrow({where:{id:web.userId},select:{passwordHash:true}});
+  if (!admin.passwordHash) throw failure();
+  let proof:Proof;
+  let current:string;
+  if (capability === reset) {
+    const parsed=passwordCommand.omit({membershipId:true}).extend({repeat:z.string().max(256)}).strict().parse(raw);
+    if (parsed.newPassword!==parsed.repeat) throw failure();
+    const decision=await db.$transaction(tx => resolveReset(tx,{...web,sessionId:web.authSessionId},{membershipId:targetId}));
+    if (!decision.ok || !decision.target.user.passwordHash) throw failure();
+    current=parsed.currentPassword;
+    proof={...web,until:Date.now()+120000,capability,targetId,oldHash:decision.target.user.passwordHash,newHash:hashPassword(parsed.newPassword)};
+    await confirmPrivateCredential(web,ref,current,capability,()=>{
+      if (verifyPassword(parsed.newPassword,proof.oldHash)) throw failure();
+    });
+  } else {
+    current=z.object({currentPassword:z.string().min(8).max(256)}).strict().parse(raw).currentPassword;
+    proof={...web,until:Date.now()+120000,capability,targetId,oldHash:admin.passwordHash};
+    await confirmPrivateCredential(web,ref,current,capability,()=>{});
+  }
+  hold(slots.proofs,ref,proof);
+}
+export function clearCredential(ref:string) { slots.proofs.delete(ref); }
+
+export async function applyCredential(tx:Prisma.TransactionClient, ref:string, targetId:string, capability:string,
+  afterCommit:(callback:()=>void)=>void) {
+  const proof=slots.proofs.get(ref);
+  if (!proof || Date.now()>=proof.until || proof.targetId!==targetId || proof.capability!==capability) throw failure();
+  const {userId,workspaceId,authSessionId}=proof;
+  const row=await tx.businessActionConfirmation.findFirst({where:{id:ref,userId,workspaceId,confirmedSessionId:authSessionId,
+    capability,status:"consumed",reauth:true,passwordVerifiedAt:{not:null}}});
+  if (!row) throw failure();
+  if (capability===reset && proof.newHash) {
+    const result=await resetConfirmedMember(tx,{userId,workspaceId,sessionId:authSessionId},targetId,proof.oldHash,proof.newHash);
+    afterCommit(()=>{clearCredential(ref);notifySeatDevicesRevoked(result.notices);});
+  } else if (capability===issue) {
+    const {token}=await issueConfirmedActivation(tx,{issuerUserId:userId,issuerSessionId:authSessionId,workspaceId,membershipId:targetId},proof.oldHash);
+    afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,{userId,workspaceId,authSessionId,token,until:Date.now()+120000});});
+  } else throw failure();
+}
+
+export async function claimCredential(web:Web,ref:string) {
+  const ticket=await readBusinessActionConfirmationForWebsite(web,ref);
+  const actor=await db.membership.findUnique({where:{workspaceId_userId:{workspaceId:web.workspaceId,userId:web.userId}}});
+  if (actor?.status!=="ACTIVE" || actor.accessScope || !["OWNER","ADMIN"].includes(actor.role)) throw failure();
+  const value=slots.deliveries.get(ref);
+  if (ticket.state!=="consumed" || ticket.capability!==issue || !value || Date.now()>=value.until || web.userId!==value.userId ||
+      web.workspaceId!==value.workspaceId || web.authSessionId!==value.authSessionId) throw failure();
+  slots.deliveries.delete(ref);
+  return value.token;
+}

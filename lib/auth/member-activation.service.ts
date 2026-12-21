@@ -37,14 +37,21 @@ export async function issueMemberActivation(input: { issuerUserId: string; issue
   const admin = await db.user.findUnique({ where: { id: input.issuerUserId } });
   if (!admin?.passwordHash) throw unavailable("issuer_credential_missing");
   if (!verifyPassword(input.password, admin.passwordHash)) throw unavailable("issuer_password_mismatch");
+  return db.$transaction(tx => issueConfirmedActivation(tx,input,admin.passwordHash!),
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+}
+
+// Called only after website password verification. The caller owns the transaction and private delivery.
+export async function issueConfirmedActivation(tx: Prisma.TransactionClient,
+  input: Omit<Parameters<typeof issueMemberActivation>[0],"password">, expectedHash:string) {
+  requireMemberActivationEnabled();
   const issuerWorkspaceId = input.issuerWorkspaceId ?? input.workspaceId;
   const token = randomBytes(32).toString("base64url");
   const tokenHash = activationTokenDigest(token);
-  const receipt = await db.$transaction(async tx => {
     const now = await databaseNow(tx);
     await issuer(tx, input.issuerUserId, input.issuerSessionId, issuerWorkspaceId, now);
     const currentAdmin = await tx.user.findUnique({ where: { id: input.issuerUserId } });
-    if (currentAdmin?.passwordHash !== admin.passwordHash) throw unavailable("issuer_changed");
+    if (!expectedHash || currentAdmin?.passwordHash !== expectedHash) throw unavailable("issuer_changed");
     const member = await target(tx, input.membershipId, input.workspaceId);
     const requiresAuthority = issuerWorkspaceId !== input.workspaceId || !canSelfCreateOrganization();
     const binding = !requiresAuthority ? null : await authorizeMemberActivation(tx, {
@@ -56,9 +63,7 @@ export async function issueMemberActivation(input: { issuerUserId: string; issue
     await tx.memberActivationToken.updateMany({ where: { userId: member.userId, consumedAt: null, revokedAt: null }, data: { revokedAt: now } });
     const row = await tx.memberActivationToken.create({ data: { tokenHash, userId: member.userId, membershipId: member.id, workspaceId: input.workspaceId, issuedByUserId: input.issuerUserId, issuedBySessionId: input.issuerSessionId, issuerWorkspaceId, authorityBindingRef: binding?.bindingRef ?? null, authorityBindingVersion: binding?.bindingVersion ?? null, membershipUpdatedAt: member.updatedAt, emailHash: emailDigest(member.user.email), expiresAt: new Date(now.getTime() + 30 * 60_000) } });
     await writeAuditLog({ workspaceId: row.workspaceId, userId: input.issuerUserId, actor: "workspace administrator", actorType: "USER", actionType: "MEMBER_ACTIVATION_ISSUED", targetType: "Membership", targetId: row.membershipId, summary: "Issued a one-time first-password activation credential for controlled delivery", payload: { ...(input.evidenceRef === undefined ? {} : { evidenceRef: input.evidenceRef }), activationId: row.id, expiresAt: row.expiresAt.toISOString(), issuerSessionId: row.issuedBySessionId, issuerWorkspaceId, authorityBindingRef: row.authorityBindingRef, authorityBindingVersion: row.authorityBindingVersion === null ? null : Number(row.authorityBindingVersion), membershipUpdatedAt: row.membershipUpdatedAt.toISOString() } }, { client: tx });
-    return { activationId: row.id, expiresAt: row.expiresAt.toISOString() };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  return { ...receipt, token };
+    return { token, activationId: row.id, expiresAt: row.expiresAt.toISOString() };
 }
 export async function consumeMemberActivation(input: { token: string; password: string }) {
   requireMemberActivationEnabled();

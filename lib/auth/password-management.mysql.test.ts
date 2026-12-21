@@ -205,6 +205,13 @@ run("transactional password management on MySQL", () => {
       const order = ++sequence;
       return original(async tx => callback(new Proxy(tx, { get(client, modelName) {
         const model = Reflect.get(client, modelName, client);
+        if (modelName === "$executeRaw") return async (sql: TemplateStringsArray, ...args: unknown[]) => {
+          const credential = /^UPDATE User SET passwordHash/.test(sql[0]);
+          if (credential && order === 2 && observeBefore === "credential.update") blocked.release();
+          const result = await client.$executeRaw(sql, ...args);
+          if (credential && order === 1 && pauseAfter === "credential.update") { held.release(); await bounded(release.ready); }
+          return result;
+        };
         if (modelName !== "user" && modelName !== "authSession") return typeof model === "function" ? model.bind(client) : model;
         return new Proxy(model, { get(delegate, method) {
           const operation = Reflect.get(delegate, method, delegate);
@@ -225,7 +232,7 @@ run("transactional password management on MySQL", () => {
   const loginTarget = () => createSession({ userId: target.user.id, email: target.user.email, workspaceId, providerType: "PASSWORD", expectedPasswordHash: target.user.passwordHash! });
   it("real login creation waits for reset commit and refuses the previously verified password", async () => {
     expect(verifyPassword(old, target.user.passwordHash)).toBe(true);
-    const gate = transactions("user.updateMany", "user.findUnique");
+    const gate = transactions("credential.update", "user.findUnique");
     const reset = resetTarget(); let login: Promise<unknown> | undefined;
     try {
       await bounded(gate.held); login = loginTarget(); const result = Promise.allSettled([reset, login]);
@@ -236,7 +243,7 @@ run("transactional password management on MySQL", () => {
   });
   it.each(["login", "rotation"] as const)("reset after real %s commit revokes the newly created session", async kind => {
     if (kind === "rotation") request.values.set("helm-auth-session", target.key);
-    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "user.updateMany");
+    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "credential.update");
     const first = kind === "login" ? loginTarget() : rotateCurrentAuthSession(); let reset: Promise<unknown> | undefined;
     try {
       await bounded(gate.held); reset = resetTarget(); const result = Promise.allSettled([first, reset]);
@@ -262,7 +269,7 @@ run("transactional password management on MySQL", () => {
   });
   it.each(["login", "rotation"] as const)("failed reset after real %s commit leaves no partial password/session changes", async kind => {
     if (kind === "rotation") request.values.set("helm-auth-session", target.key);
-    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "user.updateMany");
+    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "credential.update");
     const write = audit.writeAuditLog;
     vi.spyOn(audit, "writeAuditLog").mockImplementation((input, options) => {
       if (input.actionType === "MEMBER_PASSWORD_RESET") return Promise.reject(new Error("Synthetic reset audit failure"));

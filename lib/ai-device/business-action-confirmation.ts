@@ -1050,10 +1050,17 @@ export async function decideContactBlockReviewConfirmationForWebsite(
   return { confirmationRef, state, prepareExpiresAt: state === "confirmed" ? null : expiresAt, executeExpiresAt: state === "confirmed" ? expiresAt : null };
 }
 
+export function confirmPrivateCredential(website: WebsiteSession, ref:string, password:string, capability:string, check:()=>void) {
+  return decideWebsiteConfirmation(website,ref,{kind:"confirm",password},undefined,undefined,{capability,check});
+}
+
 async function decideWebsiteConfirmation(
-  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost,
+  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost, credential?: {capability:string;check:()=>void},
 ) {
   const { row: preview, now: previewedAt } = await (host ? loadHostedWebsiteTicket(host, website, ref, surface) : loadWebsiteTicket(website, ref, surface));
+  const sensitive = ["account.member.reset-password","account.member-activation.issue"].includes(preview.capability);
+  if (decision.kind === "confirm" && (sensitive ? !preview.reauth || credential?.capability !== preview.capability : credential !== undefined))
+    throw new BusinessActionConfirmationError("not_found");
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
   const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
@@ -1072,6 +1079,7 @@ async function decideWebsiteConfirmation(
     if (decision.kind === "confirm" && row.reauth && !devicePasswordProofMatches(proof, website.userId, passwordSetAt, now)) {
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
+    credential?.check();
     const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
     const executeDeadline = isInternal(surface) && surface[internalSurface] === "contact_block_review"
       ? Prisma.sql`LEAST(DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), ${deadline})`
