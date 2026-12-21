@@ -8,7 +8,7 @@ import {
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
-import { CALL_QC_READOUT_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
+import { CALL_QC_READOUT_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
 import { readApprovalMembership, readApprovalProjection } from "./approval-projection";
 
@@ -317,8 +317,9 @@ mysql("shared AI grant persistence", () => {
     ["cases.legal-files-online.read", "View online legal case file references and status"],
     [CALL_QC_READOUT_SCOPE, "查看通话质检统计"],
     ["imports.template.read", "下载导入模板"],
+    [SEAT_ROSTER_DIRECTORY_SCOPE, "查看主管坐席目录"],
   ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
-    const managerOnly = optedInScope === CALL_QC_READOUT_SCOPE;
+    const managerOnly = optedInScope === CALL_QC_READOUT_SCOPE || optedInScope === SEAT_ROSTER_DIRECTORY_SCOPE;
     const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
     const workspace = await db.workspace.findUniqueOrThrow({ where: { id: workspaceId } });
     const user = await db.user.create({ data: {
