@@ -34,6 +34,9 @@ jobs:
       - name: Verify sidebar placement and extension access
         run: npx vitest run --config vitest.public.config.ts features/dashboard/sidebar-extension-placement.test.tsx lib/extensions/permission-access.test.ts scripts/required-pr-workflows.test.ts
 
+      - name: Verify organization login and account switching
+        run: npx vitest run --config vitest.public.config.ts lib/auth/workspace-choices.test.ts features/auth/workspace-selector-panel.test.tsx features/auth/workspace-account-switcher.test.tsx
+
   # Apply the label before the next PR push (or reopen the PR) to run protected
   # checks and their database prerequisites on the reviewed candidate.
   type-check:

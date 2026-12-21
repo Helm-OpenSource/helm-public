@@ -22,13 +22,17 @@ export function WorkspaceAccountSwitcher({
   const english = locale === "en-US";
   const [switching, setSwitching] = useState(false);
   const inFlight = useRef(false);
+  const current = options.find(option => option.workspaceId === workspaceId);
+  const currentName = current?.organizationEntry
+    ? [current.workspaceName, current.detailLabel].filter(Boolean).join(" · ")
+    : workspaceName;
   const identity = (
     <>
       <Avatar className="h-9 w-9"><AvatarFallback name={userName} /></Avatar>
       <span className="hidden min-w-0 text-left leading-tight md:block">
         <span className="block truncate whitespace-nowrap text-sm font-semibold text-[color:var(--foreground)]">{userName}</span>
         <span className="block truncate whitespace-nowrap text-[11px] text-[color:var(--muted-foreground)]">
-          {switching ? (english ? "Switching…" : "切换中…") : `${workspaceName} · ${roleLabel}`}
+          {switching ? (english ? "Switching…" : "切换中…") : `${currentName} · ${roleLabel}`}
         </span>
       </span>
     </>
@@ -39,7 +43,11 @@ export function WorkspaceAccountSwitcher({
     inFlight.current = true;
     setSwitching(true);
     try {
-      const result = await selectLoginWorkspaceAction({ workspaceId: nextWorkspaceId, locale });
+      const target = options.find(option => option.workspaceId === nextWorkspaceId)?.switchTarget;
+      const input = { workspaceId: nextWorkspaceId, locale };
+      const result = target
+        ? await selectLoginWorkspaceAction(input, target.path)
+        : await selectLoginWorkspaceAction(input);
       if (!result.ok || !result.redirectTo) {
         throw new Error(result.error || (english ? "Unable to switch organization." : "切换租户失败。"));
       }
@@ -59,7 +67,7 @@ export function WorkspaceAccountSwitcher({
     <Select value={workspaceId} onValueChange={chooseWorkspace} disabled={switching}>
       <SelectTrigger
         className={`${className} h-auto w-auto max-w-[min(32rem,50vw)] disabled:cursor-wait disabled:opacity-70`}
-        aria-label={english ? `Switch organization, current: ${workspaceName}` : `切换租户，当前：${workspaceName}`}
+        aria-label={english ? `Switch organization, current: ${currentName}` : `切换租户，当前：${currentName}`}
         aria-busy={switching}
         title={english ? "Switch organization" : "切换租户"}
       >{identity}</SelectTrigger>
@@ -67,6 +75,10 @@ export function WorkspaceAccountSwitcher({
         {options.map((option) => (
           <SelectItem key={option.workspaceId} value={option.workspaceId} textValue={option.workspaceName}>
             <span className="block whitespace-normal break-words font-medium">{option.workspaceName}</span>
+            {option.detailLabel && <span className="block whitespace-normal break-words">
+              {option.switchTarget && option.workspaceId !== workspaceId && <strong>{option.switchTarget.label} · </strong>}
+              {option.detailLabel}
+            </span>}
             <span className="block text-xs text-[color:var(--muted-foreground)]">
               {option.roleLabel} · {option.workspaceId === workspaceId
                 ? (english ? "Current organization" : "当前租户")

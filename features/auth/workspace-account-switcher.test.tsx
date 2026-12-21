@@ -77,3 +77,16 @@ describe("workspace account switcher", () => {
     await waitFor(() => expect(screen.getByRole("combobox").hasAttribute("disabled")).toBe(false));
   });
 });
+
+it("keeps the unit accessible through the authenticated switch and its scoped landing page", async () => {
+  mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/units/manage" });
+  render(<WorkspaceAccountSwitcher {...props} options={[
+    props.options[0],
+    { ...props.options[1], workspaceName: "Alpha", detailLabel: "North",
+      switchTarget: { label: "Manage unit", path: "/units/manage" } },
+  ]} />);
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("option", { name: /Alpha.*Manage unit.*North/ }));
+  await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/units/manage"));
+  expect(mocks.choose).toHaveBeenCalledExactlyOnceWith({ workspaceId: "beta", locale: "zh-CN" }, "/units/manage");
+});

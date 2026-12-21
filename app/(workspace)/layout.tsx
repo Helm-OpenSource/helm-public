@@ -3,7 +3,8 @@ import { AppShell } from "@/components/layout/app-shell";
 import { getWorkspaceLayoutData } from "@/features/workspace/queries";
 import { getWorkspaceLoginPath, getCurrentUser, getCurrentExternalMemberScope, getCurrentWorkspaceSessionOrNull } from "@/lib/auth/session";
 import { redirect } from "next/navigation";
-import { getWorkspaceChoices, type WorkspaceChoice } from "@/lib/auth/workspace-choices";
+import { getLoginWorkspaceLabels } from "@/lib/extensions/registry-contract";
+import { getWorkspaceChoices, labelLoginWorkspaceChoices, type WorkspaceChoice } from "@/lib/auth/workspace-choices";
 import { EXTERNAL_MEMBER_FALLBACK_PATH } from "@/lib/auth/external-member-scope";
 import { resolveWorkspaceNavExtensions } from "@/lib/extensions/registry";
 import { resolveWorkspaceUiLocale } from "@/lib/i18n/config";
@@ -114,19 +115,25 @@ export default async function WorkspaceLayout({
     });
     const roleLabels = getLocalizedRoleLabels(workspaceUiConfig.locale);
     const english = workspaceUiConfig.locale === "en-US";
-    const navExtensions = await resolveWorkspaceNavExtensions({
-      workspace,
-      english,
-      // Thread the member role subject so role-aware nav clusters filter by role
-      // (fail-open: unmapped roles still see all clusters).
-      membership: {
-        id: membership.id,
-        role: membership.role,
-        rolePresetKey: membership.rolePresetKey,
-        persona: membership.persona,
-        title: membership.title,
-      },
-    });
+    const choices = getWorkspaceChoices(currentUser?.memberships ?? [], workspaceUiConfig.locale);
+    const [workspaceChoices, navExtensions] = await Promise.all([
+      choices.length > 1
+        ? labelLoginWorkspaceChoices(choices, user.id, workspaceUiConfig.locale, getLoginWorkspaceLabels())
+        : choices,
+      resolveWorkspaceNavExtensions({
+        workspace,
+        english,
+        // Thread the member role subject so role-aware nav clusters filter by role
+        // (fail-open: unmapped roles still see all clusters).
+        membership: {
+          id: membership.id,
+          role: membership.role,
+          rolePresetKey: membership.rolePresetKey,
+          persona: membership.persona,
+          title: membership.title,
+        },
+      }),
+    ]);
 
     const basePresetKey = resolveMemberBasePresetKey({
       rolePresetKey: membership.rolePresetKey,
@@ -142,7 +149,7 @@ export default async function WorkspaceLayout({
 
     shellProps = {
       workspaceId: workspace.id,
-      workspaceChoices: getWorkspaceChoices(currentUser?.memberships ?? [], workspaceUiConfig.locale),
+      workspaceChoices,
       workspaceName: workspace.name,
       // 租户品牌行覆盖(workspace.configuration.shellBrandLabel,fail-closed);null → 默认品牌。
       brandLabel: parseShellBrandLabel(workspace.configuration),
