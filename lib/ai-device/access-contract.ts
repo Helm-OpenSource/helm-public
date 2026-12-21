@@ -30,6 +30,7 @@ export const POLICY_SHARED_SCOPES = [
   "cases.legal-files-online.read",
   SEAT_ROSTER_DIRECTORY_SCOPE,
   OUTSOURCE_AGENCY_LIST_SCOPE,
+  "management.funnel.read",
 ] as const;
 export const ALL_SHARED_SCOPES = [...SHARED_BUSINESS_SCOPES, ...POLICY_SHARED_SCOPES] as const;
 export type SharedScope = (typeof ALL_SHARED_SCOPES)[number];
