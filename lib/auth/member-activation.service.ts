@@ -65,17 +65,8 @@ export async function issueConfirmedActivation(tx: Prisma.TransactionClient,
     await writeAuditLog({ workspaceId: row.workspaceId, userId: input.issuerUserId, actor: "workspace administrator", actorType: "USER", actionType: "MEMBER_ACTIVATION_ISSUED", targetType: "Membership", targetId: row.membershipId, summary: "Issued a one-time first-password activation credential for controlled delivery", payload: { ...(input.evidenceRef === undefined ? {} : { evidenceRef: input.evidenceRef }), activationId: row.id, expiresAt: row.expiresAt.toISOString(), issuerSessionId: row.issuedBySessionId, issuerWorkspaceId, authorityBindingRef: row.authorityBindingRef, authorityBindingVersion: row.authorityBindingVersion === null ? null : Number(row.authorityBindingVersion), membershipUpdatedAt: row.membershipUpdatedAt.toISOString() } }, { client: tx });
     return { token, activationId: row.id, expiresAt: row.expiresAt.toISOString() };
 }
-export async function consumeMemberActivation(input: { token: string; password: string }) {
-  requireMemberActivationEnabled();
-  const tokenHash = activationTokenDigest(input.token);
-  if (input.password.length < 8 || input.password.length > 256 || !/[A-Za-z]/.test(input.password) || !/[0-9]/.test(input.password)) throw unavailable("password_policy");
-  // Avoid performing password hashing for arbitrary unauthenticated token guesses.
-  const initial = await db.memberActivationToken.findUnique({ where: { tokenHash } });
-  if (!initial) throw unavailable("token_invalid");
-  if (initial.consumedAt) throw unavailable("token_consumed");
-  if (initial.revokedAt) throw unavailable("token_revoked");
-  const passwordHash = hashPassword(input.password);
-  await db.$transaction(async tx => {
+// Private delivery and consumption must agree about revocation, target drift and issuer authority.
+async function currentActivation(tx: Prisma.TransactionClient, tokenHash: string) {
     const now = await databaseNow(tx);
     const row = await tx.memberActivationToken.findUnique({ where: { tokenHash } });
     if (!row) throw unavailable("token_invalid");
@@ -91,6 +82,33 @@ export async function consumeMemberActivation(input: { token: string; password: 
         targetMembershipId: row.membershipId, targetUserId: row.userId });
       if (binding.bindingRef !== row.authorityBindingRef || binding.bindingVersion !== Number(row.authorityBindingVersion)) throw unavailable("authority_binding_mismatch");
     } else if (row.authorityBindingRef !== null || row.authorityBindingVersion !== null) throw unavailable("authority_binding_mismatch");
+    return { row, now };
+}
+
+export async function validateActivationDelivery(input: {
+  activationId: string; token: string; userId: string; workspaceId: string; authSessionId: string;
+}) {
+  requireMemberActivationEnabled();
+  await db.$transaction(async tx => {
+    const { row } = await currentActivation(tx, activationTokenDigest(input.token));
+    if (row.id !== input.activationId || row.issuedByUserId !== input.userId ||
+        row.issuedBySessionId !== input.authSessionId || row.issuerWorkspaceId !== input.workspaceId ||
+        row.workspaceId !== input.workspaceId) throw unavailable("token_invalid");
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+}
+
+export async function consumeMemberActivation(input: { token: string; password: string }) {
+  requireMemberActivationEnabled();
+  const tokenHash = activationTokenDigest(input.token);
+  if (input.password.length < 8 || input.password.length > 256 || !/[A-Za-z]/.test(input.password) || !/[0-9]/.test(input.password)) throw unavailable("password_policy");
+  // Avoid performing password hashing for arbitrary unauthenticated token guesses.
+  const initial = await db.memberActivationToken.findUnique({ where: { tokenHash } });
+  if (!initial) throw unavailable("token_invalid");
+  if (initial.consumedAt) throw unavailable("token_consumed");
+  if (initial.revokedAt) throw unavailable("token_revoked");
+  const passwordHash = hashPassword(input.password);
+  await db.$transaction(async tx => {
+    const { row, now } = await currentActivation(tx, tokenHash);
     const claimed = await tx.memberActivationToken.updateMany({ where: { id: row.id, consumedAt: null, revokedAt: null, expiresAt: { gt: now } }, data: { consumedAt: now } });
     if (claimed.count !== 1) throw unavailable("claim_conflict");
     const changed = await tx.user.updateMany({ where: { id: row.userId, passwordHash: null }, data: { passwordHash, passwordSetAt: now } });

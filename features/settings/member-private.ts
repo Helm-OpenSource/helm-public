@@ -7,7 +7,7 @@ import { directoryRefSql } from "@/lib/auth/member-directory";
 import { resolveReset } from "@/lib/auth/managed-reset";
 import { hashPassword, verifyPassword } from "@/lib/auth/formal-auth";
 import { passwordCommand, resetConfirmedMember } from "@/lib/auth/password-management";
-import { issueConfirmedActivation } from "@/lib/auth/member-activation.service";
+import { issueConfirmedActivation, validateActivationDelivery } from "@/lib/auth/member-activation.service";
 import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
 
 type Web = {userId:string;workspaceId:string;authSessionId:string};
@@ -18,7 +18,7 @@ const failure = () => new Error("credential_unavailable");
 
 // Isolated single-process handoff. Losing the process loses the proof, never a reason to execute again.
 const key = Symbol.for("helm.member.private-handoff.v1");
-type Slots = { proofs:Map<string,Proof>; deliveries:Map<string,Web & {token:string;until:number}> };
+type Slots = { proofs:Map<string,Proof>; deliveries:Map<string,Web & {activationId:string;token:string;until:number}> };
 const slots = ((globalThis as typeof globalThis & {[key]?: Slots})[key] ??= {proofs:new Map(), deliveries:new Map()});
 function hold<T>(map:Map<string,T>, ref:string, value:T) {
   map.set(ref,value);
@@ -68,8 +68,8 @@ export async function applyCredential(tx:Prisma.TransactionClient, ref:string, t
     const result=await resetConfirmedMember(tx,{userId,workspaceId,sessionId:authSessionId},targetId,proof.oldHash,proof.newHash);
     afterCommit(()=>{clearCredential(ref);notifySeatDevicesRevoked(result.notices);});
   } else if (capability===issue) {
-    const {token}=await issueConfirmedActivation(tx,{issuerUserId:userId,issuerSessionId:authSessionId,workspaceId,membershipId:targetId},proof.oldHash);
-    afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,{userId,workspaceId,authSessionId,token,until:Date.now()+120000});});
+    const {token,activationId}=await issueConfirmedActivation(tx,{issuerUserId:userId,issuerSessionId:authSessionId,workspaceId,membershipId:targetId},proof.oldHash);
+    afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,{userId,workspaceId,authSessionId,activationId,token,until:Date.now()+120000});});
   } else throw failure();
 }
 
@@ -80,6 +80,9 @@ export async function claimCredential(web:Web,ref:string) {
   const value=slots.deliveries.get(ref);
   if (ticket.state!=="consumed" || ticket.capability!==issue || !value || Date.now()>=value.until || web.userId!==value.userId ||
       web.workspaceId!==value.workspaceId || web.authSessionId!==value.authSessionId) throw failure();
+  await validateActivationDelivery(value);
+  // A parallel claim or expiry may have removed this delivery while the database was checked.
+  if (slots.deliveries.get(ref)!==value || Date.now()>=value.until) throw failure();
   slots.deliveries.delete(ref);
   return value.token;
 }
