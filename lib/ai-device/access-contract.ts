@@ -7,12 +7,18 @@ export const SHARED_BUSINESS_READ_RESOURCE = "shared_business_read";
 export const BUSINESS_ACTION_RESOURCE = "business_action";
 export const CALL_QC_READOUT_SCOPE = "ops.call-qc.readout";
 // Issuable to any workspace that turns shared read access on.
+// Every scope here must be a read registered by the shared gateway; a token
+// carrying a scope the gateway does not recognize is refused as a whole.
 export const SHARED_BUSINESS_SCOPES = [
   "identity.read",
   "principal.read",
   "ops.followup.read",
   "management.report.read",
   "ops.lines.read",
+  "cases.assigned-counts.read",
+  "finance.wallet-summary.read",
+  "bd.my-opportunities.read",
+  "seat.dial-status.read",
 ] as const;
 // Issuable only while the workspace policy lists them (sharedBusinessAiPolicyScopes).
 // Taking a scope off that list stops it at the next request, approval, claim,

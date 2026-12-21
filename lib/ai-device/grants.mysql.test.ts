@@ -57,7 +57,7 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"]) {
+  async function requestBoundFixture(scopeIds: readonly string[] = ["identity.read", "principal.read"]) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
       resourceType: "shared_business_read", scopeIds, now,
@@ -168,6 +168,19 @@ mysql("shared AI grant persistence", () => {
     expect(await db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, issued.accessToken, now), {
       isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
     })).toBeNull();
+  });
+
+  it("issues and introspects every read scope the shared gateway registers", async () => {
+    const gatewayScopes = [
+      "identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read",
+      "cases.assigned-counts.read", "finance.wallet-summary.read", "bd.my-opportunities.read", "seat.dial-status.read",
+    ];
+    const { pair, connection } = await requestBoundFixture(gatewayScopes);
+    const claimed = await claimAiDevice(pair.pollSecret, now);
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    expect(claimed.identity.scopes).toEqual(gatewayScopes);
+    expect((await readAiDeviceIdentity(claimed.accessToken, now))?.scopes).toEqual(gatewayScopes);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
   });
 
   it("does not issue after pairing expiry or after a bound application changes", async () => {
