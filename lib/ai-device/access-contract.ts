@@ -7,6 +7,7 @@ export const SHARED_BUSINESS_READ_RESOURCE = "shared_business_read";
 export const BUSINESS_ACTION_RESOURCE = "business_action";
 export const CALL_QC_READOUT_SCOPE = "ops.call-qc.readout";
 export const SEAT_ROSTER_DIRECTORY_SCOPE = "cases.seat-roster.directory";
+export const OUTSOURCE_AGENCY_LIST_SCOPE = "cases.outsource-agency.list";
 // Issuable to any workspace that turns shared read access on.
 export const SHARED_BUSINESS_SCOPES = [
   "identity.read",
@@ -28,6 +29,7 @@ export const POLICY_SHARED_SCOPES = [
   "imports.template.read",
   "cases.legal-files-online.read",
   SEAT_ROSTER_DIRECTORY_SCOPE,
+  OUTSOURCE_AGENCY_LIST_SCOPE,
 ] as const;
 export const ALL_SHARED_SCOPES = [...SHARED_BUSINESS_SCOPES, ...POLICY_SHARED_SCOPES] as const;
 export type SharedScope = (typeof ALL_SHARED_SCOPES)[number];
@@ -119,7 +121,7 @@ export function effectiveSharedScopes(approved: readonly string[], offered: read
 }
 
 export function sharedScopeRequiresSupervisor(scope: string) {
-  return scope === CALL_QC_READOUT_SCOPE || scope === SEAT_ROSTER_DIRECTORY_SCOPE;
+  return scope === CALL_QC_READOUT_SCOPE || scope === SEAT_ROSTER_DIRECTORY_SCOPE || scope === OUTSOURCE_AGENCY_LIST_SCOPE;
 }
 
 export function sharedScopeAllowedForRole(scope: string, role: string | null) {
