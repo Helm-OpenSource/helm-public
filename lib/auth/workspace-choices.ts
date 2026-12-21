@@ -3,7 +3,12 @@ import { filterDeploymentMemberships } from "@/lib/auth/deployment-entry";
 import type { UiLocale } from "@/lib/i18n/config";
 import { getLocalizedRoleLabels } from "@/lib/i18n/labels";
 
-export type WorkspaceChoice = {
+type OrganizationEntry = {
+  organizationEntry?: "primary" | "unit";
+  switchTarget?: { label: string; path: string };
+};
+
+export type WorkspaceChoice = OrganizationEntry & {
   workspaceId: string;
   workspaceName: string;
   detailLabel?: string;
@@ -18,7 +23,7 @@ export type LoginWorkspaceLabels = (context: {
   userId: string;
   workspaceIds: readonly string[];
   locale: UiLocale;
-}) => Promise<ReadonlyArray<{ workspaceId: string; title: string; detail?: string; organizationKey?: string; organizationDetail?: string }>>;
+}) => Promise<ReadonlyArray<OrganizationEntry & { workspaceId: string; title: string; detail?: string; organizationKey?: string; organizationDetail?: string }>>;
 
 const LOGIN_LABEL_TIMEOUT_MS = 1500;
 
@@ -42,14 +47,16 @@ export async function labelLoginWorkspaceChoices(
     return choices.map(choice => {
       const label = byWorkspace.get(choice.workspaceId);
       const title = label?.title.trim();
-      if (!title) return choice;
-      const detail = label?.detail?.trim();
-      const organizationKey = label?.organizationKey?.trim();
-      const organizationDetail = label?.organizationDetail?.trim();
+      if (!label || !title) return choice;
+      const detail = label.detail?.trim();
+      const organizationKey = label.organizationKey?.trim();
+      const organizationDetail = label.organizationDetail?.trim();
       const workspaceFallbackLabel = organizationKey && !detail ? choice.workspaceName : undefined;
       return {
         ...choice,
         workspaceName: title,
+        ...(organizationKey && label.organizationEntry && { organizationEntry: label.organizationEntry }),
+        ...(organizationKey && label.switchTarget && choice.status === "ACTIVE" && { switchTarget: label.switchTarget }),
         ...(detail && { detailLabel: detail }),
         ...(workspaceFallbackLabel && { workspaceFallbackLabel }),
         ...(organizationKey && { organizationKey }),
@@ -75,6 +82,15 @@ export type LoginOrganizationChoice = {
   workspaces: WorkspaceChoice[];
 };
 
+// Collapse only at login. The account switcher always retains every membership.
+// Invitations require an explicit choice if there is no active landing workspace.
+function loginEntries(workspaces: WorkspaceChoice[]) {
+  if (workspaces.length < 2 || !workspaces.every(choice => choice.organizationEntry)) return workspaces;
+  const active = workspaces.filter(choice => choice.status === "ACTIVE");
+  const landing = active.find(choice => choice.organizationEntry === "primary") ?? active[0];
+  return landing ? [landing] : workspaces;
+}
+
 export function groupLoginWorkspaceChoices(choices: WorkspaceChoice[]): LoginOrganizationChoice[] {
   const organizations: LoginOrganizationChoice[] = [];
   const byOrganization = new Map<string, LoginOrganizationChoice>();
@@ -94,7 +110,7 @@ export function groupLoginWorkspaceChoices(choices: WorkspaceChoice[]): LoginOrg
   }
   return organizations.map(({ name, detail, workspaces }) => ({
     name,
-    workspaces,
+    workspaces: loginEntries(workspaces),
     ...(detail && (nameCounts.get(name) ?? 0) > 1 && { detail }),
   }));
 }
