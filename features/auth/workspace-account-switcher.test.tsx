@@ -90,3 +90,18 @@ it("keeps the unit accessible through the authenticated switch and its scoped la
   await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/units/manage"));
   expect(mocks.choose).toHaveBeenCalledExactlyOnceWith({ workspaceId: "beta", locale: "zh-CN" }, "/units/manage");
 });
+
+it("distinguishes same-named organizations and keeps original unit names without details", async () => {
+  mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/dashboard" });
+  const unit = { ...props.options[0], workspaceName: "Shared", organizationKey: "one", organizationDetail: "ID 1" };
+  render(<WorkspaceAccountSwitcher {...props} options={[
+    { ...unit, workspaceFallbackLabel: "North" },
+    { ...unit, workspaceId: "beta", workspaceFallbackLabel: "South" },
+    { ...unit, workspaceId: "gamma", organizationKey: "two", organizationDetail: "ID 2", workspaceFallbackLabel: "South" },
+  ]} />);
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+  expect(await screen.findByRole("option", { name: /Shared.*ID 1.*North/ })).toBeTruthy();
+  expect(screen.getByRole("option", { name: /Shared.*ID 1.*South/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole("option", { name: /Shared.*ID 2.*South/ }));
+  await waitFor(() => expect(mocks.choose).toHaveBeenCalledExactlyOnceWith({ workspaceId: "gamma", locale: "zh-CN" }));
+});

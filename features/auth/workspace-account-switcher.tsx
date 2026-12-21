@@ -22,8 +22,21 @@ export function WorkspaceAccountSwitcher({
   const english = locale === "en-US";
   const [switching, setSwitching] = useState(false);
   const inFlight = useRef(false);
-  const current = options.find(option => option.workspaceId === workspaceId);
-  const currentName = current?.organizationEntry
+  const firstKey = new Map<string, string | undefined>();
+  const ambiguous = new Set<string>();
+  for (const { workspaceName, organizationKey } of options) {
+    if (!firstKey.has(workspaceName)) firstKey.set(workspaceName, organizationKey);
+    else if (firstKey.get(workspaceName) !== organizationKey) ambiguous.add(workspaceName);
+  }
+  const menu = options.map(option => ({
+    ...option,
+    workspaceName: ambiguous.has(option.workspaceName) && option.organizationDetail
+      ? [option.workspaceName, option.organizationDetail].join(" · ")
+      : option.workspaceName,
+    detailLabel: option.detailLabel ?? option.workspaceFallbackLabel,
+  }));
+  const current = menu.find(option => option.workspaceId === workspaceId);
+  const currentName = current?.organizationKey
     ? [current.workspaceName, current.detailLabel].filter(Boolean).join(" · ")
     : workspaceName;
   const identity = (
@@ -72,7 +85,7 @@ export function WorkspaceAccountSwitcher({
         title={english ? "Switch organization" : "切换租户"}
       >{identity}</SelectTrigger>
       <SelectContent align="end" className="max-h-[min(24rem,var(--radix-select-content-available-height))] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto">
-        {options.map((option) => (
+        {menu.map((option) => (
           <SelectItem key={option.workspaceId} value={option.workspaceId} textValue={option.workspaceName}>
             <span className="block whitespace-normal break-words font-medium">{option.workspaceName}</span>
             {option.detailLabel && <span className="block whitespace-normal break-words">
