@@ -65,6 +65,7 @@ export const SHARED_CAPABILITY_LABELS = {
   "cases.outsource-agency.list": "查看在役委外机构和团队计数",
   "ops.call-qc.readout": "查看通话质检统计",
   "imports.template.read": "下载导入模板",
+  "management.funnel.read": "查看经营漏斗汇总",
 } as const;
 
 export type CapabilityCatalogEntry = {
