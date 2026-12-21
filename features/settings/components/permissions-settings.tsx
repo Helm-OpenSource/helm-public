@@ -1,6 +1,6 @@
 "use client";
 
-import { Collapse } from "antd";
+import { Collapse, Divider, Form } from "antd";
 
 import { Checkbox } from "antd";
 import {
@@ -31,8 +31,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "antd";
 import { Select } from "antd";
-import { Input as TextInput } from "antd";
-const Textarea = TextInput.TextArea;
+
 import type { SettingsClientProps } from "@/features/settings/types/settings-client-props";
 import { formatPermissionDateLabel } from "./permissions-date-labels";
 import { RoleGuide } from "./settings-display";
@@ -113,229 +112,111 @@ type TeamPermissionsCardProps = {
   roleLabelsByLocale: Record<string, string>;
   rolePresetOptions: RolePresetOption[];
   setMemberDraft: Dispatch<SetStateAction<TeamPermissionsMemberDraft>>;
-  transferOwnership: (membershipId: string) => void;
-  updateMemberGoalProfile: (input: {
-    membershipId: string;
-    goalTitle: string;
-    goalDescription: string;
-    goalItems: string[];
-    jobResponsibilities: string;
-  }) => void;
-  updateMemberGroupTag: (input: {
-    membershipId: string;
-    groupTag: string;
-  }) => void;
-  updateMemberLifecycle: (
-    membershipId: string,
-    nextStatus: TeamPermissionsStatus,
-  ) => void;
-  updateMemberRole: (
-    membershipId: string,
-    currentRole: TeamPermissionsRole,
-    nextRole: TeamPermissionsRole,
-  ) => void;
+  transferOwnership: (membershipId: string, ownerId: string, close: () => void) => void;
+  updateMemberBasics: (input: Omit<TeamPermissionsMemberDraft, "rolePresetKey"> & {
+    rolePresetKey?: string; membershipId: string; groupTag: string;
+    expected: Omit<TeamPermissionsMemberDraft,"rolePresetKey"> & {rolePresetKey?: string; groupTag: string};
+  }, close: () => void) => void;
+  updateMemberLifecycle: (membershipId: string, nextStatus: TeamPermissionsStatus, close: () => void) => void;
 };
 
-function MemberGroupTagEditor({
-  english,
-  membership,
-  pending,
-  updateMemberGroupTag,
-}: {
-  english: boolean;
-  membership: SettingsMembership;
-  pending: boolean;
-  updateMemberGroupTag: TeamPermissionsCardProps["updateMemberGroupTag"];
+function MemberEditor({ member, options, close }: {
+  member: SettingsMembership;
+  options: TeamPermissionsCardProps;
+  close: () => void;
 }) {
-  const [groupTag, setGroupTag] = useState(membership.groupTag ?? "");
-  return (
-    <div
-      className="mt-3 flex flex-wrap items-center gap-2 rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface-subtle)] px-4 py-3"
-      data-testid={`member-group-tag-${membership.id}`}
-    >
-      <p className="text-sm font-semibold text-[color:var(--foreground)]">
-        {english ? "Group tag" : "分组标签"}
-      </p>
-      <Input
-        value={groupTag}
-        onChange={(event) => setGroupTag(event.target.value)}
-        placeholder={english ? "e.g. store-a (empty = full view)" : "如 门店A（留空 = 全局视图）"}
-        disabled={pending}
-        className="w-56"
-      />
-      <Button
-        type="button"
-        variant="secondary"
-        size="sm"
-        disabled={pending}
-        onClick={() =>
-          updateMemberGroupTag({ membershipId: membership.id, groupTag })
-        }
-      >
-        {english ? "Save group" : "保存分组"}
-      </Button>
-      <p className="w-full text-xs leading-5 text-[color:var(--muted-foreground)]">
-        {english
-          ? "Group-tagged non-admin members see their own group's advancement on /operating; admins and untagged members keep the full view."
-          : "带分组标签的非管理员成员在经营总盘只看本组推进；管理员与未分组成员保持全局视图。"}
-      </p>
-    </div>
-  );
-}
-
-type MemberGoalProfileEditorProps = {
-  english: boolean;
-  membership: SettingsMembership;
-  pending: boolean;
-  updateMemberGoalProfile: TeamPermissionsCardProps["updateMemberGoalProfile"];
-};
-
-function parseGoalItems(value: string | null): string[] {
-  if (!value) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter(Boolean)
-      .slice(0, 10);
-  } catch {
-    return [];
-  }
-}
-
-function MemberGoalProfileEditor({
-  english,
-  membership,
-  pending,
-  updateMemberGoalProfile,
-}: MemberGoalProfileEditorProps) {
-  const [goalTitle, setGoalTitle] = useState(membership.goalTitle ?? "");
-  const [goalDescription, setGoalDescription] = useState(
-    membership.goalDescription ?? "",
-  );
-  const [goalItems, setGoalItems] = useState<string[]>(
-    parseGoalItems(membership.goalItemsJson),
-  );
-  const [jobResponsibilities, setJobResponsibilities] = useState(
-    membership.jobResponsibilities ?? "",
-  );
-
-  const updateGoalItem = (index: number, value: string) => {
-    setGoalItems((current) =>
-      current.map((item, itemIndex) => (itemIndex === index ? value : item)),
-    );
+  const { english, pending, memberships, activeMembershipRole, currentUserId, roleLabelsByLocale, rolePresetOptions } = options;
+  const t = (zh: string, en: string) => english ? en : zh;
+  const [modal, context] = Modal.useModal();
+  const [reset, setReset] = useState(false);
+  const [form] = Form.useForm<TeamPermissionsMemberDraft & { groupTag: string }>();
+  const owners = memberships.filter(item => item.role === "OWNER" && item.status === "ACTIVE");
+  const owner = owners.length === 1 ? owners[0] : undefined;
+  const canTransfer = activeMembershipRole === "ADMIN" && member.user.id !== currentUserId &&
+    member.status === "ACTIVE" && member.role !== "OWNER" && owner;
+  const protectedOwner = member.role === "OWNER" && options.activeOwnerCount <= 1;
+  const name = member.user.name;
+  const initial = {
+    name, email: member.loginIdentifier ?? member.user.email, title: member.title ?? "",
+    role: member.role, rolePresetKey: member.rolePresetKey ?? undefined, groupTag: member.groupTag ?? "",
   };
-
-  const removeGoalItem = (index: number) => {
-    setGoalItems((current) => current.filter((_, itemIndex) => itemIndex !== index));
-  };
-
-  const addGoalItem = () => {
-    setGoalItems((current) => (current.length >= 10 ? current : [...current, ""]));
-  };
-
-  const saveGoalProfile = () => {
-    updateMemberGoalProfile({
-      membershipId: membership.id,
-      goalTitle,
-      goalDescription,
-      goalItems,
-      jobResponsibilities,
+  const confirm = (transfer: boolean) => {
+    if (transfer && !canTransfer) return;
+    const cancelInvite = member.status === "INVITED";
+    modal.confirm({
+      centered: true, focusable: { autoFocusButton: "cancel" },
+      title: transfer ? t(`将工作区负责人转移给${name}？`, `Transfer ownership to ${name}?`)
+        : cancelInvite ? t(`取消对${name}的邀请？`, `Cancel the invitation for ${name}?`)
+        : t(`将${name}设为非活跃？`, `Deactivate ${name}?`),
+      content: transfer ? t(`原负责人${owner?.user.name}将变为管理员。`, `${owner?.user.name} will become an administrator.`)
+        : t("该成员将从机构与坐席中隐藏，历史记录保留。", "This member will be hidden from organizations and seats. History will be retained."),
+      cancelText: t("取消", "Cancel"), okButtonProps: { danger: !transfer },
+      okText: transfer ? t("确认转移", "Transfer ownership") : cancelInvite ? t("确认取消邀请", "Cancel invitation") : t("确认设为非活跃", "Deactivate"),
+      onOk: () => {
+        if (transfer && owner) options.transferOwnership(member.id, owner.id, close);
+        else if (!transfer) options.updateMemberLifecycle(member.id, "INACTIVE", close);
+      },
     });
   };
-
-  return (
-    <div
-      className="mt-3 space-y-3 rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface-subtle)] px-4 py-4"
-      data-testid={`member-goal-profile-${membership.id}`}
-    >
-      <p className="text-sm font-semibold text-[color:var(--foreground)]">
-        {english ? "Goal and responsibilities" : "目标与职责"}
-      </p>
-      <Input
-        value={goalTitle}
-        onChange={(event) => setGoalTitle(event.target.value)}
-        placeholder={english ? "Goal" : "目标"}
-        disabled={pending}
-      />
-      <Textarea
-        value={goalDescription}
-        onChange={(event) => setGoalDescription(event.target.value)}
-        placeholder={english ? "Goal description" : "目标描述"}
-        rows={3}
-        disabled={pending}
-      />
-      <div className="space-y-2">
-        <p className="text-xs font-medium text-[color:var(--muted-foreground)]">
-          {english ? "Specific goal items" : "具体目标内容"}
-        </p>
-        <p className="text-xs leading-5 text-[color:var(--muted-foreground)]">
-          {english
-            ? "Goal items support up to 10 entries and each entry keeps within 200 characters."
-            : "具体目标内容最多 10 条，每条不超过 200 字。"}
-        </p>
-        {goalItems.length ? (
-          goalItems.map((item, index) => (
-            <div key={`${membership.id}-goal-item-${index}`} className="flex items-center gap-2">
-              <Input
-                value={item}
-                onChange={(event) => updateGoalItem(index, event.target.value)}
-                placeholder={
-                  english
-                    ? `Goal item ${index + 1}`
-                    : `目标条目 ${index + 1}`
-                }
-                disabled={pending}
-              />
-              <Button
-                size="sm"
-                variant="ghost"
-                type="button"
-                disabled={pending}
-                onClick={() => removeGoalItem(index)}
-              >
-                {english ? "Remove" : "删除"}
-              </Button>
-            </div>
-          ))
-        ) : (
-          <p className="text-xs text-[color:var(--muted-foreground)]">
-            {english
-              ? "No goal item yet. Add your first item."
-              : "暂未设置具体目标内容，可先添加一条。"}
-          </p>
-        )}
-        <Button
-          size="sm"
-          type="button"
-          variant="outline"
-          disabled={pending || goalItems.length >= 10}
-          onClick={addGoalItem}
-        >
-          {english ? "Add goal item" : "添加目标条目"}
-        </Button>
+  return <>
+    {context}
+    <Divider className="!my-4" />
+    <strong>{t("基础信息", "Basic information")}</strong>
+    <Form form={form} layout="vertical" disabled={pending} initialValues={initial}
+      className="mt-3 grid grid-cols-1 gap-x-4 sm:grid-cols-2" autoComplete="off"
+      onFinish={values => {
+        const save = () => options.updateMemberBasics({
+          ...values, membershipId: member.id, expected: initial,
+          rolePresetKey: values.rolePresetKey || undefined, groupTag: values.groupTag ?? "",
+        }, close);
+        if (values.role !== member.role || values.email.trim() !== initial.email) {
+          modal.confirm({ title: t("确认修改登录信息或角色？", "Change sign-in details or role?"),
+            content: [values.email.trim() !== initial.email && t("登录标识变更后需重新登录。", "Changing the login requires signing in again."),
+              values.role !== member.role && roleLabelsByLocale[member.role] + " → " + roleLabelsByLocale[values.role]].filter(Boolean).join(" "),
+            okText:t("确认修改","Confirm"), cancelText:t("取消","Cancel"), onOk: save });
+        } else save();
+      }}>
+      <Form.Item name="name" label={t("姓名","Name")}><Input maxLength={40}/></Form.Item>
+      <Form.Item name="email" label={t("邮箱或手机号","Email or phone")} rules={[{required:true,whitespace:true,message:t("请输入邮箱或手机号","Enter email or phone")}]}>
+        <Input maxLength={191}/>
+      </Form.Item>
+      <Form.Item name="role" label={t("角色","Role")} required>
+        <Select disabled={pending || member.role === "OWNER" || member.user.id === currentUserId} options={Object.entries(roleLabelsByLocale)
+          .filter(([value]) => value !== "OWNER" || member.role === "OWNER").map(([value,label]) => ({value,label}))}/>
+      </Form.Item>
+      <Form.Item name="title" label={t("职位","Title")}><Input maxLength={60}/></Form.Item>
+      <Form.Item name="rolePresetKey" label={t("角色预设","Role preset")}>
+        <Select allowClear placeholder={t("未设置","Not set")} options={rolePresetOptions.map(({key,label})=>({value:key,label}))}/>
+      </Form.Item>
+      <Form.Item name="groupTag" label={t("分组标签","Group tag")}><Input maxLength={60} placeholder={t("留空则查看全部","Empty for all groups")}/></Form.Item>
+    </Form>
+    <Divider className="!mt-0 !mb-4"/>
+    <div className="flex items-center justify-between gap-2">
+      <div><strong>{t("登录密码","Sign-in password")}</strong>
+        <div className="text-xs text-[color:var(--muted-foreground)]">{t("重置后将撤销该成员的网页登录和桌面设备授权。","Resetting revokes browser sessions and desktop device access.")}</div>
       </div>
-      <Textarea
-        value={jobResponsibilities}
-        onChange={(event) => setJobResponsibilities(event.target.value)}
-        placeholder={english ? "Job responsibilities" : "岗位职责"}
-        rows={4}
-        disabled={pending}
-      />
-      <Button size="sm" type="button" disabled={pending} onClick={saveGoalProfile}>
-        {english ? "Save goal profile" : "保存目标与职责"}
-      </Button>
+      <AntButton type="link" aria-expanded={reset} onClick={()=>setReset(!reset)}>{reset?t("收起","Collapse"):t("重置密码","Reset password")}</AntButton>
     </div>
-  );
+    {reset && <div className="mt-2"><ResetMemberPanel inline english={english} membershipId={member.id}/></div>}
+    <Divider className="!my-4"/>
+    <div className="flex flex-wrap justify-between gap-3">
+      <div className="flex flex-wrap gap-2">
+        {member.status === "INACTIVE" ? <>
+          <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"ACTIVE",close)}>{t("恢复活跃","Restore active")}</AntButton>
+          {member.role !== "OWNER" && <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"INVITED",close)}>{t("恢复邀请","Restore invite")}</AntButton>}
+        </> : <AntButton danger disabled={pending || protectedOwner} onClick={()=>confirm(false)}>
+          {member.status === "INVITED" ? t("取消邀请","Cancel invite") : t("设为非活跃","Set inactive")}
+        </AntButton>}
+        {canTransfer && <AntButton disabled={pending} onClick={()=>confirm(true)}>{t("转移负责人","Transfer owner")}</AntButton>}
+      </div>
+      <div className="ml-auto flex gap-2">
+        <AntButton disabled={pending} onClick={close}>{t("取消","Cancel")}</AntButton>
+        <AntButton type="primary" loading={pending} onClick={()=>form.submit()}>{t("保存修改","Save changes")}</AntButton>
+      </div>
+    </div>
+  </>;
 }
+
 
 function normalizeBindingEmail(value: string | null | undefined): string {
   return value?.trim().toLowerCase() ?? "";
@@ -422,11 +303,11 @@ export function PermissionsRoleGuideCard({
 
 const subscribeToHydration = () => () => {};
 
-export function TeamPermissionsCard({
+export function TeamPermissionsCard(options: TeamPermissionsCardProps) {
+  const {
   managedReset = false,
   activationMemberIds = [],
-  activeMembershipRole,
-  activeOwnerCount,
+
   addMember,
   canManageConnectors,
   canManageMembers,
@@ -442,17 +323,11 @@ export function TeamPermissionsCard({
   roleLabelsByLocale,
   rolePresetOptions,
   setMemberDraft,
-  transferOwnership,
-  updateMemberGoalProfile,
-  updateMemberGroupTag,
-  updateMemberLifecycle,
-  updateMemberRole,
-}: TeamPermissionsCardProps) {
-  // The modal actions cannot handle clicks until the member table hydrates.
+  } = options;
   const credentialActionsReady = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const [managedOpen, setManagedOpen] = useState(false);
   const [credentialAction, setCredentialAction] = useState<{
-    kind: "reset" | "activate";
+    kind: "activate";
     member: SettingsMembership;
   } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -464,9 +339,9 @@ export function TeamPermissionsCard({
   const displayedMembers = memberships.filter(member =>
     (!memberRole || member.role === memberRole) &&
     (!memberStatus || member.status === memberStatus) &&
-    (!search || [member.user.name, member.user.email, member.groupTag, member.title]
+    (!search || [member.user.name, member.user.email, member.loginIdentifier, member.groupTag, member.title]
       .some(value => value?.toLocaleLowerCase().includes(search))),
-  );
+  ).sort((a,b) => Number(a.status === "INACTIVE") - Number(b.status === "INACTIVE"));
   const [addOpen, setAddOpen] = useState(false);
   const rolePresetTipId = useId();
   const [initialDraft, setInitialDraft] = useState(memberDraft);
@@ -793,9 +668,6 @@ export function TeamPermissionsCard({
     }
   };
 
-  const rolePresetLabel = (member: SettingsMembership) => member.rolePresetKey
-    ? rolePresetOptions.find(option => option.key === member.rolePresetKey)?.label ?? member.rolePresetKey
-    : null;
   const memberStatusLabels = {
     ACTIVE: english ? "Active" : "活跃",
     INVITED: english ? "Invited" : "待接受邀请",
@@ -804,120 +676,6 @@ export function TeamPermissionsCard({
   const memberTableComponents = useMemo(() => ({
     table: (props: ComponentPropsWithoutRef<"table">) => <table {...props} aria-label={membersTitle} />,
   }), [membersTitle]);
-
-  function renderMemberEditor(membership: SettingsMembership) {
-    const lastOwnerGuard = membership.role === "OWNER" && membership.status !== "INACTIVE" && activeOwnerCount <= 1;
-    const canTransferOwnership = activeMembershipRole === "OWNER" && membership.user.id !== currentUserId &&
-      membership.status === "ACTIVE" && membership.role !== "OWNER";
-    return (
-      <div className="space-y-4">
-        {lastOwnerGuard ? (
-          <p className="mt-2 text-xs font-medium text-[color:var(--status-warning-text)]">
-            {english
-              ? "Transfer ownership before moving the last active owner out of active posture."
-              : "在移出最后一个活跃负责人前，请先完成负责人转移。"}
-          </p>
-        ) : null}
-        {membership.role !== "OWNER" ? (
-          <Select virtual={false} value={membership.role} disabled={pending} onChange={(value) =>
-              updateMemberRole(
-                membership.id,
-                membership.role,
-                value as TeamPermissionsRole,
-              )
-            } aria-label={english ? "Role" : "角色"} data-testid={`membership-role-select-${membership.id}`} className="w-[180px]" options={[...((Object.entries(roleLabelsByLocale)
-                .filter(([value]) => value !== "OWNER")
-                .map(([value, label]) => (
-                  ({ value: value, label: label })
-                ))) ?? [])]} />
-        ) : (
-          <div className="theme-surface-chip rounded-full px-3 py-2 text-sm font-medium text-[color:var(--foreground)] ring-1 ring-[color:var(--border)]">
-            {roleLabelsByLocale[membership.role]}
-          </div>
-        )}
-        <MemberGoalProfileEditor
-          key={[
-            membership.id,
-            membership.goalTitle ?? "",
-            membership.goalDescription ?? "",
-            membership.goalItemsJson ?? "",
-            membership.jobResponsibilities ?? "",
-          ].join(":")}
-          english={english}
-          membership={membership}
-          pending={pending}
-          updateMemberGoalProfile={updateMemberGoalProfile}
-        />
-        <MemberGroupTagEditor
-          key={`${membership.id}:${membership.groupTag ?? ""}`}
-          english={english}
-          membership={membership}
-          pending={pending}
-          updateMemberGroupTag={updateMemberGroupTag}
-        />
-        <div className="flex flex-wrap justify-end gap-2">
-          {membership.status === "ACTIVE" ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pending || lastOwnerGuard}
-              onClick={() =>
-                updateMemberLifecycle(membership.id, "INACTIVE")
-              }
-            >
-              {english ? "Set inactive" : "设为非活跃"}
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pending}
-              onClick={() =>
-                updateMemberLifecycle(membership.id, "ACTIVE")
-              }
-            >
-              {english ? "Restore active" : "恢复活跃"}
-            </Button>
-          )}
-          {membership.status === "INVITED" ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={pending}
-              onClick={() =>
-                updateMemberLifecycle(membership.id, "INACTIVE")
-              }
-            >
-              {english ? "Cancel invite" : "取消邀请"}
-            </Button>
-          ) : null}
-          {membership.status === "INACTIVE" &&
-          membership.role !== "OWNER" ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={pending}
-              onClick={() =>
-                updateMemberLifecycle(membership.id, "INVITED")
-              }
-            >
-              {english ? "Restore invite" : "恢复邀请"}
-            </Button>
-          ) : null}
-          {canTransferOwnership ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={pending}
-              onClick={() => transferOwnership(membership.id)}
-            >
-              {english ? "Transfer owner" : "转移负责人"}
-            </Button>
-          ) : null}
-        </div>
-      </div>
-    );
-  }
 
   const memberColumns: TableColumnsType<SettingsMembership> = [
     {
@@ -945,21 +703,20 @@ export function TeamPermissionsCard({
         </Tag>
       ),
     },
-    ...(canManageMembers ? [{
-      key: "group", title: english ? "Group" : "分组",
-      render: (_: unknown, member: SettingsMembership) => member.groupTag || "—",
-    }] : []),
+    {
+      key: "joinedAt", title: english ? "Joined" : "加入时间",
+      render: (_, member) => member.status === "ACTIVE"
+        ? <span className="whitespace-nowrap">{formatPermissionDateLabel(member.joinedAt, english)}</span>
+        : "—",
+    },
     {
       key: "status", title: english ? "Status" : "状态",
       render: (_, member) => <AntBadge status={member.status === "ACTIVE" ? "success" : member.status === "INVITED" ? "warning" : "default"} text={memberStatusLabels[member.status]} />,
     },
     ...(canManageMembers ? [{
-      key: "actions", title: english ? "Actions" : "操作", align: "right" as const, width: activationMemberIds.length ? (english ? 410 : 320) : (english ? 265 : 220),
+      key: "actions", title: english ? "Actions" : "操作", align: "right" as const, width: activationMemberIds.length ? (english ? 290 : 220) : (english ? 145 : 120),
       render: (_: unknown, member: SettingsMembership) => (
         <div className="flex items-center justify-end gap-2 whitespace-nowrap">
-          <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "reset", member })}>
-            {english ? "Reset password" : "重置密码"}
-          </AntButton>
           {activationMemberIds.includes(member.id) && (
             <AntButton type="link" classNames={{ content: "text-[#1677ff]" }} disabled={!credentialActionsReady} onClick={() => setCredentialAction({ kind: "activate", member })}>
               {english ? "First activation" : "首次激活"}
@@ -1010,23 +767,6 @@ export function TeamPermissionsCard({
                   rowKey="id" components={memberTableComponents} columns={memberColumns} dataSource={displayedMembers}
                   pagination={false} scroll={{ x: 820 }}
                   locale={{ emptyText: english ? "No matching members." : "没有符合条件的成员。" }}
-                  expandable={{ expandedRowRender: member => (
-                    <dl className="grid gap-x-5 gap-y-2 py-1 sm:grid-cols-2">
-                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Email" : "邮箱"}</dt><dd className="break-all">{member.user.email}</dd></div>
-                      {(member.status === "ACTIVE" || rolePresetLabel(member)) && (
-                        <div className="space-y-1">
-                          {member.status === "ACTIVE" && (
-                            <div><dt className="inline text-[color:var(--muted-foreground)]">{english ? "Joined" : "加入时间"}</dt><dd className="ml-2 inline">{formatPermissionDateLabel(member.joinedAt, english)}</dd></div>
-                          )}
-                          {rolePresetLabel(member) && (
-                            <div><dt className="inline text-[color:var(--muted-foreground)]">{english ? "Role preset" : "角色预设"}</dt><dd className="ml-2 inline">{rolePresetLabel(member)}</dd></div>
-                          )}
-                        </div>
-                      )}
-                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Responsibilities" : "岗位职责"}</dt><dd className="whitespace-pre-wrap">{member.jobResponsibilities || "—"}</dd></div>
-                      <div><dt className="text-[color:var(--muted-foreground)]">{english ? "Member goal" : "成员目标"}</dt><dd className="whitespace-pre-wrap">{[member.goalTitle, member.goalDescription].filter(Boolean).join("\n") || "—"}</dd></div>
-                    </dl>
-                  ) }}
                 />
               </ConfigProvider>
             </>
@@ -1105,8 +845,8 @@ export function TeamPermissionsCard({
         </Modal>
       )}
       <Modal title={editingMember && (english ? `Edit member · ${editingMember.user.name}` : `编辑成员 · ${editingMember.user.name}`)}
-        open={canManageMembers && !!editingMember} footer={null} destroyOnHidden onCancel={() => setEditingId(null)}>
-        {editingMember && renderMemberEditor(editingMember)}
+        width={568} centered mask={{closable:false}} open={canManageMembers && !!editingMember} footer={null} destroyOnHidden onCancel={() => { if (!pending) setEditingId(null); }}>
+        {canManageMembers && editingMember && <MemberEditor key={editingMember.id} member={editingMember} options={options} close={()=>setEditingId(null)}/>}
       </Modal>
       {managedReset && canManageMembers && <Modal open={managedOpen} destroyOnHidden footer={null}
         title={english ? "Cross-workspace reset" : "跨工作区重置密码"} onCancel={() => setManagedOpen(false)}>
@@ -1114,13 +854,7 @@ export function TeamPermissionsCard({
       </Modal>}
       <Modal open={credentialAction !== null} destroyOnHidden footer={null}
         onCancel={() => setCredentialAction(null)}
-        title={credentialAction?.kind === "activate"
-          ? (english ? "First activation" : "成员首次激活")
-          : (english ? "Reset member password" : "重置成员密码")}>
-        {credentialAction?.kind === "reset" && (
-          <ResetMemberPanel english={english}
-            key={credentialAction.member.id} membershipId={credentialAction.member.id} />
-        )}
+        title={english ? "First activation" : "成员首次激活"}>
         {credentialAction?.kind === "activate" && (
           <MemberActivationAdmin fixedMember members={[{ id: credentialAction.member.id, email: credentialAction.member.user.email }]} />
         )}

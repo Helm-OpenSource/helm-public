@@ -376,6 +376,7 @@ const memberGroupTagSchema = z.object({
 });
 
 const ownershipTransferSchema = z.object({
+  ownerId: z.string().min(1),
   membershipId: z.string().min(1),
 });
 
@@ -907,14 +908,14 @@ function getMembershipLifecycleGuardMessage(
 }
 
 function getOwnershipTransferGuardMessage(
-  code: "OWNER_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED",
+  code: "ADMIN_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED",
   english: boolean,
 ) {
   switch (code) {
-    case "OWNER_REQUIRED":
+    case "ADMIN_REQUIRED":
       return english
-        ? "Only the current owner can transfer organization ownership."
-        : "只有当前负责人可以转移组织所有权。";
+        ? "Only administrators can transfer ownership."
+        : "只有管理员可以转移组织所有权。";
     case "SELF_TRANSFER_NOT_ALLOWED":
       return english ? "Choose another active member as the next owner." : "请选择另一位活跃成员作为新负责人。";
     case "TARGET_ALREADY_OWNER":
@@ -1699,82 +1700,144 @@ export async function updateMemberGroupTagAction(
   };
 }
 
-export async function transferOrganizationOwnershipAction(
-  input: z.infer<typeof ownershipTransferSchema>,
-) {
+const basicFields = z.object({
+  name: z.string().trim().max(40),
+  email: z.string().trim().min(1).max(191),
+  title: z.string().trim().max(60),
+  role: membershipRoleSchema.shape.nextRole,
+  groupTag: z.string().trim().max(60),
+  rolePresetKey: z.string().trim().min(1).max(96).optional(),
+});
+const editSchema = basicFields.extend({
+  membershipId: z.string().min(1),
+  expected: basicFields,
+});
+
+export async function updateMemberBasicsAction(input: z.input<typeof editSchema>) {
   const user = await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
-  const membership = await getCurrentMembership();
+  const english = workspace.defaultLocale === "en-US";
+  const fail = (zh: string, en: string) => ({ ok: false as const, error: english ? en : zh });
+  const parsed = editSchema.safeParse(input);
+  if (!parsed.success) return fail("请检查成员资料。", "Check member details.");
+  const data = parsed.data;
+  const { normalizedEmail, normalizedPhone } = resolveMemberIdentifier(data.email);
+  const stale = fail("成员资料已变化，请刷新后重试。", "Member details changed. Refresh and retry.");
+  const denied = fail("没有权限修改该成员。", "Cannot edit this member.");
+  const result = await db.$transaction(async tx => {
+    const actor = await tx.membership.findUnique({
+      where: { workspaceId_userId: { workspaceId: workspace.id, userId: user.id } },
+    });
+    if (!actor || actor.status !== "ACTIVE" || actor.accessScope || !canManageWorkspaceMembers(actor.role)) return denied;
+    const member = await tx.membership.findFirst({
+      where: { id: data.membershipId, workspaceId: workspace.id },
+      include: { user: { select: { id:true, name:true, email:true, phone:true } } },
+    });
+    if (!member || member.accessScope) return denied;
+    const account = member.user;
+    const phoneLogin = account.email.endsWith("@placeholder.helm.local") && !!account.phone;
+    const login = phoneLogin ? account.phone : account.email;
+    const old = data.expected;
+    if (old.name !== account.name.trim() || old.email !== login || old.role !== member.role ||
+        old.title !== (member.title ?? "").trim() || old.groupTag !== (member.groupTag ?? "").trim() ||
+        old.rolePresetKey !== (member.rolePresetKey ?? undefined)) return stale;
+    const identityChange = data.email !== login;
+    const name = data.name || account.name;
+    const presetChanged = data.rolePresetKey !== old.rolePresetKey;
+    const roleChanged = member.role !== data.role;
+    if (roleChanged && (member.role === "OWNER" || data.role === "OWNER" || account.id === user.id)) return denied;
+    if (presetChanged && data.rolePresetKey && !getWorkspaceRolePresetDefinition(data.rolePresetKey, workspace.configuration)) {
+      return fail("请选择有效的角色预设。", "Choose a valid role preset.");
+    }
+    if (identityChange || name !== account.name) {
+      if (await tx.membership.count({ where: { userId: account.id } }) !== 1) {
+        return fail("共享账号的姓名和登录标识需统一管理。", "Shared accounts require central identity management.");
+      }
+      if (identityChange && (actor.role !== "OWNER" && (actor.role !== "ADMIN" || member.role === "OWNER" || member.role === "ADMIN"))) return denied;
+      if (identityChange && ((!normalizedEmail && !normalizedPhone) || normalizedEmail?.endsWith("@placeholder.helm.local"))) {
+        return fail("请填写有效的邮箱或手机号。", "Enter a valid email or phone.");
+      }
+      // Keep a real secondary phone when changing one real email to another.
+      const phone = normalizedPhone ?? (phoneLogin ? null : account.phone);
+      const email = normalizedEmail ?? (normalizedPhone ? buildPhonePlaceholderEmail(normalizedPhone) : account.email);
+      await tx.user.update({where: {id: account.id}, data: {
+        name,
+        ...(identityChange ? {
+          email, phone, emailVerifiedAt: null, ...(phone !== account.phone ? {phoneVerifiedAt:null} : {}),
+        } : {}),
+      }});
+      if (identityChange) await tx.authSession.updateMany({
+        where: { userId: account.id, revokedAt: null }, data: { revokedAt: new Date() },
+      });
+    }
+    await tx.membership.update({
+      where: { id: member.id },
+      data: {
+        role: data.role, title: data.title || null, groupTag: data.groupTag || null,
+        rolePresetKey: data.rolePresetKey ?? null,
+      },
+    });
+    await writeAuditLog({
+      workspaceId: workspace.id, userId: user.id, actor: user.name, actorType: ActorType.USER,
+      actionType: "ORGANIZATION_MEMBER_BASICS_UPDATED", targetType: "Membership", targetId: member.id,
+      summary: english ? "Updated member details" : "更新成员基础信息",
+      payload: { identityChange, presetChanged, previousRole: member.role, nextRole: data.role },
+      sourcePage: "/settings",
+    }, { client: tx });
+    return { ok: true as const };
+  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+    if (error && typeof error === "object" && "code" in error) {
+      if (error.code === "P2002") return fail("该邮箱或手机号已被占用。","Email or phone already in use.");
+      if (error.code === "P2034") return stale;
+    }
+    return fail("更新结果未确认，请刷新核对。","Update unconfirmed. Refresh to check.");
+  });
+  if (result.ok) revalidatePath("/settings");
+  return result;
+}
+
+export async function transferOrganizationOwnershipAction(input: z.infer<typeof ownershipTransferSchema>) {
+  const user = await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
   const english = workspace.defaultLocale === "en-US";
   const parsed = ownershipTransferSchema.safeParse(input);
-
-  if (!parsed.success) {
-    return { ok: false, error: english ? "Invalid ownership transfer target" : "所有权转移参数错误" };
+  const invalid = { ok:false as const, error:english ? "Check the current owner and target." : "请刷新核对当前负责人和接任人。" };
+  if (!parsed.success) return invalid;
+  const workspaceId = workspace.id;
+  const result = await db.$transaction(async tx => {
+    const actor = await tx.membership.findUnique({ where: { workspaceId_userId: {workspaceId, userId:user.id} } });
+    if (!actor || actor.status !== "ACTIVE" || actor.accessScope || actor.role !== "ADMIN") return invalid;
+    const target = await tx.membership.findFirst({
+      where: { workspaceId, id:parsed.data.membershipId, accessScope:null },
+      include: { user: { select: {id:true} } },
+    });
+    if (!target?.user) return invalid;
+    const guard = validateOwnershipTransfer({
+      actorRole:actor.role, actorUserId:user.id, targetRole:target.role, targetStatus:target.status, targetUserId:target.userId,
+    });
+    if (!guard.ok) return { ok:false as const, error:getOwnershipTransferGuardMessage(guard.code, english) };
+    const owners = await tx.membership.findMany({ where:{ workspaceId, role:"OWNER", status:"ACTIVE" }, take:2 });
+    if (owners.length !== 1 || owners[0].id !== parsed.data.ownerId) return invalid;
+    const owner = owners[0];
+    await tx.membership.update({ where:{id:owner.id}, data:{role:"ADMIN"} });
+    await tx.membership.update({ where:{id:target.id}, data:{role:"OWNER"} });
+    await writeAuditLog({
+      workspaceId, userId:user.id, actor:user.name, actorType:ActorType.USER,
+      actionType:"ORGANIZATION_OWNERSHIP_TRANSFERRED", targetType:"Membership", targetId:target.id,
+      summary: english ? "Transferred ownership" : "已转移组织所有权",
+      payload:{previousOwnerUserId:owner.userId, nextOwnerUserId:target.userId, previousOwnerRoleAfterTransfer:WorkspaceRole.ADMIN},
+      sourcePage:"/settings",
+    }, { client:tx });
+    return {ok:true as const};
+  }, { isolationLevel:"Serializable" }).catch(() => ({
+    ok:false as const, error:english ? "Transfer unconfirmed. Refresh to check." : "转移结果未确认，请刷新核对。",
+  }));
+  if (result.ok) {
+    revalidatePath("/settings");
+    revalidatePath("/dashboard");
+    revalidatePath("/setup");
   }
-
-  const targetMembership = await findFirstMembershipWithExistingUser({
-    where: {
-      id: parsed.data.membershipId,
-      workspaceId: workspace.id,
-    },
-  });
-
-  if (!targetMembership) {
-    return { ok: false, error: english ? "Team member not found" : "没有找到该团队成员" };
-  }
-
-  const guard = validateOwnershipTransfer({
-    actorRole: membership.role,
-    actorUserId: membership.userId,
-    targetUserId: targetMembership.userId,
-    targetRole: targetMembership.role,
-    targetStatus: targetMembership.status,
-  });
-
-  if (!guard.ok) {
-    return { ok: false, error: getOwnershipTransferGuardMessage(guard.code, english) };
-  }
-
-  await db.$transaction([
-    db.membership.update({
-      where: { id: targetMembership.id },
-      data: {
-        role: WorkspaceRole.OWNER,
-        status: MembershipStatus.ACTIVE,
-      },
-    }),
-    db.membership.update({
-      where: { id: membership.id },
-      data: {
-        role: WorkspaceRole.ADMIN,
-      },
-    }),
-  ]);
-
-  await writeAuditLog({
-    workspaceId: workspace.id,
-    userId: user.id,
-    actor: user.name,
-    actorType: ActorType.USER,
-    actionType: "ORGANIZATION_OWNERSHIP_TRANSFERRED",
-    targetType: "Membership",
-    targetId: targetMembership.id,
-    summary: english
-      ? `Transferred ownership to ${targetMembership.user.email}`
-      : `已将组织所有权转移给 ${targetMembership.user.email}`,
-    payload: {
-      previousOwnerUserId: membership.userId,
-      nextOwnerUserId: targetMembership.userId,
-      previousOwnerRoleAfterTransfer: WorkspaceRole.ADMIN,
-    },
-    sourcePage: "/settings",
-  });
-
-  revalidatePath("/settings");
-  revalidatePath("/dashboard");
-  revalidatePath("/setup");
-
-  return { ok: true };
+  return result;
 }
 
 export async function switchOrganizationAction(input: z.infer<typeof switchWorkspaceSchema>) {
