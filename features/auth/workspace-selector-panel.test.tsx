@@ -70,3 +70,26 @@ it("uses original workspace names inside an organization when the provider omits
   expect(screen.getByText("North workspace")).toBeTruthy();
   expect(screen.getByText("South workspace")).toBeTruthy();
 });
+
+it.each([
+  ["ACTIVE", "enterprise"],
+  ["INVITED", "unit-a"],
+] as const)("offers a single entry with a %s primary workspace", async (status, expected) => {
+  mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/dashboard" });
+  const common = { workspaceName: "Company", roleLabel: "Member", status: "ACTIVE" as const };
+  const choices = await labelLoginWorkspaceChoices([
+    { ...common, workspaceId: "unit-a" },
+    { ...common, workspaceId: "unit-b" },
+    { ...common, workspaceId: "enterprise", status },
+  ], "member", "zh-CN", async ({ workspaceIds }) => workspaceIds.map(workspaceId => ({
+    workspaceId, organizationKey: "company", title: "公司",
+    organizationEntry: workspaceId === "enterprise" ? "primary" as const : "unit" as const,
+    detail: workspaceId === "enterprise" ? "总部" : workspaceId,
+  })));
+  render(<WorkspaceSelectorPanel locale="zh-CN" organizations={groupLoginWorkspaceChoices(choices)} />);
+  expect(screen.getAllByRole("button")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "进入该组织" }));
+  await waitFor(() => expect(mocks.push).toHaveBeenCalledWith("/dashboard"));
+  expect(mocks.choose.mock.calls[0][0].workspaceId).toBe(expected);
+  expect(choices).toHaveLength(3);
+});

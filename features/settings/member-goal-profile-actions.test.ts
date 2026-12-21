@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
+  transaction: vi.fn(),
   requireCurrentUser: vi.fn(),
   getCurrentWorkspace: vi.fn(),
   getCurrentMembership: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock("@/lib/auth/membership-with-user", () => ({
 
 vi.mock("@/lib/db", () => ({
   db: {
+    $transaction: mocks.transaction,
     membership: {
       findUnique: mocks.findUniqueMembership,
       update: mocks.updateMembership,
@@ -66,6 +68,8 @@ vi.mock("@/lib/billing/foundation", () => ({
 }));
 
 import {
+  updateMemberBasicsAction,
+  transferOrganizationOwnershipAction,
   createOrganizationAction,
   switchOrganizationAction,
   updateOrganizationMemberGoalProfileAction,
@@ -220,5 +224,82 @@ describe("governed organization creation", () => {
       expect(mocks.requireCurrentUser).not.toHaveBeenCalled();
       expect(mocks.getCurrentWorkspace).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
+  });
+});
+
+describe("member editor transactions", () => {
+  const expected = {name:"Test", email:"test@example.com", role:"MEMBER" as const, groupTag:"",title:""};
+  const edit = {...expected, expected, membershipId:"target", groupTag:"A", title:"Agent", name:"New"};
+  const target = {id:"target", userId:"u2",role:"MEMBER",status:"ACTIVE",user:{id:"u2",name:"Test",email:expected.email}};
+  const actor = {id:"admin",role:"ADMIN",status:"ACTIVE"};
+  const owner = {id:"owner",userId:"u0"};
+  const transfer = {membershipId:"target",ownerId:"owner"};
+  const tx = {
+    membership:{findUnique:vi.fn(),findFirst:vi.fn(),findMany:vi.fn(),count:vi.fn(),update:vi.fn()},
+    user:{update:vi.fn()}, authSession:{updateMany:vi.fn()},
+  };
+  beforeEach(()=>{
+    vi.clearAllMocks();
+    mocks.requireCurrentUser.mockResolvedValue({id:"u1",name:"Admin"});
+    mocks.getCurrentWorkspace.mockResolvedValue({id:"ws"});
+    mocks.canManageWorkspaceMembers.mockReturnValue(true);
+    mocks.transaction.mockImplementation(fn=>fn(tx));
+    tx.membership.findUnique.mockResolvedValue(actor);
+    tx.membership.findFirst.mockResolvedValue(target);
+    tx.membership.findMany.mockResolvedValue([owner]);
+    tx.membership.count.mockResolvedValue(1);
+  });
+  it("writes identity, membership and audit together without overwriting goals",async()=>{
+    expect(await updateMemberBasicsAction({...edit,email:"new@example.org"})).toEqual({ok:true});
+    expect(tx.user.update).toHaveBeenCalledWith({where:{id:"u2"},data:expect.objectContaining({name:"New",email:"new@example.org",emailVerifiedAt:null})});
+    expect(tx.membership.update).toHaveBeenCalledWith({where:{id:"target"},data:{role:"MEMBER",title:"Agent",groupTag:"A",rolePresetKey:null}});
+    expect(tx.authSession.updateMany).toHaveBeenCalledOnce();
+    expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.any(Object),{client:tx});
+  });
+  it.each(["ADMIN", "OWNER"] as const)("blocks ADMIN login edits for %s before any writes", async role => {
+    tx.membership.findFirst.mockResolvedValue({ ...target, role });
+    const input = { ...edit, role, expected: { ...expected, role }, email: "new@example.org" };
+    expect((await updateMemberBasicsAction(input)).ok).toBe(false);
+    expect(tx.user.update).not.toHaveBeenCalled();
+    expect(tx.authSession.updateMany).not.toHaveBeenCalled();
+    expect(tx.membership.update).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+  it("allows OWNER to edit an ADMIN login and only audits masked identifiers", async () => {
+    tx.membership.findUnique.mockResolvedValue({ ...actor, role: "OWNER" });
+    tx.membership.findFirst.mockResolvedValue({ ...target, role: "ADMIN" });
+    const role = "ADMIN" as const;
+    const email = "+15550100002";
+    expect((await updateMemberBasicsAction({ ...edit, role, expected: { ...expected, role }, email })).ok).toBe(true);
+    const audit = mocks.writeAuditLog.mock.calls[0][0];
+    expect(audit.payload).toMatchObject({ targetUserId: "u2", previousLogin: "t***@***", nextLogin: "***02" });
+    expect(JSON.stringify(audit)).not.toContain(expected.email);
+    expect(JSON.stringify(audit)).not.toContain(email);
+  });
+  it("rejects stale, shared and direct owner changes before writing",async()=>{
+    expect((await updateMemberBasicsAction({...edit,expected:{...expected,name:"old"}})).ok).toBe(false);
+    expect((await updateMemberBasicsAction({...edit,role:"OWNER"})).ok).toBe(false);
+    tx.membership.count.mockResolvedValue(2);
+    expect((await updateMemberBasicsAction(edit)).ok).toBe(false);
+    expect(tx.user.update).not.toHaveBeenCalled();
+    expect(tx.membership.update).not.toHaveBeenCalled();
+  });
+  it("protects a secondary phone when editing a dual-identifier account", async () => {
+    tx.membership.findFirst.mockResolvedValue({...target,user:{...target.user,phone:"+15550100001"}});
+    expect((await updateMemberBasicsAction({...edit,email:"+15550100002"})).ok).toBe(false);
+    expect(tx.user.update).not.toHaveBeenCalled();
+    expect((await updateMemberBasicsAction({...edit,email:"updated@example.test"})).ok).toBe(true);
+    expect(tx.user.update.mock.calls[0][0].data.phone).toBe("+15550100001");
+  });
+  it("demotes the actual owner, never the acting administrator",async()=>{
+    expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(true);
+    expect(tx.membership.update.mock.calls).toEqual([[{where:{id:"owner"},data:{role:"ADMIN"}}],[{where:{id:"target"},data:{role:"OWNER"}}]]);
+  });
+  it("fails closed on stale owner, inactive actor, restricted target or ambiguous ownership",async()=>{
+    tx.membership.findUnique.mockResolvedValueOnce({...actor,status:"INACTIVE"});
+    tx.membership.findFirst.mockResolvedValueOnce(null);
+    tx.membership.findMany.mockResolvedValueOnce([{id:"another"}]).mockResolvedValueOnce([owner,owner]);
+    for(let i=0;i<4;i++) expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(false);
+    expect(tx.membership.update).not.toHaveBeenCalled();
   });
 });
