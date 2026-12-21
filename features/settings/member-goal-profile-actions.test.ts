@@ -256,6 +256,26 @@ describe("member editor transactions", () => {
     expect(tx.authSession.updateMany).toHaveBeenCalledOnce();
     expect(mocks.writeAuditLog).toHaveBeenCalledWith(expect.any(Object),{client:tx});
   });
+  it.each(["ADMIN", "OWNER"] as const)("blocks ADMIN login edits for %s before any writes", async role => {
+    tx.membership.findFirst.mockResolvedValue({ ...target, role });
+    const input = { ...edit, role, expected: { ...expected, role }, email: "new@example.org" };
+    expect((await updateMemberBasicsAction(input)).ok).toBe(false);
+    expect(tx.user.update).not.toHaveBeenCalled();
+    expect(tx.authSession.updateMany).not.toHaveBeenCalled();
+    expect(tx.membership.update).not.toHaveBeenCalled();
+    expect(mocks.writeAuditLog).not.toHaveBeenCalled();
+  });
+  it("allows OWNER to edit an ADMIN login and only audits masked identifiers", async () => {
+    tx.membership.findUnique.mockResolvedValue({ ...actor, role: "OWNER" });
+    tx.membership.findFirst.mockResolvedValue({ ...target, role: "ADMIN" });
+    const role = "ADMIN" as const;
+    const email = "+15550100002";
+    expect((await updateMemberBasicsAction({ ...edit, role, expected: { ...expected, role }, email })).ok).toBe(true);
+    const audit = mocks.writeAuditLog.mock.calls[0][0];
+    expect(audit.payload).toMatchObject({ targetUserId: "u2", previousLogin: "t***@***", nextLogin: "***02" });
+    expect(JSON.stringify(audit)).not.toContain(expected.email);
+    expect(JSON.stringify(audit)).not.toContain(email);
+  });
   it("rejects stale, shared and direct owner changes before writing",async()=>{
     expect((await updateMemberBasicsAction({...edit,expected:{...expected,name:"old"}})).ok).toBe(false);
     expect((await updateMemberBasicsAction({...edit,role:"OWNER"})).ok).toBe(false);

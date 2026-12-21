@@ -1713,6 +1713,12 @@ const editSchema = basicFields.extend({
   expected: basicFields,
 });
 
+function maskMemberLogin(value: string | null | undefined) {
+  if (!value || value.endsWith("@placeholder.helm.local")) return null;
+  if (value.includes("@")) return value.indexOf("@") > 1 ? value[0] + "***@***" : "***@***";
+  return /^\+?\d{7,}$/.test(value) ? "***" + value.slice(-2) : "***";
+}
+
 export async function updateMemberBasicsAction(input: z.input<typeof editSchema>) {
   const user = await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
@@ -1784,7 +1790,13 @@ export async function updateMemberBasicsAction(input: z.input<typeof editSchema>
       workspaceId: workspace.id, userId: user.id, actor: user.name, actorType: ActorType.USER,
       actionType: "ORGANIZATION_MEMBER_BASICS_UPDATED", targetType: "Membership", targetId: member.id,
       summary: english ? "Updated member details" : "更新成员基础信息",
-      payload: { identityChange, presetChanged, previousRole: member.role, nextRole: data.role },
+      payload: {
+        targetUserId: account.id, identityChange, presetChanged, previousRole: member.role, nextRole: data.role,
+        ...(identityChange ? {
+          previousLogin: maskMemberLogin(login),
+          nextLogin: maskMemberLogin(normalizedEmail ?? normalizedPhone),
+        } : {}),
+      },
       sourcePage: "/settings",
     }, { client: tx });
     return { ok: true as const };
