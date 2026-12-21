@@ -264,6 +264,13 @@ describe("member editor transactions", () => {
     expect(tx.user.update).not.toHaveBeenCalled();
     expect(tx.membership.update).not.toHaveBeenCalled();
   });
+  it("protects a secondary phone when editing a dual-identifier account", async () => {
+    tx.membership.findFirst.mockResolvedValue({...target,user:{...target.user,phone:"+15550100001"}});
+    expect((await updateMemberBasicsAction({...edit,email:"+15550100002"})).ok).toBe(false);
+    expect(tx.user.update).not.toHaveBeenCalled();
+    expect((await updateMemberBasicsAction({...edit,email:"updated@example.test"})).ok).toBe(true);
+    expect(tx.user.update.mock.calls[0][0].data.phone).toBe("+15550100001");
+  });
   it("demotes the actual owner, never the acting administrator",async()=>{
     expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(true);
     expect(tx.membership.update.mock.calls).toEqual([[{where:{id:"owner"},data:{role:"ADMIN"}}],[{where:{id:"target"},data:{role:"OWNER"}}]]);

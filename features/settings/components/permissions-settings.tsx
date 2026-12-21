@@ -136,10 +136,11 @@ function MemberEditor({ member, options, close }: {
     member.status === "ACTIVE" && member.role !== "OWNER" && owner;
   const protectedOwner = member.role === "OWNER" && options.activeOwnerCount <= 1;
   const name = member.user.name;
-  const initial = {
+  // Ant Form keeps its initial values across refreshes. Keep the comparison version with them.
+  const [initial] = useState(() => ({
     name, email: member.loginIdentifier ?? member.user.email, title: member.title ?? "",
     role: member.role, rolePresetKey: member.rolePresetKey ?? undefined, groupTag: member.groupTag ?? "",
-  };
+  }));
   const confirm = (transfer: boolean) => {
     if (transfer && !canTransfer) return;
     const cancelInvite = member.status === "INVITED";
@@ -169,10 +170,10 @@ function MemberEditor({ member, options, close }: {
           ...values, membershipId: member.id, expected: initial,
           rolePresetKey: values.rolePresetKey || undefined, groupTag: values.groupTag ?? "",
         }, close);
-        if (values.role !== member.role || values.email.trim() !== initial.email) {
+        if (values.role !== initial.role || values.email.trim() !== initial.email) {
           modal.confirm({ title: t("确认修改登录信息或角色？", "Change sign-in details or role?"),
             content: [values.email.trim() !== initial.email && t("登录标识变更后需重新登录。", "Changing the login requires signing in again."),
-              values.role !== member.role && roleLabelsByLocale[member.role] + " → " + roleLabelsByLocale[values.role]].filter(Boolean).join(" "),
+              values.role !== initial.role && roleLabelsByLocale[initial.role] + " → " + roleLabelsByLocale[values.role]].filter(Boolean).join(" "),
             okText:t("确认修改","Confirm"), cancelText:t("取消","Cancel"), onOk: save });
         } else save();
       }}>

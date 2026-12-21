@@ -1757,6 +1757,9 @@ export async function updateMemberBasicsAction(input: z.input<typeof editSchema>
       if (identityChange && ((!normalizedEmail && !normalizedPhone) || normalizedEmail?.endsWith("@placeholder.helm.local"))) {
         return fail("请填写有效的邮箱或手机号。", "Enter a valid email or phone.");
       }
+      if (identityChange && normalizedPhone && account.phone && !phoneLogin) {
+        return fail("该账号已绑定邮箱和手机号，在此只能修改邮箱。", "This account has both identifiers. Only its email can be changed here.");
+      }
       // Keep a real secondary phone when changing one real email to another.
       const phone = normalizedPhone ?? (phoneLogin ? null : account.phone);
       const email = normalizedEmail ?? (normalizedPhone ? buildPhonePlaceholderEmail(normalizedPhone) : account.email);

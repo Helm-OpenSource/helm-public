@@ -223,6 +223,19 @@ describe("team permissions member goal profile", () => {
     expect(screen.queryByText("转移负责人")).toBeNull();
   });
 
+  it("keeps the original comparison values after a refresh of the same member", async () => {
+    const save = vi.fn();
+    const props = { ...baseProps, canManageMembers: true, updateMemberBasics: save };
+    const { rerender } = render(<TeamPermissionsCard {...props} />);
+    await userEvent.click(screen.getByText("编辑成员"));
+    const member = props.memberships[0];
+    await userEvent.type(screen.getByLabelText("职位"), "A");
+    rerender(<TeamPermissionsCard {...props} memberships={[{ ...member, title:"New title" }]} />);
+    await userEvent.click(screen.getByText("保存修改"));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0][0]).toMatchObject({title: member.title + "A", expected:{title: member.title}});
+  });
+
   it("sorts inactive members last and confirms both actions before dispatch", async () => {
     const owner = baseProps.memberships[0];
     const member = { ...owner, id: "target", role: "MEMBER" as const, user: { ...owner.user, id: "target-user", name: "张三" } };
