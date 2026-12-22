@@ -12,6 +12,7 @@ import type { CaioLayeredJudgement } from "@/lib/caio-inference/layered-judgemen
 import { bytesHash, DASHSCOPE_USAGE_SOURCE, USAGE_SOURCE, type UsageEvidence } from "./trusted-usage-evidence";
 import { authorityHash, canonicalAuthorityJson, computeMaximumCharge } from "./trusted-spend-authority";
 import { createRegisteredGovernedSpendAuthority, issuerGrantHash } from "./trusted-spend-authority-prisma";
+import { reserveSpendInTransaction } from "./spend-reservation-prisma-store";
 import {
   MembershipStatus,
   ActorType,
@@ -385,6 +386,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     endpointFingerprint?: string;
     primaryRegistration?: GovernedModelAdapterRegistration;
     primaryRoute?: Partial<TenantModelRoute>;
+    /** Cost currency of both routes: a fallback must price in its primary's currency. */
+    costCurrency?: "USD" | "CNY";
   } = {}) {
     assertIsolatedDatabaseTarget();
     const now = new Date();
@@ -499,6 +502,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       ...(options.primaryMaxOutputTokens
         ? { maxOutputTokens: options.primaryMaxOutputTokens } : {}),
       ...(options.primaryMaxConcurrency ? { maxConcurrency: options.primaryMaxConcurrency } : {}),
+      ...(options.costCurrency ? { costCurrency: options.costCurrency } : {}),
       ...options.primaryRoute,
     });
     const primaryReadiness = readiness({
@@ -522,6 +526,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         maxCostUsdMicros: 50_000,
         maxLatencyMs: 10_000,
         maxConcurrency: 1,
+        ...(options.costCurrency ? { costCurrency: options.costCurrency } : {}),
       },
     );
     const fallbackReadiness = readiness({
@@ -2641,6 +2646,80 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     } finally { transaction.mockRestore();await restricted.$disconnect(); }
   });
 
+  it("charges a CNY route only in CNY: claim, terminal, replay, unknown and the month's currency", async () => {
+    await initializeFixture(`cny-store-${suffix}`, { costCurrency: "CNY" });
+    const cnyAuthority: GovernedSpendAuthority = { ...syntheticSpendAuthority, resolveDispatch: async (input) => {
+      const resolved = await syntheticSpendAuthority.resolveDispatch(input);
+      return { ...resolved, quote: { ...resolved.quote, budgetCurrency: "CNY", providerCurrency: "CNY" } };
+    } };
+    const ledgerCount = () => db.lLMSpendLedgerEntry.count({ where: { workspaceId } });
+    // A USD quote on a CNY route: the cap is in CNY, so the claim refuses before reserving.
+    const usdQuoted = await prepareAllowed(`cny-store-usd-${suffix}`);
+    await expect(actualClaimModelRouteDispatch({ authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: syntheticSpendAuthority,
+      workspaceId, decisionId: usdQuoted.decision.decisionId, gatewayRef: "gateway:cny-store", runtime: runtimeDescriptor(new Date()),
+    })).rejects.toThrow("spend_quote_route_or_policy_mismatch");
+    expect(await ledgerCount()).toBe(0);
+
+    const prepared = await prepareAllowed(`cny-store-${suffix}`);
+    const claim = await actualClaimModelRouteDispatch({ authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyAuthority, workspaceId,
+      decisionId: prepared.decision.decisionId, gatewayRef: "gateway:cny-store", runtime: runtimeDescriptor(new Date()) });
+    const reserved = await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: claim.providerIdempotencyKey } } });
+    expect(reserved).toMatchObject({ state: "reserved", budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null });
+    const counterKey = { workspaceId_periodKey: { workspaceId, periodKey: reserved.periodKey } };
+    expect((await db.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey })).budgetCurrency).toBe("CNY");
+
+    const finished = new Date();
+    const terminal: Parameters<typeof actualRecordModelEgressTerminalReceipt>[0] = { authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyAuthority, workspaceId, decisionId: prepared.decision.decisionId,
+      gatewayRef: "gateway:cny-store", dispatchClaimHash: claim.claimHash, idempotencyKey: "terminal:cny-store", outcome: "success" as const,
+      resolutionSource: "invoke" as const, requestDisposition: "accepted" as const, providerRequestRefHash: HASH_C, finishedAt: finished,
+      latencyMs: 1, promptTokens: 10, completionTokens: 10, ...LOW_COST_EVIDENCE, costBand: "low" as const, errorCode: null, recordedAt: finished };
+    // A USD cost on a CNY route is refused; nothing is recorded and the reservation stays open.
+    await expect(actualRecordModelEgressTerminalReceipt(terminal)).rejects.toThrow("terminal_cost_currency_route_mismatch");
+    expect(await db.modelEgressReceipt.count({ where: { decisionId: prepared.decision.decisionId, sequence: 2 } })).toBe(0);
+    expect((await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { id: reserved.id } })).state).toBe("reserved");
+
+    const recorded = await actualRecordModelEgressTerminalReceipt({ ...terminal, costCurrency: "CNY" });
+    expect(recorded).toMatchObject({ replayed: false, spendOutcome: "settled" });
+    expect(recorded.receipt).toMatchObject({ costCurrency: "CNY", actualCostUsdMicros: LOW_COST_EVIDENCE.actualCostUsdMicros });
+    expect(await db.modelEgressReceipt.findFirstOrThrow({ where: { decisionId: prepared.decision.decisionId, sequence: 2 } }))
+      .toMatchObject({ costCurrency: "CNY", actualCostUsdMicros: LOW_COST_EVIDENCE.actualCostUsdMicros });
+    expect(await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { id: reserved.id } }))
+      .toMatchObject({ state: "settled", observedActualMicros: BigInt(LOW_COST_EVIDENCE.actualCostUsdMicros) });
+    expect((await db.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey })).settledMicros)
+      .toBe(BigInt(LOW_COST_EVIDENCE.actualCostUsdMicros));
+    // Replay: the same CNY input replays; the same key in another currency is refused, never a second receipt.
+    expect(await actualRecordModelEgressTerminalReceipt({ ...terminal, costCurrency: "CNY" })).toMatchObject({ replayed: true });
+    await expect(actualRecordModelEgressTerminalReceipt(terminal)).rejects.toThrow("terminal_cost_currency_route_mismatch");
+    await expect(actualRecordModelEgressTerminalReceipt({ ...terminal, costCurrency: "CNY", actualCostUsdMicros: LOW_COST_EVIDENCE.actualCostUsdMicros + 1 }))
+      .rejects.toThrow("terminal_receipt_idempotency_conflict");
+    expect(await db.modelEgressReceipt.count({ where: { decisionId: prepared.decision.decisionId, sequence: 2 } })).toBe(1);
+
+    // Result unknown: the bound is held in CNY.
+    const unknownDecision = await prepareAllowed(`cny-store-unknown-${suffix}`);
+    const unknownClaim = await actualClaimModelRouteDispatch({ authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyAuthority, workspaceId,
+      decisionId: unknownDecision.decision.decisionId, gatewayRef: "gateway:cny-store", runtime: runtimeDescriptor(new Date()) });
+    expect(await markModelEgressSpendUnknown({ authority: GOVERNED_GATEWAY_AUTHORITY, workspaceId, decisionId: unknownDecision.decision.decisionId,
+      gatewayRef: "gateway:cny-store", dispatchClaimHash: unknownClaim.claimHash })).toBe("unknown");
+    const unknownLedger = await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: unknownClaim.providerIdempotencyKey } } });
+    expect(unknownLedger).toMatchObject({ state: "unknown", budgetCurrency: "CNY" });
+    expect(await db.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey }))
+      .toMatchObject({ budgetCurrency: "CNY", unknownBoundMicros: unknownLedger.maximumChargeMicros, unknownCalls: 1 });
+
+    // A stray USD row in this CNY month: the store refuses to reserve it and the database refuses to write it.
+    const strayRef = `stray-usd:${suffix}`;
+    expect(await db.$transaction((tx) => reserveSpendInTransaction(tx, {
+      contractVersion: 2, operationRef: strayRef, quoteRef: strayRef, quoteHash: reserved.quoteHash!, maximumChargeMicros: BigInt(1),
+      budgetCurrency: "USD", providerCurrency: "USD", priceBookRef: reserved.priceBookRef!, priceBookVersion: reserved.priceBookVersion!,
+      priceBookHash: reserved.priceBookHash!, fxSnapshotRef: null, fxSnapshotHash: null, policyApprovalRef: reserved.policyApprovalRef!,
+      workspaceId, periodKey: reserved.periodKey, periodPolicyVersion: reserved.periodPolicyVersion, budgetConfigVersion: reserved.budgetConfigVersion!,
+      attemptRef: strayRef, budgetMode: "unlimited", budgetLimitMicros: null, provider: reserved.provider, model: reserved.model,
+      expiresAt: reserved.expiresAt, provenanceState: "complete" }))).toBe("period_currency_conflict");
+    const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...row } = reserved;
+    await expect(db.lLMSpendLedgerEntry.create({ data: { ...row, attemptRef: strayRef, operationRef: strayRef, budgetCurrency: "USD", providerCurrency: "USD" } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    expect(await db.lLMSpendLedgerEntry.count({ where: { workspaceId, budgetCurrency: "USD" } })).toBe(0);
+  });
+
   it("withholds the actual ordinary bridge after registered C4 cannot attest terminal usage", async () => {
     const writerUrl = process.env.ORDINARY_PAID_WRITER_DATABASE_URL;
     const chargeUrl = process.env.MODEL_EGRESS_RUNTIME_DATABASE_URL;
@@ -3383,11 +3462,13 @@ describeMysql("model egress store with an isolated MySQL database", () => {
   });
 
   it.each(["valid", "wrong-source", "missing-usage", "duplicate-key", "too-large", "http-error", "timeout", "revoked-during-call", "wrong-output", "wrong-cost", "lost-terminal-ack", "collector-insert-failure", "collector-ack-loss", "attestor-expired-lockwait", "untrusted-root", "wrong-key", "wrong-endpoint", "same-principal", "finite-concurrent", "finite-unknown",
-    // A CNY budget priced in CNY: refused before any reservation or provider request, since the receipt is USD-only.
-    "valid:CNY"])(
+    // A CNY budget priced in CNY on a CNY route: charged, settled, held unknown, refused and replayed in CNY.
+    "valid:CNY", "finite-concurrent:CNY", "finite-unknown:CNY", "wrong-cost:CNY", "lost-terminal-ack:CNY",
+    // A budget in another currency than the route's: refused before any reservation or provider request, both ways.
+    "valid:CNY:USD", "valid:USD:CNY"])(
     "runs trusted HTTP usage through actual bootstrap and committed readback: %s", async (modeCase) => {
-    const [mode, budgetCurrency = "USD"] = modeCase.split(":") as [string, ("USD" | "CNY")?];
-    const label = budgetCurrency === "USD" ? mode : `${mode}-cny`;
+    const [mode, budgetCurrency = "USD", routeCurrency = budgetCurrency] = modeCase.split(":") as [string, ("USD" | "CNY")?, ("USD" | "CNY")?];
+    const label = budgetCurrency === "USD" && routeCurrency === "USD" ? mode : `${mode}-${budgetCurrency}-${routeCurrency}`.toLowerCase();
     assertTrustedUsageTestTargets();
     vi.resetModules();
     const writer = new PrismaClient({ datasources: { db: { url: process.env.ORDINARY_PAID_WRITER_DATABASE_URL! } } });
@@ -3422,7 +3503,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     if (!address || typeof address === "string") throw new Error("synthetic_loopback_unbound");
     try {
     const endpointFingerprint = authorityHash({ schema: "helm.controlled-http-endpoint/v1", origin: `http://127.0.0.1:${address.port}`, path: "/synthetic" });
-    await initializeFixture(`trusted-http-${label}-${suffix}`, { primaryMaxOutputTokens: 8_192, primaryMaxConcurrency: mode.startsWith("finite-") ? 2 : undefined, endpointFingerprint });
+    await initializeFixture(`trusted-http-${label}-${suffix}`, { primaryMaxOutputTokens: 8_192, primaryMaxConcurrency: mode.startsWith("finite-") ? 2 : undefined, endpointFingerprint,
+      ...(routeCurrency === "USD" ? {} : { costCurrency: routeCurrency }) });
     const { registryConfig } = await provisionC4(`trusted-http-${label}-${suffix}`, mode.startsWith("finite-") ? BigInt(1_536) : null, null, budgetCurrency);
     output = { rawOutput: JSON.stringify({ ...fallback, explanation: "charged synthetic" }),
       modelVersion: primaryRoute.modelVersion, promptTokens: 10, completionTokens: 10 };
@@ -3519,7 +3601,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         projectedPayloadHash, Buffer.byteLength(canonicalJson(projectedPayload), "utf8"));
       await install({ operationWriterClient: writer, chargeClient: installedCharge, policyKey: "caio-pro-default",
         spendAuthority: authority, adapters: [adapter], issueProjection });
-      if (budgetCurrency === "CNY") {
+      if (budgetCurrency !== routeCurrency) {
         const refused = await host({ workspaceId, userId: ownerUserId, objectLabel: "Synthetic", recommendationTitle: "Synthetic",
           recommendationDescription: "Synthetic", deterministicExplanation: "Synthetic", policyResultLabel: "Suggest only",
           fallback, recommendationLogId: source.id }).catch(() => null);
@@ -3529,7 +3611,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         expect(await charge.lLMSpendLedgerEntry.count({ where: { workspaceId } })).toBe(0);
         expect(await charge.lLMSpendPeriodCounter.count({ where: { workspaceId } })).toBe(0);
         // The registered authority refused the dispatch for its currency, once.
-        expect(dispatchRefusals).toEqual(["spend_authority_egress_cost_currency_unsupported"]);
+        expect(dispatchRefusals).toEqual(["spend_authority_egress_cost_currency_mismatch"]);
         // The decision's dispatch-started receipt is written when the decision is prepared, before the dispatch claim
         // consults the spend authority. It records no cost, and no terminal receipt follows.
         const receipts = await charge.modelEgressReceipt.findMany({ where: { workspaceId } });
@@ -3606,6 +3688,11 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         expect(calls).toBe(1);
         expect(await db.lLMTrustedUsageEvidence.count({ where: { workspaceId } })).toBe(mode === "finite-concurrent" ? 1 : 0);
         expect(await charge.modelEgressReceipt.count({ where: { workspaceId, sequence: 2 } })).toBe(mode === "finite-concurrent" ? 1 : 0);
+        if (mode === "finite-concurrent") {
+          // The terminal records the cost in the route's currency, which is the budget's.
+          expect(await charge.modelEgressReceipt.findFirstOrThrow({ where: { workspaceId, sequence: 2 } }))
+            .toMatchObject({ costCurrency: budgetCurrency, actualCostUsdMicros: 10 });
+        }
         console.info("synthetic finite usage", { mode, calls, independentClients: 2, decisions: decisions.length,
           budgetLimitMicros: String(counter.budgetLimitMicros), reservedMicros: String(counter.reservedMicros),
           settledMicros: String(counter.settledMicros), unknownBoundMicros: String(counter.unknownBoundMicros),
@@ -3632,6 +3719,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         expect(await charge.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId } }))
           .toMatchObject({ budgetCurrency, settledMicros: BigInt(10), reservedMicros: BigInt(0) });
         expect(evidenceCount).toBe(1); expect(terminalCount).toBe(1);
+        expect(await charge.modelEgressReceipt.findFirstOrThrow({ where: { workspaceId, sequence: 2 } }))
+          .toMatchObject({ costCurrency: budgetCurrency, actualCostUsdMicros: 10, outcome: "SUCCESS" });
         if (mode === "valid") { expect(result?.success).toBe(true); expect(result?.output.explanation).toBe("charged synthetic"); }
         else {
           expect(lostAck).toBe(true);

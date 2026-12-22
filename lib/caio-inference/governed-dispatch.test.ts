@@ -24,7 +24,7 @@ const INPUT: CaioInferenceInput = {
   supplements: [{ key: "cases.lifecycle-summary", counts: { caseCount: 12, stale: null } }],
 };
 
-function harness(input?: { assets?: readonly string[]; claimStatus?: "claimed" | "blocked" }) {
+function harness(input?: { assets?: readonly string[]; claimStatus?: "claimed" | "blocked"; costCurrency?: "USD" | "CNY" }) {
   const project = vi.fn(async () => ({ receipt: { receiptId: "projection-1" } }));
   const deferred: CaioInferenceDeferredDispatchPort = {
     claim: vi.fn(async () =>
@@ -46,6 +46,7 @@ function harness(input?: { assets?: readonly string[]; claimStatus?: "claimed" |
     policyKey: "caio-pro-default",
     requestedMaxOutputTokens: 1_200,
     pricingVersion: "local-pricing-202609",
+    ...(input?.costCurrency ? { costCurrency: input.costCurrency } : {}),
     project,
     deferred,
     sourceAssetRefs: async () => input?.assets ?? ["asset:operating-aggregates"],
@@ -166,6 +167,15 @@ describe("CAIO inference governed dispatch", () => {
     });
     // The judgement body never reaches the egress receipt path; only its hash does.
     expect(JSON.stringify(result)).not.toContain("statement");
+  });
+
+  it("names the route's cost currency on its zero-cost receipts when one is configured", async () => {
+    const test = harness({ costCurrency: "CNY" });
+    const call = { workspaceId: "workspace-1", decisionRef: "decision-1", gatewayRef: "gateway:caio-inference", claimHash: `sha256:${"c".repeat(64)}` };
+    await test.port.complete({ ...call, layeredJudgementHash: `sha256:${"d".repeat(64)}`, now: new Date() });
+    await test.port.fail({ ...call, errorCode: "malformed_output", now: new Date() });
+    const results = vi.mocked(test.deferred.complete).mock.calls.map(([args]) => args.result);
+    expect(results.map((result) => [result.outcome, result.costCurrency, result.actualCostUsdMicros])).toEqual([["success", "CNY", 0], ["failure", "CNY", 0]]);
   });
 
   it("closes a refused judgement with a terminal zero-cost failure carrying only the rejection code", async () => {

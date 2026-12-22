@@ -10,8 +10,8 @@ import { canonicalJson, sha256 } from "@/lib/expert-capability/hashing";
 import type { GovernedModelAdapterResult, GovernedModelProviderAdapter, GovernedModelReadinessProbeObservation } from "./governed-model-adapter-registry.service";
 import type { ModelEgressCostBand } from "./model-egress-contracts";
 import {
-  MODEL_GOVERNANCE_PERSISTED_INT_MAX, computeGovernedModelAdapterRegistrationHash, validateGovernedModelAdapterRegistration,
-  type GovernedModelAdapterRegistration, type ModelDeploymentForm, type TenantModelRoute,
+  MODEL_GOVERNANCE_PERSISTED_INT_MAX, computeGovernedModelAdapterRegistrationHash, modelRouteCostCurrency,
+  validateGovernedModelAdapterRegistration, type GovernedModelAdapterRegistration, type ModelDeploymentForm, type TenantModelRoute,
 } from "./model-route-contracts";
 import { PRICING_TABLE_VERSION, resolveTokenCost } from "./token-cost-table";
 import type { DashScopeUsageCapture, DashScopeUsageCall, DashScopeUsageCollector, DashScopeUsageRecord } from "./trusted-usage-evidence";
@@ -191,12 +191,33 @@ function readUsage(body: Record<string, unknown> | null): { prompt: number; comp
   return valid(prompt) && valid(completion) ? { prompt, completion } : null;
 }
 
-function costUsdMicros(modelId: string, promptTokens: number, completionTokens: number): number {
-  // Worst-case reading from the adapter's own table (version pinned in the implementation hash); the governed
-  // spend chain re-prices from the route's signed record and refuses the terminal if the two disagree, so with a
-  // usage collector a success carries the collector's amount and this reading only bounds preflight and failures.
-  const price = resolveTokenCost(GOVERNED_DASHSCOPE_PROVIDER, modelId);
-  // USD per million tokens times tokens is exactly USD micro-units.
+/**
+ * CNY list prices per 1M tokens (cn-beijing), read only for routes whose cost currency is CNY. Only models whose CNY
+ * list price the repository records as such (lib/self-tenant-health/cost.ts) are listed: qwen4-max at 10 in / 30 out
+ * (2026-12-17), qwen3.8-max and qwen3.7-max at 12 in / 36 out (2026-10-31). Nothing here is converted from a USD
+ * figure, and there is no fallback: a CNY route on any other model is refused at preflight.
+ *
+ * This table is deliberately outside the implementation hash, so adding it leaves existing registrations and the
+ * readiness receipts that cite them valid. Like the USD table it only bounds preflight and readings without a usage
+ * collector; settlement re-prices from the signed price record and refuses a terminal that disagrees with it.
+ */
+const CNY_LIST_PRICE_PER_MILLION: Readonly<Record<string, { inputPerMillion: number; outputPerMillion: number }>> = {
+  "qwen4-max": { inputPerMillion: 10, outputPerMillion: 30 },
+  "qwen3.8-max": { inputPerMillion: 12, outputPerMillion: 36 },
+  "qwen3.7-max": { inputPerMillion: 12, outputPerMillion: 36 },
+};
+
+/** Worst-case reading in micro-units of the route's cost currency, or null when this adapter has no price for it. */
+function costMicros(route: Pick<TenantModelRoute, "modelId" | "costCurrency">, promptTokens: number, completionTokens: number): number | null {
+  // Worst-case reading from the adapter's own table (the USD table's version is pinned in the implementation hash);
+  // the governed spend chain re-prices from the route's signed record and refuses the terminal if the two disagree,
+  // so with a usage collector a success carries the collector's amount and this reading only bounds preflight and
+  // failures.
+  const price = modelRouteCostCurrency(route) === "CNY"
+    ? Object.prototype.hasOwnProperty.call(CNY_LIST_PRICE_PER_MILLION, route.modelId) ? CNY_LIST_PRICE_PER_MILLION[route.modelId] : null
+    : resolveTokenCost(GOVERNED_DASHSCOPE_PROVIDER, route.modelId);
+  if (!price) return null;
+  // Currency units per million tokens times tokens is exactly micro-units of that currency.
   return Math.ceil(promptTokens * price.inputPerMillion + completionTokens * price.outputPerMillion);
 }
 
@@ -275,7 +296,7 @@ export function createGovernedDashScopeAdapter(provided: {
   function notAccepted(route: TenantModelRoute, errorCode: string): GovernedModelAdapterResult<CaioLayeredJudgement> {
     // Nothing reached the provider, or the provider refused without a completion: zero usage is observed, not inferred.
     return { outcome: "failure", requestDisposition: "not_accepted", providerRequestRef: null, promptTokens: 0, completionTokens: 0,
-      actualCostUsdMicros: 0, costCurrency: "USD", pricingVersion: route.pricingVersion, costBand: "zero", errorCode };
+      actualCostUsdMicros: 0, costCurrency: modelRouteCostCurrency(route), pricingVersion: route.pricingVersion, costBand: "zero", errorCode };
   }
   function unknown(errorCode: string, providerRequestRef: string | null = null, usage: { prompt: number; completion: number } | null = null): GovernedModelAdapterResult<CaioLayeredJudgement> {
     return { outcome: "unknown", requestDisposition: "unknown", providerRequestRef, promptTokens: usage?.prompt ?? null,
@@ -327,7 +348,8 @@ export function createGovernedDashScopeAdapter(provided: {
         credentialConfigured = true;
       } catch { /* reported, not thrown: the store refuses the claim on a missing credential */ }
       const estimatedInputTokens = Math.ceil((projectedPayloadBytes + PROMPT_FIXED_OVERHEAD_CHARS) / CHARS_PER_TOKEN);
-      const estimatedMaxCostUsdMicros = costUsdMicros(route.modelId, estimatedInputTokens, requestedMaxOutputTokens);
+      const estimatedMaxCostUsdMicros = costMicros(route, estimatedInputTokens, requestedMaxOutputTokens);
+      if (estimatedMaxCostUsdMicros === null) refuse("dashscope_route_currency_price_unknown");
       if (estimatedMaxCostUsdMicros > MODEL_GOVERNANCE_PERSISTED_INT_MAX) refuse("dashscope_cost_out_of_range");
       return { endpointFingerprint: fingerprint, credentialConfigured, observedAt: now().toISOString(), estimatedInputTokens, estimatedMaxCostUsdMicros };
     },
@@ -422,11 +444,12 @@ export function createGovernedDashScopeAdapter(provided: {
       if (!body) return unknown("dashscope_response_not_json");
       if (!usage) return unknown("dashscope_usage_missing", providerRequestRef);
       if (!providerRequestRef) return unknown("dashscope_request_ref_missing", null, usage);
-      const actualCostUsdMicros = costUsdMicros(route.modelId, usage.prompt, usage.completion);
+      const actualCostUsdMicros = costMicros(route, usage.prompt, usage.completion);
+      if (actualCostUsdMicros === null) return unknown("dashscope_route_currency_price_unknown", providerRequestRef, usage);
       if (actualCostUsdMicros > MODEL_GOVERNANCE_PERSISTED_INT_MAX) return unknown("dashscope_cost_out_of_range", providerRequestRef, usage);
       const accepted = (errorCode: string | null, output?: CaioLayeredJudgement): GovernedModelAdapterResult<CaioLayeredJudgement> => ({
         outcome: output ? "success" : "failure", ...(output ? { output } : {}), requestDisposition: "accepted", providerRequestRef,
-        promptTokens: usage.prompt, completionTokens: usage.completion, actualCostUsdMicros, costCurrency: "USD",
+        promptTokens: usage.prompt, completionTokens: usage.completion, actualCostUsdMicros, costCurrency: modelRouteCostCurrency(route),
         pricingVersion: route.pricingVersion, costBand: costBand(actualCostUsdMicros, route.maxCostUsdMicros), errorCode,
       });
       // Success requires proof of which model answered: an absent or malformed field is not a match. Usage stays recorded.
@@ -452,9 +475,12 @@ export function createGovernedDashScopeAdapter(provided: {
         // Sent and possibly billed, but unproven. The key stays taken: the same request is never resent.
         return unknown(usageErrorCode(error, "dashscope_usage_evidence_unrecorded"), providerRequestRef, usage);
       }
+      // The evidence is priced in the reservation's budget currency; on a route in another currency it proves nothing
+      // the terminal could record, so the attempt stays unknown (the dispatch authority already refuses that pairing).
+      if (recorded.costCurrency !== modelRouteCostCurrency(route)) return unknown("dashscope_usage_currency_mismatch", providerRequestRef, usage);
       // Everything the terminal is checked against comes from the evidence, never from this adapter's own reading.
       return { outcome: "success", output: validation.value, requestDisposition: "accepted", providerRequestRef: recorded.providerRequestRef,
-        promptTokens: recorded.promptTokens, completionTokens: recorded.completionTokens, actualCostUsdMicros: recorded.actualCostUsdMicros, costCurrency: "USD",
+        promptTokens: recorded.promptTokens, completionTokens: recorded.completionTokens, actualCostUsdMicros: recorded.actualCostUsdMicros, costCurrency: recorded.costCurrency,
         pricingVersion: route.pricingVersion, costBand: costBand(recorded.actualCostUsdMicros, route.maxCostUsdMicros), errorCode: null };
     },
   };

@@ -10,6 +10,7 @@ import { SPEND_CURRENCIES, assertAdmissibleCurrencies, authorityDate, authorityH
   type SpendCurrency } from "./trusted-spend-authority";
 
 import { verifyTrustedUsageInTransaction, type UsageRegistryConfig } from "./trusted-usage-evidence-prisma";
+import { modelRouteCostCurrency } from "./model-route-contracts";
 
 type Tx = Prisma.TransactionClient;
 export type TrustedSpendRegistryConfig = {
@@ -164,9 +165,13 @@ export function createRegisteredGovernedSpendAuthority(config: TrustedSpendRegis
         pricingVersion: route.pricingVersion, maxInputTokens: route.maxInputTokens,
         maxOutputTokens: route.maxOutputTokens, requestedMaxOutputTokens: decision.requestedMaxOutputTokens,
         leaseMs: 60_000, dispatchLeaseExpiresAt }, pinned);
-      // An egress terminal receipt records its cost in USD only. Until it records the cost in the budget currency,
-      // a governed dispatch under a non-USD budget is refused here: before any reservation or provider request.
-      if (resolved.quote.budgetCurrency !== "USD") refuse("egress_cost_currency_unsupported");
+      // One currency from issuance to receipt: the budget charged, the route's cost currency (its cap, the adapter's
+      // readings and the terminal receipt) and, for a CNY budget, the signed price (resolveTrustedSpendInTransaction
+      // admits no FX record into a CNY budget). A mismatch is refused here, before any reservation or provider
+      // request. A route without a cost currency is a USD route.
+      if (resolved.quote.budgetCurrency !== modelRouteCostCurrency(route)) refuse("egress_cost_currency_mismatch");
+      if (resolved.quote.budgetCurrency === "CNY" &&
+          (resolved.quote.providerCurrency !== "CNY" || resolved.quote.fxSnapshotRef !== null)) refuse("egress_cost_currency_mismatch");
       return resolved;
     },
     async verifyTerminal(input) {
@@ -190,6 +195,7 @@ export function createRegisteredGovernedSpendAuthority(config: TrustedSpendRegis
             authorityDate(r.envelope.validUntil) <= now) refuse("authority_expired_or_future");
       }
       const route = input.decision.routeSnapshot!;
+      if (input.reserved.budgetCurrency !== modelRouteCostCurrency(route)) refuse("egress_cost_currency_mismatch");
       // Settlement replays the reserved currencies and the FX record locked at issuance.
       const maximum = computeMaximumCharge(price.envelope.payload, fx?.envelope.payload ?? null,
         BigInt(route.maxInputTokens), BigInt(input.decision.requestedMaxOutputTokens), input.reserved.budgetCurrency);

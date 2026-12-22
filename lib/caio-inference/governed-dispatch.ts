@@ -5,7 +5,7 @@ import type {
   GovernedJsonValue,
   GovernedModelAdapterResult,
 } from "@/lib/llm/governed-model-adapter-registry.service";
-import type { ModelRouteTaskClass } from "@/lib/llm/model-route-contracts";
+import type { ModelRouteCostCurrency, ModelRouteTaskClass } from "@/lib/llm/model-route-contracts";
 import type { GovernedProjectionEngine } from "@/lib/llm/governed-model-projection.service";
 import {
   computeGovernedProjectionRegistrationHash,
@@ -211,6 +211,11 @@ export function createCaioInferenceGovernedDispatch(input: {
   policyKey: string;
   requestedMaxOutputTokens: number;
   pricingVersion: string;
+  /**
+   * Cost currency of the route the policy selects for these jobs; the zero-cost terminal receipts below name it, and
+   * the store refuses one that differs from the route's. Omitted means USD, the currency of a route without one.
+   */
+  costCurrency?: ModelRouteCostCurrency;
   project: CaioInferenceProjectionPort;
   deferred: CaioInferenceDeferredDispatchPort;
   sourceAssetRefs: (workspaceId: string) => Promise<readonly string[]>;
@@ -270,7 +275,7 @@ export function createCaioInferenceGovernedDispatch(input: {
           promptTokens: null,
           completionTokens: null,
           actualCostUsdMicros: 0,
-          costCurrency: "USD",
+          costCurrency: input.costCurrency ?? "USD",
           pricingVersion: input.pricingVersion,
           costBand: "zero",
           errorCode: null,
@@ -296,7 +301,7 @@ export function createCaioInferenceGovernedDispatch(input: {
           promptTokens: null,
           completionTokens: null,
           actualCostUsdMicros: 0,
-          costCurrency: "USD",
+          costCurrency: input.costCurrency ?? "USD",
           pricingVersion: input.pricingVersion,
           costBand: "zero",
           errorCode,

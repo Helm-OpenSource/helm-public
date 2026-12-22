@@ -8,6 +8,7 @@ import {
   computeProviderAdapterReadinessHash,
   computeTenantModelRoutePolicyHash,
   deriveEffectiveModelDataClassification,
+  modelRouteCostCurrency,
   readinessReceiptMatchesRoute,
   routeAllowsClassification,
   validateGovernedModelAdapterRegistration,
@@ -231,6 +232,34 @@ describe("tenant model route policy contract", () => {
     const original = policy([route()]);
     const changed = policy([route({ maxConcurrency: 9 })]);
     expect(changed.policyHash).not.toBe(original.policyHash);
+  });
+
+  it("reads a route without a cost currency as USD and signs and validates a declared one", () => {
+    const legacy = policy([route()]);
+    const usd = policy([route({ costCurrency: "USD" })]);
+    const cny = policy([route({ costCurrency: "CNY" })]);
+    expect(Object.prototype.hasOwnProperty.call(route(), "costCurrency")).toBe(false);
+    // An explicit USD is a different signed document from an absent field, even though both price in USD.
+    expect(usd.policyHash).not.toBe(legacy.policyHash);
+    expect(cny.policyHash).not.toBe(usd.policyHash);
+    expect(validateTenantModelRoutePolicy(cny)).toEqual({ valid: true, errors: [] });
+    expect(modelRouteCostCurrency(route())).toBe("USD");
+    expect(modelRouteCostCurrency(route({ costCurrency: "CNY" }))).toBe("CNY");
+    for (const invalid of ["EUR", "cny", null, undefined, 1]) {
+      const candidate = policy([{ ...route(), costCurrency: invalid as unknown as "USD" }]);
+      expect(validateTenantModelRoutePolicy(candidate).errors).toContain("route:qwen-cn-primary:cost_currency_invalid");
+    }
+  });
+
+  it("rejects a fallback whose cost cap is in another currency", () => {
+    const fallback = route({ routeId: "qwen-cn-cny", readinessReceiptRef: "readiness:qwen-cn-cny", costCurrency: "CNY", maxCostUsdMicros: 1 });
+    const primary = route({ fallbackRouteIds: [fallback.routeId] });
+    expect(compareFallbackRouteSafety(primary, fallback)).toEqual({ safe: false, weakerDimensions: [], incomparableDimensions: ["cost_currency"] });
+    expect(validateTenantModelRoutePolicy(policy([primary, fallback])).errors)
+      .toContain("fallback_incomparable:qwen-cn-primary:qwen-cn-cny:cost_currency");
+    const cnyPrimary = route({ costCurrency: "CNY", fallbackRouteIds: [fallback.routeId] });
+    expect(compareFallbackRouteSafety(cnyPrimary, fallback).safe).toBe(true);
+    expect(compareFallbackRouteSafety(cnyPrimary, { ...fallback, maxCostUsdMicros: cnyPrimary.maxCostUsdMicros + 1 }).weakerDimensions).toEqual(["cost"]);
   });
 
   it("rejects route limits outside the signed MySQL integer range", () => {

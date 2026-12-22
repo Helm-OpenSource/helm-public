@@ -40,6 +40,8 @@ import {
   isSafeModelGovernanceIdentifier,
   isSafeModelGovernanceRef,
   MODEL_GOVERNANCE_PERSISTED_INT_MAX,
+  modelRouteCostCurrency,
+  type ModelRouteCostCurrency,
   type ModelRouteTaskClass,
   type TenantModelRoute,
 } from "@/lib/llm/model-route-contracts";
@@ -324,7 +326,7 @@ type NormalizedKnownAdapterResult<
   promptTokens: number | null;
   completionTokens: number | null;
   actualCostUsdMicros: number;
-  costCurrency: "USD";
+  costCurrency: ModelRouteCostCurrency;
   pricingVersion: string;
   costBand: ModelEgressCostBand;
   errorCode: string | null;
@@ -398,7 +400,8 @@ function normalizeAdapterResult<
     result.actualCostUsdMicros >= 0 &&
     result.actualCostUsdMicros <=
       MODEL_GOVERNANCE_PERSISTED_INT_MAX &&
-    result.costCurrency === "USD" &&
+    // A cost in any currency other than the route's is not pricing evidence for this route.
+    result.costCurrency === modelRouteCostCurrency(input.route) &&
     result.pricingVersion === input.route.pricingVersion;
   const costExceeded =
     validPricingEvidence &&

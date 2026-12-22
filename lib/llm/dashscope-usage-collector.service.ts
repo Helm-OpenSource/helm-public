@@ -4,7 +4,7 @@ import type { PrismaClient } from "@prisma/client";
 import { canonicalJson, sha256 } from "../expert-capability/hashing";
 import type { GovernedModelAdapterRegistration } from "./model-route-contracts";
 import { MODEL_GOVERNANCE_PERSISTED_INT_MAX, validateGovernedModelAdapterRegistration } from "./model-route-contracts";
-import { authorityDate, authorityHash, canonicalAuthorityJson, computeMaximumCharge, refuse } from "./trusted-spend-authority";
+import { authorityDate, authorityHash, canonicalAuthorityJson, computeMaximumCharge, refuse, spendCurrency } from "./trusted-spend-authority";
 import { readTrustedSpendRecordInTransaction, type TrustedSpendRegistryConfig } from "./trusted-spend-authority-prisma";
 import { assertUsageCollectorRealm, readUsageClaimInTransaction, readUsageGrantInTransaction, type UsageRegistryConfig } from "./trusted-usage-evidence-prisma";
 import {
@@ -61,7 +61,7 @@ export async function createGovernedDashScopeUsageCollector(provided: {
       for (const r of [price, ...(fx ? [fx] : [])]) if (r.grant.validUntil <= clock.now || authorityDate(r.envelope.validUntil) <= clock.now) refuse("usage_price_expired");
       const existing = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM LLMTrustedUsageEvidence WHERE workspaceId=${call.workspaceId} AND providerIdempotencyKey=${call.providerIdempotencyKey}`;
       if (existing.length) refuse("usage_evidence_already_exists");
-      return { quoteHash: claim.ledger.quoteHash, budgetCurrency: claim.ledger.budgetCurrency, price, fx,
+      return { quoteHash: claim.ledger.quoteHash, budgetCurrency: spendCurrency(claim.ledger.budgetCurrency), price, fx,
         leaseRemainingMs: claim.row.dispatchLeaseExpiresAt!.getTime() - clock.now.getTime() };
     });
   }
@@ -100,7 +100,8 @@ export async function createGovernedDashScopeUsageCollector(provided: {
       const [saved] = await tx.$queryRaw<Array<{ contentHash: string }>>`SELECT contentHash FROM LLMTrustedUsageEvidence WHERE id=${`usage:${current.row.id}`}`;
       if (saved?.contentHash !== digest) refuse("usage_insert_readback_invalid");
     });
-    return { providerRequestRef: decoded.requestRef, promptTokens: decoded.promptTokens, completionTokens: decoded.completionTokens, actualCostUsdMicros: Number(amount) };
+    return { providerRequestRef: decoded.requestRef, promptTokens: decoded.promptTokens, completionTokens: decoded.completionTokens,
+      actualCostUsdMicros: Number(amount), costCurrency: pinned.budgetCurrency };
   }
 
   return {

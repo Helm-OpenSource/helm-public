@@ -116,11 +116,33 @@ export type TenantModelRoute = {
   pricingVersion: string;
   maxInputTokens: number;
   maxOutputTokens: number;
+  /**
+   * Cost cap in integer micro-units of the route's cost currency (see `costCurrency`). The name predates per-currency
+   * routes and is kept so existing policies and their hashes do not change.
+   */
   maxCostUsdMicros: number;
+  /**
+   * Currency of every cost on this route: the cap above, the adapter's cost readings, terminal receipts and the spend
+   * budget charged for it, which must all match. Absent means USD; a route without the field keeps its policy hash.
+   */
+  costCurrency?: ModelRouteCostCurrency;
   maxLatencyMs: number;
   maxConcurrency: number;
   fallbackRouteIds: readonly string[];
 };
+
+export const MODEL_ROUTE_COST_CURRENCIES = ["USD", "CNY"] as const;
+export type ModelRouteCostCurrency = (typeof MODEL_ROUTE_COST_CURRENCIES)[number];
+
+/** The route's cost currency; a route without the field (every route written before it existed) is a USD route. */
+export function modelRouteCostCurrency(route: Pick<TenantModelRoute, "costCurrency">): ModelRouteCostCurrency {
+  return route.costCurrency ?? "USD";
+}
+
+/** True only for a declared cost currency; anything else is not a currency. */
+export function isModelRouteCostCurrency(value: unknown): value is ModelRouteCostCurrency {
+  return (MODEL_ROUTE_COST_CURRENCIES as readonly unknown[]).includes(value);
+}
 
 export type TenantModelRoutePolicy = {
   schemaVersion: "helm.tenant-model-route-policy/v1";
@@ -607,7 +629,10 @@ export function compareFallbackRouteSafety(
   if (candidate.maxOutputTokens > baseline.maxOutputTokens) {
     weakerDimensions.push("output_tokens");
   }
-  if (candidate.maxCostUsdMicros > baseline.maxCostUsdMicros) {
+  // Caps in different currencies cannot be compared without a rate, and none is applied.
+  if (modelRouteCostCurrency(candidate) !== modelRouteCostCurrency(baseline)) {
+    incomparableDimensions.push("cost_currency");
+  } else if (candidate.maxCostUsdMicros > baseline.maxCostUsdMicros) {
     weakerDimensions.push("cost");
   }
   if (candidate.maxLatencyMs > baseline.maxLatencyMs) {
@@ -812,6 +837,10 @@ export function validateTenantModelRoute(
   }
   if (!validNonNegativeInt(route.maxCostUsdMicros)) {
     errors.push(`route:${route.routeId}:max_cost_invalid`);
+  }
+  // A present field must name a currency: an explicit undefined or null is refused rather than read as USD.
+  if (Object.prototype.hasOwnProperty.call(route, "costCurrency") && !isModelRouteCostCurrency(route.costCurrency)) {
+    errors.push(`route:${route.routeId}:cost_currency_invalid`);
   }
   if (!validPositiveInt(route.maxLatencyMs)) {
     errors.push(`route:${route.routeId}:max_latency_invalid`);

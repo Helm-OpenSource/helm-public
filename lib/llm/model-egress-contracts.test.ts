@@ -734,6 +734,24 @@ describe("model egress receipt contract", () => {
     ).toContain("receipt_chain_pricing_version_mismatch");
   });
 
+  it("records a cost only in the route's currency, a route without one being USD", () => {
+    const usdDecision = decision();
+    const usdStarted = startedReceipt(usdDecision);
+    const cnyDecision = decision({ routeSnapshot: { ...route(), costCurrency: "CNY" } });
+    const cnyStarted = startedReceipt(cnyDecision);
+    const chain = (d: ModelRouteDecision, s: ModelEgressReceipt, t: ModelEgressReceipt) =>
+      validateModelEgressReceiptChain({ decision: d, started: s, terminal: t });
+    expect(chain(cnyDecision, cnyStarted, terminalReceipt(cnyDecision, cnyStarted, { costCurrency: "CNY" })))
+      .toEqual({ valid: true, errors: [] });
+    expect(chain(cnyDecision, cnyStarted, terminalReceipt(cnyDecision, cnyStarted)).errors)
+      .toContain("receipt_chain_cost_currency_mismatch");
+    expect(chain(usdDecision, usdStarted, terminalReceipt(usdDecision, usdStarted, { costCurrency: "CNY" })).errors)
+      .toContain("receipt_chain_cost_currency_mismatch");
+    expect(validateModelEgressReceipt(terminalReceipt(usdDecision, usdStarted, { costCurrency: "EUR" as unknown as "USD" })).errors)
+      .toContain("terminal_receipt_pricing_evidence_required");
+    expect(validateModelEgressReceipt(startedReceipt(cnyDecision, { costCurrency: "CNY" })).valid).toBe(false);
+  });
+
   it("requires a not-accepted request to prove zero actual cost", () => {
     const routeDecision = decision();
     const started = startedReceipt(routeDecision);
