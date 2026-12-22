@@ -2,7 +2,11 @@ import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { dbMock, governanceMock, catalogMock, observationMock } = vi.hoisted(() => ({
-  catalogMock: { readDataAssetInventoryConfirmation: vi.fn() },
+  catalogMock: {
+    readDataAssetInventoryConfirmation: vi.fn(),
+    confirmDataAssetInventory: vi.fn(),
+    withdrawDataAssetInventoryConfirmation: vi.fn(),
+  },
   observationMock: { listEnterpriseObservationPrograms: vi.fn() },
   dbMock: {
     membership: { findUnique: vi.fn() },
@@ -35,6 +39,8 @@ vi.mock("@/lib/caio-governance/mandate-store.service", async (importOriginal) =>
   ...governanceMock,
 }));
 
+import { catalogInventoryConfirmationSchema } from "@/features/caio-operator/schemas";
+import { WorkspaceServiceGovernanceError } from "@/lib/auth/service-governance";
 import { CaioMandateStoreError } from "@/lib/caio-governance/mandate-store.service";
 import {
   DataAssetCatalogConflictError,
@@ -47,6 +53,7 @@ import {
   caioGovernanceCliUsage,
   createMandateDraftSchema,
   guardianStopSchema,
+  inventoryConfirmationSchema,
   mandateTransitionSchema,
   parseCaioGovernanceCliArgs,
   registerPrincipalBindingSchema,
@@ -70,6 +77,8 @@ const inputs: Readonly<Record<CaioGovernanceOperationKey, Record<string, unknown
   revokeMandate: { actorCeoRef: "ceo-primary", mandateRecordId: "mandate_1" },
   recordGuardianStop: { guardianRef: "guardian-primary", mandateRecordId: "mandate_1", reason: "unexpected volume", auditRefs: ["audit:2"] },
   resumeGuardianStop: { actorCeoRef: "ceo-primary", stopRecordId: "stop_1" },
+  confirmCatalogInventory: { assetId: "asset_1", expectedVersion: 3, reason: "Owner reviewed", evidenceRefs: ["evidence:review-1"] },
+  withdrawCatalogInventoryConfirmation: { assetId: "asset_1", expectedVersion: 3, reason: "Owner withdrew", evidenceRefs: ["evidence:review-2"] },
   readAssetInventoryConfirmation: { assetId: "asset_1" },
   readObservationPrograms: {},
 };
@@ -83,13 +92,18 @@ const services: Readonly<Record<CaioGovernanceOperationKey, ReturnType<typeof vi
   revokeMandate: governanceMock.revokeCaioMandate,
   recordGuardianStop: governanceMock.recordCaioGuardianStop,
   resumeGuardianStop: governanceMock.resumeCaioGuardianStop,
+  confirmCatalogInventory: catalogMock.confirmDataAssetInventory,
+  withdrawCatalogInventoryConfirmation: catalogMock.withdrawDataAssetInventoryConfirmation,
   readAssetInventoryConfirmation: catalogMock.readDataAssetInventoryConfirmation,
   readObservationPrograms: observationMock.listEnterpriseObservationPrograms,
 };
 
 const allKeys = Object.keys(CAIO_GOVERNANCE_OPERATIONS) as CaioGovernanceOperationKey[];
 const isReadOnly = (key: CaioGovernanceOperationKey) => "readOnly" in CAIO_GOVERNANCE_OPERATIONS[key];
-const keys = allKeys.filter((key) => !isReadOnly(key));
+const inventoryWriteKeys = ["confirmCatalogInventory", "withdrawCatalogInventoryConfirmation"] as const;
+const isInventoryWrite = (key: CaioGovernanceOperationKey) => (inventoryWriteKeys as readonly string[]).includes(key);
+// Governance record writes; the inventory writes have their own closed codes and are covered below.
+const keys = allKeys.filter((key) => !isReadOnly(key) && !isInventoryWrite(key));
 
 function member(role: WorkspaceRole, status: MembershipStatus = MembershipStatus.ACTIVE, defaultLocale = "zh-CN") {
   dbMock.membership.findUnique.mockResolvedValue({ role, status });
@@ -149,6 +163,103 @@ describe.each(keys)("%s governance operation", (operation) => {
   it("ships a template that parses with its schema", () => {
     const definition = CAIO_GOVERNANCE_OPERATIONS[operation];
     expect(definition.schema.safeParse(definition.template).success).toBe(true);
+  });
+});
+
+describe.each(inventoryWriteKeys)("%s inventory write", (operation) => {
+  const service = services[operation];
+
+  it("is an OWNER write: validate-only by default, both pre-checks before the service", async () => {
+    const definition = CAIO_GOVERNANCE_OPERATIONS[operation];
+    expect(definition).toMatchObject({ access: "owner", actor: "owner" });
+    expect("readOnly" in definition).toBe(false);
+    await expect(run(operation, false)).resolves.toEqual({ ok: true, value: { validated: true } });
+    member(WorkspaceRole.ADMIN);
+    await expect(run(operation)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    // An OWNER whose membership is not ACTIVE is no owner here either.
+    member(WorkspaceRole.OWNER, MembershipStatus.INVITED);
+    await expect(run(operation)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it("refuses an unregistered field or a batch without echoing it and without calling the service", async () => {
+    for (const rawInput of [
+      { ...inputs[operation], workspaceId: "secret-ws" },
+      { assetIds: ["secret-a", "secret-b"], expectedVersion: 3, reason: "secret reason", evidenceRefs: ["evidence:1"] },
+      { ...inputs[operation], evidenceRefs: [] },
+      { ...inputs[operation], expectedVersion: 0 },
+    ]) {
+      const refused = await run(operation, true, rawInput);
+      expect(refused).toMatchObject({ ok: false, code: "input_invalid" });
+      expect(JSON.stringify(refused)).not.toMatch(/secret|Owner reviewed|Owner withdrew/);
+    }
+    expect(service).not.toHaveBeenCalled();
+  });
+
+  it("passes the named actor, its name and the workspace, and returns only the whitelisted state", async () => {
+    service.mockResolvedValueOnce({ id: "asset_1", inventoryStatus: "CONFIRMED", version: 3, assetKey: "private-key",
+      evidenceRefs: ["evidence:private"] });
+    await expect(run(operation)).resolves.toEqual({ ok: true, value: { id: "asset_1", inventoryStatus: "CONFIRMED", version: 3 } });
+    expect(service).toHaveBeenCalledWith({
+      ...inputs[operation], workspaceId: "workspace_1", actorUserId: "user_actor", actorName: "Actor Name", english: false,
+    });
+  });
+
+  it.each([
+    [new DataAssetCatalogTransitionError(["asset_already_confirmed"]), "already_confirmed"],
+    [new DataAssetCatalogTransitionError(["asset_not_confirmed"]), "not_confirmed"],
+    [new DataAssetCatalogTransitionError(["asset_not_inventoried"]), "not_inventoried"],
+    [new DataAssetCatalogTransitionError(["asset_not_found"]), "not_found"],
+    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "version_conflict"],
+    [new DataAssetCatalogTransitionError(["workspace_owner_required"]), "forbidden"],
+    [new DataAssetCatalogTransitionError(["workspace_policy_access_lost"]), "forbidden"],
+    [new WorkspaceServiceGovernanceError("private policy detail"), "forbidden"],
+    [new Error("private sql detail"), "unavailable"],
+  ] as const)("maps a refusal to a closed code (%s)", async (error, code) => {
+    service.mockRejectedValueOnce(error);
+    const result = await run(operation);
+    expect(result).toMatchObject({ ok: false, code });
+    expect(JSON.stringify(result)).not.toMatch(/private/);
+  });
+
+  it("ships a template that parses with its schema", () => {
+    const definition = CAIO_GOVERNANCE_OPERATIONS[operation];
+    expect(definition.schema.safeParse(definition.template).success).toBe(true);
+  });
+});
+
+describe("inventory confirmation input", () => {
+  it("is held to the same verdicts as the console's schema", () => {
+    const valid = { assetId: "asset_1", expectedVersion: 1, reason: "Reviewed", evidenceRefs: ["evidence:1"] };
+    const samples: unknown[] = [
+      valid,
+      { ...valid, reason: "  padded  " },
+      { ...valid, expectedVersion: 2_147_483_647 },
+      { ...valid, expectedVersion: 2_147_483_648 },
+      { ...valid, expectedVersion: 0 },
+      { ...valid, expectedVersion: 1.5 },
+      { ...valid, expectedVersion: "1" },
+      { ...valid, reason: "" },
+      { ...valid, reason: "   " },
+      { ...valid, reason: "x".repeat(1000) },
+      { ...valid, reason: "x".repeat(1001) },
+      { ...valid, evidenceRefs: [] },
+      { ...valid, evidenceRefs: Array.from({ length: 100 }, (_, index) => `evidence:${index}`) },
+      { ...valid, evidenceRefs: Array.from({ length: 101 }, (_, index) => `evidence:${index}`) },
+      { ...valid, evidenceRefs: [""] },
+      { ...valid, assetId: "" },
+      { ...valid, assetId: "a".repeat(192) },
+      { ...valid, workspaceId: "ws" },
+      { assetIds: ["asset_1"], expectedVersion: 1, reason: "Reviewed", evidenceRefs: ["evidence:1"] },
+      { assetId: "asset_1", expectedVersion: 1, reason: "Reviewed" },
+    ];
+    for (const sample of samples) {
+      const cli = inventoryConfirmationSchema.safeParse(sample);
+      const console = catalogInventoryConfirmationSchema.safeParse(sample);
+      expect(cli.success, JSON.stringify(sample).slice(0, 80)).toBe(console.success);
+      if (cli.success && console.success) expect(cli.data).toEqual(console.data);
+    }
+    expect(Object.keys(inventoryConfirmationSchema.shape).sort()).toEqual(Object.keys(catalogInventoryConfirmationSchema.shape).sort());
   });
 });
 
@@ -303,6 +414,17 @@ describe("parseCaioGovernanceCliArgs", () => {
     expect(parseCaioGovernanceCliArgs([...base, "--json"])).toMatchObject({ mode: "run", apply: false, json: true });
   });
 
+  it.each(["confirmCatalogInventory", "withdrawCatalogInventoryConfirmation"] as const)(
+    "runs the inventory write %s validate-only by default and with --apply on request, input on stdin",
+    (operation) => {
+      const write = [`--operation=${operation}`, "--workspace-id=ws", "--actor-user-id=u", "--input-file=/dev/stdin"];
+      expect(parseCaioGovernanceCliArgs(write)).toEqual({
+        mode: "run", operation, workspaceId: "ws", actorUserId: "u", inputFile: "/dev/stdin", apply: false, json: false,
+      });
+      expect(parseCaioGovernanceCliArgs([...write, "--apply", "--json"])).toMatchObject({ mode: "run", operation, apply: true, json: true });
+    },
+  );
+
   it("prints a template for a known operation, compact with --json", () => {
     expect(parseCaioGovernanceCliArgs(["--template=recordGuardianStop"]))
       .toEqual({ mode: "template", operation: "recordGuardianStop", json: false });
@@ -310,6 +432,8 @@ describe("parseCaioGovernanceCliArgs", () => {
       .toEqual({ mode: "template", operation: "readAssetInventoryConfirmation", json: true });
     expect(parseCaioGovernanceCliArgs(["--template=readObservationPrograms", "--json"]))
       .toEqual({ mode: "template", operation: "readObservationPrograms", json: true });
+    expect(parseCaioGovernanceCliArgs(["--template=confirmCatalogInventory", "--json"]))
+      .toEqual({ mode: "template", operation: "confirmCatalogInventory", json: true });
   });
 
   it("answers --help alone, offline, listing every operation and marking the read-only ones", () => {
@@ -318,6 +442,9 @@ describe("parseCaioGovernanceCliArgs", () => {
     for (const key of allKeys) expect(usage).toContain(key);
     expect(usage).toMatch(/readAssetInventoryConfirmation\s+actor=owner access=owner \(read-only\)/);
     expect(usage).toMatch(/readObservationPrograms\s+actor=owner access=owner \(read-only\)/);
+    expect(usage).toMatch(/confirmCatalogInventory\s+actor=owner access=owner \(write, needs --apply\)/);
+    expect(usage).toMatch(/withdrawCatalogInventoryConfirmation\s+actor=owner access=owner \(write, needs --apply\)/);
+    expect(usage).toContain("--input-file=/dev/stdin");
     expect(usage).toMatch(/--json/);
     // The usage text describes the real output: indented by default, one line with --json.
     expect(usage).toMatch(/default\s+output is indented multi-line JSON/);
@@ -351,8 +478,6 @@ describe("parseCaioGovernanceCliArgs", () => {
     // The observation program renewal write entry is deferred: the CLI does not know it.
     [["--operation=renewObservationProgram", ...base.slice(1)], "unknown_operation"],
     [["--template=renewObservationProgram"], "unknown_operation"],
-    // The console's inventory confirmation is not a CLI operation.
-    [["--operation=confirmCatalogInventory", ...base.slice(1)], "unknown_operation"],
   ] as const)("refuses %j with %s", (argv, reason) => {
     expect(parseCaioGovernanceCliArgs(argv)).toEqual({ mode: "invalid", reason });
   });

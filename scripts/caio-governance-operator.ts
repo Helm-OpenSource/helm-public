@@ -2,8 +2,10 @@
 
 /**
  * Controlled CLI for CAIO governance records (principal bindings, mandate lifecycle, guardian stop,
- * CEO resume) and OWNER read-only queries. Write operations validate only by default; pass --apply
- * to write. Read-only operations run without --apply and refuse it.
+ * CEO resume), the OWNER's inventory confirmation and withdrawal (one asset per call), and OWNER
+ * read-only queries. Write operations validate only by default; pass --apply to write. Read-only
+ * operations run without --apply and refuse it. Pass --input-file=/dev/stdin to give the input on
+ * stdin, so free text such as a reason stays out of the command line.
  *
  *   npm run caio:governance-operator -- --help
  *   npm run caio:governance-operator -- --template=<operation> [--json]

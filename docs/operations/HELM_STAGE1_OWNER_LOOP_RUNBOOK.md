@@ -279,6 +279,36 @@ The write entry points for renewing a program in place (console and command line
 project lead until a security review and release. Until then, create a new program after one expires,
 as above.
 
+### 资产盘点确认与撤回（命令行）
+
+命令行 `npm run caio:governance-operator` 提供与操作台同名、同权的两个写操作：`confirmCatalogInventory`（已盘点 →
+已确认）和 `withdrawCatalogInventoryConfirmation`（已确认 → 已盘点）。每次一条资产；输入为 `assetId`、
+`expectedVersion`（先用 `readAssetInventoryConfirmation` 读出）、`reason` 和至少一条 `evidenceRefs`。只有 ACTIVE 的
+工作区 OWNER 能写，服务在写事务内复核；资产 version 不变，审计只记原因长度和证据引用的个数与摘要。默认只校验，带
+`--apply` 才写。原因不要写个人信息，并从标准输入给出，不放进参数：
+
+```bash
+npm run caio:governance-operator -- --operation=confirmCatalogInventory --workspace-id=<id> \
+  --actor-user-id=<owner-user-id> --input-file=/dev/stdin --apply --json < confirm-input.json
+```
+
+拒绝只回闭集码：`not_owner`、`input_invalid`、`not_found`（含其他工作区的资产）、`forbidden`、`already_confirmed`、
+`not_confirmed`、`not_inventoried`（含已排除的资产）、`version_conflict`、`unavailable`，不回显输入。操作人由
+`--actor-user-id` 声明，不是登录认证；只有服务内的成员复核约束它，所以命令行只交给有库访问权限的受控操作员。
+
+The command line (`npm run caio:governance-operator`) offers the console's two writes under the same names
+and with the same authority: `confirmCatalogInventory` (inventoried to confirmed) and
+`withdrawCatalogInventoryConfirmation` (confirmed to inventoried). One asset per call; the input is
+`assetId`, `expectedVersion` (read it first with `readAssetInventoryConfirmation`), `reason` and at least one
+`evidenceRefs` entry. Only an ACTIVE workspace OWNER may write, re-checked by the service inside the write
+transaction; the asset version does not change, and the audit keeps only the reason's length and the evidence
+refs' count and digest. Without `--apply` it only validates. Keep personal information out of the reason and
+pass it on stdin, not in the arguments (`--input-file=/dev/stdin`, as above). Refusals are closed codes only
+(`not_owner`, `input_invalid`, `not_found` including another workspace's asset, `forbidden`,
+`already_confirmed`, `not_confirmed`, `not_inventoried` including an excluded asset, `version_conflict`,
+`unavailable`) and never echo the input. The actor is declared with `--actor-user-id`, not authenticated; only
+the service's membership re-check constrains it, so the CLI is for controlled operators with database access.
+
 ### 应用回滚
 
 - Dashboard 读侧可独立回滚，不改变持久化真值。

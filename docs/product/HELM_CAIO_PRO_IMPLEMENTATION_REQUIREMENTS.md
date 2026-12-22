@@ -217,8 +217,11 @@ CEO 电脑上的控制面至少提供：
 - 编排顺序：先确认资产，再建出域路由和投影。
 - 读方共用一个谓词（`isInScopeInventoryStatus` 和存储形式的 `isInScopeStoredInventoryStatus`）：协作投影的
   当前授权判断、观察来源登记、运行认领和目录认领都用它。
-- 写入口在操作台（`confirmCatalogInventory`、`withdrawCatalogInventoryConfirmation`，每次一条资产）。受控命令行
-  提供只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
+- 写入口在操作台和受控命令行 `npm run caio:governance-operator`，两处同名（`confirmCatalogInventory`、
+  `withdrawCatalogInventoryConfirmation`），每次一条资产，调用同一个服务，权限相同：入口先查 ACTIVE 的 OWNER，服务在
+  写事务内再查一次。命令行默认只校验，带 `--apply` 才写；原因等自由文本用 `--input-file=/dev/stdin` 从标准输入给出，
+  不进命令行参数。命令行的操作人由 `--actor-user-id` 声明，不是登录认证，只有服务内的成员复核约束它。受控命令行另提供
+  只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
 - 项目负责人已裁定恢复这两个写入口，前提是重新通过安全评审，合入前逐项放行。
 
 Above `inventoried` sits `confirmed`: an ACTIVE workspace OWNER confirms one asset at a time
@@ -247,9 +250,14 @@ accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`
 - The readers share one predicate (`isInScopeInventoryStatus`, and `isInScopeStoredInventoryStatus` for
   the stored form): the collaboration projection's current-authorization check, observation source
   registration, the run claim and the catalog claim.
-- The write entry points are in the operator console (`confirmCatalogInventory`,
-  `withdrawCatalogInventoryConfirmation`, one asset per call). The controlled CLI offers the read-only
-  query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no audit written).
+- The write entry points are in the operator console and in the controlled CLI
+  `npm run caio:governance-operator`, under the same names (`confirmCatalogInventory`,
+  `withdrawCatalogInventoryConfirmation`): one asset per call, the same service and the same authority (the
+  entry pre-checks an ACTIVE OWNER and the service checks again inside the write transaction). The CLI
+  validates only unless `--apply` is given; free text such as the reason goes on stdin with
+  `--input-file=/dev/stdin`, never in the arguments. The CLI's actor is declared with `--actor-user-id`,
+  not authenticated; only the service's membership re-check constrains it. The controlled CLI also
+  offers the read-only query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no audit written).
 - The project lead ruled to restore both write entry points, subject to a fresh security review and an
   item-by-item release before merge.
 
