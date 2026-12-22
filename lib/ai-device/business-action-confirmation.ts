@@ -1,6 +1,7 @@
 import "server-only";
 
 import { Prisma, type BusinessActionConfirmation } from "@prisma/client";
+import { allowsMemberAction, isMemberWriteScope } from "@/lib/auth/member-action-policy";
 import { insertAuditLog } from "@/lib/audit";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { db } from "@/lib/db";
@@ -383,6 +384,13 @@ async function connectionStanding(
   const config = readBusinessActionConfig();
   if (!config || (surface && !isInternal(surface) && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
   if (isInternal(surface)) await requireInternalStanding(tx, actor, surface[internalSurface]);
+  if (isMemberWriteScope(actor.capability)) {
+    const member = await tx.membership.findUnique({
+      where: { workspaceId_userId: { workspaceId: actor.workspaceId, userId: actor.userId } },
+      select: { role: true, status: true, accessScope: true },
+    });
+    if (!allowsMemberAction(member, actor.capability)) throw new BusinessActionConfirmationError("not_found");
+  }
   const connection = await tx.memberAgentConnection.findFirst({
     where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
     select: { ...businessActionStandingColumns, version: true, deviceLabel: true },

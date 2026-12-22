@@ -5,7 +5,7 @@ import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer"
 import type { Prisma, Workspace } from "@prisma/client";
 import { z } from "zod";
 import { directoryRefSql } from "@/lib/auth/member-directory";
-import { canManageWorkspaceMembers } from "@/lib/auth/settings-governance";
+import { allowsMemberAction, memberWriteScopes } from "@/lib/auth/member-action-policy";
 import { validateMembershipRoleTransition } from "@/lib/auth/membership-lifecycle";
 import { digestAiDeviceSecret } from "@/lib/ai-device/device-contract";
 import {
@@ -144,27 +144,13 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
   }};
 }
 
-// Route names are stable CLI verbs. Only the canonical scope authorizes each action.
-const memberWriteScopes = Object.freeze({
-  "members.add": "account.member.add",
-  "members.edit": "account.member.update-basics",
-  "members.change-role": "account.member.change-role",
-  "members.update-group-tag": "account.member.update-group-tag",
-  "members.deactivate": "account.member.deactivate",
-  "members.reactivate": "account.member.reactivate",
-  "members.transfer-ownership": "account.organization.transfer-ownership",
-  "members.reset-password": "account.member.reset-password",
-  "members.issue-activation": "account.member-activation.issue",
-});
-
 // Host runs this with Serializable isolation, fresh channel/tenant validation and a mandatory transactional audit.
 export async function memberCommand(tx: Tx, actor: ConfirmationActor, raw: unknown, binding:string, afterCommit:AfterCommit) {
   ensure(Object.hasOwn(memberWriteScopes, actor.route)
     && actor.capability === memberWriteScopes[actor.route as keyof typeof memberWriteScopes]);
   const {workspaceId,userId} = actor;
   const me = await tx.membership.findUnique({where:{workspaceId_userId:{workspaceId,userId}}});
-  ensure(me?.status==="ACTIVE" && !me.accessScope && canManageWorkspaceMembers(me.role));
-  if (actor.route === "members.transfer-ownership") ensure(me.role === "ADMIN");
+  ensure(me && allowsMemberAction(me, actor.capability));
   const request = frame.parse(raw);
   const {operationKey,phase} = request;
   const ticket = await tx.businessActionConfirmation.findUnique({where:{workspaceId_userId_operationKeyDigest:{
