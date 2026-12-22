@@ -2502,9 +2502,9 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(await db.lLMSpendLedgerEntry.count({ where: { workspaceId } })).toBe(before);
   });
 
-  it("refuses at the claim a quote in a budget currency other than USD, before reserving", async () => {
-    // The authority refuses a non-USD budget itself; this one returns a CNY quote anyway, so the claim's own check is
-    // what stops it: the route cap is in USD micros and the terminal receipt records USD only.
+  it("refuses at the claim a quote in a budget currency other than the route's, before reserving", async () => {
+    // The registered authority refuses that pairing itself; this one returns a CNY quote for a USD route anyway, so the
+    // claim's own check is what stops it: the route cap is in USD micros. The CNY-route direction is covered below.
     const prepared = await prepareAllowed(`spend-quote-currency-${suffix}`);
     const counts = async () => [await db.lLMSpendLedgerEntry.count({ where: { workspaceId } }),
       await db.lLMSpendPeriodCounter.count({ where: { workspaceId } })];
@@ -2590,12 +2590,12 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     return target;
   }
 
-  async function provisionC4(label: string, finiteLimit: bigint | null = null, signed: { price: Record<string, unknown>; fx: Record<string, unknown> } | null = null,
+  async function provisionC4(label: string, finiteLimit: bigint | null = null, signed: { price: Record<string, unknown>; fx: Record<string, unknown> | null } | null = null,
     budgetCurrency: "USD" | "CNY" = "USD") {
     const now=new Date(), before=new Date(now.getTime()-60_000), until=new Date(now.getTime()+3_600_000);
     const scopedLabel = `${label}:${suffix}`;
     const keys=generateKeyPairSync("ed25519"), grantId=`issuer:${scopedLabel}`;
-    const grant={id:grantId,workspaceId,issuerUserId:ownerUserId,publicKeyPem:keys.publicKey.export({type:"spki",format:"pem"}).toString(),allowedKindsJson:canonicalAuthorityJson(signed ? ["budget","fx","period","price"] : ["budget","period","price"]),sourceReceiptHash:HASH_A,validFrom:before,validUntil:until,revokedAt:null,contentHash:""};
+    const grant={id:grantId,workspaceId,issuerUserId:ownerUserId,publicKeyPem:keys.publicKey.export({type:"spki",format:"pem"}).toString(),allowedKindsJson:canonicalAuthorityJson(signed?.fx ? ["budget","fx","period","price"] : ["budget","period","price"]),sourceReceiptHash:HASH_A,validFrom:before,validUntil:until,revokedAt:null,contentHash:""};
     grant.contentHash=issuerGrantHash(grant);
     await db.$executeRaw`INSERT INTO LLMSpendIssuerGrant(id,workspaceId,issuerUserId,publicKeyPem,allowedKindsJson,sourceReceiptHash,contentHash,validFrom,validUntil)
       VALUES (${grant.id},${workspaceId},${ownerUserId},${grant.publicKeyPem},${grant.allowedKindsJson},${grant.sourceReceiptHash},${grant.contentHash},${before},${until})`;
@@ -2608,7 +2608,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     };
     const period=await issue("period",`period:${scopedLabel}`,SPEND_PERIOD_VERSION,{algorithm:"calendar-month-v1",timezone:"Asia/Shanghai"});
     const price=await issue("price",`price:${scopedLabel}`,PRICING_VERSION,signed?.price ?? {billing:"input-output-only-v1",provider:primaryRoute.provider,model:primaryRoute.modelId,sku:"text-only",currency:budgetCurrency,input:{numerator:"0",denominator:"1",ceiling:String(primaryRoute.maxInputTokens)},output:{numerator:"1",denominator:"1",ceiling:String(primaryRoute.maxOutputTokens)}});
-    const fx=signed ? await issue("fx",`fx:${scopedLabel}`,"v1",signed.fx) : null;
+    const fx=signed?.fx ? await issue("fx",`fx:${scopedLabel}`,"v1",signed.fx) : null;
     await issue("budget",`approval:${scopedLabel}`,"v1",{configVersion:1,mode:finiteLimit === null ? "unlimited" : "limited",limitMicros:finiteLimit === null ? null : String(finiteLimit),currency:budgetCurrency,updatedBy:ownerUserId,updatedAt:now.toISOString(),periodRef:period.ref,periodHash:period.hash,priceRef:price.ref,priceHash:price.hash,fxRef:fx?.ref ?? null,fxHash:fx?.hash ?? null});
     await db.workspace.update({where:{id:workspaceId},data:{llmBudgetMode:finiteLimit === null ? "unlimited" : "limited",llmMonthlyBudgetMicros:finiteLimit,llmBudgetApprovalRef:`approval:${scopedLabel}`,llmBudgetCurrency:budgetCurrency,llmBudgetUpdatedBy:ownerUserId,llmBudgetUpdatedAt:now,llmBudgetPriceBookRef:price.ref,llmBudgetFxPolicyRef:fx?.ref ?? null}});
     const registered=createRegisteredGovernedSpendAuthority({expectedPeriodPolicyVersion:SPEND_PERIOD_VERSION,trustedIssuerGrants:{[grantId]:grant.contentHash}});
@@ -2707,13 +2707,13 @@ describeMysql("model egress store with an isolated MySQL database", () => {
 
     // A stray USD row in this CNY month: the store refuses to reserve it and the database refuses to write it.
     const strayRef = `stray-usd:${suffix}`;
-    expect(await db.$transaction((tx) => reserveSpendInTransaction(tx, {
+    await expect(db.$transaction((tx) => reserveSpendInTransaction(tx, {
       contractVersion: 2, operationRef: strayRef, quoteRef: strayRef, quoteHash: reserved.quoteHash!, maximumChargeMicros: BigInt(1),
       budgetCurrency: "USD", providerCurrency: "USD", priceBookRef: reserved.priceBookRef!, priceBookVersion: reserved.priceBookVersion!,
       priceBookHash: reserved.priceBookHash!, fxSnapshotRef: null, fxSnapshotHash: null, policyApprovalRef: reserved.policyApprovalRef!,
       workspaceId, periodKey: reserved.periodKey, periodPolicyVersion: reserved.periodPolicyVersion, budgetConfigVersion: reserved.budgetConfigVersion!,
       attemptRef: strayRef, budgetMode: "unlimited", budgetLimitMicros: null, provider: reserved.provider, model: reserved.model,
-      expiresAt: reserved.expiresAt, provenanceState: "complete" }))).toBe("period_currency_conflict");
+      expiresAt: reserved.expiresAt, provenanceState: "complete" }))).rejects.toThrow("period_currency_conflict");
     const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...row } = reserved;
     await expect(db.lLMSpendLedgerEntry.create({ data: { ...row, attemptRef: strayRef, operationRef: strayRef, budgetCurrency: "USD", providerCurrency: "USD" } }))
       .rejects.toThrow("llm_spend_ledger_currency_mismatch");
@@ -3777,13 +3777,16 @@ describeMysql("model egress store with an isolated MySQL database", () => {
   });
 
 
-  it.each(["valid", "schema-invalid", "model-mismatch", "collector-insert-failure", "wrong-source", "same-principal"])(
+  it.each(["valid", "schema-invalid", "model-mismatch", "collector-insert-failure", "wrong-source", "same-principal",
+    // The CAIO route as configured: qwen4-max priced and budgeted in CNY (10 in / 30 out per million tokens), no FX.
+    "valid-cny"])(
     "settles a DashScope exchange only from signed evidence and the signed price: %s", async (mode) => {
     assertTrustedUsageTestTargets();
     const writer = new PrismaClient({ datasources: { db: { url: process.env.ORDINARY_PAID_WRITER_DATABASE_URL! } } });
     const charge = new PrismaClient({ datasources: { db: { url: process.env.MODEL_EGRESS_RUNTIME_DATABASE_URL! } } });
     const collector = new PrismaClient({ datasources: { db: { url: process.env.LLM_USAGE_COLLECTOR_DATABASE_URL! } } });
-    const modelId = "qwen3.7-plus", modelVersion = "qwen3.7-plus-2026-08-15", scoped = `dashscope-${mode}-${suffix}`;
+    const cny = mode === "valid-cny";
+    const modelId = cny ? "qwen4-max" : "qwen3.7-plus", modelVersion = cny ? "qwen4-max-2026-12-17" : "qwen3.7-plus-2026-08-15", scoped = `dashscope-${mode}-${suffix}`;
     const judgement = { schemaVersion: "helm.caio.layered-judgement.v1", facts: [{ statement: "Dead letters rose.", evidenceRefs: ["evidence:metric-a"] }],
       inferences: [], risks: [], unknowns: [], suggestions: [], confidence: { band: "medium", score: 0.72 } };
     let calls = 0, sentBody = "", answered = "", insertDenied = false;
@@ -3804,12 +3807,14 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       const endpointFingerprint = computeGovernedDashScopeEndpointFingerprint(endpoint);
       const registration = buildGovernedDashScopeAdapterRegistration({ registrationRef: "adapter-registration:dashscope-mysql" });
       await initializeFixture(scoped, { endpointFingerprint, primaryRegistration: registration,
-        primaryRoute: { provider: "qwen", modelId, modelVersion, adapterKey: GOVERNED_DASHSCOPE_ADAPTER_KEY } });
-      // Signed CNY rate and FX, never the adapter's USD table: 12 and 36 CNY per million tokens at 11/80 USD.
+        primaryRoute: { provider: "qwen", modelId, modelVersion, adapterKey: GOVERNED_DASHSCOPE_ADAPTER_KEY }, ...(cny ? { costCurrency: "CNY" as const } : {}) });
+      // Signed CNY rate, never the adapter's table. A USD budget: 12 and 36 CNY per million tokens through an FX record
+      // at 11/80 USD. A CNY budget on a CNY route: qwen4-max's 10 and 30 CNY per million tokens, with no FX record.
       const signedPrice = { billing: "input-output-only-v1", provider: "qwen", model: modelId, sku: "text-only", currency: "CNY",
-        input: { numerator: "12", denominator: "1", ceiling: String(primaryRoute.maxInputTokens) }, output: { numerator: "36", denominator: "1", ceiling: String(primaryRoute.maxOutputTokens) } };
-      const signedFx = { from: "CNY", to: "USD", numerator: "11", denominator: "80" };
-      const { registryConfig } = await provisionC4(scoped, null, { price: signedPrice, fx: signedFx });
+        input: { numerator: cny ? "10" : "12", denominator: "1", ceiling: String(primaryRoute.maxInputTokens) },
+        output: { numerator: cny ? "30" : "36", denominator: "1", ceiling: String(primaryRoute.maxOutputTokens) } };
+      const signedFx = cny ? null : { from: "CNY", to: "USD", numerator: "11", denominator: "80" };
+      const { registryConfig } = await provisionC4(scoped, null, { price: signedPrice, fx: signedFx }, cny ? "CNY" : "USD");
       const usageKeys = generateKeyPairSync("ed25519");
       const grant = { schema: "helm.usage-attestor-grant/v1" as const, id: `usage-grant:${scoped}`, workspaceId,
         source: mode === "wrong-source" ? USAGE_SOURCE : DASHSCOPE_USAGE_SOURCE, sourceHash: HASH_A, adapterKey: registration.adapterKey,
@@ -3855,22 +3860,26 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       const evidence = await db.lLMTrustedUsageEvidence.findMany({ where: { workspaceId } });
       const terminals = await charge.modelEgressReceipt.findMany({ where: { workspaceId, sequence: 2 } });
       expect(calls).toBe(1);
-      if (mode === "valid") {
-        const expected = computeMaximumCharge(signedPrice, signedFx, BigInt(1_000), BigInt(200), "USD");
-        expect(expected).toBe(BigInt(2_640));
+      if (mode === "valid" || cny) {
+        const expected = computeMaximumCharge(signedPrice, signedFx, BigInt(1_000), BigInt(200), cny ? "CNY" : "USD");
+        // 1000 × 12 + 200 × 36 = 19,200 CNY micro-units at 11/80 is 2,640 USD micro-units; 1000 × 10 + 200 × 30 = 16,000 CNY.
+        expect(expected).toBe(BigInt(cny ? 16_000 : 2_640));
         expect(outcome).toMatchObject({ status: "success", output: judgement });
         expect(ledger.state).toBe("settled"); expect(ledger.observedActualMicros).toBe(expected);
         expect(counter.settledMicros).toBe(expected); expect(counter.unknownBoundMicros).toBe(BigInt(0));
         expect(evidence).toHaveLength(1); expect(terminals).toHaveLength(1);
-        const receipt = JSON.parse(terminals[0].receiptJson) as { outputContentHash: string; providerRequestRefHash: string; actualCostUsdMicros: number; promptTokens: number; completionTokens: number };
+        const receipt = JSON.parse(terminals[0].receiptJson) as { outputContentHash: string; providerRequestRefHash: string; actualCostUsdMicros: number; costCurrency: string; promptTokens: number; completionTokens: number };
         const envelope = JSON.parse(evidence[0].envelopeJson) as UsageEvidence;
-        expect(receipt.actualCostUsdMicros).toBe(2_640);
+        expect(receipt.actualCostUsdMicros).toBe(Number(expected));
+        expect(receipt.costCurrency).toBe(cny ? "CNY" : "USD");
+        expect(terminals[0]).toMatchObject({ costCurrency: cny ? "CNY" : "USD", actualCostUsdMicros: Number(expected) });
+        expect(counter.budgetCurrency).toBe(cny ? "CNY" : "USD");
         expect(envelope).toMatchObject({ providerIdempotencyKey: ledger.attemptRef, decisionId: decision.id, claimHash: decision.dispatchClaimHash, runtimeHash: decision.dispatchRuntimeHash,
           routeRef: primaryRoute.routeId, pricingVersion: PRICING_VERSION, priceRef: ledger.priceBookRef, priceHash: ledger.priceBookHash, fxRef: ledger.fxSnapshotRef, fxHash: ledger.fxSnapshotHash,
           quoteHash: ledger.quoteHash, requestDigest: bytesHash(Buffer.from(sentBody)), responseDigest: bytesHash(Buffer.from(answered)), providerRequestRefHash: receipt.providerRequestRefHash,
           outputContentHash: receipt.outputContentHash, promptTokens: receipt.promptTokens, completionTokens: receipt.completionTokens });
-        expect(ledger.fxSnapshotRef).not.toBeNull();
-        expect(ledger).toMatchObject({ budgetCurrency: "USD", providerCurrency: "CNY" });
+        if (cny) expect(ledger).toMatchObject({ budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null, fxSnapshotHash: null });
+        else { expect(ledger.fxSnapshotRef).not.toBeNull(); expect(ledger).toMatchObject({ budgetCurrency: "USD", providerCurrency: "CNY" }); }
       } else {
         if (mode === "collector-insert-failure") { expect(outcome).toMatchObject({ status: "in_doubt", output: null, attempts: [{ terminalReceipt: null }] }); expect(insertDenied).toBe(true); }
         else expect(outcome).toMatchObject({ message: "terminal_receipt_persistence_failed_output_withheld" });
