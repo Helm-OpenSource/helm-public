@@ -127,14 +127,16 @@ const result = await readBillingReconciliation(client, actor, {
 - The inclusive `fromDay` and `toDay` are actual YYYY-MM-DD dates, at most 31 days, on the frozen Asia/Shanghai
   reservation `dayKey`. A later settlement still belongs to that period. `operationRef` uses the reserve reference format.
   `limit` is an integer 1–100, default 50. Omit `cursor` initially, then pass the exact `nextCursor` with the same identity
-  and filters until null. Descending reservation time and id order, one row per reservation, even for multi-line postings.
+  and filters until null. The reader seeks by descending frozen day, reservation time and id, one row per reservation,
+  even for multi-line postings. It counts only references on that page across the original workspace and period.
   Each page uses its own repeatable-read snapshot. Rescan a closed period to pick up late commits and state changes.
 - Success returns `{ ok: true, version: "billing-reconciliation/v1", rows, nextCursor }`. Each row has `workspaceId`,
   `operationRef`, `operationCount` (same reference in this workspace and period across pages), `reservationId`,
   `reservedAt`, `dayKey`, `state` (held, unknown, released or settled), `resolvedAt`, `billingMode`, `billingEventRef`,
   `meterUnit`, `quantity`, `capFen`, `priceVersionId`, `priceContentHash`, nullable `charge` (chargeId, quantity, chargeFen,
   createdAt, fundsTransactionId), `funds` (transactionId, kind, entries with entryId, account, direction and amountFen)
-  and `evidenceStatus`. Timestamps are UTC ISO strings. Quantities and fen are decimal integer strings.
+  and `evidenceStatus`. The exported `BillingReconciliationRow` limits `funds[].kind` to `charge`, `credit_draw` or
+  `overdraft_draw`. Timestamps are UTC ISO strings. Quantities and fen are decimal integer strings.
 - `none` means no posting is expected and none was found, including for a settled shadow charge. `posted` requires a
   linked, balanced charge. The read independently checks the three reservation operation keys above and their journal
   lines, even when the charge link is null. `mismatch` requires review. Unrelated identifiers are withheld. Evidence
@@ -142,5 +144,10 @@ const result = await readBillingReconciliation(client, actor, {
 - 授权查询成功且整段为空才表示查无记录。逐页按工作区和原单号比对，保留同号多笔。仅凭 Core 无法判断另一端是否收到了回执。
   核对失败不能当作未计费，也不能触发补扣。异常返回 `{ ok: false, code }` with `request_invalid` (including a bad cursor),
   `reconciliation_forbidden`, `query_timeout` or `query_failed`. Retry a failed read with the same parameters after recovery.
-- Verify via `npm run test:billing:mysql` (reservation suite) and the reconciliation unit tests. Roll back by removing the
-  consumer first, then reverting the library. No migration or changes to historical records.
+- Apply [the reservation indexes](../../prisma/upgrade-notes/20261222210000_billing_reconciliation_indexes.json) before
+  enabling the reader. Check the workspace/day/time/id index for pagination and the workspace/reference/day index
+  for exact lookup and counts with `EXPLAIN ANALYZE` on representative synthetic data. Verify via `npm run typecheck`,
+  `npm run test:billing:mysql` and the reconciliation unit tests. Roll back the consumer and reader first. The indexes
+  may remain or be removed with the linked rollback script before reverting earlier billing migrations.
+- 先加索引再启用查询。按冻结计费日、预占时间和 ID 倒序翻页，只对本页原单号统计原工作区与整个期间的出现次数。
+  回退代码可保留索引。迁移和回滚均不改历史业务记录。

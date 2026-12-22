@@ -621,6 +621,11 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       });
       expect(rows.find(r => r.reservationId === open.reservationId)).toMatchObject({ charge: null, funds: [{ kind: "credit_draw" }] });
       expect(rows.find(r => r.reservationId === orphan.reservationId)).toMatchObject({ charge: null, funds: [{ kind: "overdraft_draw" }] });
+      const wrongKind = await held(ids, "wrong-kind", 1);
+      await a.fundsTransaction.create({ data: { kind: "topup", operationKey: `charge:${wrongKind.reservationId}`,
+        payerAccountId, createdBy: "synthetic", evidenceRef: "synthetic:wrong-kind", contentHash: "1".repeat(64) } });
+      expect((await list(workspaceId, { operationRef: "ref:wrong-kind" })).rows)
+        .toMatchObject([{ evidenceStatus: "mismatch", funds: [] }]);
     });
 
     it("keeps a multi-posting receipt on one page without wallet balances or unrelated transactions", async () => {
@@ -677,6 +682,43 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       for (const filters of [{ cursor: cursor + "x" }, { cursor, toDay: "2026-12-01" }, { cursor, operationRef: "ref:repeat" },
         { cursor, limit: 2 }]) expect(await reconcile(workspaceId, { limit: 1, ...filters })).toEqual(rejected("request_invalid"));
       expect(await reconcile(second.workspaceId, { limit: 1, cursor })).toEqual(rejected("request_invalid"));
+    });
+
+    it("seeks by billing day, counting only visible references over the original workspace and period", async () => {
+      const first = await setup("shadow", 0), second = await setup("shadow", 0);
+      const { workspaceId } = first;
+      const older = await held(first, "across", 1, 0, midNov);
+      await held(first, "middle", 1);
+      await revokeBinding(a, { actorUserId: owner, bindingId: first.bindingId, expectedVersion: 1, evidenceRef: "consent:move" });
+      await bindScope(a, { actorUserId: owner, payerAccountId: second.payerAccountId, expectedPayerVersion: 2,
+        scopeKind: "workspace", scopeRef: workspaceId, evidenceRef: "consent:moved" });
+      const newer = await held({ ...second, workspaceId }, "across", 1, 0, earlyDec);
+      await held(await setup("shadow", 0), "across", 1);
+      const query = { fromDay: "2026-11-20", toDay: "2026-12-01", limit: 1 };
+      const reader = new PrismaClient({ datasources: { db: { url } }, log: [{ level: "query", emit: "event" }] });
+      const reads: Prisma.QueryEvent[] = [];
+      reader.$on("query", e => { if (e.query.includes("FROM BillingReservation")) reads.push(e); });
+      try {
+        const page = await list(workspaceId, query, owner, reader);
+        expect(page.rows).toMatchObject([{ reservationId: newer.reservationId, operationCount: 2 }]);
+        expect(reads).toHaveLength(2);
+        expect(reads[0].query).toMatch(/ORDER BY dayKey DESC, reservedAt DESC, id DESC LIMIT/i);
+        expect(reads[0].query).not.toMatch(/COUNT\s*\(/i);
+        expect(reads[1].query).toMatch(/operationRef IN \(\?\)/i);
+        expect(JSON.parse(reads[1].params)).toEqual([workspaceId, workspaceId, query.fromDay, query.toDay, "ref:across"]);
+        const middle = await list(workspaceId, { ...query, cursor: page.nextCursor! });
+        expect(middle.rows).toMatchObject([{ operationRef: "ref:middle", operationCount: 1 }]);
+        const last = await list(workspaceId, { ...query, cursor: middle.nextCursor! });
+        expect(last).toMatchObject({ nextCursor: null, rows: [{ reservationId: older.reservationId, operationCount: 2 }] });
+        const exact = { ...query, operationRef: "ref:across" };
+        const start = await list(workspaceId, exact);
+        expect(start.rows).toMatchObject([{ reservationId: newer.reservationId, operationCount: 2 }]);
+        expect(await list(workspaceId, { ...exact, cursor: start.nextCursor! })).toMatchObject({
+          nextCursor: null, rows: [{ reservationId: older.reservationId, operationCount: 2 }],
+        });
+        expect((await list(workspaceId, { ...exact, toDay: "2026-11-30" })).rows)
+          .toMatchObject([{ reservationId: older.reservationId, operationCount: 1 }]);
+      } finally { await reader.$disconnect(); }
     });
 
     it("requires current authority on each page and never inherits a sibling's or a payer's rights", async () => {

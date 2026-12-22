@@ -2333,6 +2333,8 @@ model BillingReservation {
   @@unique([payerAccountId, unknownKey])
   @@unique([payerAccountId, resolutionKey])
   @@index([payerAccountId, state])
+  @@index([subjectWorkspaceId, dayKey, reservedAt, id], map: "BillingReservation_workspace_day_time_id_idx")
+  @@index([subjectWorkspaceId, operationRef, dayKey], map: "BillingReservation_workspace_operation_day_idx")
 }
 
 // Billing V1 settled charge (S3-b2): immutable, one per reservation; enforce charges have exactly one `charge` funds transaction.
