@@ -109,8 +109,9 @@ export const resumeGuardianStopSchema = z.object({
 
 /**
  * One asset's inventory confirmation or withdrawal. Same fields and bounds as the console's
- * catalogInventoryConfirmationSchema (features/caio-operator/schemas.ts, which this file may not
- * import); a unit test holds the two to the same verdicts. There is no batch form.
+ * catalogInventoryConfirmationSchema (features/caio-operator/schemas.ts); it is declared here so this
+ * library module does not depend on the web layer, and a unit test holds the two to the same
+ * verdicts. There is no batch form.
  */
 export const inventoryConfirmationSchema = z.object({
   assetId: ref,
