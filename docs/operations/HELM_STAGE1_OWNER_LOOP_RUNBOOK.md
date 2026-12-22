@@ -238,6 +238,44 @@ UI 已可完成该流程。
 调用 `revokeEnterpriseObservationProgram`，记录撤销人、原因和时间。撤销后新运行必须
 fail closed；已完成回执不重写。
 
+### 计划只读查询
+
+命令行 `npm run caio:governance-operator` 提供只读查询 `readObservationPrograms`：只有 ACTIVE 的工作区
+OWNER 能读，不写审计，不接受 `--apply`；列出本工作区的计划（最多 50 条，新建的在前），每条给出计划 id、
+`status`、`state`（`active`、`not_started`、`expired`、`revoked`、`inactive`）、`version`（即
+`authorizationVersion`）和 `expiresAt`，已到期、已撤销的计划也列出。OWNER 读数（`observation.programs`）
+同样列出每个计划的 id、状态、版本和到期时间。
+
+命令行的输出格式和输出流：结果只写 stdout，默认是缩进的多行 JSON；机器读取请加 `--json`，每次输出一行稳定
+的 JSON（`--template` 同样）。用法错误（退出码 2）、`input_invalid` 和 `unavailable`（退出码 1）也写
+stdout，拒绝时带 `operation`（未登记的操作记为 `null`，不回显原值）和 `applied: false`。运行期间库自身的原始
+输出被丢弃；stderr 只在生产环境放行数据库客户端的结构化类别事件（`{"event":"database_client_error","category":...}`），
+不含任何取值，其他情况下 stderr 为空。`--help` 离线输出用法。较早的版本里运行结果是单行 JSON、错误写在
+stderr；按旧格式解析的调用方要改成加 `--json` 并只读 stdout。
+
+原地续期计划的写入口（操作台和命令行）暂缓：项目负责人裁定写入口暂缓，等安全评审和放行后另行提供。在此之前，
+计划到期后按上文新建计划。
+
+The command line (`npm run caio:governance-operator`) offers the read-only query
+`readObservationPrograms`: ACTIVE workspace OWNER only, no audit written, `--apply` refused. It lists the
+workspace's programs (at most 50, newest first) with each program's id, `status`, `state` (`active`,
+`not_started`, `expired`, `revoked`, `inactive`), `version` (the `authorizationVersion`) and `expiresAt`;
+expired and revoked programs are included. The OWNER readout (`observation.programs`) lists the same id,
+status, version and expiry for every program.
+
+Output format and streams: results go to stdout only, as indented multi-line JSON by default; for
+machine reading pass `--json`, which prints one stable JSON line (also for `--template`). Usage errors
+(exit 2), `input_invalid` and `unavailable` (exit 1) also go to stdout, and a refusal carries `operation`
+(`null` when the name is not registered, never echoing it) and `applied: false`. Raw library output is
+discarded while an operation runs; stderr carries only the database client's structured category event
+(`{"event":"database_client_error","category":...}`, production only), which names no value, and is
+otherwise empty. `--help` prints usage offline. Earlier versions printed a run result as one JSON line
+and errors on stderr; a caller parsing that format should pass `--json` and read stdout only.
+
+The write entry points for renewing a program in place (console and command line) are deferred by the
+project lead until a security review and release. Until then, create a new program after one expires,
+as above.
+
 ### 应用回滚
 
 - Dashboard 读侧可独立回滚，不改变持久化真值。

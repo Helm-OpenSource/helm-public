@@ -22,11 +22,14 @@ import {
   validateObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.contract";
 import {
+  DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES,
+  isInScopeStoredInventoryStatus,
   OBSERVATION_SOURCE_COMPATIBILITY_RESTRICTIONS,
   type ObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.types";
 import {
   authorizeObservation,
+  observationProgramState,
   validateEnterpriseObservationProgram,
   validateSourceObservationReceipt,
 } from "./contracts";
@@ -200,10 +203,7 @@ function assertCatalogEntryAllowsRegistration(input: {
       "catalog_asset_workspace_mismatch",
     ]);
   }
-  if (
-    entry.inventoryStatus !== "INVENTORIED" &&
-    entry.inventoryStatus !== "CONFIRMED"
-  ) {
+  if (!isInScopeStoredInventoryStatus(entry.inventoryStatus)) {
     throw new ObservationAuthorizationDeniedError([
       "catalog_asset_excluded",
     ]);
@@ -347,8 +347,7 @@ async function assertSourceCatalogGate(
       ]);
     }
     if (
-      (entry.inventoryStatus !== "INVENTORIED" &&
-        entry.inventoryStatus !== "CONFIRMED") ||
+      !isInScopeStoredInventoryStatus(entry.inventoryStatus) ||
       (entry.processingDisposition !== "LOCAL_ONLY" &&
         entry.processingDisposition !== "REMOTE_PROJECTED") ||
       entry.classificationStatus !== "CLASSIFIED" ||
@@ -481,7 +480,7 @@ async function claimCatalogAssetForObservation(input: {
       id: input.entry.id,
       workspaceId: input.entry.workspaceId,
       version: input.entry.version,
-      inventoryStatus: { in: ["INVENTORIED", "CONFIRMED"] },
+      inventoryStatus: { in: [...DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES] },
       classificationStatus: "CLASSIFIED",
       authorizationStatus: "AUTHORIZED",
       processingDisposition: { in: ["LOCAL_ONLY", "REMOTE_PROJECTED"] },
@@ -905,6 +904,85 @@ export async function revokeEnterpriseObservationProgram(input: {
     }),
   );
   return result;
+}
+
+async function assertActiveOwnerInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; actorUserId: string },
+): Promise<void> {
+  const membership = await tx.membership.findUnique({
+    where: {
+      workspaceId_userId: {
+        workspaceId: input.workspaceId,
+        userId: input.actorUserId,
+      },
+    },
+    select: { role: true, status: true },
+  });
+  if (!membership || membership.status !== "ACTIVE") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_policy_access_lost",
+    ]);
+  }
+  if (membership.role !== "OWNER") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_owner_required",
+    ]);
+  }
+}
+
+/** Rows the read-only program listing returns at most, newest first. */
+export const OBSERVATION_PROGRAM_LISTING_LIMIT = 50;
+
+/**
+ * Read-only: the workspace's observation programs, newest first, including
+ * expired and revoked ones, with id, `authorizationVersion` as `version` and
+ * `expiresAt`. Same authority as the owner console: an ACTIVE workspace
+ * OWNER, re-checked in the read transaction. `state` is derived at `now`:
+ * active, not_started, expired, revoked or inactive. In-place renewal has no
+ * write entry point (deferred); an expired program is replaced by a new one.
+ */
+export async function listEnterpriseObservationPrograms(input: {
+  workspaceId: string;
+  actorUserId: string;
+  now?: Date;
+  english?: boolean;
+}) {
+  const actorUserId = requireHumanOwner(input);
+  await assertWorkspacePolicyServiceAccess({
+    workspaceId: input.workspaceId,
+    userId: actorUserId,
+    actorType: ActorType.USER,
+    english: input.english ?? false,
+  });
+  const now = input.now ?? new Date();
+  return db.$transaction(async (tx) => {
+    await assertActiveOwnerInTransaction(tx, {
+      workspaceId: input.workspaceId,
+      actorUserId,
+    });
+    const programs = await tx.enterpriseObservationProgram.findMany({
+      where: { workspaceId: input.workspaceId },
+      select: {
+        id: true,
+        status: true,
+        authorizationVersion: true,
+        startsAt: true,
+        expiresAt: true,
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      take: OBSERVATION_PROGRAM_LISTING_LIMIT,
+    });
+    return {
+      items: programs.map((program) => ({
+        programId: program.id,
+        status: program.status,
+        state: observationProgramState(program, now),
+        version: program.authorizationVersion,
+        expiresAt: program.expiresAt,
+      })),
+    };
+  });
 }
 
 export async function beginObservationSourceRun(input: {

@@ -1,6 +1,6 @@
 import "server-only";
 
-import type { Membership, Workspace } from "@prisma/client";
+import type { Membership, Prisma, Workspace } from "@prisma/client";
 import { z } from "zod";
 
 /**
@@ -229,6 +229,17 @@ export type ExternalMemberSurfaceContribution = {
   pathPrefixes: ReadonlyArray<string>;
   /** A closed list for the business-action credential family. Omission closes operator terminal access. */
   businessActionCapabilities?: ReadonlyArray<string>;
+  /** A guarded capability offer. Older runtimes ignore this entire field. */
+  guardedBusinessActionCredential?: ExternalBusinessCredentialContribution;
+};
+
+type ExternalBusinessCredentialContribution = {
+  capabilities: ReadonlyArray<string>;
+  /** Read-only eligibility in the credential transaction. */
+  check: (
+    tx: Prisma.TransactionClient,
+    subject: Readonly<{ userId: string; workspaceId: string; membershipId: string }>,
+  ) => Promise<boolean>;
 };
 
 export type BusinessCapabilityLabelMember = Readonly<
@@ -479,6 +490,11 @@ function isSurfacePath(path: unknown): path is string {
   return segments[0] !== "api" || segments.length >= 3;
 }
 
+const guardedBusinessCredentialSchema = z.object({
+  capabilities: offeredBusinessActionCapabilitiesSchema,
+  check: z.custom<ExternalBusinessCredentialContribution["check"]>(value => typeof value === "function"),
+}).strict();
+
 /** A scope key, absolute path prefixes without a trailing slash, and a landing path inside one of them; null otherwise. */
 function normalizeExternalMemberSurface(value: unknown): ExternalMemberSurfaceContribution | null {
   if (!value || typeof value !== "object") return null;
@@ -490,12 +506,21 @@ function normalizeExternalMemberSurface(value: unknown): ExternalMemberSurfaceCo
   if (!isSurfacePath(v.landingPath) || v.landingPath.split("/")[1] === "api") return null;
   const landing = v.landingPath;
   if (!prefixes.some((p) => landing === p || landing.startsWith(p + "/"))) return null;
-  const capabilities = offeredBusinessActionCapabilitiesSchema.safeParse(v.businessActionCapabilities);
-  return Object.freeze({
+  const paths = {
     scope: v.scope, landingPath: landing, pathPrefixes: Object.freeze([...prefixes]),
-    // A malformed opt-in closes this credential family without changing the browser surface.
-    ...(capabilities.success ? { businessActionCapabilities: Object.freeze(capabilities.data) } : {}),
-  });
+  };
+  // A malformed opt-in closes this credential family without changing the browser surface.
+  if (v.guardedBusinessActionCredential !== undefined) {
+    const guarded = guardedBusinessCredentialSchema.safeParse(v.guardedBusinessActionCredential);
+    if (!guarded.success || v.businessActionCapabilities !== undefined) return Object.freeze(paths);
+    const capabilities = Object.freeze(guarded.data.capabilities);
+    return Object.freeze({
+      ...paths, businessActionCapabilities: capabilities,
+      guardedBusinessActionCredential: Object.freeze({ capabilities, check: guarded.data.check }),
+    });
+  }
+  const capabilities = offeredBusinessActionCapabilitiesSchema.safeParse(v.businessActionCapabilities);
+  return Object.freeze({ ...paths, ...(capabilities.success ? { businessActionCapabilities: Object.freeze(capabilities.data) } : {}) });
 }
 
 const AUDIT_DISPLAY_LABEL_KINDS = [

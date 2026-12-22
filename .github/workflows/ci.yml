@@ -34,6 +34,9 @@ jobs:
       - name: Verify sidebar placement and extension access
         run: npx vitest run --config vitest.public.config.ts features/dashboard/sidebar-extension-placement.test.tsx lib/extensions/permission-access.test.ts scripts/required-pr-workflows.test.ts
 
+      - name: Verify organization login and account switching
+        run: npx vitest run --config vitest.public.config.ts lib/auth/workspace-choices.test.ts features/auth/workspace-selector-panel.test.tsx features/auth/workspace-account-switcher.test.tsx
+
   # Apply the label before the next PR push (or reopen the PR) to run protected
   # checks and their database prerequisites on the reviewed candidate.
   type-check:
@@ -194,7 +197,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql]
+            member-mail-mysql, caio-operator-mysql]
     steps:
       - name: Require successful upstream checks
         env:
@@ -236,7 +239,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql]
+            member-mail-mysql, caio-operator-mysql]
     steps:
       - name: Require successful upstream checks
         env:
@@ -482,6 +485,102 @@ jobs:
       - name: Verify the CAIO Pro V1 synthetic loop against MySQL
         run: npm run test:caio-pro-v1:mysql
 
+  # Owner operator entry points (web actions and the controlled CLI) against
+  # real services. The npm script refuses to run without the database URL, so
+  # a missing secret fails the job instead of skipping every case.
+  caio-operator-mysql:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
+    name: CAIO Operator MySQL
+    runs-on: ubuntu-latest
+    needs: [type-check, repo-guards]
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          # No database password is committed. The container boots with an
+          # empty root password on the runner loopback only; the first job
+          # step below mints a random least-privilege credential and rotates
+          # root to a random password before anything connects for real.
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: helm_caio_operator_ci
+        ports:
+          - '127.0.0.1:3306:3306'
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      HELM_CI_MYSQL_DATABASE: helm_caio_operator_ci
+      HELM_CI_MYSQL_USER: helm_ci
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mint an isolated least-privilege MySQL credential
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          app_password="$(openssl rand -hex 24)"
+          root_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${app_password}"
+          echo "::add-mask::${root_password}"
+          bootstrap_sql="$(mktemp)"
+          chmod 600 "${bootstrap_sql}"
+          {
+            printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s';\n" \
+              "${HELM_CI_MYSQL_USER}" "${app_password}"
+            printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+              "${HELM_CI_MYSQL_DATABASE}" "${HELM_CI_MYSQL_USER}"
+            # Migrations create append-only triggers, which the server refuses
+            # under binary logging from a user without SUPER (error 1419).
+            # Measured on the pinned mysql:8.4 image: SET_USER_ID no longer
+            # exists (granting it is a syntax error) and SET_ANY_DEFINER, its
+            # replacement, does NOT satisfy this particular check. So the root
+            # bootstrap trusts creators for this container instead, and the
+            # application user stays scoped to its own database.
+            #
+            # This is safe HERE and nowhere else: the container is ephemeral,
+            # loopback-only, and has exactly one non-root user. Do not copy this
+            # line to a server that outlives a job or serves anyone else.
+            printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"
+            printf "ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "FLUSH PRIVILEGES;\n"
+          } >"${bootstrap_sql}"
+          docker exec -i "${HELM_CI_MYSQL_CONTAINER}" \
+            mysql --host=127.0.0.1 --protocol=tcp --user=root --batch \
+            <"${bootstrap_sql}"
+          rm -f "${bootstrap_sql}"
+          credential="${HELM_CI_MYSQL_USER}:${app_password}"
+          url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}?charset=utf8mb4"
+          [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
+          {
+            printf 'DATABASE_URL=%s\n' "${url}"
+            printf 'CAIO_OPERATOR_DATABASE_URL=%s\n' "${url}"
+          } >>"${GITHUB_ENV}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npm run db:generate
+
+      - name: Replay migrations on an empty database
+        run: npx tsx prisma/setup-db.ts prepare
+
+      - name: Verify the owner operator entry points and CLI against MySQL
+        run: npm run test:caio-operator:mysql
+
   model-egress-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: Model Egress MySQL
@@ -536,6 +635,11 @@ jobs:
             printf "CREATE USER 'c4_runtime'@'%%' IDENTIFIED BY '%s';\n" "${c4_password}"
             printf "CREATE USER 'c5_writer'@'%%' IDENTIFIED BY '%s';\n" "${c5_writer_password}"
             printf "CREATE USER 'usage_collector'@'%%' IDENTIFIED BY '%s';\n" "${usage_password}"
+            # One empty database per case of the budget currency rollback verification, and one for its
+            # baseline, so no case depends on rows another suite leaves behind.
+            for case_db in baseline triggers_first ok nocheck_counter cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
+              printf "GRANT ALL PRIVILEGES ON \`helm_ccy_%s\`.* TO '%s'@'%%';\n" "${case_db}" "${HELM_CI_MYSQL_USER}"
+            done
             # Migrations create append-only triggers, which the server refuses
             # under binary logging from a user without SUPER (error 1419).
             # Measured on the pinned mysql:8.4 image: SET_USER_ID no longer
@@ -730,6 +834,18 @@ jobs:
           grep -q 'rollback refused: repayment rows exist; fix forward' <<<"${output}" || { echo "${output}" >&2; exit 1; }
           after="$(q -e "${state}")" || exit 1
           [ "${after}" = "${before}" ] || { echo "the refused rollback changed the kind ENUM, triggers or migration record" >&2; exit 1; }
+
+      - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -uo pipefail
+          MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
+          export MYSQL_PWD
+          # Each case migrates its own empty database through the same credential as DATABASE_URL.
+          CCY_DATABASE_URL="${DATABASE_URL}" CCY_DB_PREFIX=helm_ccy_ \
+            CCY_USER="${HELM_CI_MYSQL_USER}" CCY_CONTAINER="${HELM_CI_MYSQL_CONTAINER}" \
+            bash scripts/ci/verify-llm-budget-currency-rollback.sh
 
       - name: Remove isolated bootstrap credential on all outcomes
         if: always()

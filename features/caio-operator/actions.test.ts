@@ -203,6 +203,17 @@ describe("summarizeOperationResult", () => {
     expect(summarizeOperationResult({ programId: "p1", sourceId: "src1", status: "active" }))
       .toEqual({ programId: "p1", sourceId: "src1", status: "active" });
   });
+
+  it("returns a program's expiry as an ISO string, and summarizes each listed row with the same whitelist", () => {
+    expect(summarizeOperationResult({ id: "p1", status: "ACTIVE", expiresAt: new Date("2027-01-01T00:00:00.000Z"), purpose: "private" }))
+      .toEqual({ id: "p1", status: "ACTIVE", expiresAt: "2027-01-01T00:00:00.000Z" });
+    expect(summarizeOperationResult({ expiresAt: new Date(Number.NaN) })).toEqual({});
+    expect(summarizeOperationResult({ items: [{ programId: "p1", state: "expired", reason: "private" }, "skip", null] }))
+      .toEqual({ itemCount: 3, "items.0.programId": "p1", "items.0.state": "expired" });
+    const many = summarizeOperationResult({ items: Array.from({ length: 60 }, (_, index) => ({ programId: `p${index}` })) });
+    expect(many.itemCount).toBe(50);
+    expect(many).not.toHaveProperty("items.50.programId");
+  });
 });
 
 describe.each(allCases)("$name action", ({ action, service, input, access, rejection, dateFields, summary }) => {

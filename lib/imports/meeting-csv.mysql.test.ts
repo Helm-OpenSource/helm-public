@@ -31,7 +31,8 @@ import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-dis
 import { bindMeetingCsvRow, prepareMeetingCsvRowWrite } from "@/lib/imports/meeting-csv-row-binding";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
-  importMeetingCsvRows, isWorkspaceCsvType, prepareMeetingCsvForService, prepareMeetingCsvForServiceV2, previewMeetingCsvRows, previewWorkspaceCsvForBrowser, readMeetingCsvProgress,
+  importMeetingCsvRows, isWorkspaceCsvType, prepareDedicatedMeetingCsvForServiceV2, prepareMeetingCsvForService, prepareMeetingCsvForServiceV2,
+  previewMeetingCsvRows, previewWorkspaceCsvForBrowser, readMeetingCsvProgress,
   runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvBriefingStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
   runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, settleMeetingCsvImport, type WorkspaceCsvActor,
@@ -2480,6 +2481,25 @@ async function inTimezone<T>(
         expect(Object.values(ready.proof)).not.toContain(writer.accessToken);
         expect(ready.rowBinding).toEqual({ version: 1, rows: [{ rowNumber: 2, digest: expect.stringMatching(/^[a-f0-9]{64}$/) }] });
         expect(JSON.stringify(ready.rowBinding)).not.toContain("Terminal confidential fixture");
+
+        const dedicated = await prepareDedicatedMeetingCsvForServiceV2(request(writer.accessToken, "", command), access);
+        expect(dedicated).toEqual(await prepareMeetingCsvForServiceV2(request(writer.accessToken, "", command), access));
+        const audit = vi.fn(async () => {});
+        const persistedRefusals = () => db.auditLog.count({
+          where: { workspaceId: main, actionType: "BUSINESS_ACTION_CALL_REFUSED" },
+        });
+        const beforeDedicated = await persistedRefusals();
+        const privateRefused = await prepareDedicatedMeetingCsvForServiceV2(request(preview.accessToken, "", command), access, audit);
+        expect(privateRefused.ok ? null : privateRefused.response.status).toBe(403);
+        expect(audit).toHaveBeenCalledExactlyOnceWith({
+          workspaceId: main, userId: member.actor.userId, connectionId: preview.connectionId,
+          route: MEETING_CSV_ROUTES.import, capability: MEETING_CSV_CAPABILITIES.import, code: "scope_missing",
+        });
+        expect(await persistedRefusals()).toBe(beforeDedicated);
+        const withoutSink = await prepareDedicatedMeetingCsvForServiceV2(request(preview.accessToken, "", command), access);
+        expect(withoutSink.ok ? null : withoutSink.response.status).toBe(403);
+        expect(await persistedRefusals()).toBe(beforeDedicated);
+
         for (const invalid of [
           request(preview.accessToken, "", command),
           request(reader.accessToken, "", command),

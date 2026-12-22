@@ -5,8 +5,9 @@ import type { GovernedSpendAuthority } from "./model-egress-store.service";
 import { parseWorkspaceSpendBudgetPolicy, type WorkspaceSpendBudgetPolicyRow } from "./workspace-spend-budget-policy";
 import { reserveSpendInTransaction } from "./spend-reservation-prisma-store";
 import type { SpendChargeQuote, ReserveSpendRecord } from "./spend-reservation";
-import { authorityDate, authorityHash, authorityRef, canonicalAuthorityJson, computeMaximumCharge,
-  exactObject, monthAt, readSignedAuthority, refuse, type AuthorityEnvelope, type AuthorityKind } from "./trusted-spend-authority";
+import { SPEND_CURRENCIES, assertAdmissibleCurrencies, authorityDate, authorityHash, authorityRef, canonicalAuthorityJson,
+  computeMaximumCharge, exactObject, monthAt, readSignedAuthority, refuse, type AuthorityEnvelope, type AuthorityKind,
+  type SpendCurrency } from "./trusted-spend-authority";
 
 import { verifyTrustedUsageInTransaction, type UsageRegistryConfig } from "./trusted-usage-evidence-prisma";
 
@@ -85,7 +86,8 @@ export async function resolveTrustedSpendInTransaction(tx: Tx, input: TrustedDis
   if (!workspace || workspace.id !== input.workspaceId) refuse("workspace_missing");
   const parsed = parseWorkspaceSpendBudgetPolicy({ row: workspace,
     expectedPeriodPolicyVersion: config.expectedPeriodPolicyVersion });
-  if (parsed.status !== "enforce_blocked" || !parsed.declaration || workspace.llmBudgetCurrency !== "USD") refuse("budget_not_enforceable");
+  if (parsed.status !== "enforce_blocked" || !parsed.declaration ||
+      !(SPEND_CURRENCIES as readonly (string | null)[]).includes(workspace.llmBudgetCurrency)) refuse("budget_not_enforceable");
   const policy = parsed.declaration;
   const checked: Array<{ envelope: AuthorityEnvelope; grant: IssuerGrantRow }> = [];
   const read = async (ref: unknown, kind: AuthorityKind, expectedHash?: unknown) => {
@@ -96,7 +98,7 @@ export async function resolveTrustedSpendInTransaction(tx: Tx, input: TrustedDis
   const approval = await read(policy.approvalRef, "budget");
   const budget = exactObject(approval.envelope.payload, ["configVersion", "mode", "limitMicros", "currency",
     "updatedBy", "updatedAt", "periodRef", "periodHash", "priceRef", "priceHash", "fxRef", "fxHash"]);
-  if (budget.configVersion !== policy.configVersion || budget.mode !== policy.mode || budget.currency !== "USD" ||
+  if (budget.configVersion !== policy.configVersion || budget.mode !== policy.mode || budget.currency !== workspace.llmBudgetCurrency ||
       budget.limitMicros !== (policy.budgetMicros === null ? null : String(policy.budgetMicros)) ||
       budget.updatedBy !== policy.updatedBy || budget.updatedAt !== policy.updatedAt.toISOString() ||
       budget.priceRef !== workspace.llmBudgetPriceBookRef || budget.fxRef !== workspace.llmBudgetFxPolicyRef) refuse("approval_config_mismatch");
@@ -107,8 +109,12 @@ export async function resolveTrustedSpendInTransaction(tx: Tx, input: TrustedDis
   const price = await read(budget.priceRef, "price", budget.priceHash);
   if (price.envelope.version !== input.pricingVersion || price.envelope.payload.provider !== input.provider ||
       price.envelope.payload.model !== input.model) refuse("price_route_mismatch");
+  // One budget currency end to end. A price in that currency names no FX record; a CNY price in a USD budget names
+  // the FX record locked at issuance, read and verified here like the other signed records.
+  const budgetCurrency = assertAdmissibleCurrencies({ budgetCurrency: budget.currency,
+    priceCurrency: price.envelope.payload.currency, fxRef: budget.fxRef });
   const fx = budget.fxRef === null ? null : await read(budget.fxRef, "fx", budget.fxHash);
-  if ((fx === null && budget.fxHash !== null) || (price.envelope.payload.currency === "USD" && fx !== null)) refuse("fx_binding_invalid");
+  if (fx === null && budget.fxHash !== null) refuse("fx_binding_invalid");
   // Read database time AFTER all waits/locks; no stale caller timestamp admits an expired grant.
   const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
   const now = clock.now;
@@ -121,13 +127,13 @@ export async function resolveTrustedSpendInTransaction(tx: Tx, input: TrustedDis
         authorityDate(envelope.validUntil).getTime() <= expiresAt.getTime()) refuse("authority_expired_or_future");
   }
   const maximumChargeMicros = computeMaximumCharge(price.envelope.payload, fx?.envelope.payload ?? null,
-    BigInt(input.maxInputTokens), BigInt(input.requestedMaxOutputTokens));
+    BigInt(input.maxInputTokens), BigInt(input.requestedMaxOutputTokens), budgetCurrency);
   const periodKey = monthAt(now, periodRule.timezone);
   const quote: SpendChargeQuote = { contractVersion: 2, operationRef: input.operationRef,
     quoteRef: `quote:${input.attemptRef}`, quoteHash: authorityHash({ operationRef: input.operationRef,
       attemptRef: input.attemptRef, maximumChargeMicros: String(maximumChargeMicros), periodKey,
       approvalHash: approval.hash, priceHash: price.hash, fxHash: fx?.hash ?? null }), maximumChargeMicros,
-    budgetCurrency: "USD", providerCurrency: price.envelope.payload.currency as "USD" | "CNY",
+    budgetCurrency, providerCurrency: price.envelope.payload.currency as SpendCurrency,
     priceBookRef: price.envelope.ref, priceBookVersion: price.envelope.version, priceBookHash: price.hash,
     fxSnapshotRef: fx?.envelope.ref ?? null, fxSnapshotHash: fx?.hash ?? null, policyApprovalRef: policy.approvalRef };
   return { periodKey, periodPolicyVersion: period.envelope.version, quote, providerAuthorized: false,
@@ -153,11 +159,15 @@ export function createRegisteredGovernedSpendAuthority(config: TrustedSpendRegis
       if (!route) refuse("route_missing");
       if (!(dispatchLeaseExpiresAt instanceof Date) || !Number.isFinite(dispatchLeaseExpiresAt.getTime())) refuse("dispatch_deadline_missing");
       if (decision.workspaceRef !== `workspace:${workspaceId}` || runtime.provider !== route.provider || runtime.modelId !== route.modelId) refuse("dispatch_route_binding_invalid");
-      return resolveTrustedSpendInTransaction(tx, { workspaceId, operationRef: decision.decisionId,
+      const resolved = await resolveTrustedSpendInTransaction(tx, { workspaceId, operationRef: decision.decisionId,
         attemptRef: decision.decisionId, provider: route.provider, model: route.modelId,
         pricingVersion: route.pricingVersion, maxInputTokens: route.maxInputTokens,
         maxOutputTokens: route.maxOutputTokens, requestedMaxOutputTokens: decision.requestedMaxOutputTokens,
         leaseMs: 60_000, dispatchLeaseExpiresAt }, pinned);
+      // An egress terminal receipt records its cost in USD only. Until it records the cost in the budget currency,
+      // a governed dispatch under a non-USD budget is refused here: before any reservation or provider request.
+      if (resolved.quote.budgetCurrency !== "USD") refuse("egress_cost_currency_unsupported");
+      return resolved;
     },
     async verifyTerminal(input) {
       if (!pinned.usage) return refuse("trusted_usage_evidence_unavailable");
@@ -180,19 +190,22 @@ export function createRegisteredGovernedSpendAuthority(config: TrustedSpendRegis
             authorityDate(r.envelope.validUntil) <= now) refuse("authority_expired_or_future");
       }
       const route = input.decision.routeSnapshot!;
+      // Settlement replays the reserved currencies and the FX record locked at issuance.
       const maximum = computeMaximumCharge(price.envelope.payload, fx?.envelope.payload ?? null,
-        BigInt(route.maxInputTokens), BigInt(input.decision.requestedMaxOutputTokens));
+        BigInt(route.maxInputTokens), BigInt(input.decision.requestedMaxOutputTokens), input.reserved.budgetCurrency);
       if (price.envelope.version !== input.pricingVersion || price.envelope.payload.provider !== grant.provider ||
           price.envelope.payload.model !== grant.model || price.envelope.payload.sku !== grant.sku ||
           budget.priceRef !== input.reserved.priceBookRef || budget.priceHash !== input.reserved.priceBookHash ||
-          budget.fxRef !== input.reserved.fxSnapshotRef || budget.fxHash !== input.reserved.fxSnapshotHash || budget.currency !== "USD" ||
+          budget.fxRef !== input.reserved.fxSnapshotRef || budget.fxHash !== input.reserved.fxSnapshotHash ||
+          budget.currency !== input.reserved.budgetCurrency ||
+          price.envelope.payload.currency !== input.reserved.providerCurrency ||
           period.envelope.version !== input.reserved.periodPolicyVersion || periodRule.algorithm !== "calendar-month-v1" ||
           typeof periodRule.timezone !== "string" || maximum !== input.reserved.maximumChargeMicros ||
           input.reserved.quoteHash !== authorityHash({ operationRef: input.decision.decisionId, attemptRef: input.decision.decisionId,
             maximumChargeMicros: String(maximum), periodKey: input.reserved.periodKey, approvalHash: approval.hash,
             priceHash: price.hash, fxHash: fx?.hash ?? null })) refuse("usage_price_binding_invalid");
       return computeMaximumCharge(price.envelope.payload, fx?.envelope.payload ?? null,
-        BigInt(evidence.promptTokens), BigInt(evidence.completionTokens));
+        BigInt(evidence.promptTokens), BigInt(evidence.completionTokens), input.reserved.budgetCurrency);
     },
   };
 }

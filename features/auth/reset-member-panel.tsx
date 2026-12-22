@@ -21,7 +21,7 @@ const reasons = {
   unavailable: ["暂时无法核验重置权限，请稍后重试。", "Cannot verify reset permissions. Try again later."],
 };
 
-export function ResetMemberPanel({ english, membershipId }: { english: boolean; membershipId?: string }) {
+export function ResetMemberPanel({ english, membershipId, inline }: { english: boolean; membershipId?: string; inline?: boolean }) {
   const [email, setEmail] = useState("");
   const [query, setQuery] = useState<{ membershipId: string } | { email: string } | null>(
     membershipId ? { membershipId } : null,
@@ -36,7 +36,7 @@ export function ResetMemberPanel({ english, membershipId }: { english: boolean; 
   }, [query]);
   if (result?.ok) return <>
     {result.cross && <p>{english ? "This change affects every workspace for this account." : "重置后，该账号在所有工作区使用的新密码相同。"}</p>}
-    <PasswordManagementPanel english={english} account={result.email} membershipId={result.membershipId} />
+    <PasswordManagementPanel inline={inline} english={english} account={result.email} membershipId={result.membershipId} />
   </>;
   return <div className="space-y-3">
     {!membershipId && <form className="flex gap-2" onSubmit={event => {

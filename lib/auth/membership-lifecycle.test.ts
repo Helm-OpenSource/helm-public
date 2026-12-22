@@ -69,22 +69,22 @@ describe("validateMembershipStatusTransition", () => {
 });
 
 describe("validateOwnershipTransfer", () => {
-  it("requires the current actor to be the owner", () => {
+  it("requires the current actor to be an administrator", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.ADMIN,
+        actorRole: WorkspaceRole.OWNER,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
         targetStatus: MembershipStatus.ACTIVE,
       }),
-    ).toEqual({ ok: false, code: "OWNER_REQUIRED" });
+    ).toEqual({ ok: false, code: "ADMIN_REQUIRED" });
   });
 
   it("requires an active non-owner target", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.OWNER,
+        actorRole: WorkspaceRole.ADMIN,
         actorUserId: "actor-1",
         targetUserId: "actor-1",
         targetRole: WorkspaceRole.ADMIN,
@@ -94,7 +94,7 @@ describe("validateOwnershipTransfer", () => {
 
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.OWNER,
+        actorRole: WorkspaceRole.ADMIN,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.OWNER,
@@ -104,7 +104,7 @@ describe("validateOwnershipTransfer", () => {
 
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.OWNER,
+        actorRole: WorkspaceRole.ADMIN,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
@@ -116,7 +116,7 @@ describe("validateOwnershipTransfer", () => {
   it("allows a real ownership transfer target", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.OWNER,
+        actorRole: WorkspaceRole.ADMIN,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
