@@ -17,6 +17,10 @@ vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
   return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace) };
 });
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+});
 vi.mock("@/lib/ai-device/business-action-device", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ai-device/business-action-device")>();
   return { ...actual, classifyBusinessActionAccessToken: vi.fn(actual.classifyBusinessActionAccessToken) };
@@ -29,6 +33,7 @@ import {
   enableBusinessActionChannel,
 } from "@/lib/ai-device/business-action.mysql-test-fixtures";
 import { db } from "@/lib/db";
+import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
 import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
@@ -194,16 +199,34 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     }
     const sortedBefore = await snapshot();
     const sorted = sortedBefore.filter(({ title }) => title.startsWith("Fixture sorted")).slice(0, 12);
-    const [auditBefore, eventsBefore] = await Promise.all([
-      db.auditLog.count({ where: scope }), db.eventLog.count({ where: scope }),
+    const readAudits = async () => (await db.auditLog.findMany({
+      where: { ...scope, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" },
+      select: { id: true, userId: true, actorType: true, targetType: true, targetId: true, summary: true, payload: true, relatedObjectId: true },
+    })).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
+    const [auditBefore, eventsBefore, readsBefore] = await Promise.all([
+      db.auditLog.count({ where: scope }), db.eventLog.count({ where: scope }), readAudits(),
     ]);
+    const sortedBody = { success: true, data: sorted.map(({ id, updatedAt }) => ({ briefRef: id, updatedAt: updatedAt.toISOString() })) };
     await withQueueReader(async () => {
       const sortedRead = await call();
-      expect(await sortedRead.json()).toEqual({ success: true, data: sorted.map(({ id, updatedAt }) => ({ briefRef: id, updatedAt: updatedAt.toISOString() })) });
+      expect(await sortedRead.json()).toEqual(sortedBody);
     });
-    expect(await db.auditLog.count({ where: scope })).toBe(auditBefore);
+    // One fixed-field audit row per successful read, written before the answer; nothing else is recorded.
+    expect(await db.auditLog.count({ where: scope })).toBe(auditBefore + 1);
+    const seen = new Set(readsBefore.map(({ id }) => id));
+    expect((await readAudits()).filter(({ id }) => !seen.has(id)).map(({ id: _id, ...row }) => row)).toEqual([{
+      userId: admin.actor.userId, actorType: "USER", targetType: "MemberAgentConnection", targetId: device.connectionId,
+      summary: "Operator terminal read", payload: { route, capability }, relatedObjectId: null,
+    }]);
     expect(await db.eventLog.count({ where: scope })).toBe(eventsBefore);
     expect(await snapshot()).toEqual(sortedBefore);
+
+    // Without its audit row the read answers the closed 503 and carries no data.
+    vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error("Fixture audit failure"));
+    const unaudited = await call();
+    expect([unaudited.status, unaudited.headers.get("cache-control"), await unaudited.text()])
+      .toEqual([503, "no-store", JSON.stringify({ error: { code: "temporarily_unavailable" } })]);
+    expect(await db.auditLog.count({ where: scope })).toBe(auditBefore + 1);
 
     const classify = vi.mocked(classifyBusinessActionAccessToken);
     const actual = await vi.importActual<typeof import("@/lib/ai-device/business-action-device")>("@/lib/ai-device/business-action-device");
