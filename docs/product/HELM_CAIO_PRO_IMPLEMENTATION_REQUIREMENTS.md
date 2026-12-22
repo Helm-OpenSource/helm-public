@@ -222,7 +222,6 @@ CEO 电脑上的控制面至少提供：
   写事务内再查一次。命令行默认只校验，带 `--apply` 才写；原因等自由文本用 `--input-file=/dev/stdin` 从标准输入给出，
   不进命令行参数。命令行的操作人由 `--actor-user-id` 声明，不是登录认证，只有服务内的成员复核约束它。受控命令行另提供
   只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
-- 项目负责人已裁定恢复这两个写入口，前提是重新通过安全评审，合入前逐项放行。
 
 Above `inventoried` sits `confirmed`: an ACTIVE workspace OWNER confirms one asset at a time
 (`confirmDataAssetInventory`, compare-and-swap on `expectedVersion`, audited, no batch form) and may
@@ -258,8 +257,6 @@ accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`
   `--input-file=/dev/stdin`, never in the arguments. The CLI's actor is declared with `--actor-user-id`,
   not authenticated; only the service's membership re-check constrains it. The controlled CLI also
   offers the read-only query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no audit written).
-- The project lead ruled to restore both write entry points, subject to a fresh security review and an
-  item-by-item release before merge.
 
 ### 5.3 来源访问模式
 
