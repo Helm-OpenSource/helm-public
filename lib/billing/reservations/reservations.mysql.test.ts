@@ -10,6 +10,7 @@ import { postFundsTransactionInTransaction, postSettleChargeFundsInTransaction, 
 import { changeSpendGrant, createSpendGrant, publishPriceVersion } from "../grants/price-grants";
 import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import { readPayerBalanceSummaries } from "../balance/balance-status";
+import { readBillingReconciliation, type BillingReconciliationQuery } from "../reconciliation";
 import { draftPlatformOperation, reviewPlatformOperation } from "../platform/platform-operations";
 import { markUnknown as markUnknownSpend, quote as quoteSpend, release as releaseSpend, type ReleaseReasonCode, reserve as reserveSpend,
   resolveUnknown as resolveSpend, settle as settleSpend } from "./reservations";
@@ -243,6 +244,9 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
   const balances = async (payerAccountId: string) => Object.fromEntries((await a.fundsAccountProjection.findMany({ where: { payerAccountId } }))
     .map(row => [row.account, row.balanceFen]));
   const settledBuckets = (reserved: number, settled: number) => counted(reserved).map(bucket => ({ ...bucket, settledFen: fen(settled) }));
+  const window = (workspaceId: string) => ({ workspaceId, fromDay: "2026-11-30", toDay: "2026-11-30" });
+  const reconcile = (workspaceId: string, filters: Partial<BillingReconciliationQuery> = {}, userId = owner, client = a) =>
+    readBillingReconciliation(client, { workspaceId, userId }, { ...window(workspaceId), ...filters });
 
   it("settles exactly once into the journal, repriced for the used quantity, in the frozen periods", async () => {
     const ids = await setup("enforce", 1000);
@@ -258,11 +262,15 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     expect(await buckets(ids)).toEqual(settledBuckets(0, 200)); // no 12-01 / 2026-12 bucket
     const charge = await a.billingCharge.findUniqueOrThrow({ where: { id: chargeId } });
     expect(charge).toMatchObject({ reservationId, quantity: fen(2), chargeFen: fen(200), capFen: fen(300), dayKey: "2026-11-30", monthKey: "2026-11" });
-    expect(await a.fundsTransaction.findUniqueOrThrow({ where: { id: charge.fundsTransactionId } })).toMatchObject({ kind: "charge", operationKey: `charge:${reservationId}` });
+    const { fundsTransactionId } = charge;
+    if (!fundsTransactionId) throw new Error("missing_charge_posting");
+    expect(await a.fundsTransaction.findUniqueOrThrow({ where: { id: fundsTransactionId } })).toMatchObject({ kind: "charge", operationKey: `charge:${reservationId}` });
+    expect(await reconcile(ids.workspaceId)).toMatchObject({ ok: true, rows: [{ reservationId, evidenceStatus: "posted",
+      charge: { chargeId, fundsTransactionId }, funds: [{ transactionId: fundsTransactionId, kind: "charge" }] }] });
     expect(await a.billingOutbox.count({ where: { OR: [{ aggregateId: chargeId, eventType: "billing.charge.settled" },
-      { aggregateId: charge.fundsTransactionId, eventType: "funds.posted" }] } })).toBe(2);
+      { aggregateId: fundsTransactionId, eventType: "funds.posted" }] } })).toBe(2);
     expect((await a.$transaction(tx => recomputeFundsProjection(tx, ids.payerAccountId))).consistent).toBe(true);
-    await expect(a.$transaction(tx => reverseFundsTransactionInTransaction(tx, { payerAccountId: ids.payerAccountId, originalTransactionId: charge.fundsTransactionId,
+    await expect(a.$transaction(tx => reverseFundsTransactionInTransaction(tx, { payerAccountId: ids.payerAccountId, originalTransactionId: fundsTransactionId,
       operationKey: "rev:charge", actor: service, evidenceRef: "e" }))).rejects.toThrow("funds_reversal_invalid");
     await expect(a.$executeRaw`UPDATE BillingCharge SET chargeFen = 1 WHERE id = ${chargeId}`).rejects.toThrow(/billing_charge_immutable/);
     await expect(a.$executeRaw`DELETE FROM BillingCharge WHERE id = ${chargeId}`).rejects.toThrow(/billing_charge_immutable/);
@@ -273,17 +281,19 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     const { reservationId } = await held(ids, "op:1", 3);
     expect(await settle(reservationId, "set:x", "4")).toEqual(rejected("quantity_exceeds_reservation"));
     expect(await settle(reservationId, "set:x", "0")).toEqual(rejected("request_invalid"));
-    expect(await settle(reservationId, "set:x", "3", "e", a, "ref:wrong")).toEqual(rejected("idempotency_conflict"));
+    expect(await settle(reservationId, "set:x", "3", "e", 0, "ref:wrong")).toEqual(rejected("idempotency_conflict"));
     expect(await unknown(reservationId, "unk:1")).toEqual({ ok: true, state: "unknown" });
     expect(await settle(reservationId, "set:1", "3", "acceptance:late-proof")).toEqual(rejected("reservation_state_conflict"));
     expect(await resolve(reservationId, "res:1", "settled", "3")).toMatchObject({ ok: true, chargeFen: "300" }); // reconciliation only
     expect(await buckets(ids)).toEqual(settledBuckets(0, 300));
     const cheap = await setup("enforce", 1000, undefined, () => cheapId);
-    const big = await reserve(cheap, "op:c", 3, a, lateNov, cheapId); // 3 x 1/3 fen = 1 fen cap
+    const big = await reserve(cheap, "op:c", 3, 0, lateNov, cheapId); // 3 x 1/3 fen = 1 fen cap
     const cheapReservation = big.ok && big.mode === "enforce" ? big.reservationId : "";
     const zero = await settle(cheapReservation, "set:c", "1"); // 1/3 fen rounds to 0: settled at 0 (v3.5), nothing posted
     expect(zero).toMatchObject({ ok: true, state: "settled", chargeFen: "0" });
     expect(await a.billingCharge.findUniqueOrThrow({ where: { reservationId: cheapReservation } })).toMatchObject({ chargeFen: fen(0), fundsTransactionId: null });
+    expect(await reconcile(cheap.workspaceId)).toMatchObject({ ok: true, rows: [{ reservationId: cheapReservation,
+      evidenceStatus: "none", billingMode: "enforce", charge: { chargeFen: "0", fundsTransactionId: null }, funds: [] }] });
     expect(await a.fundsTransaction.count({ where: { payerAccountId: cheap.payerAccountId, kind: "charge" } })).toBe(0);
     expect(await buckets(cheap)).toEqual(settledBuckets(0, 0)); // the 1-fen hold left; nothing settled
     expect(await a.billingOutbox.count({ where: { aggregateId: zero.ok ? zero.chargeId : "", eventType: "billing.charge.settled" } })).toBe(1);
@@ -396,6 +406,9 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     expect(await usedFen(ids.payerAccountId)).toBe(fen(200));
     const drawn = await a.fundsTransaction.findFirstOrThrow({ where: { payerAccountId: ids.payerAccountId, kind: "credit_draw" } });
     expect(drawn).toMatchObject({ operationKey: `credit-draw:reservation:${big.reservationId}`, createdBy: "SYSTEM:synthetic-metering" });
+    expect(await reconcile(ids.workspaceId, { operationRef: "ref:op:1" })).toMatchObject({ ok: true, rows: [{
+      evidenceStatus: "posted", funds: [{ kind: "charge" }, { kind: "credit_draw", transactionId: drawn.id }],
+    }] });
     await topup(ids.payerAccountId, 500, "topup:later"); // the wallet changes before a replay
     expect(await settle(big.reservationId, "set:1", "3")).toEqual(first);
     expect(await draws(ids.payerAccountId)).toBe(1);
@@ -529,6 +542,173 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
   const delivered = async (ids: Pick<Ids, "payerAccountId" | "grantId" | "workspaceId">, key: string, quantity: number) => {
     const result = await deliver(ids, key, quantity); if (!result.ok) throw new Error(result.code); return result; };
   const summaryOf = async (workspaceId: string) => (await readPayerBalanceSummaries(a, [workspaceId])).get(workspaceId)!;
+
+  describe("read-only billing reconciliation", () => {
+    const list = async (...args: Parameters<typeof reconcile>) => {
+      const result = await reconcile(...args);
+      if (!result.ok) throw new Error(result.code);
+      return result;
+    };
+    const singleConnection = () => {
+      const target = new URL(url);
+      target.searchParams.set("connection_limit", "1");
+      return new PrismaClient({ datasources: { db: { url: target.href } } });
+    };
+
+    it("enumerates Core records without external ids, recovering a lost receipt on the frozen day without writes", async () => {
+      const ids = await setup("shadow", 0), { workspaceId } = ids;
+      const open = await held(ids, "open", 1);
+      const pending = await held(ids, "unknown", 1);
+      const unused = await held(ids, "unused", 1);
+      const done = await held(ids, "done", 3);
+      await unknown(pending.reservationId, "mark:unknown");
+      await release(unused.reservationId, "release:unused");
+      const receipt = await settle(done.reservationId, "settle:done", "2");
+      if (!receipt.ok) throw new Error(receipt.code);
+      await held(ids, "tomorrow", 1, 0, earlyDec);
+      const stored = await a.billingCharge.findUniqueOrThrow({ where: { id: receipt.chargeId } });
+      const reader = singleConnection();
+      try {
+        await reader.$executeRaw`SET SESSION TRANSACTION READ ONLY`;
+        const all = await list(workspaceId, {}, owner, reader);
+        expect(all).toMatchObject({ version: "billing-reconciliation/v1", nextCursor: null });
+        expect(all.rows).toHaveLength(4);
+        expect(all.rows).toEqual(expect.arrayContaining([
+          expect.objectContaining({ reservationId: open.reservationId, state: "held", charge: null }),
+          expect.objectContaining({ reservationId: pending.reservationId, state: "unknown", charge: null }),
+          expect.objectContaining({ reservationId: unused.reservationId, state: "released", charge: null }),
+        ]));
+        const { rows } = await list(workspaceId, { operationRef: "ref:done" }, owner, reader);
+        expect(rows).toEqual([{
+          workspaceId, operationRef: "ref:done", operationCount: 1, reservationId: done.reservationId, state: "settled",
+          reservedAt: lateNov.toISOString(), dayKey: "2026-11-30", resolvedAt: earlyDec.toISOString(), billingMode: "shadow",
+          billingEventRef: "service-billing-event-v1:synthetic", meterUnit: "document", quantity: "3", capFen: "300",
+          priceVersionId: priceId, priceContentHash: done.priceContentHash,
+          charge: { chargeId: receipt.chargeId, quantity: "2", chargeFen: "200", createdAt: stored.createdAt.toISOString(), fundsTransactionId: null },
+          funds: [], evidenceStatus: "none",
+        }]);
+        expect(await list(workspaceId, { operationRef: "ref:Done" }, owner, reader)).toMatchObject({ rows: [], nextCursor: null });
+        expect(await list(workspaceId, { operationRef: "ref:done", fromDay: "2026-12-01", toDay: "2026-12-01" }, owner, reader))
+          .toMatchObject({ rows: [], nextCursor: null });
+      } finally { await reader.$disconnect(); }
+      expect(await a.fundsTransaction.count({ where: { payerAccountId: ids.payerAccountId } })).toBe(0);
+      expect(await a.creditFacility.count({ where: { payerAccountId: ids.payerAccountId } })).toBe(0);
+    });
+
+    it("checks real journal lines for all three settlement keys, independent of nullable charge links", async () => {
+      const ids = await setup("shadow", 0), { workspaceId, payerAccountId } = ids;
+      const shadow = await held(ids, "shadow", 1);
+      await settle(shadow.reservationId, "settled:shadow", "1");
+      const open = await held(ids, "stray", 1);
+      const orphan = await held(ids, "another", 1);
+      // Inconsistent synthetic history, deliberately outside the settlement writer. No projection or credit facility.
+      for (const [kind, operationKey, debit, credit] of [
+        ["charge", `charge:${shadow.reservationId}`, "customer_wallet_available", "charge_revenue"],
+        ["credit_draw", `credit-draw:reservation:${open.reservationId}`, "credit_receivable", "customer_wallet_available"],
+        ["overdraft_draw", `overdraft-draw:reservation:${orphan.reservationId}`, "overdraft_receivable", "customer_wallet_available"],
+      ] as const) {
+        await a.fundsTransaction.create({ data: { kind, operationKey, payerAccountId, createdBy: "synthetic",
+          evidenceRef: "synthetic:unexpected", contentHash: "0".repeat(64), entries: { create: [
+            { payerAccountId, lineNo: 1, account: debit, direction: "debit", amountFen: fen(100) },
+            { payerAccountId, lineNo: 2, account: credit, direction: "credit", amountFen: fen(100) },
+          ] } } });
+      }
+      const { rows } = await list(workspaceId);
+      expect(rows).toHaveLength(3);
+      expect(rows.every(r => r.evidenceStatus === "mismatch" && r.funds[0].entries.length === 2)).toBe(true);
+      expect(rows.find(r => r.reservationId === shadow.reservationId)).toMatchObject({
+        charge: { fundsTransactionId: null }, funds: [{ kind: "charge" }],
+      });
+      expect(rows.find(r => r.reservationId === open.reservationId)).toMatchObject({ charge: null, funds: [{ kind: "credit_draw" }] });
+      expect(rows.find(r => r.reservationId === orphan.reservationId)).toMatchObject({ charge: null, funds: [{ kind: "overdraft_draw" }] });
+    });
+
+    it("keeps a multi-posting receipt on one page without wallet balances or unrelated transactions", async () => {
+      const ids = await setup("enforce", 100);
+      const done = await delivered(ids, "posted", 3);
+      const receipt = await settle(done.reservationId, "settle:posted", "2");
+      if (!receipt.ok) throw new Error(receipt.code);
+      const charge = await a.billingCharge.findUniqueOrThrow({ where: { id: receipt.chargeId } });
+      const { rows } = await list(ids.workspaceId, { limit: 1 });
+      expect(rows[0]).toMatchObject({ evidenceStatus: "posted", charge: { fundsTransactionId: charge.fundsTransactionId } });
+      expect(rows[0].funds).toEqual([{ transactionId: charge.fundsTransactionId, kind: "charge", entries: [
+        { entryId: expect.any(String), account: "charge_revenue", direction: "credit", amountFen: "200" },
+        { entryId: expect.any(String), account: "customer_wallet_available", direction: "debit", amountFen: "200" },
+      ] }, { transactionId: expect.any(String), kind: "overdraft_draw", entries: [
+        { entryId: expect.any(String), account: "customer_wallet_available", direction: "credit", amountFen: "100" },
+        { entryId: expect.any(String), account: "overdraft_receivable", direction: "debit", amountFen: "100" },
+      ] }]);
+      expect(JSON.stringify(rows)).not.toMatch(/balance|headroom|payer|subject-resv|evidenceRef|idempotency|topup|userId|createdBy/i);
+    });
+
+    it("returns a timeout on pool exhaustion, then recovers the same query without replaying a write", async () => {
+      const ids = await setup("shadow", 0);
+      const open = await held(ids, "timeout", 1);
+      const reader = singleConnection();
+      const lookup = () => reconcile(ids.workspaceId, { operationRef: "ref:timeout" }, owner, reader);
+      try {
+        await reader.$transaction(async () => {
+          expect(await lookup()).toEqual(rejected("query_timeout"));
+        }, { timeout: 15000 });
+        expect(await lookup()).toMatchObject({ ok: true, rows: [{ reservationId: open.reservationId, state: "held" }] });
+      } finally { await reader.$disconnect(); }
+    });
+
+    it("retains both occurrences after rebinding, even across pages sharing a timestamp", async () => {
+      const first = await setup("shadow", 0), second = await setup("shadow", 0);
+      const { workspaceId } = first;
+      const original = await held(first, "repeat", 1);
+      await revokeBinding(a, { actorUserId: owner, bindingId: first.bindingId, expectedVersion: 1, evidenceRef: "consent:move" });
+      await bindScope(a, { actorUserId: owner, payerAccountId: second.payerAccountId, expectedPayerVersion: 2,
+        scopeKind: "workspace", scopeRef: workspaceId, evidenceRef: "consent:moved" });
+      const duplicate = await held({ ...second, workspaceId }, "repeat", 1);
+      const third = await held({ ...second, workspaceId }, "different", 1);
+      await held(second, "sibling", 1);
+      const one = await list(workspaceId, { limit: 1 });
+      const cursor = one.nextCursor!;
+      const two = await list(workspaceId, { limit: 1, cursor });
+      const three = await list(workspaceId, { limit: 1, cursor: two.nextCursor! });
+      expect(three.nextCursor).toBeNull();
+      const rows = [...one.rows, ...two.rows, ...three.rows];
+      expect(rows.map(r => r.reservationId)).toEqual([original, duplicate, third].map(r => r.reservationId).sort().reverse());
+      expect(rows.filter(r => r.operationRef === "ref:repeat").map(r => r.operationCount)).toEqual([2, 2]);
+      expect((await list(workspaceId, { operationRef: "ref:repeat" })).rows).toHaveLength(2);
+      expect((await list(workspaceId, { operationRef: "ref:sibling" })).rows).toEqual([]);
+      for (const filters of [{ cursor: cursor + "x" }, { cursor, toDay: "2026-12-01" }, { cursor, operationRef: "ref:repeat" },
+        { cursor, limit: 2 }]) expect(await reconcile(workspaceId, { limit: 1, ...filters })).toEqual(rejected("request_invalid"));
+      expect(await reconcile(second.workspaceId, { limit: 1, cursor })).toEqual(rejected("request_invalid"));
+    });
+
+    it("requires current authority on each page and never inherits a sibling's or a payer's rights", async () => {
+      const ids = await setup("shadow", 0), { workspaceId } = ids;
+      const sibling = await workspace();
+      await bindScope(a, { actorUserId: owner, payerAccountId: ids.payerAccountId, expectedPayerVersion: 2,
+        scopeKind: "workspace", scopeRef: sibling, evidenceRef: "consent:scope" });
+      await held(ids, "mine", 1);
+      await held(ids, "mine-again", 1);
+      await held({ ...ids, workspaceId: sibling }, "theirs", 1);
+      const membership = { id: `reader-${run}`, workspaceId, userId: checker };
+      const denied = rejected("reconciliation_forbidden");
+      expect(await reconcile(workspaceId, {}, checker)).toEqual(denied);
+      await a.membership.create({ data: { ...membership, role: "BILLING_ADMIN" } });
+      const page = await list(workspaceId, { limit: 1 }, checker);
+      expect(page.rows[0].workspaceId).toBe(workspaceId);
+      expect(await reconcile(workspaceId, { operationRef: "ref:theirs" }, checker)).toMatchObject({ ok: true, rows: [] });
+      expect(await reconcile(workspaceId, { workspaceId: sibling }, checker)).toEqual(denied);
+      expect(await reconcile(sibling, {}, checker)).toEqual(denied);
+      expect(await reconcile(workspaceId, {}, checker.toUpperCase())).toEqual(denied);
+      expect(await reconcile(workspaceId.toUpperCase(), {}, checker)).toEqual(denied);
+      const next = () => reconcile(workspaceId, { limit: 1, cursor: page.nextCursor! }, checker);
+      for (const change of [{ role: "ADMIN" }, { role: "MEMBER" }, { accessScope: "restricted" }, { status: "INACTIVE" }] as const) {
+        await a.membership.update({ where: { id: membership.id }, data: { role: "BILLING_ADMIN", accessScope: null, status: "ACTIVE", ...change } });
+        expect(await next()).toEqual(denied);
+      }
+      await a.membership.update({ where: { id: membership.id }, data: { status: "ACTIVE" } });
+      expect(await next()).toMatchObject({ ok: true, nextCursor: null });
+      await a.workspace.update({ where: { id: workspaceId }, data: { status: "SUSPENDED" } });
+      expect(await next()).toEqual(denied);
+    });
+  });
 
   it("records the whole post-delivery tail as overdraft whatever the soft limit; the limit sizes overdraft room and overLimit", async () => {
     // Ledger example: wallet 100, credit 100, 200 delivered, wallet then lowered by 50; soft limit 0, 30, 50 (boundary), 10000.

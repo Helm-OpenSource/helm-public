@@ -105,3 +105,42 @@ S3-b1/S3-b2 (Core): migrations `20261110200000_billing_reservations`, `202611102
   first (refuses while charge rows exist; removes only `charge`/`charge_revenue` from the current ENUMs), then reservations. The charges
   rollback re-checks that no `charge*` value is left; the S2-c and S2-a rollbacks refuse while any later billing migration is applied.
 - **Not here**: refunds, routes (S3-b3), expiry, increasing a hold, execution claims (S0 §5).
+
+## Read-only reconciliation / 只读核对
+
+`lib/billing/reconciliation/index.ts` exports `readBillingReconciliation(client, actor, query)`. This is a server-side
+library for a host that already authenticated the member. It adds no HTTP route, service grant, balance read or write.
+宿主从已认证身份取当前工作区和成员，每页复核本户权限。不能把请求中的人员、角色或付款账户当作授权。
+
+```ts
+const actor = { userId: session.user.id, workspaceId: session.workspace.id };
+const result = await readBillingReconciliation(client, actor, {
+  workspaceId: actor.workspaceId, fromDay: "2026-11-01", toDay: "2026-11-30", limit: 50,
+  // Optional exact lookup, omit to enumerate the Core side independently.
+  operationRef: "document:example-1",
+});
+```
+
+- Both workspace ids must match. Only an ACTIVE, unscoped member with billing management authority (OWNER or
+  BILLING_ADMIN) in that ACTIVE workspace may read. A shared payer, governing workspace, service key or platform role
+  grants no access. Rows belong to the frozen `subjectWorkspaceId`, even after rebinding.
+- The inclusive `fromDay` and `toDay` are actual YYYY-MM-DD dates, at most 31 days, on the frozen Asia/Shanghai
+  reservation `dayKey`. A later settlement still belongs to that period. `operationRef` uses the reserve reference format.
+  `limit` is an integer 1–100, default 50. Omit `cursor` initially, then pass the exact `nextCursor` with the same identity
+  and filters until null. Descending reservation time and id order, one row per reservation, even for multi-line postings.
+  Each page uses its own repeatable-read snapshot. Rescan a closed period to pick up late commits and state changes.
+- Success returns `{ ok: true, version: "billing-reconciliation/v1", rows, nextCursor }`. Each row has `workspaceId`,
+  `operationRef`, `operationCount` (same reference in this workspace and period across pages), `reservationId`,
+  `reservedAt`, `dayKey`, `state` (held, unknown, released or settled), `resolvedAt`, `billingMode`, `billingEventRef`,
+  `meterUnit`, `quantity`, `capFen`, `priceVersionId`, `priceContentHash`, nullable `charge` (chargeId, quantity, chargeFen,
+  createdAt, fundsTransactionId), `funds` (transactionId, kind, entries with entryId, account, direction and amountFen)
+  and `evidenceStatus`. Timestamps are UTC ISO strings. Quantities and fen are decimal integer strings.
+- `none` means no posting is expected and none was found, including for a settled shadow charge. `posted` requires a
+  linked, balanced charge. The read independently checks the three reservation operation keys above and their journal
+  lines, even when the charge link is null. `mismatch` requires review. Unrelated identifiers are withheld. Evidence
+  without any reservation cannot be attributed to a workspace by payer alone and is outside this query.
+- 授权查询成功且整段为空才表示查无记录。逐页按工作区和原单号比对，保留同号多笔。仅凭 Core 无法判断另一端是否收到了回执。
+  核对失败不能当作未计费，也不能触发补扣。异常返回 `{ ok: false, code }` with `request_invalid` (including a bad cursor),
+  `reconciliation_forbidden`, `query_timeout` or `query_failed`. Retry a failed read with the same parameters after recovery.
+- Verify via `npm run test:billing:mysql` (reservation suite) and the reconciliation unit tests. Roll back by removing the
+  consumer first, then reverting the library. No migration or changes to historical records.
