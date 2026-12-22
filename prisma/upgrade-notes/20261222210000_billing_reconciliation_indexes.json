@@ -1,0 +1,27 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261222210000_billing_reconciliation_indexes",
+  "summary": {
+    "zh": "预占表新增两个二级索引，支持工作区内按计费日翻页及按原单号核对。不改预占、计费或资金记录。",
+    "en": "Adds two secondary indexes for workspace reservation pages by billing day and exact operation lookups. Reservation, charge and journal rows stay unchanged."
+  },
+  "ddl": [
+    { "table": "BillingReservation", "existingTable": true, "algorithm": "INPLACE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261222_rollback_billing_reconciliation_indexes.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "先在相同 MySQL 版本和相近数据量上演练。建索引需要额外磁盘空间和短暂的元数据锁。核对两个索引的列顺序，并检查首尾页及按单号查询的执行计划。",
+      "en": "Rehearse with a similar row count on the target MySQL version. Allow space for the indexes and time for metadata locks. Check index column order and plans for the first page, final page and exact reference."
+    },
+    {
+      "zh": "回退代码可保留索引。如需退回库结构，先停用新查询，按迁移逆序用遇错即停的客户端运行回滚脚本，再处理更早的计费迁移。",
+      "en": "A code rollback can keep the indexes. To revert the schema, retire the new reader first and run the rollback with a stop-on-error client in reverse migration order, before reverting earlier billing migrations."
+    }
+  ]
+}
