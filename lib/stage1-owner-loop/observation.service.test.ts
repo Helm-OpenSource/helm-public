@@ -903,6 +903,29 @@ describe("Stage 1 observation runtime", () => {
         .resolves.toMatchObject({ expiresAt: renewedExpiry });
     });
 
+    it("without an explicit time judges expiry by database time read after the row lock, again on every retry", async () => {
+      const statements: string[] = [];
+      let databaseNow = new Date(expiresAt.getTime() - 1);
+      dbMock.$queryRaw.mockImplementation((strings: TemplateStringsArray) => {
+        const statement = strings.join("?");
+        statements.push(statement.includes("UTC_TIMESTAMP(3)") ? "clock" : statement.includes("FOR UPDATE") ? "lock" : "other");
+        return Promise.resolve(statement.includes("UTC_TIMESTAMP(3)") ? [{ now: databaseNow }] : [{ id: "locked-row" }]);
+      });
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValue(program());
+      // The first attempt loses a write conflict; the program expires before the second one holds the lock.
+      dbMock.enterpriseObservationProgram.update.mockImplementationOnce(() => {
+        databaseNow = expiresAt;
+        return Promise.reject(Object.assign(new Error("write conflict"), { code: "P2034" }));
+      });
+      vi.useRealTimers();
+
+      await expect(renewEnterpriseObservationProgram(renewal({ now: undefined }))).rejects.toMatchObject({
+        reasons: ["program_expired"],
+      });
+      expect(statements).toEqual(["lock", "clock", "lock", "clock"]);
+      expect(auditMock.writeAuditLog).not.toHaveBeenCalled();
+    });
+
     it("lets a renewal reach ten calendar years ahead from any day, leap days included", async () => {
       // Ten calendar years hold at most three leap days, so they span at most 3653 days. Every start day of a
       // full four-year leap cycle is checked, and one ten-year renewal that crosses three leap days runs.

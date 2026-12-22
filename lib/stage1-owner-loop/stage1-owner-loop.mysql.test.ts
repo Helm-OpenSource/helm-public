@@ -1134,6 +1134,47 @@ describeMysql("Stage 1 owner loop with an isolated MySQL database", () => {
     })).rejects.toMatchObject({ reasons: ["program_not_active"] });
   });
 
+  it("refuses a renewal whose program expires while it waits for the row lock", async () => {
+    const [clock] = await db.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+    const expiresAt = new Date(clock.now.getTime() + 2_000);
+    const program = await createEnterpriseObservationProgram({
+      workspaceId,
+      purpose: "Observe a synthetic source whose program lapses during a lock wait",
+      scopeRefs: ["scope:synthetic-lock-wait"],
+      dataCategories: ["synthetic-record"],
+      startsAt: new Date(clock.now.getTime() - 60_000),
+      expiresAt,
+      retentionDays: 30,
+      authorizationRef: `authorization:lock-wait-${suffix}`,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+    });
+    let renewal: Promise<unknown> | undefined;
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM EnterpriseObservationProgram WHERE id = ${program.id} FOR UPDATE`;
+      // Started before the expiry, held back by this lock until after it.
+      const [started] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+      expect(started.now.getTime()).toBeLessThan(expiresAt.getTime());
+      renewal = renewEnterpriseObservationProgram({
+        workspaceId,
+        programId: program.id,
+        expectedAuthorizationVersion: 1,
+        expectedExpiresAt: expiresAt,
+        expiresAt: new Date(expiresAt.getTime() + 86_400_000),
+        reason: "Synthetic renewal that waited past the expiry",
+        actorName: "Stage 1 Owner",
+        actorUserId: ownerUserId,
+      });
+      renewal.catch(() => undefined);
+      await tx.$queryRaw`SELECT SLEEP(3)`;
+    }, { timeout: 10_000 });
+    await expect(renewal).rejects.toMatchObject({ reasons: ["program_expired"] });
+    expect((await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).expiresAt).toEqual(expiresAt);
+    expect(await db.auditLog.count({
+      where: { workspaceId, targetId: program.id, actionType: "ENTERPRISE_OBSERVATION_RENEWED" },
+    })).toBe(0);
+  });
+
   it("needs both renewals when the asset authorization and the program expire on the same day", async () => {
     const sameDay = new Date("2027-03-01T00:00:00.000Z");
     const program = await createEnterpriseObservationProgram({

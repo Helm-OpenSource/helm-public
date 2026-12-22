@@ -81,6 +81,13 @@ async function lockObservationProgram(
   }
 }
 
+async function readDatabaseTime(tx: Prisma.TransactionClient): Promise<Date> {
+  const [clock] = await tx.$queryRaw<
+    Array<{ now: Date }>
+  >`SELECT UTC_TIMESTAMP(3) AS now`;
+  return clock.now;
+}
+
 async function lockObservationSource(
   tx: Prisma.TransactionClient,
   input: { workspaceId: string; sourceId: string },
@@ -942,7 +949,7 @@ async function assertActiveOwnerInTransaction(
   }
 }
 
-/** Upper bound for a renewed expiry, counted from the renewal time. */
+/** Upper bound for a renewed expiry, counted from the renewal time (database time under the row lock). */
 export const RENEWAL_MAX_HORIZON_DAYS = 3660;
 const RENEWAL_LONG_HORIZON_DAYS = 365;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1009,7 +1016,6 @@ export async function renewEnterpriseObservationProgram(input: {
     errors.push("authorization_window_invalid");
   }
   if (errors.length > 0) throw new ObservationContractError(errors);
-  const now = input.now ?? new Date();
 
   return runWithWriteConflictRetry(() =>
     db.$transaction(async (tx) => {
@@ -1021,6 +1027,9 @@ export async function renewEnterpriseObservationProgram(input: {
         workspaceId: input.workspaceId,
         actorUserId,
       });
+      // Database time, read under the lock on every attempt: a program that
+      // expired while this renewal waited for the row or retried is expired.
+      const now = input.now ?? (await readDatabaseTime(tx));
       const program = await tx.enterpriseObservationProgram.findFirst({
         where: { id: input.programId, workspaceId: input.workspaceId },
       });

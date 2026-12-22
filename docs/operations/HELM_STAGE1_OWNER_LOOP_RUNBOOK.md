@@ -247,7 +247,7 @@ fail closed；已完成回执不重写。
 计划 id、授权引用、范围和 `authorizationVersion` 都不变，已登记的来源继续挂在原计划下，已完成回执仍然
 有效。撤销会把 `authorizationVersion` 加 1，而只有 ACTIVE 的计划能续期，所以可续的计划 version 恒为 1。
 
-已到期的计划不能续期（`program_expired`，到期那一刻也算到期），要新建计划；到期之后到新计划生效之前
+已到期的计划不能续期（`program_expired`，到期那一刻也算到期；按取到行锁之后的数据库时间判定，等锁期间到期的也拒绝），要新建计划；到期之后到新计划生效之前
 的空档里，来源不能开跑（`outside_authorization_window`）。绑定在旧计划上的外部智能体连接也随之失效
 （认证返回 `EXPIRED`，失败码 `OBSERVATION_PROGRAM_INACTIVE`），要在新计划下重新建立。已撤销的计划不能续期
 （`program_not_active`）。两个基于同一读数的续期并发时只有一个成功，另一个报 `program_expiry_changed`。
@@ -305,7 +305,8 @@ the reason must not carry personal information. The program id, authorization re
 Revocation bumps `authorizationVersion` and only an ACTIVE program can be renewed, so a renewable
 program always has version 1.
 
-An expired program cannot be renewed (`program_expired`, including at the instant of expiry); create a
+An expired program cannot be renewed (`program_expired`, including at the instant of expiry, judged by
+database time read after the row lock, so one that expires during the lock wait is refused too); create a
 new program instead. In the gap between expiry and a new program, no source run starts
 (`outside_authorization_window`). External agent connections bound to the old program stop
 authenticating as well (`EXPIRED`, failure code `OBSERVATION_PROGRAM_INACTIVE`) and are set up again
