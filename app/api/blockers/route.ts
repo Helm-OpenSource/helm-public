@@ -6,12 +6,14 @@ import { isEnglishWorkspaceDefaultLocale } from "@/lib/i18n/api-message-locale";
 import { createBlocker, getBlockers } from "@/lib/memory/blocker.service";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
 import { createBlockerSchema } from "@/lib/memory/schemas";
+import { readBlockersForTerminal } from "@/lib/memory/terminal-memory-reads";
 import { canManageWorkspaceMemory, getMemoryManagementDeniedMessage } from "@/lib/memory/permissions";
 
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "blockers:GET");
   if (caller.kind === "refused") return caller.response;
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  if (caller.kind === "business_action") return readBlockersForTerminal(request, caller);
+  const workspace = await getCurrentWorkspace();
   const { searchParams } = new URL(request.url);
 
   const data = await getBlockers({

@@ -167,6 +167,15 @@ const lookup = (type: string, bearer: string, key: string, expectedHash?: string
     expect(settings.integrationSummary.recentImportFailures).toBe(1);
     expect((await resultRoute(lookup("opportunities", ownerToken, operationKey))).status).toBe(404);
     expect((await contactResult(lookup("contacts", adminToken, operationKey))).status).toBe(404);
+    // Only the one successful result read above is audited, with fixed fields.
+    const readAudits = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" }, select: { userId: true, payload: true, relatedObjectId: true },
+    });
+    expect(readAudits.map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }))).toEqual([{
+      userId: admin.actor.userId, relatedObjectId: null,
+      payload: { route: OPPORTUNITY_CSV_ROUTES.result, capability: OPPORTUNITY_CSV_CAPABILITIES.result },
+    }]);
+    expect(JSON.stringify(readAudits)).not.toContain(operationKey);
     const contactCsv = "name\nSynthetic contact";
     const contactReceipt = await contactPreview(body("contacts/preview", adminToken, { csvText: contactCsv }));
     expect(contactReceipt.status).toBe(200);

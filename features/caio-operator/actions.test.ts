@@ -249,6 +249,11 @@ describe("summarizeOperationResult", () => {
     }
     // A total above the rows marks truncation even without the service flag.
     expect(summarizeOperationResult({ items: rows, totalCount: 3 })).toMatchObject({ totalCount: 3, truncated: true });
+    // The service's own truncation flag is kept when its total is missing or unusable.
+    for (const totalCount of [undefined, 1, 2.5, "9"]) {
+      expect(summarizeOperationResult({ items: rows, totalCount, truncated: true }))
+        .toMatchObject({ itemCount: 2, totalCount: 2, truncated: true });
+    }
     // Results without a listing carry none of the three keys.
     expect(summarizeOperationResult({ programId: "p1", totalCount: 9, truncated: true })).toEqual({ programId: "p1" });
   });

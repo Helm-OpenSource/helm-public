@@ -19,12 +19,14 @@ import {
   normalizeMemorySourceFilter,
 } from "@/lib/memory/source-filter";
 import { errorResponse, successResponse, type TimelineEvent } from "@/lib/memory/shared";
+import { readMemoryTimelineForTerminal } from "@/lib/memory/terminal-memory-timeline";
 
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "memory/timeline:GET");
   if (caller.kind === "refused") return caller.response;
-  const user = caller.kind === "business_action" ? caller.user : await requireCurrentUser();
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  if (caller.kind === "business_action") return readMemoryTimelineForTerminal(request, caller);
+  const user = await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { searchParams } = new URL(request.url);
   const objectType = searchParams.get("objectType") as ObjectType | null;
