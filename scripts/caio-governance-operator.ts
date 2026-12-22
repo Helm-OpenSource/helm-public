@@ -93,7 +93,9 @@ async function main(): Promise<number> {
   }
   let rawInput: unknown;
   try {
-    rawInput = JSON.parse(readFileSync(args.inputFile, "utf8"));
+    // Descriptor 0, not the path: Linux refuses to open /dev/stdin by name when stdin is a socket, which is
+    // what a parent process or a remote runner may hand over.
+    rawInput = JSON.parse(readFileSync(args.inputFile === "/dev/stdin" ? 0 : args.inputFile, "utf8"));
   } catch {
     refuse("input_invalid", { reason: "input_file_unreadable_or_not_json" });
     return 1;
