@@ -24,8 +24,11 @@ const HASH_A = sha256("a");
 /** Owner-signed price record version: letter-led authorityRef shape, independent of the adapter's internal table. */
 const ROUTE_PRICING_VERSION = "price-qwen3.8-max-0902-cn-beijing-20261031";
 const SECRET = "<synthetic-loopback-credential>";
-/** Implementation hash before the readiness window became configurable; changing the window must leave it as is. */
-const PINNED_IMPLEMENTATION_HASH = "sha256:48abe34cb30b70c9f03104b52d2c014cdc90c6968fa44baa6ee8c43ca13679dd";
+/**
+ * Implementation hash of main without the configurable readiness window (price table version 2026-12-17); changing
+ * the window must leave it as is. A price table version bump re-keys it on main as well, so update it from main.
+ */
+const PINNED_IMPLEMENTATION_HASH = "sha256:971cdc9d69188e8c8b32e1bfc822f6a02742233bcf07ef1b5e090a23a299ceae";
 const REGISTRATION = buildGovernedDashScopeAdapterRegistration({ registrationRef: "adapter-registration:dashscope-test" });
 
 const PAYLOAD: CaioInferenceInput = {
