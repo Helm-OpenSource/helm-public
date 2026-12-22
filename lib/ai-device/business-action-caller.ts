@@ -169,12 +169,17 @@ async function refuseIdentified(
   return answer(REFUSALS[reason]);
 }
 
-/** Return a terminal read only after recording its identified access. */
-export async function auditedBusinessActionRead(
+/**
+ * Return a terminal read only after recording its identified access. A route
+ * whose terminal answer has its own established shape passes `respond`; the
+ * default is the `{ success, data }` envelope.
+ */
+export async function auditedBusinessActionRead<Data>(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
-  read: () => Promise<unknown>,
+  read: () => Promise<Data>,
   notFound?: () => Response,
   client?: Prisma.TransactionClient,
+  respond: (data: Data) => Response = (data) => Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } }),
 ): Promise<Response> {
   let event = "read_failed";
   try {
@@ -188,7 +193,7 @@ export async function auditedBusinessActionRead(
     };
     if (client) await writeAuditLog(input, { client });
     else await writeAuditLog(input);
-    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+    return respond(data);
   } catch (error) {
     log(event, { route: caller.route, error: errorForm(error) });
     return answer("temporarily_unavailable");
