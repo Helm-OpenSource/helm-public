@@ -47,6 +47,8 @@ export const BUSINESS_CAPABILITY_LABELS: Readonly<Record<string, string>> = Obje
   "platform.strategy-suggestion.list": "查看策略建议",
   "platform.support-pack.export-guide": "查看支持包导出指引",
   "platform.support-pack.export-receipt": "查看本人支持包回执",
+  "money.topup-order.query": "查看充值订单",
+  "money.wallet.query": "查看组织钱包与流水",
 });
 
 export const SHARED_CAPABILITY_LABELS = {
