@@ -25,6 +25,8 @@ const DELEGATES: Record<string, string> = {
   readMemoryTimelineForTerminal: "lib/memory/terminal-memory-timeline.ts",
   blockerStatusRead: "lib/memory/terminal-blocker-status.ts",
   commitmentStatusRead: "lib/memory/terminal-blocker-status.ts",
+  readWalletForTerminal: "lib/billing/terminal-reads.ts",
+  readTopupOrderForTerminal: "lib/billing/terminal-reads.ts",
   workspaceCsvTerminal: "lib/imports/workspace-csv.service.ts",
   getMeetingMemoryResult: "lib/memory/meeting-memory-write.ts",
   readTerminalRuntimePromotion: "lib/helm-v2/meeting-memory-promotion-operation.ts",
