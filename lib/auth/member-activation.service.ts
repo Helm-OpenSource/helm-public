@@ -85,16 +85,14 @@ async function currentActivation(tx: Prisma.TransactionClient, tokenHash: string
     return { row, now };
 }
 
-export async function validateActivationDelivery(input: {
+export async function validateActivationDelivery(tx:Prisma.TransactionClient, input: {
   activationId: string; token: string; userId: string; workspaceId: string; authSessionId: string;
 }) {
   requireMemberActivationEnabled();
-  await db.$transaction(async tx => {
     const { row } = await currentActivation(tx, activationTokenDigest(input.token));
     if (row.id !== input.activationId || row.issuedByUserId !== input.userId ||
         row.issuedBySessionId !== input.authSessionId || row.issuerWorkspaceId !== input.workspaceId ||
         row.workspaceId !== input.workspaceId) throw unavailable("token_invalid");
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }
 
 export async function consumeMemberActivation(input: { token: string; password: string }) {

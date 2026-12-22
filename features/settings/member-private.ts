@@ -1,8 +1,9 @@
 import "server-only";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import type { Prisma } from "@prisma/client";
-import { confirmPrivateCredential, readBusinessActionConfirmationForWebsite } from "@/lib/ai-device/business-action-confirmation";
+import { requireActivationClaim, confirmPrivateCredential, readBusinessActionConfirmationForWebsite } from "@/lib/ai-device/business-action-confirmation";
 import { directoryRefSql } from "@/lib/auth/member-directory";
 import { resolveReset } from "@/lib/auth/managed-reset";
 import { hashPassword, verifyPassword } from "@/lib/auth/formal-auth";
@@ -15,6 +16,23 @@ type Proof = Web & { until:number; capability:string; targetId:string; oldHash:s
 const issue = "account.member-activation.issue";
 const reset = "account.member.reset-password";
 const failure = () => new Error("credential_unavailable");
+
+type Delivery = Web & {activationId:string;token:string;until:number};
+type Tx = Prisma.TransactionClient;
+
+// The trusted host supplies a sealed store for the whole request. Never fall back
+// to process memory if a configured backend fails or cannot authenticate a row.
+export interface MemberHandoff {
+  put(tx:Tx, ref:string, value:Proof):Promise<void>;
+  takeProof(tx:Tx, ref:string):Promise<Proof>;
+  deliver(tx:Tx, ref:string, value:Delivery):Promise<void>;
+  takeDelivery(tx:Tx, ref:string):Promise<Delivery>;
+}
+const shared = new AsyncLocalStorage<MemberHandoff>();
+export function withMemberHandoff<T>(store:MemberHandoff, work:()=>Promise<T>) {
+  if (!store) throw failure();
+  return shared.run(store, work);
+}
 
 // Isolated single-process handoff. Losing the process loses the proof, never a reason to execute again.
 const key = Symbol.for("helm.member.private-handoff.v1");
@@ -36,6 +54,7 @@ export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
   const admin=await db.user.findUniqueOrThrow({where:{id:web.userId},select:{passwordHash:true}});
   if (!admin.passwordHash) throw failure();
   let proof:Proof;
+  const store = shared.getStore();
   let current:string;
   if (capability === reset) {
     const parsed=passwordCommand.omit({membershipId:true}).extend({repeat:z.string().max(256)}).strict().parse(raw);
@@ -44,21 +63,23 @@ export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
     if (!decision.ok || !decision.target.user.passwordHash) throw failure();
     current=parsed.currentPassword;
     proof={...web,until:Date.now()+120000,capability,targetId,oldHash:decision.target.user.passwordHash,newHash:hashPassword(parsed.newPassword)};
-    await confirmPrivateCredential(web,ref,current,capability,()=>{
+    await confirmPrivateCredential(web,ref,current,capability,async tx=>{
       if (verifyPassword(parsed.newPassword,proof.oldHash)) throw failure();
+      if (store) await store.put(tx,ref,proof);
     });
   } else {
     current=z.object({currentPassword:z.string().min(8).max(256)}).strict().parse(raw).currentPassword;
     proof={...web,until:Date.now()+120000,capability,targetId,oldHash:admin.passwordHash};
-    await confirmPrivateCredential(web,ref,current,capability,()=>{});
+    await confirmPrivateCredential(web,ref,current,capability,async tx=>{ if (store) await store.put(tx,ref,proof); });
   }
-  hold(slots.proofs,ref,proof);
+  if (!store) hold(slots.proofs,ref,proof);
 }
 export function clearCredential(ref:string) { slots.proofs.delete(ref); }
 
 export async function applyCredential(tx:Prisma.TransactionClient, ref:string, targetId:string, capability:string,
   afterCommit:(callback:()=>void)=>void) {
-  const proof=slots.proofs.get(ref);
+  const store = shared.getStore();
+  const proof=store ? await store.takeProof(tx,ref) : slots.proofs.get(ref);
   if (!proof || Date.now()>=proof.until || proof.targetId!==targetId || proof.capability!==capability) throw failure();
   const {userId,workspaceId,authSessionId}=proof;
   const row=await tx.businessActionConfirmation.findFirst({where:{id:ref,userId,workspaceId,confirmedSessionId:authSessionId,
@@ -69,20 +90,26 @@ export async function applyCredential(tx:Prisma.TransactionClient, ref:string, t
     afterCommit(()=>{clearCredential(ref);notifySeatDevicesRevoked(result.notices);});
   } else if (capability===issue) {
     const {token,activationId}=await issueConfirmedActivation(tx,{issuerUserId:userId,issuerSessionId:authSessionId,workspaceId,membershipId:targetId},proof.oldHash);
-    afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,{userId,workspaceId,authSessionId,activationId,token,until:Date.now()+120000});});
+    const value={userId,workspaceId,authSessionId,activationId,token,until:Date.now()+120000};
+    if (store) await store.deliver(tx,ref,value);
+    else afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,value);});
   } else throw failure();
 }
 
 export async function claimCredential(web:Web,ref:string) {
-  const ticket=await readBusinessActionConfirmationForWebsite(web,ref);
-  const actor=await db.membership.findUnique({where:{workspaceId_userId:{workspaceId:web.workspaceId,userId:web.userId}}});
-  if (actor?.status!=="ACTIVE" || actor.accessScope || !["OWNER","ADMIN"].includes(actor.role)) throw failure();
-  const value=slots.deliveries.get(ref);
-  if (ticket.state!=="consumed" || ticket.capability!==issue || !value || Date.now()>=value.until || web.userId!==value.userId ||
-      web.workspaceId!==value.workspaceId || web.authSessionId!==value.authSessionId) throw failure();
-  await validateActivationDelivery(value);
-  // A parallel claim or expiry may have removed this delivery while the database was checked.
-  if (slots.deliveries.get(ref)!==value || Date.now()>=value.until) throw failure();
-  slots.deliveries.delete(ref);
+  const store=shared.getStore();
+  const value=await db.$transaction(async tx=>{
+    const item=store ? await store.takeDelivery(tx,ref) : slots.deliveries.get(ref);
+    if (!item || Date.now()>=item.until || web.userId!==item.userId ||
+        web.workspaceId!==item.workspaceId || web.authSessionId!==item.authSessionId) throw failure();
+    await validateActivationDelivery(tx,item);
+    await requireActivationClaim(tx,web,ref);
+    if (Date.now()>=item.until) throw failure();
+    return item;
+  },{isolationLevel:"Serializable"});
+  if (!store) {
+    if (slots.deliveries.get(ref)!==value || Date.now()>=value.until) throw failure();
+    slots.deliveries.delete(ref);
+  }
   return value.token;
 }

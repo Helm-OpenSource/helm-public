@@ -1058,12 +1058,24 @@ export async function decideContactBlockReviewConfirmationForWebsite(
   return { confirmationRef, state, prepareExpiresAt: state === "confirmed" ? null : expiresAt, executeExpiresAt: state === "confirmed" ? expiresAt : null };
 }
 
-export function confirmPrivateCredential(website: WebsiteSession, ref:string, password:string, capability:string, check:()=>void) {
+// Recheck after the host acquired the delivery lock, without opening a second connection.
+export async function requireActivationClaim(tx: Prisma.TransactionClient, website: WebsiteSession, ref: string) {
+  const row = await findTicket(tx, website, ref, true);
+  if (row.capability !== "account.member-activation.issue" || row.status !== "consumed" ||
+      row.confirmedSessionId !== website.authSessionId || !row.reauth || !row.passwordVerifiedAt) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const now = await aiDeviceNow(tx);
+  await loadWebsiteSession(tx, website, now);
+  await connectionStanding(tx, row, now, undefined, {grantId:row.grantId});
+}
+
+export function confirmPrivateCredential(website: WebsiteSession, ref:string, password:string, capability:string, check:(tx:Prisma.TransactionClient)=>Promise<void>) {
   return decideWebsiteConfirmation(website,ref,{kind:"confirm",password},undefined,undefined,{capability,check});
 }
 
 async function decideWebsiteConfirmation(
-  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost, credential?: {capability:string;check:()=>void},
+  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost, credential?: {capability:string;check:(tx:Prisma.TransactionClient)=>Promise<void>},
 ) {
   const { row: preview, now: previewedAt } = await (host ? loadHostedWebsiteTicket(host, website, ref, surface) : loadWebsiteTicket(website, ref, surface));
   const sensitive = ["account.member.reset-password","account.member-activation.issue"].includes(preview.capability);
@@ -1087,7 +1099,7 @@ async function decideWebsiteConfirmation(
     if (decision.kind === "confirm" && row.reauth && !devicePasswordProofMatches(proof, website.userId, passwordSetAt, now)) {
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
-    credential?.check();
+    if (credential) await credential.check(tx);
     const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
     const executeDeadline = isInternal(surface) && surface[internalSurface] === "contact_block_review"
       ? Prisma.sql`LEAST(DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), ${deadline})`
