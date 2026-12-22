@@ -21,7 +21,10 @@ import {
   readDataAssetInventoryConfirmation,
   withdrawDataAssetInventoryConfirmation,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
-import { listEnterpriseObservationPrograms } from "@/lib/stage1-owner-loop/observation.service";
+import {
+  listEnterpriseObservationPrograms,
+  renewEnterpriseObservationProgram,
+} from "@/lib/stage1-owner-loop/observation.service";
 
 import {
   executeCaioOperation,
@@ -33,9 +36,10 @@ import {
 import {
   mapCaioOperatorError,
   mapInventoryConfirmationError,
+  mapObservationRenewalError,
   type CaioOperatorErrorCode,
 } from "./operator-error-codes";
-import { instant, positiveInt, principalRef, ref, refs, text } from "./schema-primitives";
+import { instant, instantDate, positiveInt, principalRef, ref, refs, text } from "./schema-primitives";
 
 /**
  * Controlled CLI entry for CAIO governance records: principal bindings, mandate lifecycle, guardian
@@ -49,9 +53,9 @@ import { instant, positiveInt, principalRef, ref, refs, text } from "./schema-pr
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
  * it. It carries the console's inventory confirmation and withdrawal as OWNER writes with the same
  * authority and the same service: one asset per call, validate-only unless --apply, ACTIVE OWNER
- * pre-checked here and re-checked by the service inside its transaction. Observation program
- * renewal is deliberately NOT offered here yet: it extends an authorization, so its command-line
- * write entry comes in its own change.
+ * pre-checked here and re-checked by the service inside its transaction. It carries the console's
+ * observation program renewal the same way: one program per call, compare-and-swap on the version
+ * and expiry the caller read, at most RENEWAL_MAX_HORIZON_DAYS ahead.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */
@@ -113,6 +117,18 @@ export const inventoryConfirmationSchema = z.object({
   expectedVersion: positiveInt(2_147_483_647),
   reason: text(1000),
   evidenceRefs: refs.min(1),
+}).strict();
+
+/**
+ * One observation program's renewal. Same fields and bounds as the console's
+ * renewObservationProgramSchema; a unit test holds the two to the same verdicts.
+ */
+export const observationRenewalSchema = z.object({
+  programId: ref,
+  expectedAuthorizationVersion: positiveInt(2_147_483_647),
+  expectedExpiresAt: instantDate,
+  expiresAt: instantDate,
+  reason: text(1000),
 }).strict();
 
 export const readAssetInventoryConfirmationSchema = z.object({ assetId: ref }).strict();
@@ -208,6 +224,12 @@ export const CAIO_GOVERNANCE_OPERATIONS = {
     template: { assetId: "asset-id", expectedVersion: 1, reason: "Replace with the withdrawal reason; no personal information",
       evidenceRefs: ["evidence:replace-me"] },
   }),
+  renewObservationProgram: operation({
+    access: "owner", actor: "owner", mapError: mapObservationRenewalError, schema: observationRenewalSchema,
+    invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...identity(ctx), actorName: ctx.actorName }),
+    template: { programId: "program-id", expectedAuthorizationVersion: 1, expectedExpiresAt: LATER,
+      expiresAt: "2026-02-01T00:00:00.000Z", reason: "Replace with the renewal reason; no personal information" },
+  }),
   readAssetInventoryConfirmation: operation({
     access: "owner", actor: "owner", readOnly: true, mapError: mapInventoryConfirmationError,
     schema: readAssetInventoryConfirmationSchema,
@@ -298,7 +320,8 @@ export function caioGovernanceCliUsage(): string {
     return `  ${key.padEnd(width)} actor=${definition.actor} access=${definition.access} (${kind})`;
   });
   return [
-    "Controlled CLI for CAIO governance records, OWNER inventory confirmation and OWNER read-only queries.",
+    "Controlled CLI for CAIO governance records, OWNER inventory confirmation, OWNER observation program",
+    "renewal and OWNER read-only queries.",
     "",
     "Usage:",
     "  npm run caio:governance-operator -- --help",

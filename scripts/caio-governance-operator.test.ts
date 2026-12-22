@@ -130,6 +130,7 @@ describe("caio governance CLI output", () => {
     expect(run.stdout).toContain("readAssetInventoryConfirmation");
     expect(run.stdout).toContain("confirmCatalogInventory");
     expect(run.stdout).toContain("withdrawCatalogInventoryConfirmation");
+    expect(run.stdout).toContain("renewObservationProgram");
     expect(run.stderr).toBe("");
   }, 90_000);
 });

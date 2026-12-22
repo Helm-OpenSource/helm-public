@@ -903,6 +903,29 @@ describe("Stage 1 observation runtime", () => {
         .resolves.toMatchObject({ expiresAt: renewedExpiry });
     });
 
+    it("lets a renewal reach ten calendar years ahead from any day, leap days included", async () => {
+      // Ten calendar years hold at most three leap days, so they span at most 3653 days. Every start day of a
+      // full four-year leap cycle is checked, and one ten-year renewal that crosses three leap days runs.
+      const day = 86_400_000;
+      const tenYearsFrom = (from: Date) => {
+        const to = new Date(from);
+        to.setUTCFullYear(to.getUTCFullYear() + 10);
+        return to;
+      };
+      let longest = 0;
+      for (let at = Date.UTC(2024, 0, 1); at < Date.UTC(2028, 0, 1); at += day) {
+        longest = Math.max(longest, (tenYearsFrom(new Date(at)).getTime() - at) / day);
+      }
+      expect(longest).toBe(3653);
+      expect(longest).toBeLessThanOrEqual(RENEWAL_MAX_HORIZON_DAYS);
+
+      const decade = tenYearsFrom(now); // 2036-07-18, past the leap days of 2028, 2032 and 2036.
+      expect((decade.getTime() - now.getTime()) / day).toBe(3653);
+      dbMock.enterpriseObservationProgram.findFirst.mockResolvedValueOnce(program());
+      dbMock.enterpriseObservationProgram.update.mockResolvedValueOnce(program({ expiresAt: decade }));
+      await expect(renewEnterpriseObservationProgram(renewal({ expiresAt: decade }))).resolves.toMatchObject({ expiresAt: decade });
+    });
+
     it("caps the renewed expiry at 3660 days from now, inclusive", async () => {
       const cap = new Date(now.getTime() + RENEWAL_MAX_HORIZON_DAYS * 86_400_000);
       dbMock.enterpriseObservationProgram.findFirst.mockResolvedValueOnce(program());

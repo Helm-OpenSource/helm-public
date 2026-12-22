@@ -252,7 +252,9 @@ fail closed；已完成回执不重写。
 （认证返回 `EXPIRED`，失败码 `OBSERVATION_PROGRAM_INACTIVE`），要在新计划下重新建立。已撤销的计划不能续期
 （`program_not_active`）。两个基于同一读数的续期并发时只有一个成功，另一个报 `program_expiry_changed`。
 
-入口：操作台用 OWNER 入口 `renewObservationProgram`。
+入口：操作台和命令行 `npm run caio:governance-operator` 都用同名的 OWNER 写操作 `renewObservationProgram`，调用同一个
+服务，权限相同。命令行默认只校验，带 `--apply` 才写；原因用 `--input-file=/dev/stdin` 从标准输入给出，不进命令行
+参数；操作人由 `--actor-user-id` 声明，不是登录认证，只有服务内的成员复核约束它。
 
 命令行 `npm run caio:governance-operator` 提供只读查询 `readObservationPrograms`：只有 ACTIVE 的工作区
 OWNER 能读，不写审计，不接受 `--apply`；列出本工作区的计划（最多 50 条，到期时间晚的在前，到期时间相同按 id），
@@ -267,8 +269,6 @@ stdout，拒绝时带 `operation`（未登记的操作记为 `null`，不回显�
 输出被丢弃；stderr 只在生产环境放行数据库客户端的结构化类别事件（`{"event":"database_client_error","category":...}`），
 不含任何取值，其他情况下 stderr 为空。`--help` 离线输出用法。较早的版本里运行结果是单行 JSON、错误写在
 stderr；按旧格式解析的调用方要改成加 `--json` 并只读 stdout。
-
-命令行的续期写入口暂不提供：续期会延长一项授权，命令行写入口另行提供。在此之前续期走操作台。
 
 续期清单（按顺序，每步都在计划到期之前完成；括号里是失败时返回的码）：
 
@@ -312,7 +312,11 @@ authenticating as well (`EXPIRED`, failure code `OBSERVATION_PROGRAM_INACTIVE`) 
 under the new program. A revoked program cannot be renewed (`program_not_active`). Of two concurrent
 renewals read from the same state one lands and the other gets `program_expiry_changed`.
 
-Entry points: the console uses the OWNER entry point `renewObservationProgram`.
+Entry points: the console and the command line (`npm run caio:governance-operator`) both use the OWNER
+write `renewObservationProgram`, which calls the same service with the same authority. The command line
+validates only unless `--apply` is given; pass the reason on stdin with `--input-file=/dev/stdin`, never
+in the arguments. Its actor is declared with `--actor-user-id`, not authenticated; only the service's
+membership re-check constrains it.
 
 The command line (`npm run caio:governance-operator`) offers the read-only query
 `readObservationPrograms`: ACTIVE workspace OWNER only, no audit written, `--apply` refused. It lists the
@@ -331,9 +335,6 @@ discarded while an operation runs; stderr carries only the database client's str
 (`{"event":"database_client_error","category":...}`, production only), which names no value, and is
 otherwise empty. `--help` prints usage offline. Earlier versions printed a run result as one JSON line
 and errors on stderr; a caller parsing that format should pass `--json` and read stdout only.
-
-There is no command-line renewal yet: renewal extends an authorization, and its command-line write entry
-comes separately. Until then, renew from the console.
 
 Renewal checklist, in order, each step before the program expires (the code returned on failure in
 brackets):

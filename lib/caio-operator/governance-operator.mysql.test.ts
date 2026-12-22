@@ -317,4 +317,73 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     expect(listed).toEqual(byExpiryThenId.slice(0, 50).map((program) => ({ id: program.id, expiresAt: program.expiresAt.toISOString() })));
     expect(value["items.50.programId"]).toBeUndefined();
   });
+
+  // Last in the suite: the programs it creates would otherwise show up in the shared workspace's listing above.
+  it("renews one program through the CLI with the console's authority and CAS, one closed code per refusal", async () => {
+    const day = 86_400_000;
+    const now = Date.now();
+    const program = (label: string, targetWorkspaceId: string, actorUserId: string, startsAt: number, expiresAt: number) =>
+      createEnterpriseObservationProgram({
+        workspaceId: targetWorkspaceId, purpose: `Observe operations (${label})`, scopeRefs: ["scope:workspace"],
+        dataCategories: ["operations_aggregate"], startsAt: new Date(startsAt), expiresAt: new Date(expiresAt), retentionDays: 90,
+        authorizationRef: `authorization:cli-renew-${label}-${suffix}`, actorName: "CAIO owner", actorUserId,
+      });
+    const renewals = () => auditCount("ENTERPRISE_OBSERVATION_RENEWED");
+    const before = await renewals();
+    const own = await program("own", workspaceId, ownerId, now - day, now + 30 * day);
+    const request = {
+      programId: own.id, expectedAuthorizationVersion: own.authorizationVersion, expectedExpiresAt: own.expiresAt.toISOString(),
+      expiresAt: new Date(now + 365 * day).toISOString(), reason: "Owner renewed via the CLI",
+    };
+    const stored = (id: string) => db.enterpriseObservationProgram.findUniqueOrThrow({
+      where: { id }, select: { expiresAt: true, authorizationVersion: true, status: true },
+    });
+
+    // Validate only, a non-owner, an ADMIN and an unregistered field: nothing is written.
+    await expect(run("renewObservationProgram", ownerId, request, false)).resolves.toEqual({ ok: true, value: { validated: true } });
+    await expect(run("renewObservationProgram", reviewerId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    await expect(run("renewObservationProgram", guardianId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    const smuggled = await run("renewObservationProgram", ownerId, { ...request, workspaceId: "smuggled-workspace" });
+    expect(smuggled).toMatchObject({ ok: false, code: "input_invalid" });
+    expect(JSON.stringify(smuggled)).not.toMatch(/smuggled-workspace|Owner renewed/u);
+    // Past the horizon cap: refused under the lock, nothing written.
+    await expect(run("renewObservationProgram", ownerId, { ...request, expiresAt: new Date(now + 3_661 * day).toISOString() }))
+      .resolves.toMatchObject({ ok: false, code: "observation_rejected" });
+    expect(await renewals()).toBe(before);
+    expect(await stored(own.id)).toEqual({ expiresAt: own.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+
+    // The owner renews in place; the same request again holds a stale expiry.
+    await expect(run("renewObservationProgram", ownerId, request)).resolves.toEqual({
+      ok: true, value: { id: own.id, status: "ACTIVE", expiresAt: request.expiresAt },
+    });
+    await expect(run("renewObservationProgram", ownerId, request)).resolves.toMatchObject({ ok: false, code: "observation_conflict" });
+    expect(await renewals()).toBe(before + 1);
+    expect(await stored(own.id)).toEqual({ expiresAt: new Date(request.expiresAt), authorizationVersion: 1, status: "ACTIVE" });
+    const [audit] = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "ENTERPRISE_OBSERVATION_RENEWED", targetId: own.id }, select: { payload: true, actor: true },
+    });
+    expect(audit.actor).toBe("CAIO owner");
+    expect(JSON.parse(audit.payload)).toMatchObject({ reasonLength: "Owner renewed via the CLI".length, authorizationVersion: 1 });
+    expect(audit.payload).not.toContain("Owner renewed");
+
+    // An expired program needs a new program, not a renewal.
+    const lapsed = await program("lapsed", workspaceId, ownerId, now - 10 * day, now - day);
+    await expect(run("renewObservationProgram", ownerId, {
+      ...request, programId: lapsed.id, expectedExpiresAt: lapsed.expiresAt.toISOString(),
+    })).resolves.toMatchObject({ ok: false, code: "observation_denied" });
+    expect(await stored(lapsed.id)).toEqual({ expiresAt: lapsed.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+
+    // Another workspace's program is refused like a missing one, without naming it.
+    const other = await db.workspace.create({ data: { name: `CAIO governance renew other ${suffix}`, slug: `caio-governance-renew-other-${suffix}` } });
+    const otherOwner = await db.user.create({ data: { email: `caio-governance-renew-other-${suffix}@example.com`, name: "Other owner" } });
+    await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+    const foreign = await program("foreign", other.id, otherOwner.id, now - day, now + 30 * day);
+    const crossed = await run("renewObservationProgram", ownerId, {
+      ...request, programId: foreign.id, expectedExpiresAt: foreign.expiresAt.toISOString(),
+    });
+    expect(crossed).toMatchObject({ ok: false, code: "observation_denied" });
+    expect(JSON.stringify(crossed)).not.toContain(foreign.id);
+    expect(await stored(foreign.id)).toEqual({ expiresAt: foreign.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+    expect(await renewals()).toBe(before + 1);
+  });
 });
