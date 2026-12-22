@@ -33,6 +33,18 @@ const DELEGATES: Record<string, { file: string; browser: string }> = {
   readTerminalRuntimePromotion: { file: "lib/helm-v2/meeting-memory-promotion-operation.ts", browser: 'if (caller.kind === "browser") return new Response(null, { status: 404, headers });' },
 };
 
+// Shared read skeletons that terminal readers run inside: each resolves the caller
+// again in its own transaction and must turn a browser caller away there, before
+// the query is parsed or anything is read. The readers listed with a skeleton must
+// all run inside it.
+const SKELETONS: Record<string, { file: string; browser: string; readers: string[] }> = {
+  readWorkspaceMemoryForTerminal: {
+    file: "lib/memory/terminal-references.ts",
+    browser: 'if (caller.kind === "browser") return businessActionNotFound();',
+    readers: ["lib/memory/terminal-memory-reads.ts", "lib/memory/terminal-memory-timeline.ts"],
+  },
+};
+
 const TERMINAL_ONLY = [
   /if \(caller\.kind === "browser"\) return (?:businessActionNotFound\(\)|new Response\(null, \{ status: 404)/,
   /if \(!request\.headers\.has\("authorization"\)(?: \|\| !readBusinessActionConfig\(\))?\) return businessActionNotFound\(\);/,
@@ -48,6 +60,13 @@ const SESSION_SWAP = /(?:caller\.kind === "business_action"|terminal) \? caller(
 const BROWSER_ONLY_SESSION = /if \(caller\.kind === "browser"\) await \w+\(\);/g;
 const SESSION = /\b(?:getCurrentWorkspaceSessionOrNull|getCurrentWorkspaceSession|getCurrentWorkspace|requireCurrentUser)\(/;
 const WEBSITE_ANSWER = /\bsuccessResponse\(|\bsuccess: true\b/;
+
+function exportedBody(source: string, name: string) {
+  const start = source.search(new RegExp(`export (?:async )?function ${name}\\b`));
+  if (start === -1) return null;
+  const next = source.indexOf("\nexport ", start + 1);
+  return source.slice(start, next === -1 ? undefined : next);
+}
 
 function handlerBody(source: string, method: string) {
   const start = source.indexOf(`export async function ${method}(`);
@@ -99,6 +118,24 @@ describe("business action GET routes", () => {
       const source = read(file);
       expect(source, name).toMatch(new RegExp(`(?:function|const) ${name}\\b`));
       expect(source, name).toContain(browser);
+    }
+  });
+
+  it("has every shared read skeleton turn a browser caller away before it parses or reads", () => {
+    for (const [name, { file, browser, readers }] of Object.entries(SKELETONS)) {
+      const body = exportedBody(read(file), name);
+      expect(body, name).not.toBeNull();
+      const refusal = body!.indexOf(browser);
+      expect(refusal, `${name} turns a browser caller away`).toBeGreaterThan(body!.indexOf("resolveBusinessActionCaller("));
+      for (const step of ["parse(", "auditedBusinessActionRead("]) {
+        expect(body!.indexOf(step), `${name} reaches ${step} only after its browser refusal`).toBeGreaterThan(refusal);
+      }
+      for (const readerFile of readers) {
+        const source = read(readerFile);
+        const terminalReaders = [...source.matchAll(/export (?:async )?function (\w+ForTerminal)\b/g)].map((match) => match[1]!);
+        expect(terminalReaders.length, readerFile).toBeGreaterThan(0);
+        for (const reader of terminalReaders) expect(exportedBody(source, reader), reader).toContain(`${name}(`);
+      }
     }
   });
 
