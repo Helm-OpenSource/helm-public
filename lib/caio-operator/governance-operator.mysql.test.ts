@@ -170,6 +170,9 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     const stored = (id: string) => db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id }, select: { inventoryStatus: true, version: true } });
     const confirms = () => auditCount("DATA_ASSET_INVENTORY_CONFIRMED");
     const withdrawals = () => auditCount("DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN");
+    // The workspace is shared with the cases above, so audit counts are taken relative to here.
+    const confirmsBefore = await confirms();
+    const withdrawalsBefore = await withdrawals();
     const asset = await catalog("cli-confirm", workspaceId, ownerId);
     const request = { assetId: asset.id, expectedVersion: asset.version, reason: "Owner reviewed via the CLI",
       evidenceRefs: [`evidence:cli-confirm-${suffix}`] };
@@ -185,7 +188,7 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     const smuggled = await run("confirmCatalogInventory", ownerId, { ...request, workspaceId: "smuggled-workspace" });
     expect(smuggled).toMatchObject({ ok: false, code: "input_invalid" });
     expect(JSON.stringify(smuggled)).not.toMatch(/smuggled-workspace|Owner reviewed/u);
-    expect(await confirms()).toBe(0);
+    expect(await confirms()).toBe(confirmsBefore);
     expect(await stored(asset.id)).toEqual({ inventoryStatus: "INVENTORIED", version: asset.version });
 
     // The owner confirms; a repeat and a stale version are refused; the version never moves.
@@ -195,8 +198,10 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(run("confirmCatalogInventory", ownerId, request)).resolves.toMatchObject({ ok: false, code: "already_confirmed" });
     await expect(run("confirmCatalogInventory", ownerId, { ...request, expectedVersion: asset.version + 1 }))
       .resolves.toMatchObject({ ok: false, code: "version_conflict" });
-    expect(await confirms()).toBe(1);
-    const [audit] = await db.auditLog.findMany({ where: { workspaceId, actionType: "DATA_ASSET_INVENTORY_CONFIRMED" }, select: { payload: true, actor: true } });
+    expect(await confirms()).toBe(confirmsBefore + 1);
+    const [audit] = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "DATA_ASSET_INVENTORY_CONFIRMED", targetId: asset.id }, select: { payload: true, actor: true },
+    });
     expect(audit.actor).toBe("CAIO owner");
     expect(audit.payload).not.toContain("Owner reviewed");
     expect(audit.payload).not.toContain("evidence:cli-confirm");
@@ -206,7 +211,7 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(run("withdrawCatalogInventoryConfirmation", ownerId, { ...request, reason: "Owner withdrew via the CLI" }))
       .resolves.toEqual({ ok: true, value: { id: asset.id, inventoryStatus: "INVENTORIED", version: asset.version } });
     await expect(run("withdrawCatalogInventoryConfirmation", ownerId, request)).resolves.toMatchObject({ ok: false, code: "not_confirmed" });
-    expect(await withdrawals()).toBe(1);
+    expect(await withdrawals()).toBe(withdrawalsBefore + 1);
     expect(await stored(asset.id)).toEqual({ inventoryStatus: "INVENTORIED", version: asset.version });
 
     // An excluded asset cannot be confirmed (the fixture sets the stored state directly).
@@ -226,7 +231,7 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     expect(JSON.stringify(crossed)).not.toContain(foreign.id);
     expect(await stored(foreign.id)).toEqual({ inventoryStatus: "INVENTORIED", version: foreign.version });
     expect(await db.auditLog.count({ where: { workspaceId: other.id, actionType: { startsWith: "DATA_ASSET_INVENTORY_" } } })).toBe(0);
-    expect(await confirms()).toBe(1);
+    expect(await confirms()).toBe(confirmsBefore + 1);
   });
 
   it("lists observation programs read-only, expired ones included, with the console's authority and no write", async () => {
