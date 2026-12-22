@@ -19,7 +19,7 @@ vi.mock("@/lib/auth/session", async (importOriginal) => {
 });
 vi.mock("@/lib/audit", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/audit")>();
-  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog), insertAuditLog: vi.fn(actual.insertAuditLog) };
 });
 vi.mock("@/lib/ai-device/business-action-device", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ai-device/business-action-device")>();
@@ -33,7 +33,7 @@ import {
   enableBusinessActionChannel,
 } from "@/lib/ai-device/business-action.mysql-test-fixtures";
 import { db } from "@/lib/db";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
 import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
@@ -63,12 +63,16 @@ async function withQueueReader(check: () => Promise<void>) {
   ];
   try {
     for (const table of tables) await db.$executeRawUnsafe(`GRANT SELECT ON \`${schema}\`.\`${table}\` TO ${account}`);
+    // The read's audit row is written through an insert-only path: no read, change or removal of audit history.
+    await db.$executeRawUnsafe(`GRANT INSERT ON \`${schema}\`.\`AuditLog\` TO ${account}`);
     parsed.username = login;
     parsed.password = "";
     const client = new PrismaClient({ datasources: { db: { url: parsed.href } } });
     try {
       await expect(client.$executeRawUnsafe("UPDATE EdgeBrief SET title=title WHERE 1=0")).rejects.toThrow();
       await expect(client.$queryRawUnsafe("SELECT id FROM AuditLog")).rejects.toThrow();
+      await expect(client.$executeRawUnsafe("UPDATE AuditLog SET summary=summary WHERE 1=0")).rejects.toThrow();
+      await expect(client.$executeRawUnsafe("DELETE FROM AuditLog WHERE 1=0")).rejects.toThrow();
       reader.client = client;
       await check();
     } finally {
@@ -222,7 +226,10 @@ describe.skipIf(!databaseUrl)("stored player-coach queues in MySQL", () => {
     expect(await snapshot()).toEqual(sortedBefore);
 
     // Without its audit row the read answers the closed 503 and carries no data.
-    vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error("Fixture audit failure"));
+    // The read audit inside the transaction goes through the insert-only path, never the read-back one.
+    expect(vi.mocked(writeAuditLog).mock.calls.map(([row]) => row.actionType)).not.toContain("BUSINESS_ACTION_READ_SUCCEEDED");
+    expect(vi.mocked(insertAuditLog).mock.calls.map(([row]) => row.actionType)).toContain("BUSINESS_ACTION_READ_SUCCEEDED");
+    vi.mocked(insertAuditLog).mockRejectedValueOnce(new Error("Fixture audit failure"));
     const unaudited = await call();
     expect([unaudited.status, unaudited.headers.get("cache-control"), await unaudited.text()])
       .toEqual([503, "no-store", JSON.stringify({ error: { code: "temporarily_unavailable" } })]);

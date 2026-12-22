@@ -1,7 +1,7 @@
 import "server-only";
 
 import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
 import { readBusinessActionConfig } from "./business-action-contract";
@@ -191,7 +191,9 @@ export async function auditedBusinessActionRead<Data>(
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
-    if (client) await writeAuditLog(input, { client });
+    // Inside the read's transaction the row is inserted without reading it back, so a
+    // narrowly scoped database identity needs INSERT on AuditLog and nothing more.
+    if (client) await insertAuditLog(input, { client });
     else await writeAuditLog(input);
     return respond(data);
   } catch (error) {
