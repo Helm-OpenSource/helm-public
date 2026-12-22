@@ -6,7 +6,7 @@ import {
   type DataAssetCatalogEntry as StoredDataAssetCatalogEntry,
   type ObservationCompatReceipt as StoredCompatibilityReceipt,
   type ObservationSource as StoredObservationSource,
-  type Prisma,
+  Prisma,
 } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import {
@@ -961,6 +961,7 @@ export async function listEnterpriseObservationPrograms(input: {
     english: input.english ?? false,
   });
   const now = input.now ?? new Date();
+  // REPEATABLE READ is named rather than left to the server default: the rows and the total come from one snapshot.
   return db.$transaction(async (tx) => {
     await assertActiveOwnerInTransaction(tx, {
       workspaceId: input.workspaceId,
@@ -991,7 +992,7 @@ export async function listEnterpriseObservationPrograms(input: {
       totalCount,
       truncated: totalCount > programs.length,
     };
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 
 export async function beginObservationSourceRun(input: {

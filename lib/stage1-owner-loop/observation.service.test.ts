@@ -885,6 +885,7 @@ describe("read-only observation program listing", () => {
         listEnterpriseObservationPrograms({ workspaceId: "workspace-1", actorUserId: "owner-1", now: listingNow }),
       ).rejects.toThrow(/workspace_policy_access_lost/);
       expect(tx.enterpriseObservationProgram.findMany).not.toHaveBeenCalled();
+      expect(tx.enterpriseObservationProgram.count).not.toHaveBeenCalled();
     }
   });
 
@@ -905,6 +906,8 @@ describe("read-only observation program listing", () => {
       take: OBSERVATION_PROGRAM_LISTING_LIMIT,
     }));
     expect(tx.enterpriseObservationProgram.count).toHaveBeenCalledWith({ where: { workspaceId: "workspace-1" } });
+    // The rows and the total come from one snapshot, whatever the server's default isolation level.
+    expect(dbMock.$transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: "RepeatableRead" });
     expect(result).toEqual({
       items: [
         { programId: "program-2", status: "ACTIVE", state: "active", version: 2, expiresAt },
