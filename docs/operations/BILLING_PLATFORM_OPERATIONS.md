@@ -52,7 +52,8 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
 - Audit in the same transaction: `BILLING_PLATFORM_OPERATION_DRAFTED | APPLIED | REJECTED` in the reserved and the target workspace,
   plus `BILLING_PAYER_SCOPE_BOUND` or `BILLING_PAYER_MODE_CHANGED` in the target workspace.
 - Idempotency: `operationKey` derives from (ruling, kind, workspace, mode step). The same request replays; the same key with other
-  content refuses `platform_operation_conflict`; the same checker repeating a decision replays. Repeating a mode step already taken
+  content refuses `platform_operation_conflict`. The same checker can replay a decision. For `price_publish`, the review evidence
+  reference must also match the original approval or rejection. Repeating a mode step already taken
   under one ruling replays it; if the mode has moved since, the draft and the checker's replay refuse `platform_operation_stale_replay` (E1b), so a second identical
   step (e.g. a second rollback) needs a new ruling reference. A rejected operation likewise needs a new reference to be drafted again.
 
@@ -67,8 +68,14 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
   (`platform_operation_conflict`).
 - `priceLabel` has two reviewed values. `planning_estimate_not_a_quote` stays **「规划试算价，不作为报价」** even after review.
   `approved_billing_price` requests a **正式计费价**. A draft, a label, an amount or an ASCII approval reference alone cannot establish it.
-  Use a new version and a fresh ruling for an approved price. Reference the price approval in `approvalRef`, the decision behind
-  the list in `evidenceRef` and the independent check in `--review-evidence-ref`. Operators verify the underlying documents.
+  Use a new version. Operators must verify that a fresh ruling authorizes formal billing. Record the price approval in
+  `approvalRef`, the list decision in `evidenceRef` and the independent check in `--review-evidence-ref`.
+  Core records these references and requires a separate review for each version. It cannot verify the documents or tell
+  whether a repeated reference covers a new version.
+- 从试算价改为正式价时，运营须核实新的正式计费裁定，分别记录发价、清单和复核依据。系统允许不同版本引用相同编号，
+  不核验材料真伪或授权范围，复用编号也不会继承原审批。缺少明确的正式定价授权时不要制单或批准。
+- 同一笔发价复核重试时，须使用原复核人、原决定和原 `--review-evidence-ref`。仅更换复核依据会返回
+  `platform_operation_conflict`，原记录保持不变。批准或拒绝的执行回执和重放回执均返回已保存的 `reviewEvidenceRef`。
 - 正式价须由平台财务制单、另一位复核通过。按产品追加版本，沿用首个正式版本的计费事件和单位。
   生效期按 UTC 左闭右开，同一产品的正式价不得重叠。相邻区间可以衔接，试算价不占正式价区间。
   复核时已到期的正式价拒绝发布，复核前发生的用量不能追溯套用新价。到期时间为 `null` 表示无截止时间，会挡住后续重叠版本，调价前请明确截止时间。
@@ -145,7 +152,8 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 
 此命令只读，拒绝 `--apply`。上例按每份 17/2 分、3 份整行四舍五入得 26 分。核对回执里的 `priceVersionId`、
 `priceContentHash`、`operationId`、`approvalRef`、`reviewEvidenceRef` 和 `chargeFen`。已到期版本可按原有效期回查。
-价格、版本或审批清单不匹配时，先查原记录，不能改用最新价。回查结果仅说明给定时间和数量的计价，不证明用量已发生或已结算。
+回查先核对原版本 ID 和价格摘要，再计算金额。错用另一版本的计量时间时，即使按该版本计算会越界，也会先返回
+`price_version_mismatch`。价格、版本或审批清单不匹配时，先查原记录，不能改用最新价。回查结果仅说明给定时间和数量的计价，不证明用量已发生或已结算。
 
 | Refusal | What to check |
 | --- | --- |

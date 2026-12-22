@@ -109,8 +109,12 @@ async function checkPrice(client: PrismaClient, args: PriceCheckArgs, list: Plat
         throw new SpendGrantRefusal("price_approval_required");
       }
       if (operation.contentHash !== contentHash) throw new PlatformOperationRefusal("platform_operation_conflict");
+      // The operation hash covers the list entry. The immutable result has its own price digest.
+      const original = await tx.billingPriceVersion.findUnique({ where: { id: operation.resultRef }, select: { contentHash: true } });
+      if (!original) throw new SpendGrantRefusal("price_version_mismatch");
       const line = await readApprovedBillingPrice(tx, { productCode: request.productCode, billingEventRef: request.billingEventRef,
-        meterUnit: request.meterUnit, at: new Date(args.at), quantity: BigInt(args.quantity) });
+        meterUnit: request.meterUnit, at: new Date(args.at), quantity: BigInt(args.quantity),
+        priceVersionId: operation.resultRef, priceContentHash: original.contentHash });
       if (line.operationId !== operation.id || line.priceVersionId !== operation.resultRef) throw new SpendGrantRefusal("price_version_mismatch");
       return { ...line, at: args.at, quantity: args.quantity, unitPriceFenNumerator: line.unitPriceFenNumerator.toString(),
         unitPriceDenominator: line.unitPriceDenominator.toString(), chargeFen: line.chargeFen.toString() };
@@ -157,7 +161,8 @@ export async function runPlatformBatch(client: PrismaClient, args: PlatformBatch
     try {
       const { operation, replayed } = args.command === "draft" ? await draftPlatformOperation(client, common)
         : await reviewPlatformOperation(client, { ...common, decision: args.decision!, reviewEvidenceRef: args.reviewEvidenceRef! });
-      results.push({ index, ...subject(request), operationId: operation.id, state: operation.state, replayed });
+      results.push({ index, ...subject(request), operationId: operation.id, state: operation.state, replayed,
+        ...(args.command === "review" && request.kind === "price_publish" ? { reviewEvidenceRef: operation.reviewEvidenceRef } : {}) });
     } catch (error) {
       const code = error instanceof PlatformOperationRefusal || error instanceof SpendGrantRefusal ? error.code : "unavailable";
       return { ok: false, applied: true, ...base, results, stoppedAt: { index, ...subject(request), code } };

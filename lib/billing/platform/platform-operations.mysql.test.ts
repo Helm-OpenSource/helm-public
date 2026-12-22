@@ -9,7 +9,7 @@ import { changeSpendGrant, createSpendGrant, createSpendGrantInTransaction, publ
   publishPriceVersionInTransaction } from "../grants/price-grants";
 import { revokeBinding } from "../payer/payer-accounts";
 import { readApprovedBillingPrice } from "./approved-price";
-import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch, type PlatformBatchArgs } from "./platform-batch";
+import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch, type PlatformBatchArgs, type PlatformOperationList } from "./platform-batch";
 import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 
 // Runs only against a fully migrated, explicitly isolated database; never DATABASE_URL or the app's connection.
@@ -144,6 +144,22 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     await draft(request);
     return (await review(request)).operation;
   };
+  // Exercise the two operator steps with the actual plan hash, including retry after a partial batch.
+  const batch = (list: PlatformOperationList) => {
+    const args = (extra: Partial<PlatformBatchArgs>): PlatformBatchArgs => ({ command: "draft", listFile: "-", actorUserId: maker,
+      apply: true, listSha: list.sha256, planSha: null, decision: null, reviewEvidenceRef: null, confirmEnforce: false, ...extra });
+    const dryRun = async (extra: Partial<PlatformBatchArgs> = {}) => {
+      const dry = await runPlatformBatch(a, args({ ...extra, apply: false, listSha: null }), list);
+      if (!("plan" in dry) || !dry.planSha) throw new Error("missing_plan");
+      return dry;
+    };
+    const apply = async (extra: Partial<PlatformBatchArgs> = {}) => {
+      const result = await runPlatformBatch(a, args({ ...extra, planSha: (await dryRun(extra)).planSha }), list);
+      if (!("results" in result)) throw new Error("missing_results");
+      return result;
+    };
+    return { args, dryRun, apply };
+  };
 
   it("cannot promote an estimate by changing its label, reusing its reference or matching its amount", async () => {
     const code = id("estimate");
@@ -162,19 +178,52 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     await draftPlatformOperation(a, { ...other, actorUserId: maker });
     await expect(reviewPlatformOperation(a, { ...other, actorUserId: checker, reviewEvidenceRef: "review:synthetic",
       decision: "approve" })).rejects.toThrow("price_version_conflict");
-    const second = { ...requested, version: 2 };
-    await draft(second);
+    const second = { ...requested, version: 2, approvalRef: "approval:formal" };
+    const formal = { request: second, evidenceRef: id("formal-ruling") };
+    const approve = (actorUserId: string) => reviewPlatformOperation(a, { ...formal, actorUserId,
+      decision: "approve", reviewEvidenceRef: "review:formal" });
+    await draftPlatformOperation(a, { ...formal, actorUserId: maker });
     await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
-    await expect(review(second, owner)).rejects.toThrow("platform_operation_forbidden");
-    const approved = (await review(second)).operation;
-    expect((await review(second)).replayed).toBe(true);
+    await expect(approve(owner)).rejects.toThrow("platform_operation_forbidden");
+    const approved = (await approve(checker)).operation;
+    expect((await approve(checker)).replayed).toBe(true);
     await expect(readApprovedBillingPrice(a, lookup(code))).resolves.toMatchObject({ priceVersionId: approved.resultRef,
-      version: 2, priceLabel: "approved_billing_price", approvalRef: second.approvalRef, evidenceRef: ruling,
-      operationId: approved.id, reviewEvidenceRef: "review:synthetic", reviewedAt: approved.reviewedAt, chargeFen: BigInt(26) });
+      version: 2, priceLabel: "approved_billing_price", approvalRef: second.approvalRef, evidenceRef: formal.evidenceRef,
+      operationId: approved.id, reviewEvidenceRef: "review:formal", reviewedAt: approved.reviewedAt, chargeFen: BigInt(26) });
     await expect(readApprovedBillingPrice(a, { ...lookup(code), priceVersionId: old.id, priceContentHash: old.contentHash }))
       .rejects.toThrow("price_version_mismatch");
     expect(await a.billingPriceVersion.findUniqueOrThrow({ where: { id: old.id } })).toEqual(old);
     expect((await review(estimate)).replayed).toBe(true);
+  });
+
+  it("treats evidence references as opaque even when reused across versions, never as prior approval", async () => {
+    const code = id("same-refs");
+    const request = publication(code, 2, 0, day);
+    const estimate = await publish({ ...request, version: 1, priceLabel: "planning_estimate_not_a_quote" });
+    const { operation } = await draft(request);
+    expect(operation.id).not.toBe(estimate.id);
+    await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
+    const applied = (await review(request)).operation;
+    expect(applied.resultRef).not.toBe(estimate.resultRef);
+    await expect(readApprovedBillingPrice(a, lookup(code))).resolves.toMatchObject({ operationId: operation.id, version: 2,
+      approvalRef: request.approvalRef, evidenceRef: estimate.evidenceRef, reviewEvidenceRef: estimate.reviewEvidenceRef });
+  });
+
+  it.each(["approve", "reject"] as const)("binds a repeated price %s decision to its original review evidence", async decision => {
+    const request = publication(id(`retry-${decision}`), 1, 0, day);
+    const list = parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: ruling, entries: [request] })));
+    const { operation } = await draft(request);
+    const { apply } = batch(list);
+    const args = { command: "review" as const, actorUserId: checker, decision, reviewEvidenceRef: "review:original" };
+    const first = await apply(args);
+    const original = await a.platformBillingOperation.findUniqueOrThrow({ where: { id: operation.id } });
+    await expect(apply({ ...args, reviewEvidenceRef: "review:changed" })).resolves.toMatchObject({
+      ok: false, stoppedAt: { code: "platform_operation_conflict" } });
+    const receipt = { operationId: original.id, reviewEvidenceRef: args.reviewEvidenceRef };
+    expect(first).toMatchObject({ ok: true, results: [{ ...receipt, replayed: false }] });
+    await expect(apply(args)).resolves.toMatchObject({ ok: true, results: [{ ...receipt, replayed: true }] });
+    expect(await a.platformBillingOperation.findUniqueOrThrow({ where: { id: original.id } })).toEqual(original);
+    expect(await a.auditLog.count({ where: { targetId: original.id } })).toBe(2);
   });
 
   it("requires the applied operation, not a catalog actor, approval reference, draft or rejected decision", async () => {
@@ -260,18 +309,44 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     await expect(readApprovedBillingPrice(a, { ...lookup(code), at: new Date() })).rejects.toThrow("price_version_not_effective");
   });
 
-  it("serializes overlapping approvals, including a reviewer with an older transaction snapshot", async () => {
+  it("refuses a competing interval committed after the third review established its repeatable-read snapshot", async () => {
     const code = id("race");
     await publish(publication(code, 1, 0, day));
+    const product = await a.billingProduct.findUniqueOrThrow({ where: { code } });
     const second = publication(code, 2, day, 3 * day);
     const third = publication(code, 3, 2 * day, 4 * day);
     await draft(second);
-    await draft(third);
-    const results = await Promise.allSettled([review(second), review(third, checker, { client: b })]);
-    expect(results[0].status).toBe("fulfilled");
-    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: expect.stringMatching(/^price_(window_overlap|version_sequence_invalid)$/) } });
-    await expect(review(third)).rejects.toThrow("price_window_overlap");
+    const pending = (await draft(third)).operation;
+    const reviewThird = b.$transaction(async tx => {
+      const versions = () => tx.billingPriceVersion.count({ where: { productId: product.id } });
+      expect(await versions()).toBe(1);
+      await review(second, checker, { client: a });
+      expect(await versions()).toBe(1); // The ordinary read still cannot see the committed second version.
+      // Run the production reviewer inside this same transaction. Let the refusal roll the whole transaction back.
+      const client = { $transaction: <T>(body: (current: typeof tx) => Promise<T>) => body(tx) } as PrismaClient;
+      return review(third, checker, { client });
+    }, { isolationLevel: "RepeatableRead", timeout: 15000 });
+    await expect(reviewThird).rejects.toMatchObject({ code: "price_window_overlap" });
+    expect(pending.state).toBe("drafted");
+    expect(await a.platformBillingOperation.findUniqueOrThrow({ where: { id: pending.id } })).toEqual(pending);
+    expect(await a.billingPriceVersion.count({ where: { productId: product.id } })).toBe(2);
     await expect(readApprovedBillingPrice(a, lookup(code, 2 * day))).resolves.toMatchObject({ version: 2 });
+  });
+
+  it("rejects the wrong price-check version before pricing a quantity that would overflow at the newer rate", async () => {
+    const code = id("overflow");
+    const first = { ...publication(code, 1, 0, day), unitPriceFenNumerator: "1", unitPriceDenominator: "1" };
+    const second = { ...publication(code, 2, day, 2 * day), unitPriceFenNumerator: "2", unitPriceDenominator: "1" };
+    await publish(first);
+    await publish(second);
+    const check = (request: typeof first, offset: number) => {
+      const list = parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: ruling, entries: [request] })));
+      return runPlatformBatch(a, { command: "price-check", listFile: "-", actorUserId: maker,
+        at: instant(offset).toISOString(), quantity: "9007199254740991" }, list);
+    };
+    await expect(check(first, day)).resolves.toMatchObject({ ok: false, code: "price_version_mismatch" });
+    await expect(check(second, day)).resolves.toMatchObject({ ok: false, code: "price_amount_out_of_range" });
+    await expect(check(first, 0)).resolves.toMatchObject({ ok: true, price: { chargeFen: "9007199254740991" } });
   });
 
   it("checks one original approved list entry as a finance operator, without writing or disclosing a replacement rate", async () => {
@@ -412,11 +487,7 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     const [w1, w2, w3] = [await workspace(), await workspace(), await workspace()];
     const bytes = (entries: PlatformOperationRequest[]) => Buffer.from(JSON.stringify({ evidenceRef: ruling, entries }));
     const list = parseOperationList(bytes([onboard(w1), onboard(w2), onboard(w3)]));
-    const args = (extra: Partial<PlatformBatchArgs>): PlatformBatchArgs => ({ command: "draft", listFile: "-", actorUserId: maker,
-      apply: true, listSha: list.sha256, planSha: null, decision: null, reviewEvidenceRef: null, confirmEnforce: false, ...extra });
-    const dryRun = (extra: Partial<PlatformBatchArgs> = {}) => runPlatformBatch(a, args({ ...extra, apply: false, listSha: null }), list);
-    /** Dry run, then apply with the plan sha it printed (the operator's two steps). */
-    const apply = async (extra: Partial<PlatformBatchArgs> = {}) => runPlatformBatch(a, args({ ...extra, planSha: (await dryRun(extra)).planSha }), list);
+    const { args, dryRun, apply } = batch(list);
     const dry = await dryRun();
     expect(dry).toMatchObject({ ok: true, applied: false, listSha: list.sha256, planSha: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(await a.platformBillingOperation.count({ where: { workspaceId: { in: [w1, w2, w3] } } })).toBe(0);
@@ -441,15 +512,14 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
   it("stops an apply whose workspace was rebound to another payer after the dry run", async () => {
     const ws = await onboarded();
     const list = parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: `${ruling}-drift`, entries: [mode(ws, "off", "shadow")] })));
-    const args: PlatformBatchArgs = { command: "draft", listFile: "-", actorUserId: maker, apply: false, listSha: null, planSha: null,
-      decision: null, reviewEvidenceRef: null, confirmEnforce: false };
-    const dry = await runPlatformBatch(a, args, list);
+    const { args, dryRun } = batch(list);
+    const dry = await dryRun();
     const bound = await a.payerScopeBinding.findFirstOrThrow({ where: { activeScopeRef: ws } });
     await revokeBinding(a, { actorUserId: owner, bindingId: bound.id, expectedVersion: bound.version, evidenceRef: ruling });
     const rebind = { actorUserId: maker, evidenceRef: `${ruling}-drift-rebind`, request: onboard(ws) };
     await draftPlatformOperation(a, rebind);
     await reviewPlatformOperation(a, { ...rebind, actorUserId: checker, decision: "approve", reviewEvidenceRef: "review:synthetic" });
-    expect(await runPlatformBatch(a, { ...args, apply: true, listSha: list.sha256, planSha: dry.planSha }, list))
+    expect(await runPlatformBatch(a, args({ planSha: dry.planSha }), list))
       .toMatchObject({ ok: false, code: "plan_sha_mismatch" });
     expect(await a.platformBillingOperation.count({ where: { workspaceId: ws, kind: "billing_mode" } })).toBe(0);
   });
@@ -511,10 +581,7 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     const [w1, w2] = [await onboarded(), await onboarded()];
     const bytes = Buffer.from(JSON.stringify({ evidenceRef: `${ruling}-list`, entries: [price(3, { unitPriceFenNumerator: "45" }), grantFor(w1, 3), grantFor(w2, 3)] }));
     const list = parseOperationList(bytes);
-    const args = (extra: Partial<PlatformBatchArgs>): PlatformBatchArgs => ({ command: "draft", listFile: "-", actorUserId: maker,
-      apply: true, listSha: list.sha256, planSha: null, decision: null, reviewEvidenceRef: null, confirmEnforce: false, ...extra });
-    const dryRun = (extra: Partial<PlatformBatchArgs> = {}) => runPlatformBatch(a, args({ ...extra, apply: false, listSha: null }), list);
-    const apply = async (extra: Partial<PlatformBatchArgs> = {}) => runPlatformBatch(a, args({ ...extra, planSha: (await dryRun(extra)).planSha }), list);
+    const { dryRun, apply } = batch(list);
     const dry = await dryRun();
     expect(dry.plan?.[0]).toMatchObject({ priceNotice: "规划试算价，不作为报价", operationState: null, payerAccountId: null });
     expect(dry.plan?.[1]).toMatchObject({ limitUnits: null, priceContentHash: null, payerAccountId: (await payerOf(w1)).id }); // price 3 not yet published

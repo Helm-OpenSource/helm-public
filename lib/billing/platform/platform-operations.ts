@@ -209,7 +209,7 @@ export type ReviewPlatformOperationInput = { actorUserId: string; evidenceRef: s
 /**
  * Checker step. The checker restates the request (from the same list); it must hash to the drafted content. Approve applies it in
  * this transaction: onboard creates an `enterprise_contract` payer (billingMode off) governed by the workspace plus its active
- * binding; billing_mode is a CAS on the expected old mode. The same checker repeating the same decision replays.
+ * binding; billing_mode is a CAS on the expected old mode. A price decision replays only with its original review evidence.
  */
 export async function reviewPlatformOperation(client: PrismaClient, input: ReviewPlatformOperationInput) {
   reference(input?.actorUserId, "platform_operation_forbidden"); reference(input.reviewEvidenceRef);
@@ -227,6 +227,7 @@ export async function reviewPlatformOperation(client: PrismaClient, input: Revie
     if (!row) refuse("platform_operation_unavailable");
     if (row.contentHash !== op.contentHash) refuse("platform_operation_conflict");
     if (row.state === (approve ? "applied" : "rejected") && row.reviewedByUserId === input.actorUserId) {
+      if (op.request.kind === "price_publish" && row.reviewEvidenceRef !== input.reviewEvidenceRef) refuse("platform_operation_conflict");
       if (approve && await staleStep(tx, op.request)) refuse("platform_operation_stale_replay");
       return { operation: row, replayed: true };
     }
