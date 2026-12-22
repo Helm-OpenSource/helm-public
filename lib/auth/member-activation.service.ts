@@ -6,7 +6,7 @@ import { canSelfCreateOrganization } from "./organization-creation-policy";
 import { authorizeMemberActivation, type MemberActivationBinding } from "./member-activation-authority";
 import { hashPassword, verifyPassword } from "./formal-auth";
 import { MemberActivationError, type MemberActivationFailureCode } from "./member-activation-error";
-import { activationTokenDigest, assertActivationIssuer, assertActivationTarget, requireMemberActivationEnabled } from "./member-activation-policy";
+import { activationTargetRoles, activationTokenDigest, assertActivationIssuer, assertActivationTarget, requireMemberActivationEnabled } from "./member-activation-policy";
 
 const unavailable = (code: MemberActivationFailureCode) => new MemberActivationError(code);
 const emailDigest = (email: string) => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
@@ -49,10 +49,11 @@ export async function issueConfirmedActivation(tx: Prisma.TransactionClient,
   const token = randomBytes(32).toString("base64url");
   const tokenHash = activationTokenDigest(token);
     const now = await databaseNow(tx);
-    await issuer(tx, input.issuerUserId, input.issuerSessionId, issuerWorkspaceId, now);
+    const issuingMember = await issuer(tx, input.issuerUserId, input.issuerSessionId, issuerWorkspaceId, now);
     const currentAdmin = await tx.user.findUnique({ where: { id: input.issuerUserId } });
     if (!expectedHash || currentAdmin?.passwordHash !== expectedHash) throw unavailable("issuer_changed");
     const member = await target(tx, input.membershipId, input.workspaceId);
+    if (!activationTargetRoles(issuingMember.role).includes(member.role)) throw unavailable("target_membership_invalid");
     const requiresAuthority = issuerWorkspaceId !== input.workspaceId || !canSelfCreateOrganization();
     const binding = !requiresAuthority ? null : await authorizeMemberActivation(tx, {
       phase: "issue", issuerWorkspaceId, issuerUserId: input.issuerUserId, issuerSessionId: input.issuerSessionId,
@@ -73,8 +74,9 @@ async function currentActivation(tx: Prisma.TransactionClient, tokenHash: string
     if (row.consumedAt) throw unavailable("token_consumed");
     if (row.revokedAt) throw unavailable("token_revoked");
     if (row.expiresAt <= now) throw unavailable("token_expired");
-    await issuer(tx, row.issuedByUserId, row.issuedBySessionId, row.issuerWorkspaceId, now);
+    const issuingMember = await issuer(tx, row.issuedByUserId, row.issuedBySessionId, row.issuerWorkspaceId, now);
     const member = await target(tx, row.membershipId, row.workspaceId);
+    if (!activationTargetRoles(issuingMember.role).includes(member.role)) throw unavailable("target_membership_invalid");
     if (member.userId !== row.userId || member.updatedAt.getTime() !== row.membershipUpdatedAt.getTime() || emailDigest(member.user.email) !== row.emailHash) throw unavailable("target_drifted");
     if (row.issuerWorkspaceId !== row.workspaceId || row.authorityBindingRef !== null || !canSelfCreateOrganization()) {
       const binding = await authorizeMemberActivation(tx, { phase: "consume", issuerWorkspaceId: row.issuerWorkspaceId,

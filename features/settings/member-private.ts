@@ -1,4 +1,5 @@
 import "server-only";
+import { withProofSlot } from "./member-proof-limit";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import { db } from "@/lib/db";
@@ -36,16 +37,23 @@ export function withMemberHandoff<T>(store:MemberHandoff, work:()=>Promise<T>) {
 
 // Isolated single-process handoff. Losing the process loses the proof, never a reason to execute again.
 const key = Symbol.for("helm.member.private-handoff.v1");
-type Slots = { proofs:Map<string,Proof>; deliveries:Map<string,Web & {activationId:string;token:string;until:number}> };
-const slots = ((globalThis as typeof globalThis & {[key]?: Slots})[key] ??= {proofs:new Map(), deliveries:new Map()});
+type Slots = { pending?:Map<string,number>; proofs:Map<string,Proof>; deliveries:Map<string,Web & {activationId:string;token:string;until:number}> };
+const slots: Slots = ((globalThis as typeof globalThis & {[key]?: Slots})[key] ??= {proofs:new Map(), deliveries:new Map()});
 function hold<T>(map:Map<string,T>, ref:string, value:T) {
   map.set(ref,value);
   setTimeout(() => { if (map.get(ref)===value) map.delete(ref); },120000).unref();
 }
 export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
+  const store = shared.getStore();
+  const confirm = () => authorizeWithStore(web,ref,raw,store);
+  if (store) return confirm();
+  return withProofSlot(web.workspaceId,slots.proofs,slots.pending ??= new Map(),confirm);
+}
+
+async function authorizeWithStore(web:Web,ref:string,raw:unknown,store:MemberHandoff|undefined) {
   const ticket = await readBusinessActionConfirmationForWebsite(web,ref);
   const capability = ticket.capability;
-  if (![reset,issue].includes(capability) || ticket.state !== "pending" || !ticket.reauth || slots.proofs.size>=128) throw failure();
+  if (![reset,issue].includes(capability) || ticket.state !== "pending" || !ticket.reauth) throw failure();
   const {memberRef} = z.object({memberRef:z.string().regex(/^mem:[a-f0-9]{64}$/)}).strict().parse(JSON.parse(ticket.summary.split("\n")[2]));
   const rows = await db.$queryRaw<{id:string}[]>`SELECT m.id FROM Membership m WHERE m.workspaceId=${web.workspaceId}
     AND m.accessScope IS NULL AND ${directoryRefSql}=${memberRef}`;
@@ -54,7 +62,6 @@ export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
   const admin=await db.user.findUniqueOrThrow({where:{id:web.userId},select:{passwordHash:true}});
   if (!admin.passwordHash) throw failure();
   let proof:Proof;
-  const store = shared.getStore();
   let current:string;
   if (capability === reset) {
     const parsed=passwordCommand.omit({membershipId:true}).extend({repeat:z.string().max(256)}).strict().parse(raw);

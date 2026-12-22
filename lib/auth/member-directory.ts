@@ -28,6 +28,7 @@ export async function readMemberDirectory(tx: Prisma.TransactionClient, actor: D
     AND status='ACTIVE' AND accessScope IS NULL FOR SHARE`;
   if (managers.length !== 1 || !canManageWorkspaceMembers(managers[0].role)) return null;
 
+  if (input.memberRef !== undefined && input.cursor !== undefined) return { missing:true };
   const scope = Prisma.sql`m.workspaceId=${workspaceId} AND m.accessScope IS NULL`;
   let filter = Prisma.empty;
   if (input.memberRef) filter = Prisma.sql`AND ${directoryRefSql}=${input.memberRef}`;

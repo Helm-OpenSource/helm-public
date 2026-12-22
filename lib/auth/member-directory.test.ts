@@ -14,3 +14,10 @@ it("denies before resolving references", async () => {
   expect(await readMemberDirectory(tx,{workspaceId:"w",userId:"u"},{cursor:"x"})).toBeNull();
   expect(calls).toBe(1);
 });
+
+it("rejects mixed detail and pagination selectors before resolving either", async () => {
+  let reads=0;
+  const tx = { $queryRaw: async () => { reads++; return [{role:"ADMIN"}]; } } as unknown as Prisma.TransactionClient;
+  expect(await readMemberDirectory(tx,{workspaceId:"w",userId:"u"},{memberRef:"first",cursor:"last"})).toEqual({missing:true});
+  expect(reads).toBe(1);
+});

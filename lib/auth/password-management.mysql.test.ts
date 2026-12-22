@@ -81,6 +81,12 @@ run("transactional password management on MySQL", () => {
     for (const secret of [old, next, u.passwordHash!]) expect(JSON.stringify(log)).not.toContain(secret);
     await expect(changeMemberPassword(actor.context, command())).rejects.toThrow();
   });
+  it("does not turn a reset into first credential issuance", async () => {
+    await db.membership.update({ where: { id: actor.m.id }, data: { role:"OWNER" } });
+    await db.user.update({ where: {id:target.user.id}, data: {passwordHash:null,passwordSetAt:null} });
+    await expect(changeMemberPassword(actor.context,{...command(),membershipId:target.m.id})).rejects.toThrow();
+    expect((await db.user.findUniqueOrThrow({where:{id:target.user.id}})).passwordHash).toBeNull();
+  });
   it.each(["OWNER", "ADMIN"] as const)("%s resets a member and revokes active/approved devices after commit", async role => {
     await db.membership.update({ where: { id: actor.m.id }, data: { role } });
     const access = mintSeatDeviceToken("access");

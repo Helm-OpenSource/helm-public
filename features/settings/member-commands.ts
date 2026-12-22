@@ -1,3 +1,4 @@
+import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import { applyCredential, clearCredential } from "./member-private";
 import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
 import { validateMembershipStatusTransition, validateOwnershipTransfer } from "@/lib/auth/membership-lifecycle";
@@ -84,7 +85,7 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
     ensure(target.userId!==actor.userId && (me.role==="OWNER" || me.role==="ADMIN"));
     ensure(actor.route==="members.reset-password" ?
       target.status==="ACTIVE" && (me.role==="OWNER" || !["OWNER","ADMIN"].includes(target.role)) :
-      target.status==="INVITED");
+      target.status==="INVITED" && activationTargetRoles(me.role).includes(target.role));
     return {input,snapshot:[target.id,target.status,target.role,target.updatedAt,target.user],apply:async()=>{
       ensure(ticketId);
       await applyCredential(tx,ticketId,target.id,actor.capability,afterCommit);
