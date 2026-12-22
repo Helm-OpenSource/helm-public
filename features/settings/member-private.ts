@@ -35,22 +35,36 @@ export function withMemberHandoff<T>(store:MemberHandoff, work:()=>Promise<T>) {
   return shared.run(store, work);
 }
 
-// Isolated single-process handoff. Losing the process loses the proof, never a reason to execute again.
-const key = Symbol.for("helm.member.private-handoff.v1");
-type Slots = { pending?:Map<string,number>; proofs:Map<string,Proof>; deliveries:Map<string,Web & {activationId:string;token:string;until:number}> };
-const slots: Slots = ((globalThis as typeof globalThis & {[key]?: Slots})[key] ??= {proofs:new Map(), deliveries:new Map()});
-function hold<T>(map:Map<string,T>, ref:string, value:T) {
-  map.set(ref,value);
-  setTimeout(() => { if (map.get(ref)===value) map.delete(ref); },120000).unref();
+// Only the trusted website host installs this binding. The executor must pass
+// its own store explicitly and cannot silently use the website identity.
+const hostKey = Symbol.for("helm.member.website-handoff.v1");
+type Host = { website?: MemberHandoff; pending: Map<string,number>; recent: Map<string,{workspaceId:string}> };
+const host:Host = ((globalThis as typeof globalThis & {[hostKey]?:Host})[hostKey] ??=
+  {pending:new Map(),recent:new Map()});
+
+export function registerMemberWebsiteHandoff(store:MemberHandoff) {
+  if (!store || host.website) throw failure();
+  host.website=store;
+  return () => { if (host.website===store) delete host.website; };
 }
-export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
-  const store = shared.getStore();
-  const confirm = () => authorizeWithStore(web,ref,raw,store);
-  if (store) return confirm();
-  return withProofSlot(web.workspaceId,slots.proofs,slots.pending ??= new Map(),confirm);
+function websiteStore() {
+  const store=shared.getStore() ?? host.website;
+  if (!store) throw failure();
+  return store;
 }
 
-async function authorizeWithStore(web:Web,ref:string,raw:unknown,store:MemberHandoff|undefined) {
+export async function authorizeCredential(web: Web, ref:string, raw:unknown) {
+  const store=websiteStore();
+  return withProofSlot(web.workspaceId,host.recent,host.pending,async()=>{
+    await authorizeWithStore(web,ref,raw,store);
+    // Keep only a local quota marker. No proof or delivery is held in memory.
+    const marker={workspaceId:web.workspaceId};
+    host.recent.set(ref,marker);
+    setTimeout(()=>{ if (host.recent.get(ref)===marker) host.recent.delete(ref); },120000).unref();
+  });
+}
+
+async function authorizeWithStore(web:Web,ref:string,raw:unknown,store:MemberHandoff) {
   const ticket = await readBusinessActionConfirmationForWebsite(web,ref);
   const capability = ticket.capability;
   if (![reset,issue].includes(capability) || ticket.state !== "pending" || !ticket.reauth) throw failure();
@@ -72,21 +86,21 @@ async function authorizeWithStore(web:Web,ref:string,raw:unknown,store:MemberHan
     proof={...web,until:Date.now()+120000,capability,targetId,oldHash:decision.target.user.passwordHash,newHash:hashPassword(parsed.newPassword)};
     await confirmPrivateCredential(web,ref,current,capability,async tx=>{
       if (verifyPassword(parsed.newPassword,proof.oldHash)) throw failure();
-      if (store) await store.put(tx,ref,proof);
+      await store.put(tx,ref,proof);
     });
   } else {
     current=z.object({currentPassword:z.string().min(8).max(256)}).strict().parse(raw).currentPassword;
     proof={...web,until:Date.now()+120000,capability,targetId,oldHash:admin.passwordHash};
-    await confirmPrivateCredential(web,ref,current,capability,async tx=>{ if (store) await store.put(tx,ref,proof); });
+    await confirmPrivateCredential(web,ref,current,capability,async tx=>{ await store.put(tx,ref,proof); });
   }
-  if (!store) hold(slots.proofs,ref,proof);
 }
-export function clearCredential(ref:string) { slots.proofs.delete(ref); }
+export function clearCredential(ref:string) { host.recent.delete(ref); }
 
 export async function applyCredential(tx:Prisma.TransactionClient, ref:string, targetId:string, capability:string,
   afterCommit:(callback:()=>void)=>void) {
   const store = shared.getStore();
-  const proof=store ? await store.takeProof(tx,ref) : slots.proofs.get(ref);
+  if (!store) throw failure();
+  const proof=await store.takeProof(tx,ref);
   if (!proof || Date.now()>=proof.until || proof.targetId!==targetId || proof.capability!==capability) throw failure();
   const {userId,workspaceId,authSessionId}=proof;
   const row=await tx.businessActionConfirmation.findFirst({where:{id:ref,userId,workspaceId,confirmedSessionId:authSessionId,
@@ -98,15 +112,15 @@ export async function applyCredential(tx:Prisma.TransactionClient, ref:string, t
   } else if (capability===issue) {
     const {token,activationId}=await issueConfirmedActivation(tx,{issuerUserId:userId,issuerSessionId:authSessionId,workspaceId,membershipId:targetId},proof.oldHash);
     const value={userId,workspaceId,authSessionId,activationId,token,until:Date.now()+120000};
-    if (store) await store.deliver(tx,ref,value);
-    else afterCommit(()=>{clearCredential(ref);hold(slots.deliveries,ref,value);});
+    await store.deliver(tx,ref,value);
+    afterCommit(()=>clearCredential(ref));
   } else throw failure();
 }
 
 export async function claimCredential(web:Web,ref:string) {
-  const store=shared.getStore();
+  const store=websiteStore();
   const value=await db.$transaction(async tx=>{
-    const item=store ? await store.takeDelivery(tx,ref) : slots.deliveries.get(ref);
+    const item=await store.takeDelivery(tx,ref);
     if (!item || Date.now()>=item.until || web.userId!==item.userId ||
         web.workspaceId!==item.workspaceId || web.authSessionId!==item.authSessionId) throw failure();
     await validateActivationDelivery(tx,item);
@@ -114,9 +128,5 @@ export async function claimCredential(web:Web,ref:string) {
     if (Date.now()>=item.until) throw failure();
     return item;
   },{isolationLevel:"Serializable"});
-  if (!store) {
-    if (slots.deliveries.get(ref)!==value || Date.now()>=value.until) throw failure();
-    slots.deliveries.delete(ref);
-  }
   return value.token;
 }
