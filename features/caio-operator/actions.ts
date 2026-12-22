@@ -14,6 +14,7 @@
 import {
   CaioOperatorPreconditionError,
   mapInventoryConfirmationError,
+  mapObservationRenewalError,
 } from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
@@ -36,6 +37,7 @@ import {
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import {
   createEnterpriseObservationProgram,
+  renewEnterpriseObservationProgram,
   registerObservationSource,
 } from "@/lib/stage1-owner-loop/observation.service";
 
@@ -50,6 +52,7 @@ import {
   catalogInventoryConfirmationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
+  renewObservationProgramSchema,
   recordInitializationAssessmentSchema,
   registerObservationSourceSchema,
   revokeInitializationGateSchema,
@@ -137,6 +140,16 @@ export async function createObservationProgramAction(rawInput: unknown) {
     schema: createObservationProgramSchema,
     rawInput,
     invoke: (ctx, input) => createEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
+  });
+}
+
+export async function renewObservationProgramAction(rawInput: unknown) {
+  return runOwnerOperation({
+    access: "owner",
+    schema: renewObservationProgramSchema,
+    rawInput,
+    invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
+    mapError: mapObservationRenewalError,
   });
 }
 

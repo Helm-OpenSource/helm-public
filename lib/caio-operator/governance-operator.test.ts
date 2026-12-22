@@ -46,7 +46,10 @@ import {
   DataAssetCatalogConflictError,
   DataAssetCatalogTransitionError,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
-import { ObservationAuthorizationDeniedError } from "@/lib/stage1-owner-loop/observation.service";
+import {
+  ObservationAuthorizationDeniedError,
+  ObservationConflictError,
+} from "@/lib/stage1-owner-loop/observation.service";
 
 import {
   CAIO_GOVERNANCE_OPERATIONS,
@@ -355,6 +358,7 @@ describe("read-only observation program listing", () => {
 
   it.each([
     [new ObservationAuthorizationDeniedError(["workspace_owner_required"]), "observation_denied"],
+    [new ObservationConflictError(["program_expiry_changed"]), "observation_conflict"],
     [new Error("private sql detail"), "unavailable"],
   ] as const)("maps a refusal to a closed code (%s)", async (error, code) => {
     list.mockRejectedValueOnce(error);
@@ -475,9 +479,7 @@ describe("parseCaioGovernanceCliArgs", () => {
     [["--help", "--json"], "help_takes_no_other_arguments"],
     [["--help", "--help"], "duplicate_argument"],
     [[...base, "--json", "--json"], "duplicate_argument"],
-    // The observation program renewal write entry is deferred: the CLI does not know it.
     [["--operation=renewObservationProgram", ...base.slice(1)], "unknown_operation"],
-    [["--template=renewObservationProgram"], "unknown_operation"],
   ] as const)("refuses %j with %s", (argv, reason) => {
     expect(parseCaioGovernanceCliArgs(argv)).toEqual({ mode: "invalid", reason });
   });

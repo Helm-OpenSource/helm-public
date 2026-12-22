@@ -49,9 +49,9 @@ import { instant, positiveInt, principalRef, ref, refs, text } from "./schema-pr
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
  * it. It carries the console's inventory confirmation and withdrawal as OWNER writes with the same
  * authority and the same service: one asset per call, validate-only unless --apply, ACTIVE OWNER
- * pre-checked here and re-checked by the service inside its transaction. There is no observation
- * program renewal entry, here or in the console: the renewal would extend an authorization, so the
- * write entry is deferred until its own security review and an explicit owner release.
+ * pre-checked here and re-checked by the service inside its transaction. Observation program
+ * renewal is deliberately NOT offered here yet: it extends an authorization, so its command-line
+ * write entry comes in its own change.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */

@@ -19,18 +19,22 @@ describe("CAIO operator operation catalog", () => {
     expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key).sort()).toEqual([
       "acceptInitializationGate", "bindQuestionSelection", "confirmCatalogInventory", "createCatalogEntry", "createObservationProgram",
       "recordCatalogAuthorization", "recordCatalogClassification", "recordCatalogConnection", "recordCatalogInitialization",
-      "recordInitializationAssessment", "registerObservationSource", "revokeInitializationGate", "selectOperatingQuestions",
-      "withdrawCatalogInventoryConfirmation",
+      "recordInitializationAssessment", "registerObservationSource", "renewObservationProgram", "revokeInitializationGate",
+      "selectOperatingQuestions", "withdrawCatalogInventoryConfirmation",
     ]);
   });
 
-  it("offers no observation program renewal write entry (deferred)", async () => {
+  it("offers the observation program renewal write entry, one program per call", async () => {
     const actionModule = await import("./actions");
     const observationModule = await import("@/lib/stage1-owner-loop/observation.service");
-    expect(actionModule).not.toHaveProperty("renewObservationProgramAction");
-    expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key)).not.toContain("renewObservationProgram");
-    expect(schemas).not.toHaveProperty("renewObservationProgramSchema");
-    expect(observationModule).not.toHaveProperty("renewEnterpriseObservationProgram");
+    expect(actionModule).toHaveProperty("renewObservationProgramAction");
+    expect(observationModule).toHaveProperty("renewEnterpriseObservationProgram");
+    expect(CAIO_OPERATOR_OPERATIONS.find((operation) => operation.key === "renewObservationProgram"))
+      .toMatchObject({ group: "observation", actor: "owner", schemaName: "renewObservationProgramSchema" });
+    expect(schemas.renewObservationProgramSchema.safeParse({
+      programIds: ["program-a", "program-b"], expectedAuthorizationVersion: 1, expectedExpiresAt: "2026-01-08T00:00:00.000Z",
+      expiresAt: "2026-02-01T00:00:00.000Z", reason: "Batch",
+    }).success).toBe(false);
   });
 
   it("offers the inventory confirmation and withdrawal write entries, one asset per call", async () => {

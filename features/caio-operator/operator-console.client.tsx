@@ -25,6 +25,7 @@ const ACTIONS: Readonly<Record<string, OperatorAction>> = {
   confirmCatalogInventory: actions.confirmCatalogInventoryAction,
   withdrawCatalogInventoryConfirmation: actions.withdrawCatalogInventoryConfirmationAction,
   createObservationProgram: actions.createObservationProgramAction,
+  renewObservationProgram: actions.renewObservationProgramAction,
   registerObservationSource: actions.registerObservationSourceAction,
   recordInitializationAssessment: actions.recordInitializationAssessmentAction,
   acceptInitializationGate: actions.acceptInitializationGateAction,
