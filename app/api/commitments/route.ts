@@ -8,13 +8,15 @@ import {
 import { createCommitment, getCommitments } from "@/lib/memory/commitment.service";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
 import { createCommitmentSchema } from "@/lib/memory/schemas";
+import { readCommitmentsForTerminal } from "@/lib/memory/terminal-memory-reads";
 import { canManageWorkspaceMemory, getMemoryManagementDeniedMessage } from "@/lib/memory/permissions";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "commitments:GET");
   if (caller.kind === "refused") return caller.response;
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  if (caller.kind === "business_action") return readCommitmentsForTerminal(request, caller);
+  const workspace = await getCurrentWorkspace();
   const { searchParams } = new URL(request.url);
 
   const data = await getCommitments({

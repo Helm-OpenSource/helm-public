@@ -38,6 +38,8 @@ export type OperatorReadRoute<Seeded> = {
   withheld?: (marker: Marker) => string[];
   // For a route that reads one record: rows that name a record that is not there.
   missing?: Seeded;
+  // false: the terminal writes none of the website's analytics events.
+  terminalEvents?: false;
 };
 type Marker = "alpha" | "beta";
 // The session functions a route's website path calls, wrapped call-counters on the real ones.
@@ -185,7 +187,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         }
         expect(JSON.stringify(body)).toContain(shows(route, "alpha"));
         expect(JSON.stringify(body)).not.toContain(shows(route, "beta"));
-        expect(terminalEvents).toEqual(websiteEvents);
+        expect(terminalEvents).toEqual(route.terminalEvents === false ? [] : websiteEvents);
       });
 
       const { missing: absent } = route;

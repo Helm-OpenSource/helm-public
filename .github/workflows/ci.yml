@@ -1078,6 +1078,14 @@ jobs:
           HELM_EXTERNAL_STANDING_MYSQL_TEST: '1'
         run: npx vitest run lib/ai-device/business-action-external-standing.mysql.test.ts lib/ai-device/business-action-external-connections.mysql.test.ts --config vitest.public.config.ts
 
+      - name: Verify operator terminal memory and recommendation reads against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false lib/ai-device/business-action-memory-read-routes.mysql.test.ts lib/ai-device/business-action-memory-references.mysql.test.ts
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL
