@@ -170,6 +170,27 @@ describe("WorkBuddy observation-run projection classification", () => {
     ).toBe("local_only");
   });
 
+  it.each([
+    ["INVENTORIED", "remote_projected"],
+    ["CONFIRMED", "remote_projected"],
+    ["EXCLUDED", "local_only"],
+    ["inventoried", "local_only"],
+    ["PENDING", "local_only"],
+  ])("treats a %s catalog entry as %s", (inventoryStatus, expected) => {
+    const source = run().source;
+    expect(
+      classifyObservationRunEvidenceDisposition({
+        run: run({
+          source: {
+            ...source,
+            catalogEntry: { ...source.catalogEntry!, inventoryStatus },
+          },
+        }),
+        evaluatedAt,
+      }),
+    ).toBe(expected);
+  });
+
   it("preserves a prohibited catalog disposition", () => {
     const source = run().source;
     expect(
@@ -255,6 +276,19 @@ describe("WorkBuddy evidence projection resolution", () => {
     const dispositions = resolveWorkBuddyEvidenceDispositions({
       catalogRows: [catalogRow()],
       runRows: [evidenceRun()],
+      evaluatedAt,
+    });
+
+    expect(dispositions.get("evidence:finance")).toEqual([
+      "remote_projected",
+    ]);
+  });
+
+  it("projects evidence from an owner-confirmed catalog entry like an inventoried one", () => {
+    const confirmed = { inventoryStatus: "CONFIRMED" };
+    const dispositions = resolveWorkBuddyEvidenceDispositions({
+      catalogRows: [catalogRow(confirmed)],
+      runRows: [evidenceRun({ source: { ...run().source, catalogEntry: { ...run().source.catalogEntry!, ...confirmed } } })],
       evaluatedAt,
     });
 

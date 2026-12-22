@@ -19,12 +19,20 @@ import {
   normalizeMemorySourceFilter,
 } from "@/lib/memory/source-filter";
 import { errorResponse, successResponse, type TimelineEvent } from "@/lib/memory/shared";
+import { readMemoryTimelineForTerminal } from "@/lib/memory/terminal-memory-timeline";
+
+// The object types each source can be narrowed to. A source with no link to the requested object type has nothing to
+// show for it; without this it would list every row of the workspace. Same rule as the operator terminal's timeline.
+const DIRECTLY_LINKED: readonly ObjectType[] = [ObjectType.CONTACT, ObjectType.COMPANY, ObjectType.OPPORTUNITY, ObjectType.MEETING];
+const ACTION_LINKED: readonly ObjectType[] = [ObjectType.CONTACT, ObjectType.OPPORTUNITY, ObjectType.MEETING];
+const THREAD_LINKED: readonly ObjectType[] = [ObjectType.CONTACT, ObjectType.COMPANY, ObjectType.OPPORTUNITY];
 
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "memory/timeline:GET");
   if (caller.kind === "refused") return caller.response;
-  const user = caller.kind === "business_action" ? caller.user : await requireCurrentUser();
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  if (caller.kind === "business_action") return readMemoryTimelineForTerminal(request, caller);
+  const user = await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { searchParams } = new URL(request.url);
   const objectType = searchParams.get("objectType") as ObjectType | null;
@@ -63,6 +71,7 @@ export async function GET(request: Request) {
   const sourceTake = limit.limit + 1;
 
   const entrySourceWhere = buildMemoryEntrySourceWhere(source);
+  const readsFrom = (types: readonly ObjectType[]) => !objectType || types.includes(objectType);
 
   const [facts, commitments, blockers, corrections, entries, meetings, actions, approvals, threads] = await Promise.all([
     includeHelm
@@ -82,7 +91,7 @@ export async function GET(request: Request) {
           take: sourceTake,
         })
       : Promise.resolve([]),
-    includeHelm
+    includeHelm && readsFrom(DIRECTLY_LINKED)
       ? db.commitment.findMany({
           where: {
             workspaceId: workspace.id,
@@ -105,7 +114,7 @@ export async function GET(request: Request) {
           take: sourceTake,
         })
       : Promise.resolve([]),
-    includeHelm
+    includeHelm && readsFrom(DIRECTLY_LINKED)
       ? db.blocker.findMany({
           where: {
             workspaceId: workspace.id,
@@ -149,30 +158,32 @@ export async function GET(request: Request) {
           take: sourceTake,
         })
       : Promise.resolve([]),
-    db.memoryEntry.findMany({
-      where: {
-        workspaceId: workspace.id,
-        deletedAt: null,
-        ...entrySourceWhere,
-        ...(objectLevel !== "ALL" ? { entityType: objectLevel } : {}),
-        ...(objectType === ObjectType.CONTACT ? { contactId: objectId } : {}),
-        ...(objectType === ObjectType.COMPANY ? { companyId: objectId } : {}),
-        ...(objectType === ObjectType.OPPORTUNITY ? { opportunityId: objectId } : {}),
-        ...(objectType === ObjectType.MEETING ? { meetingId: objectId } : {}),
-        ...(cursorDate ? { createdAt: { lte: cursorDate } } : {}),
-        ...(query
-          ? {
-              OR: [{ title: { contains: query } }, { content: { contains: query } }, { source: { contains: query } }],
-            }
-          : {}),
-      },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: sourceTake,
-    }),
-    includeTimelineObjects ? queryMeetings(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
-    includeTimelineObjects ? queryActions(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
-    includeTimelineObjects ? queryApprovals(workspace.id, objectType, objectId, cursorDate, sourceTake) : Promise.resolve([]),
-    includeTimelineObjects ? queryThreads(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
+    readsFrom(DIRECTLY_LINKED)
+      ? db.memoryEntry.findMany({
+          where: {
+            workspaceId: workspace.id,
+            deletedAt: null,
+            ...entrySourceWhere,
+            ...(objectLevel !== "ALL" ? { entityType: objectLevel } : {}),
+            ...(objectType === ObjectType.CONTACT ? { contactId: objectId } : {}),
+            ...(objectType === ObjectType.COMPANY ? { companyId: objectId } : {}),
+            ...(objectType === ObjectType.OPPORTUNITY ? { opportunityId: objectId } : {}),
+            ...(objectType === ObjectType.MEETING ? { meetingId: objectId } : {}),
+            ...(cursorDate ? { createdAt: { lte: cursorDate } } : {}),
+            ...(query
+              ? {
+                  OR: [{ title: { contains: query } }, { content: { contains: query } }, { source: { contains: query } }],
+                }
+              : {}),
+          },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: sourceTake,
+        })
+      : Promise.resolve([]),
+    includeTimelineObjects && readsFrom(DIRECTLY_LINKED) ? queryMeetings(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
+    includeTimelineObjects && readsFrom(ACTION_LINKED) ? queryActions(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
+    includeTimelineObjects && readsFrom(ACTION_LINKED) ? queryApprovals(workspace.id, objectType, objectId, cursorDate, sourceTake) : Promise.resolve([]),
+    includeTimelineObjects && readsFrom(THREAD_LINKED) ? queryThreads(workspace.id, objectType, objectId, query, cursorDate, sourceTake) : Promise.resolve([]),
   ]);
 
   const data = [

@@ -35,7 +35,7 @@
 
 import { execFileSync } from "node:child_process";
 import ts from "typescript";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -435,6 +435,7 @@ const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
   ".ico",
   ".icns",
   ".pdf",
+  ".docx",
   ".zip",
   ".gz",
   ".tar",
@@ -477,8 +478,12 @@ const INHERITED_GIT_CONTEXT_KEYS = [
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ] as const;
 
-function isolatedGitEnvironment(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+function isolatedGitEnvironment(repoRoot: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    // An assembly below a checkout's ignored dist/ must use the filesystem walk.
+    GIT_CEILING_DIRECTORIES: path.dirname(realpathSync(repoRoot)),
+  };
   for (const key of INHERITED_GIT_CONTEXT_KEYS) {
     delete env[key];
   }
@@ -508,8 +513,8 @@ function walkFiles(repoRoot: string, relativeDir: string, out: string[]): void {
 // The scan surface is what the repository actually delivers: tracked plus
 // untracked-but-not-ignored files, as Git defines them. This keeps ignored
 // working directories (.claude worktrees, node_modules, build output) out
-// of the gate. Fixture sandboxes without a .git directory fall back to a
-// filesystem walk with the same skip rules.
+// of the gate. Assemblies and fixture sandboxes without their own checkout
+// fall back to a filesystem walk rooted at the requested directory.
 function listDeliverableFiles(repoRoot: string): string[] {
   try {
     const output = execFileSync(
@@ -518,7 +523,7 @@ function listDeliverableFiles(repoRoot: string): string[] {
       {
         cwd: repoRoot,
         encoding: "utf8",
-        env: isolatedGitEnvironment(),
+        env: isolatedGitEnvironment(repoRoot),
         maxBuffer: 64 * 1024 * 1024,
         stdio: ["ignore", "pipe", "ignore"],
       },

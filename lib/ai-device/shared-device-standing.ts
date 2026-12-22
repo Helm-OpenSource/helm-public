@@ -5,7 +5,8 @@ import { isWorkspaceAllowedForDeployment } from "@/lib/auth/deployment-entry";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { readMemberMcpWorkspaceFlags, type MemberMcpClientType } from "@/lib/member-mcp/contract";
 import {
-  SHARED_BUSINESS_READ_RESOURCE, effectiveSharedScopes, readSharedBusinessAccessPolicy, readStoredSharedBusinessScopes, sharedApprovalInMembership,
+  SHARED_BUSINESS_READ_RESOURCE, effectiveSharedScopes, readSharedBusinessAccessPolicy, readStoredSharedBusinessScopes,
+  sharedApprovalInMembership, sharedScopeAllowedForRole, sharedScopeRequiresSupervisor,
 } from "./access-contract";
 import type { AiDeviceIdentity } from "./device-contract";
 
@@ -65,9 +66,14 @@ export async function readSharedDeviceStanding(tx: Prisma.TransactionClient, row
   if (!flags.enabled || !flags.approvedClients.includes(client) || !policy ||
     policy.destinations[client] !== row.destinationPolicyRef || scopes.length === 0 ||
     (policy.notAfter && policy.notAfter <= now)) return null;
+  // Only role-restricted scopes need another membership column read.
+  const membership = scopes.some(sharedScopeRequiresSupervisor)
+    ? await tx.membership.findUnique({ where: { id: row.membershipId }, select: { role: true } }) : null;
+  const liveScopes = scopes.filter((scope) => sharedScopeAllowedForRole(scope, membership?.role ?? null));
+  if (liveScopes.length === 0) return null;
   const identity: AiDeviceIdentity = {
     subjectId: row.userId, workspaceId: row.workspaceId, membershipId: row.membershipId,
-    connectionId: row.id, audience, scopes, destinationPolicyRef: row.destinationPolicyRef,
+    connectionId: row.id, audience, scopes: liveScopes, destinationPolicyRef: row.destinationPolicyRef,
   };
   return {
     identity, notAfter: policy.notAfter?.getTime() ?? Number.POSITIVE_INFINITY,

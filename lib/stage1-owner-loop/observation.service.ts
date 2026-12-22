@@ -6,7 +6,7 @@ import {
   type DataAssetCatalogEntry as StoredDataAssetCatalogEntry,
   type ObservationCompatReceipt as StoredCompatibilityReceipt,
   type ObservationSource as StoredObservationSource,
-  type Prisma,
+  Prisma,
 } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import {
@@ -22,11 +22,14 @@ import {
   validateObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.contract";
 import {
+  DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES,
+  isInScopeStoredInventoryStatus,
   OBSERVATION_SOURCE_COMPATIBILITY_RESTRICTIONS,
   type ObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.types";
 import {
   authorizeObservation,
+  observationProgramState,
   validateEnterpriseObservationProgram,
   validateSourceObservationReceipt,
 } from "./contracts";
@@ -200,10 +203,7 @@ function assertCatalogEntryAllowsRegistration(input: {
       "catalog_asset_workspace_mismatch",
     ]);
   }
-  if (
-    entry.inventoryStatus !== "INVENTORIED" &&
-    entry.inventoryStatus !== "CONFIRMED"
-  ) {
+  if (!isInScopeStoredInventoryStatus(entry.inventoryStatus)) {
     throw new ObservationAuthorizationDeniedError([
       "catalog_asset_excluded",
     ]);
@@ -347,8 +347,7 @@ async function assertSourceCatalogGate(
       ]);
     }
     if (
-      (entry.inventoryStatus !== "INVENTORIED" &&
-        entry.inventoryStatus !== "CONFIRMED") ||
+      !isInScopeStoredInventoryStatus(entry.inventoryStatus) ||
       (entry.processingDisposition !== "LOCAL_ONLY" &&
         entry.processingDisposition !== "REMOTE_PROJECTED") ||
       entry.classificationStatus !== "CLASSIFIED" ||
@@ -481,7 +480,7 @@ async function claimCatalogAssetForObservation(input: {
       id: input.entry.id,
       workspaceId: input.entry.workspaceId,
       version: input.entry.version,
-      inventoryStatus: { in: ["INVENTORIED", "CONFIRMED"] },
+      inventoryStatus: { in: [...DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES] },
       classificationStatus: "CLASSIFIED",
       authorizationStatus: "AUTHORIZED",
       processingDisposition: { in: ["LOCAL_ONLY", "REMOTE_PROJECTED"] },
@@ -905,6 +904,95 @@ export async function revokeEnterpriseObservationProgram(input: {
     }),
   );
   return result;
+}
+
+async function assertActiveOwnerInTransaction(
+  tx: Prisma.TransactionClient,
+  input: { workspaceId: string; actorUserId: string },
+): Promise<void> {
+  const membership = await tx.membership.findUnique({
+    where: {
+      workspaceId_userId: {
+        workspaceId: input.workspaceId,
+        userId: input.actorUserId,
+      },
+    },
+    select: { role: true, status: true },
+  });
+  if (!membership || membership.status !== "ACTIVE") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_policy_access_lost",
+    ]);
+  }
+  if (membership.role !== "OWNER") {
+    throw new ObservationAuthorizationDeniedError([
+      "workspace_owner_required",
+    ]);
+  }
+}
+
+/** Rows the read-only program listing returns at most, latest expiry first. */
+export const OBSERVATION_PROGRAM_LISTING_LIMIT = 50;
+
+/**
+ * Read-only: the workspace's observation programs, latest expiry first (ties
+ * by id), including expired and revoked ones, with id, `authorizationVersion`
+ * as `version` and `expiresAt`. This is the owner readout's order, so both
+ * surfaces list programs the same way, and under the row limit the programs
+ * left out are the ones that expired longest ago. `totalCount` is the number
+ * of programs in the workspace and `truncated` says the limit cut the list;
+ * both come from the same read transaction as the rows. Same authority as
+ * the owner console: an ACTIVE workspace OWNER, re-checked in the read
+ * transaction. `state` is derived at `now`: active, not_started, expired,
+ * revoked or inactive. In-place renewal has no write entry point (deferred);
+ * an expired program is replaced by a new one.
+ */
+export async function listEnterpriseObservationPrograms(input: {
+  workspaceId: string;
+  actorUserId: string;
+  now?: Date;
+  english?: boolean;
+}) {
+  const actorUserId = requireHumanOwner(input);
+  await assertWorkspacePolicyServiceAccess({
+    workspaceId: input.workspaceId,
+    userId: actorUserId,
+    actorType: ActorType.USER,
+    english: input.english ?? false,
+  });
+  const now = input.now ?? new Date();
+  // REPEATABLE READ is named rather than left to the server default: the rows and the total come from one snapshot.
+  return db.$transaction(async (tx) => {
+    await assertActiveOwnerInTransaction(tx, {
+      workspaceId: input.workspaceId,
+      actorUserId,
+    });
+    const where = { workspaceId: input.workspaceId };
+    const programs = await tx.enterpriseObservationProgram.findMany({
+      where,
+      select: {
+        id: true,
+        status: true,
+        authorizationVersion: true,
+        startsAt: true,
+        expiresAt: true,
+      },
+      orderBy: [{ expiresAt: "desc" }, { id: "asc" }],
+      take: OBSERVATION_PROGRAM_LISTING_LIMIT,
+    });
+    const totalCount = await tx.enterpriseObservationProgram.count({ where });
+    return {
+      items: programs.map((program) => ({
+        programId: program.id,
+        status: program.status,
+        state: observationProgramState(program, now),
+        version: program.authorizationVersion,
+        expiresAt: program.expiresAt,
+      })),
+      totalCount,
+      truncated: totalCount > programs.length,
+    };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 
 export async function beginObservationSourceRun(input: {
