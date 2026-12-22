@@ -18,6 +18,8 @@ const { cacheMock, sessionMock, catalogMock, observationMock, gateMock, question
     recordDataAssetAuthorizationReceipt: vi.fn(),
     recordDataAssetConnectionReceipt: vi.fn(),
     recordDataAssetInitializationReceipt: vi.fn(),
+    confirmDataAssetInventory: vi.fn(),
+    withdrawDataAssetInventoryConfirmation: vi.fn(),
   },
   observationMock: {
     createEnterpriseObservationProgram: vi.fn(),
@@ -70,6 +72,8 @@ import {
   recordCatalogConnectionAction,
   recordCatalogInitializationAction,
   registerObservationSourceAction,
+  confirmCatalogInventoryAction,
+  withdrawCatalogInventoryConfirmationAction,
 } from "./actions";
 import { summarizeOperationResult } from "./run-owner-operation";
 
@@ -134,6 +138,12 @@ const catalogCases: readonly Case[] = [
     input: { programId: "program_1", catalogEntryId: "asset_1", sourceKey: "activity", sourceKind: "relational_database",
       accessMode: "read_only_replica", ownerRef: "owner:operations", freshnessSlaMinutes: 10, sensitivity: "confidential",
       authorizationRef: "authorization:1", secretRef: "managed-ref:activity", retentionDays: 90 } },
+  { name: "confirmCatalogInventory", access: "owner", action: confirmCatalogInventoryAction,
+    service: catalogMock.confirmDataAssetInventory, rejection: catalogConflict,
+    input: { assetId: "asset_1", expectedVersion: 3, reason: "Owner reviewed the inventory", evidenceRefs: ["evidence:1"] } },
+  { name: "withdrawCatalogInventoryConfirmation", access: "owner", action: withdrawCatalogInventoryConfirmationAction,
+    service: catalogMock.withdrawDataAssetInventoryConfirmation, rejection: catalogConflict,
+    input: { assetId: "asset_1", expectedVersion: 3, reason: "Owner withdrew the confirmation", evidenceRefs: ["evidence:1"] } },
 ];
 
 const gateRejection = [new CaioInitializationGateStoreError("private gate detail"), "initialization_rejected"] as const;
@@ -319,6 +329,8 @@ describe("session-derived actor name", () => {
   it.each([
     [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, 5],
     [registerObservationSourceAction, observationMock.registerObservationSource, 6],
+    [confirmCatalogInventoryAction, catalogMock.confirmDataAssetInventory, 7],
+    [withdrawCatalogInventoryConfirmationAction, catalogMock.withdrawDataAssetInventoryConfirmation, 8],
     [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, 0],
   ] as const)("passes actorName from the session (%#)", async (action, service, index) => {
     await action(catalogCases[index].input);

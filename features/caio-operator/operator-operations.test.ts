@@ -17,9 +17,10 @@ describe("CAIO operator operation catalog", () => {
     expect(Object.keys(actionModule).map((name) => name.replace(/Action$/u, "")).sort())
       .toEqual(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key).sort());
     expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key).sort()).toEqual([
-      "acceptInitializationGate", "bindQuestionSelection", "createCatalogEntry", "createObservationProgram",
+      "acceptInitializationGate", "bindQuestionSelection", "confirmCatalogInventory", "createCatalogEntry", "createObservationProgram",
       "recordCatalogAuthorization", "recordCatalogClassification", "recordCatalogConnection", "recordCatalogInitialization",
       "recordInitializationAssessment", "registerObservationSource", "revokeInitializationGate", "selectOperatingQuestions",
+      "withdrawCatalogInventoryConfirmation",
     ]);
   });
 
@@ -32,19 +33,23 @@ describe("CAIO operator operation catalog", () => {
     expect(observationModule).not.toHaveProperty("renewEnterpriseObservationProgram");
   });
 
-  it("offers no inventory confirmation or withdrawal write entry (deferred)", async () => {
+  it("offers the inventory confirmation and withdrawal write entries, one asset per call", async () => {
     const actionModule = await import("./actions");
     const catalogModule = await import("@/lib/stage1-owner-loop/data-asset-catalog.service");
     for (const name of ["confirmCatalogInventoryAction", "withdrawCatalogInventoryConfirmationAction"]) {
-      expect(actionModule).not.toHaveProperty(name);
+      expect(actionModule).toHaveProperty(name);
+    }
+    for (const name of ["confirmDataAssetInventory", "withdrawDataAssetInventoryConfirmation"]) {
+      expect(catalogModule).toHaveProperty(name);
     }
     for (const key of ["confirmCatalogInventory", "withdrawCatalogInventoryConfirmation"]) {
-      expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key)).not.toContain(key);
+      const operation = CAIO_OPERATOR_OPERATIONS.find((candidate) => candidate.key === key);
+      expect(operation).toMatchObject({ group: "catalog", actor: "owner", schemaName: "catalogInventoryConfirmationSchema" });
     }
-    expect(schemas).not.toHaveProperty("catalogInventoryConfirmationSchema");
-    for (const name of ["confirmDataAssetInventory", "withdrawDataAssetInventoryConfirmation"]) {
-      expect(catalogModule).not.toHaveProperty(name);
-    }
+    // No batch form: the schema takes exactly one asset ID.
+    expect(schemas.catalogInventoryConfirmationSchema.safeParse({
+      assetIds: ["asset-a", "asset-b"], expectedVersion: 1, reason: "Batch", evidenceRefs: ["evidence:a"],
+    }).success).toBe(false);
   });
 
   it.each(CAIO_OPERATOR_OPERATIONS.map((operation) => [operation.key, operation] as const))(
