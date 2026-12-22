@@ -95,6 +95,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
   "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+  "billing/v1/wallet:GET": "money.wallet.query",
+  "billing/v1/topup-orders/[id]:GET": "money.topup-order.query",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes

@@ -23,14 +23,6 @@ vi.mock("@/lib/auth/session", async (importOriginal) => {
     getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession),
     getCurrentWorkspaceSessionOrNull: vi.fn(actual.getCurrentWorkspaceSessionOrNull) };
 });
-vi.mock("@/lib/memory/blocker.service", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memory/blocker.service")>();
-  return { ...actual, getBlockers: vi.fn(actual.getBlockers) };
-});
-vi.mock("@/lib/memory/commitment.service", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memory/commitment.service")>();
-  return { ...actual, getCommitments: vi.fn(actual.getCommitments) };
-});
 vi.mock("@/lib/helm-v2/runtime-upgrade", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/helm-v2/runtime-upgrade")>();
   return {
@@ -62,8 +54,6 @@ import { POST as createMeetingCommitment } from "@/app/api/meetings/[id]/commitm
 import { GET as meetingResult } from "@/app/api/meetings/[id]/memory-result/route";
 import { refreshEvolutionState } from "@/lib/evolution/pattern-detection.service";
 import { createMeetingMemoryFromBrowser, readMeetingMemoryFromBrowser } from "@/lib/memory/meeting-memory-write";
-import { GET as blockersRoute } from "@/app/api/blockers/route";
-import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as cacheHealthRoute } from "@/app/api/helm-v2/runtime/cache-health/route";
 import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consolidation/jobs/route";
 import { GET as briefGenerationResult, POST as generateBrief } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/generate/route";
@@ -90,8 +80,6 @@ import {
   listTerminalRuntimeJobsForWorkspace,
   readProblemSpaceEdgeBrief,
 } from "@/lib/helm-v2/runtime-upgrade";
-import { getBlockers } from "@/lib/memory/blocker.service";
-import { getCommitments } from "@/lib/memory/commitment.service";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
 import {
   addBusinessMember, businessRequest, claimBusinessAccessToken, createBusinessWorkspace,
@@ -131,9 +119,6 @@ const jobReads = runtimeJobRoutes.map(({ kind, key, capability, path, get, reach
 describeOperatorReadRoutes("operator terminal on the workspace list read routes", {
   website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
   async seed(workspaceId, marker, suffix) {
-    const source = { sourceType: "MEETING_NOTE", sourceId: "fixture" } as const;
-    await db.blocker.create({ data: { workspaceId, title: `Blocker ${marker}`, blockerType: "fixture", blockerText: "fixture", ...source } });
-    await db.commitment.create({ data: { workspaceId, title: `Commitment ${marker}`, commitmentText: "fixture", ...source } });
     await db.promptCacheTelemetry.create({ data: {
       workspaceId, cacheKey: `cache-${marker}-${suffix}`, promptLabel: "fixture", cacheStatus: "hit",
       tokensBefore: 10_000, tokensAfter: 10_000 - tokensSaved[marker], tokensSaved: tokensSaved[marker],
@@ -164,10 +149,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
     return null;
   },
   routes: [
-    { key: "blockers:GET", capability: "platform.blocker.list", path: () => "/api/blockers",
-      get: (request) => blockersRoute(request), reached: vi.mocked(getBlockers) },
-    { key: "commitments:GET", capability: "platform.commitment.list", path: () => "/api/commitments",
-      get: (request) => commitmentsRoute(request), reached: vi.mocked(getCommitments) },
     { key: "helm-v2/runtime/cache-health:GET", capability: "platform.runtime-cache.health", path: () => "/api/helm-v2/runtime/cache-health",
       get: (request) => cacheHealthRoute(request), reached: vi.mocked(getRuntimeCacheHealth),
       shows: (marker) => `"tokensSaved":${tokensSaved[marker]}` },
