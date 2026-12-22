@@ -14,6 +14,17 @@ route, UI or real price. 只提供价格版本与授权原语，所有授权默�
 - **Price versions**: `BillingProduct` and `BillingPriceVersion` (event, meter unit, acceptance, scope, `numerator/denominator` fen,
   `half_up`, effective window, `approvalRef`, `contentHash`) reject UPDATE/DELETE. `publishPriceVersion` (`SYSTEM` actor) appends
   version N after N-1 under the product lock; same content replays, other content `price_version_conflict`. No AuditLog (workspace-scoped).
+- **Approved billing price / 正式计费价**. Only the [platform maker/checker path](BILLING_PLATFORM_OPERATIONS.md) can issue one.
+  Unlabelled catalog rows and planning estimates retain their v1 hashes and references. They never qualify, even at the same rate.
+  Approved prices use a separate v2 hash covering `approved_billing_price` and the price terms. The immutable operation stores
+  the label and approval evidence. No schema change, backfill or change to the grant, reservation or settlement paths.
+- **Historical lookup / 历史回查**. Server-only `readApprovedBillingPrice(client, input)` in `lib/billing/platform/approved-price.ts`
+  takes `productCode`, `billingEventRef`, `meterUnit`, UTC `at` (Date) and positive `quantity` (bigint). Supply both
+  `priceVersionId` and `priceContentHash` from an existing record to verify an exact replay. A mismatch never falls back to another price.
+  Require one workspace price at the given instant in `[effectiveFrom, effectiveUntil)`, reviewed no later than that instant.
+  Return the immutable version, rate, acceptance and approval references, review time and the line amount rounded once to fen.
+  按每条记录原计量时点和数量重算，保留版本 ID、摘要和审批依据。缺价、区间重叠、审批不完整、事件或单位不符均拒绝。
+  调用方负责取可信计量时间并校验访问权限。此函数只读，不提供扣款授权。回退时停用该查询和正式价发布，保留已有引用。
 - **Grants**: one payer, product and **price version** for life; created `disabled` with limits 0 (`perCharge <= daily <= monthly`) by
   OWNER/BILLING_ADMIN (S0 §6), human only; same key + content replays. `changeSpendGrant` (activate/pause/resume/revoke/set_limits) is
   `expectedVersion` CAS on database UTC time with AuditLog. The update trigger freezes binding, validity, evidence and creator, requires
