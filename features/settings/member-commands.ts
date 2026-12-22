@@ -1,3 +1,4 @@
+import { insertAuditLog } from "@/lib/audit";
 import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import { applyCredential, clearCredential } from "./member-private";
 import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
@@ -41,7 +42,7 @@ function ensure(value: unknown): asserts value {
   if (!value) throw new MemberConflict("member_conflict");
 }
 
-async function invitation(tx: Tx, workspace: Workspace, data: z.infer<typeof add>) {
+async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor, data: z.infer<typeof add>) {
   const { normalizedEmail, normalizedPhone } = resolveMemberIdentifier(data.email);
   ensure((normalizedEmail || normalizedPhone) && !normalizedEmail?.endsWith("@placeholder.helm.local"));
   const email = normalizedEmail ?? buildPhonePlaceholderEmail(normalizedPhone!);
@@ -63,8 +64,13 @@ async function invitation(tx: Tx, workspace: Workspace, data: z.infer<typeof add
     apply: async () => {
       const user = existing ?? await tx.user.create({data:{ email, phone:normalizedPhone, name:data.name, title:data.title }});
       // Creating the membership never overwrites an existing identity or sends external notifications.
-      await tx.membership.create({data:{ workspaceId:workspace.id, userId:user.id, role:data.role, status:"INVITED",
+      const membership = await tx.membership.create({data:{ workspaceId:workspace.id, userId:user.id, role:data.role, status:"INVITED",
         title:data.title, persona, rolePresetKey:preset.key, definitionDraftJson:JSON.stringify(draft) }});
+      await insertAuditLog({
+        workspaceId:workspace.id,userId:actor.userId,actor:"Operator terminal",actorType:"USER",
+        actionType:"ORGANIZATION_MEMBER_ADDED",targetType:"Membership",targetId:membership.id,
+        summary:"Added invited member", payload:{role:data.role,status:"INVITED",rolePresetKey:preset.key},
+      },{client:tx});
     },
   };
 }
@@ -122,7 +128,7 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
   }
   if (actor.route === "members.add") {
     const input = add.parse(raw);
-    return {input, ...await invitation(tx,workspace,input)};
+    return {input, ...await invitation(tx,workspace,actor,input)};
   }
   const input = actor.route === "members.edit" ? edit.parse(raw)
     : actor.route === "members.change-role" ? change.parse(raw) : group.parse(raw);
@@ -138,6 +144,17 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
   return {input,snapshot,apply:async () => {
     if ("groupTag" in input || "role" in input) {
       await tx.membership.update({where:{id:m.id},data:"role" in input ? {role:input.role} : {groupTag:input.groupTag || null}});
+      await insertAuditLog({
+        workspaceId:workspace.id,userId:actor.userId,actor:"Operator terminal",actorType:"USER",
+        targetType:"Membership",targetId:m.id,
+        ...("role" in input ? {
+          actionType:"ORGANIZATION_MEMBER_ROLE_UPDATED",summary:"Updated member role",
+          payload:{previousRole:m.role,nextRole:input.role,membershipStatus:m.status},
+        } : {
+          actionType:"ORGANIZATION_MEMBER_GROUP_TAG_UPDATED",summary:"Updated member group tag",
+          payload:{groupTagPresent:Boolean(input.groupTag)},
+        }),
+      },{client:tx});
       return;
     }
     const user = await tx.user.findUniqueOrThrow({where:{id:actor.userId},select:{id:true,name:true}});

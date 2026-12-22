@@ -29,6 +29,9 @@ export async function readMemberDirectory(tx: Prisma.TransactionClient, actor: D
   if (managers.length !== 1 || !canManageWorkspaceMembers(managers[0].role)) return null;
 
   if (input.memberRef !== undefined && input.cursor !== undefined) return { missing:true };
+  for (const selector of [input.memberRef,input.cursor]) {
+    if (selector !== undefined && (typeof selector !== "string" || !/^mem:[a-f0-9]{64}$/.test(selector))) return { missing:true };
+  }
   const scope = Prisma.sql`m.workspaceId=${workspaceId} AND m.accessScope IS NULL`;
   let filter = Prisma.empty;
   if (input.memberRef) filter = Prisma.sql`AND ${directoryRefSql}=${input.memberRef}`;

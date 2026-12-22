@@ -21,3 +21,10 @@ it("rejects mixed detail and pagination selectors before resolving either", asyn
   expect(await readMemberDirectory(tx,{workspaceId:"w",userId:"u"},{memberRef:"first",cursor:"last"})).toEqual({missing:true});
   expect(reads).toBe(1);
 });
+
+it.each([{memberRef:""},{cursor:""},{memberRef:"raw"}])("never broadens an invalid selector", async input => {
+  let reads=0;
+  const tx = { $queryRaw: async () => ++reads===1 ? [{role:"ADMIN"}] : [] } as unknown as Prisma.TransactionClient;
+  expect(await readMemberDirectory(tx,{workspaceId:"w",userId:"u"},input)).toEqual({missing:true});
+  expect(reads).toBe(1);
+});
