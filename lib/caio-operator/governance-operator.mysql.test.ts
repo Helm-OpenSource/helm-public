@@ -203,4 +203,37 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     // Program creation audits only; the reads wrote nothing.
     expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore);
   });
+
+  it("lists at most 50 programs, latest expiry first and equal expiries by ID, and reports the rest as truncated", async () => {
+    // A workspace of its own, so the count is exact.
+    const own = await db.workspace.create({ data: { name: `CAIO governance many ${suffix}`, slug: `caio-governance-many-${suffix}` } });
+    const owner = await db.user.create({ data: { email: `caio-governance-many-${suffix}@example.com`, name: "Many owner" } });
+    await db.membership.create({ data: { workspaceId: own.id, userId: owner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+    const day = 86_400_000;
+    const now = Date.now();
+    // 53 programs over 10 expiry times, so every time is shared and one shared time straddles the 50-row cut.
+    const created: Array<{ id: string; expiresAt: Date }> = [];
+    for (let index = 0; index < 53; index += 1) {
+      const program = await createEnterpriseObservationProgram({
+        workspaceId: own.id, purpose: `Observe operations (many ${index})`, scopeRefs: ["scope:workspace"],
+        dataCategories: ["operations_aggregate"], startsAt: new Date(now - day), expiresAt: new Date(now + (1 + (index % 10)) * day),
+        retentionDays: 90, authorizationRef: `authorization:cli-many-${index}-${suffix}`, actorName: "Many owner", actorUserId: owner.id,
+      });
+      created.push({ id: program.id, expiresAt: program.expiresAt });
+    }
+    const byExpiryThenId = [...created].sort((left, right) =>
+      right.expiresAt.getTime() - left.expiresAt.getTime() || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+
+    const result = await runCaioGovernanceOperation({
+      operation: "readObservationPrograms", workspaceId: own.id, actorUserId: owner.id, rawInput: {}, apply: false,
+    });
+    expect(result.ok).toBe(true);
+    const value = (result as { value: Record<string, unknown> }).value;
+    expect(value).toMatchObject({ itemCount: 50, totalCount: 53, truncated: true });
+    const listed = Array.from({ length: 50 }, (_, index) => ({
+      id: value[`items.${index}.programId`], expiresAt: value[`items.${index}.expiresAt`],
+    }));
+    expect(listed).toEqual(byExpiryThenId.slice(0, 50).map((program) => ({ id: program.id, expiresAt: program.expiresAt.toISOString() })));
+    expect(value["items.50.programId"]).toBeUndefined();
+  });
 });
