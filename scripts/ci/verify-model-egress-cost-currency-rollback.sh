@@ -3,8 +3,8 @@
 #
 # Every case migrates its own empty database with `prisma migrate deploy` and seeds its own synthetic receipt rows
 # (foreign key checks off for the seeding session only; every CHECK constraint still applies).
-#   ok       USD receipts only: the widened constraints admit a CNY terminal receipt and refuse any other currency;
-#            after it is removed (the case drops the append-only delete trigger to do so, then puts it back) the
+#   ok       USD receipts only: the widened constraints admit a CNY terminal receipt and refuse any other currency
+#            (both inserted in transactions that are rolled back, so the append-only table keeps only USD rows); the
 #            rollback runs twice through a latin1 client and leaves a schema identical, constraint for constraint, to
 #            a baseline migrated without this migration; a CNY terminal receipt is then refused (3819); `prisma migrate
 #            deploy` re-applies the migration and the schema matches the fully migrated one.
@@ -89,9 +89,13 @@ cny_clauses() { one "SELECT COUNT(*) FROM information_schema.CHECK_CONSTRAINTS W
   AND CONSTRAINT_NAME IN ('ModelEgressReceipt_state_chk', 'ModelEgressReceipt_phase_shape_chk') AND CHECK_CLAUSE LIKE '%CNY%'"; }
 routines() { one "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()"; }
 
-# terminal <id> <currency>: one synthetic SUCCESS terminal receipt that satisfies every receipt constraint
+# terminal <id> <currency> [rollback]: one synthetic SUCCESS terminal receipt that satisfies every receipt constraint;
+# with `rollback` it is inserted in a transaction that is then rolled back, so the constraints are exercised and the
+# append-only table keeps no row.
 terminal() {
-  q -e "SET SESSION foreign_key_checks = 0;
+  local begin="" end=""
+  [[ "${3:-}" == rollback ]] && { begin="START TRANSACTION;"; end="; ROLLBACK"; }
+  q -e "SET SESSION foreign_key_checks = 0; ${begin}
     INSERT INTO ModelEgressReceipt (id,workspaceId,decisionId,previousReceiptId,previousReceiptHash,sequence,idempotencyKey,
       phase,outcome,resolutionSource,provider,modelId,modelVersion,deploymentForm,jurisdiction,region,policyHash,
       readinessReceiptHash,projectedPayloadHash,selectedEvidenceRefs,droppedEvidenceRefs,dispatchGatewayRef,
@@ -100,17 +104,7 @@ terminal() {
       contentHash,recordedAt)
     VALUES ('$1','w-egc','d-$1','s-$1','${HASH}',2,'k-$1','TERMINAL','SUCCESS','INVOKE','synthetic','synthetic','v1',
       'DOMESTIC_CLOUD','DOMESTIC','r1','${HASH}','${HASH}','${HASH}','[]','[]','g1','${HASH}','${HASH}','ACCEPTED',
-      '${HASH}',NOW(3),NOW(3),10,10,10,100,'$2','p1','LOW','a1','{}',CONCAT('sha256:', SHA2('$1', 256)),NOW(3))"
-}
-# remove <id>: the table is append-only; the delete trigger is dropped, the row removed and the trigger re-created
-# from its own definition, which the fingerprint comparison then checks.
-remove() {
-  local body; body="$(one "SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()
-    AND TRIGGER_NAME = 'ModelEgressReceipt_append_only_delete'")" || fail "read the delete trigger"
-  [[ -n "${body}" ]] || fail "no append-only delete trigger"
-  q -e "DROP TRIGGER \`ModelEgressReceipt_append_only_delete\`; DELETE FROM ModelEgressReceipt WHERE id = '$1';
-    CREATE TRIGGER \`ModelEgressReceipt_append_only_delete\` BEFORE DELETE ON \`ModelEgressReceipt\` FOR EACH ROW ${body}" \
-    || fail "remove receipt $1"
+      '${HASH}',NOW(3),NOW(3),10,10,10,100,'$2','p1','LOW','a1','{}',CONCAT('sha256:', SHA2('$1', 256)),NOW(3))${end}"
 }
 rollback() { q <"${ROLLBACK}" 2>&1; }
 
@@ -131,10 +125,10 @@ DB="${BASE_DB}"; [[ "$(cny_clauses)" == 0 ]] || fail "the baseline constraints a
 fresh ok
 [[ "$(cny_clauses)" == 2 ]] || fail "the migration did not widen both constraints"
 terminal r-usd USD || fail "a USD terminal receipt is refused"
-terminal r-cny CNY || fail "a CNY terminal receipt is refused by the widened constraints"
-if terminal r-eur EUR 2>"${WORK}/eur"; then fail "an EUR terminal receipt was accepted"; fi
+terminal r-cny CNY rollback || fail "a CNY terminal receipt is refused by the widened constraints"
+if terminal r-eur EUR rollback 2>"${WORK}/eur"; then fail "an EUR terminal receipt was accepted"; fi
 grep -q 3819 "${WORK}/eur" || { cat "${WORK}/eur" >&2; fail "EUR refused for another reason"; }
-remove r-cny
+[[ "$(one "SELECT COUNT(*) FROM ModelEgressReceipt WHERE costCurrency <> 'USD'")" == 0 ]] || fail "a non-USD receipt was kept"
 CLIENT_CHARSET=latin1
 out="$(rollback)" || { echo "${out}" >&2; fail "rollback"; }
 out="$(rollback)" || { echo "${out}" >&2; fail "rerun of the rollback"; }
