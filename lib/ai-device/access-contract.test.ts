@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  ALL_SHARED_SCOPES, CALL_QC_READOUT_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, PASSWORD_REQUIRED_SHARED_SCOPES, POLICY_SHARED_SCOPES, SEAT_ROSTER_DIRECTORY_SCOPE,
+  ALL_SHARED_SCOPES, CALL_QC_READOUT_SCOPE, DISPATCH_HEALTH_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, PASSWORD_REQUIRED_SHARED_SCOPES, POLICY_SHARED_SCOPES, SEAT_ROSTER_DIRECTORY_SCOPE,
   SHARED_BUSINESS_SCOPES, aiAccessRequestSchema,
   effectiveSharedScopes, readOfferedSharedScopes, readSharedBusinessDestinationPolicies, readStoredSharedBusinessScopes,
   sharedScopeAllowedForRole, sharedScopesRequirePassword,
@@ -49,7 +49,7 @@ describe("AI access request contract", () => {
       .toEqual([...SHARED_BUSINESS_SCOPES, "diag.production.read", "ops.alerts.read"]);
     for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE, "imports.template.read",
       "cases.legal-files-online.read", SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, "management.funnel.read",
-      "ops.dispatch-coverage.read", "ops.dispatch-why.read", "ops.dispatch-plans.read", "ops.dispatch-queue.read", "ops.dispatch-health.read"]) {
+      "ops.dispatch-coverage.read", "ops.dispatch-why.read", "ops.dispatch-plans.read", "ops.dispatch-queue.read", DISPATCH_HEALTH_SCOPE]) {
       const offered = [...SHARED_BUSINESS_SCOPES, scope];
       expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: [scope] }))).toEqual(offered);
       expect(effectiveSharedScopes(["ops.alerts.read"], offered)).toEqual([]);
@@ -62,7 +62,7 @@ describe("AI access request contract", () => {
     expect(readOfferedSharedScopes(null)).toEqual([]);
   });
 
-  it.each([CALL_QC_READOUT_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE])("reserves %s for the current workspace owner or admin", (scope) => {
+  it.each([CALL_QC_READOUT_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, DISPATCH_HEALTH_SCOPE])("reserves %s for the current workspace owner or admin", (scope) => {
     for (const role of ["OWNER", "ADMIN"]) expect(sharedScopeAllowedForRole(scope, role)).toBe(true);
     for (const role of ["MEMBER", "OPERATOR", "BILLING_ADMIN", null]) {
       expect(sharedScopeAllowedForRole(scope, role)).toBe(false);

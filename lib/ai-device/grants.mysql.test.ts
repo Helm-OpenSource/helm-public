@@ -8,7 +8,7 @@ import {
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
 import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
-import { CALL_QC_READOUT_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
+import { CALL_QC_READOUT_SCOPE, DISPATCH_HEALTH_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { claimBusinessAccessToken, databaseNow, enableBusinessActionChannel } from "./business-action.mysql-test-fixtures";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing } from "./binding";
@@ -326,10 +326,11 @@ mysql("shared AI grant persistence", () => {
     ["ops.dispatch-why.read", "查询案件派单原因"],
     ["ops.dispatch-plans.read", "查看派单计划"],
     ["ops.dispatch-queue.read", "查看派单队列"],
-    ["ops.dispatch-health.read", "查看派单健康状态"],
+    [DISPATCH_HEALTH_SCOPE, "查看派单健康状态"],
   ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
     const agencyList = optedInScope === OUTSOURCE_AGENCY_LIST_SCOPE;
-    const managerOnly = agencyList || optedInScope === CALL_QC_READOUT_SCOPE || optedInScope === SEAT_ROSTER_DIRECTORY_SCOPE;
+    const managerOnly = agencyList || optedInScope === CALL_QC_READOUT_SCOPE || optedInScope === SEAT_ROSTER_DIRECTORY_SCOPE
+      || optedInScope === DISPATCH_HEALTH_SCOPE;
     const otherScopes = agencyList ? [SEAT_ROSTER_DIRECTORY_SCOPE, CALL_QC_READOUT_SCOPE] : [];
     const retainedScopes = ["identity.read", ...otherScopes];
     const afterPoll = new Date(now.getTime() + AI_DEVICE_POLL_INTERVAL * 1000);
