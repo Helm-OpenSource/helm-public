@@ -931,16 +931,21 @@ async function assertActiveOwnerInTransaction(
   }
 }
 
-/** Rows the read-only program listing returns at most, newest first. */
+/** Rows the read-only program listing returns at most, latest expiry first. */
 export const OBSERVATION_PROGRAM_LISTING_LIMIT = 50;
 
 /**
- * Read-only: the workspace's observation programs, newest first, including
- * expired and revoked ones, with id, `authorizationVersion` as `version` and
- * `expiresAt`. Same authority as the owner console: an ACTIVE workspace
- * OWNER, re-checked in the read transaction. `state` is derived at `now`:
- * active, not_started, expired, revoked or inactive. In-place renewal has no
- * write entry point (deferred); an expired program is replaced by a new one.
+ * Read-only: the workspace's observation programs, latest expiry first (ties
+ * by id), including expired and revoked ones, with id, `authorizationVersion`
+ * as `version` and `expiresAt`. This is the owner readout's order, so both
+ * surfaces list programs the same way, and under the row limit the programs
+ * left out are the ones that expired longest ago. `totalCount` is the number
+ * of programs in the workspace and `truncated` says the limit cut the list;
+ * both come from the same read transaction as the rows. Same authority as
+ * the owner console: an ACTIVE workspace OWNER, re-checked in the read
+ * transaction. `state` is derived at `now`: active, not_started, expired,
+ * revoked or inactive. In-place renewal has no write entry point (deferred);
+ * an expired program is replaced by a new one.
  */
 export async function listEnterpriseObservationPrograms(input: {
   workspaceId: string;
@@ -961,8 +966,9 @@ export async function listEnterpriseObservationPrograms(input: {
       workspaceId: input.workspaceId,
       actorUserId,
     });
+    const where = { workspaceId: input.workspaceId };
     const programs = await tx.enterpriseObservationProgram.findMany({
-      where: { workspaceId: input.workspaceId },
+      where,
       select: {
         id: true,
         status: true,
@@ -970,9 +976,10 @@ export async function listEnterpriseObservationPrograms(input: {
         startsAt: true,
         expiresAt: true,
       },
-      orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+      orderBy: [{ expiresAt: "desc" }, { id: "asc" }],
       take: OBSERVATION_PROGRAM_LISTING_LIMIT,
     });
+    const totalCount = await tx.enterpriseObservationProgram.count({ where });
     return {
       items: programs.map((program) => ({
         programId: program.id,
@@ -981,6 +988,8 @@ export async function listEnterpriseObservationPrograms(input: {
         version: program.authorizationVersion,
         expiresAt: program.expiresAt,
       })),
+      totalCount,
+      truncated: totalCount > programs.length,
     };
   });
 }

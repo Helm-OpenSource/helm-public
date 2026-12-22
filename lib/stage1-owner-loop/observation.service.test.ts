@@ -9,6 +9,8 @@ const { dbMock, auditMock, serviceGovernanceMock } = vi.hoisted(() => {
     enterpriseObservationProgram: {
       create: vi.fn(),
       findFirst: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
       updateMany: vi.fn(),
     },
     dataAssetCatalogEntry: {
@@ -51,6 +53,8 @@ import {
   beginObservationSourceRun,
   completeObservationSourceRun,
   createEnterpriseObservationProgram,
+  listEnterpriseObservationPrograms,
+  OBSERVATION_PROGRAM_LISTING_LIMIT,
   registerObservationSource,
   revokeEnterpriseObservationProgram,
 } from "./observation.service";
@@ -835,5 +839,92 @@ describe("Stage 1 observation runtime", () => {
     expect(second).toBe(completed);
     expect(dbMock.observationSource.updateMany).toHaveBeenCalledTimes(1);
     expect(auditMock.writeAuditLog).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("read-only observation program listing", () => {
+  const listingNow = new Date("2026-07-18T00:00:00.000Z");
+
+  // A transaction client of its own, so a test can tell the in-transaction
+  // re-check apart from anything read outside the transaction.
+  function transactionClient(membership: { role: string; status: string } | null) {
+    return {
+      membership: { findUnique: vi.fn(async () => membership) },
+      enterpriseObservationProgram: { findMany: vi.fn(), count: vi.fn() },
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    serviceGovernanceMock.assertWorkspacePolicyServiceAccess.mockResolvedValue(undefined);
+    // Outside the transaction the actor still reads as an ACTIVE OWNER.
+    dbMock.membership.findUnique.mockResolvedValue({ role: "OWNER", status: "ACTIVE" });
+  });
+
+  it("refuses an ACTIVE non-owner inside the read transaction, after the outer gate passed, and reads no program", async () => {
+    const tx = transactionClient({ role: "ADMIN", status: "ACTIVE" });
+    dbMock.$transaction.mockImplementationOnce((callback: (client: typeof tx) => unknown) => callback(tx));
+
+    await expect(
+      listEnterpriseObservationPrograms({ workspaceId: "workspace-1", actorUserId: "owner-1", now: listingNow }),
+    ).rejects.toThrow(/workspace_owner_required/);
+    expect(serviceGovernanceMock.assertWorkspacePolicyServiceAccess).toHaveBeenCalledTimes(1);
+    expect(tx.membership.findUnique).toHaveBeenCalledWith({
+      where: { workspaceId_userId: { workspaceId: "workspace-1", userId: "owner-1" } },
+      select: { role: true, status: true },
+    });
+    expect(tx.enterpriseObservationProgram.findMany).not.toHaveBeenCalled();
+    expect(tx.enterpriseObservationProgram.count).not.toHaveBeenCalled();
+  });
+
+  it("refuses a membership deactivated or removed before the read transaction", async () => {
+    for (const membership of [{ role: "OWNER", status: "INACTIVE" }, null]) {
+      const tx = transactionClient(membership);
+      dbMock.$transaction.mockImplementationOnce((callback: (client: typeof tx) => unknown) => callback(tx));
+      await expect(
+        listEnterpriseObservationPrograms({ workspaceId: "workspace-1", actorUserId: "owner-1", now: listingNow }),
+      ).rejects.toThrow(/workspace_policy_access_lost/);
+      expect(tx.enterpriseObservationProgram.findMany).not.toHaveBeenCalled();
+    }
+  });
+
+  it("lists latest expiry first, as the owner readout does, and reports the total and the truncation", async () => {
+    const tx = transactionClient({ role: "OWNER", status: "ACTIVE" });
+    dbMock.$transaction.mockImplementationOnce((callback: (client: typeof tx) => unknown) => callback(tx));
+    tx.enterpriseObservationProgram.findMany.mockResolvedValue([
+      { id: "program-2", status: "ACTIVE", authorizationVersion: 2, startsAt, expiresAt },
+      { id: "program-1", status: "REVOKED", authorizationVersion: 1, startsAt, expiresAt: new Date("2026-07-10T00:00:00.000Z") },
+    ]);
+    tx.enterpriseObservationProgram.count.mockResolvedValue(OBSERVATION_PROGRAM_LISTING_LIMIT + 3);
+
+    const result = await listEnterpriseObservationPrograms({ workspaceId: "workspace-1", actorUserId: "owner-1", now: listingNow });
+
+    expect(tx.enterpriseObservationProgram.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { workspaceId: "workspace-1" },
+      orderBy: [{ expiresAt: "desc" }, { id: "asc" }],
+      take: OBSERVATION_PROGRAM_LISTING_LIMIT,
+    }));
+    expect(tx.enterpriseObservationProgram.count).toHaveBeenCalledWith({ where: { workspaceId: "workspace-1" } });
+    expect(result).toEqual({
+      items: [
+        { programId: "program-2", status: "ACTIVE", state: "active", version: 2, expiresAt },
+        { programId: "program-1", status: "REVOKED", state: "revoked", version: 1, expiresAt: new Date("2026-07-10T00:00:00.000Z") },
+      ],
+      totalCount: OBSERVATION_PROGRAM_LISTING_LIMIT + 3,
+      truncated: true,
+    });
+  });
+
+  it("is not truncated when every program fits", async () => {
+    const tx = transactionClient({ role: "OWNER", status: "ACTIVE" });
+    dbMock.$transaction.mockImplementationOnce((callback: (client: typeof tx) => unknown) => callback(tx));
+    tx.enterpriseObservationProgram.findMany.mockResolvedValue([
+      { id: "program-1", status: "ACTIVE", authorizationVersion: 1, startsAt, expiresAt },
+    ]);
+    tx.enterpriseObservationProgram.count.mockResolvedValue(1);
+
+    await expect(
+      listEnterpriseObservationPrograms({ workspaceId: "workspace-1", actorUserId: "owner-1", now: listingNow }),
+    ).resolves.toMatchObject({ totalCount: 1, truncated: false });
   });
 });
