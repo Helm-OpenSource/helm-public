@@ -61,8 +61,11 @@ export const SHARED_CAPABILITY_LABELS = {
   "cases.material.list": "查看案件材料状态",
   "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
   "cases.legal-files-online.read": "View online legal case file references and status",
+  "cases.seat-roster.directory": "查看主管坐席目录",
+  "cases.outsource-agency.list": "查看在役委外机构和团队计数",
   "ops.call-qc.readout": "查看通话质检统计",
   "imports.template.read": "下载导入模板",
+  "management.funnel.read": "查看经营漏斗汇总",
 } as const;
 
 export type CapabilityCatalogEntry = {

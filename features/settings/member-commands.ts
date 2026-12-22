@@ -144,10 +144,23 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
   }};
 }
 
+// Route names are stable CLI verbs. Only the canonical scope authorizes each action.
+const memberWriteScopes = Object.freeze({
+  "members.add": "account.member.add",
+  "members.edit": "account.member.update-basics",
+  "members.change-role": "account.member.change-role",
+  "members.update-group-tag": "account.member.update-group-tag",
+  "members.deactivate": "account.member.deactivate",
+  "members.reactivate": "account.member.reactivate",
+  "members.transfer-ownership": "account.organization.transfer-ownership",
+  "members.reset-password": "account.member.reset-password",
+  "members.issue-activation": "account.member-activation.issue",
+});
+
 // Host runs this with Serializable isolation, fresh channel/tenant validation and a mandatory transactional audit.
 export async function memberCommand(tx: Tx, actor: ConfirmationActor, raw: unknown, binding:string, afterCommit:AfterCommit) {
-  ensure(["members.reset-password","members.issue-activation","members.add","members.edit","members.change-role","members.update-group-tag","members.deactivate","members.reactivate","members.transfer-ownership"].includes(actor.route)
-    && actor.capability === (actor.route==="members.issue-activation" ? "account.member-activation.issue" : actor.route==="members.transfer-ownership" ? "account.organization.transfer-ownership" : "account.member."+actor.route.slice(8)));
+  ensure(Object.hasOwn(memberWriteScopes, actor.route)
+    && actor.capability === memberWriteScopes[actor.route as keyof typeof memberWriteScopes]);
   const {workspaceId,userId} = actor;
   const me = await tx.membership.findUnique({where:{workspaceId_userId:{workspaceId,userId}}});
   ensure(me?.status==="ACTIVE" && !me.accessScope && canManageWorkspaceMembers(me.role));

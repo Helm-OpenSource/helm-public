@@ -952,7 +952,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       cookie.sessionKey = otherUserKey;
       expect((await post({ kind: "confirm", password }, qualify)).status).toBe(404);
       cookie.sessionKey = key;
-      expect((await post({ kind: "confirm", password: "wrong-fixture-password" }, qualify)).status).toBe(400);
+      expect((await post({ kind: "confirm", password: randomUUID() }, qualify)).status).toBe(400);
       const changed = vi.fn()
         .mockResolvedValueOnce(subject)
         .mockResolvedValueOnce({ ...subject, body: { revision: "fixture-2" } });

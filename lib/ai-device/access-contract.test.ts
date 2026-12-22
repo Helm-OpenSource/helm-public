@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  ALL_SHARED_SCOPES, CALL_QC_READOUT_SCOPE, PASSWORD_REQUIRED_SHARED_SCOPES, POLICY_SHARED_SCOPES, SHARED_BUSINESS_SCOPES, aiAccessRequestSchema,
+  ALL_SHARED_SCOPES, CALL_QC_READOUT_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, PASSWORD_REQUIRED_SHARED_SCOPES, POLICY_SHARED_SCOPES, SEAT_ROSTER_DIRECTORY_SCOPE,
+  SHARED_BUSINESS_SCOPES, aiAccessRequestSchema,
   effectiveSharedScopes, readOfferedSharedScopes, readSharedBusinessDestinationPolicies, readStoredSharedBusinessScopes,
   sharedScopeAllowedForRole, sharedScopesRequirePassword,
 } from "./access-contract";
@@ -39,13 +40,14 @@ describe("AI access request contract", () => {
   it("offers additional named read scopes only by explicit workspace policy", () => {
     expect(SHARED_BUSINESS_SCOPES).toContain("ops.lines.read");
     expect(POLICY_SHARED_SCOPES).toEqual(["diag.production.read", "tenant.analytics.read", "ops.alerts.read", "cases.material.list",
-      "seat.call-note.list", "ops.call-qc.readout", "imports.template.read", "cases.legal-files-online.read"]);
+      "seat.call-note.list", "ops.call-qc.readout", "imports.template.read", "cases.legal-files-online.read", "cases.seat-roster.directory", "cases.outsource-agency.list", "management.funnel.read"]);
     expect(POLICY_SHARED_SCOPES.some((scope) => (SHARED_BUSINESS_SCOPES as readonly string[]).includes(scope))).toBe(false);
     const policy = { sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" } };
     expect(readOfferedSharedScopes(JSON.stringify(policy))).toEqual([...SHARED_BUSINESS_SCOPES]);
     expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: ["ops.alerts.read", "diag.production.read"] })))
       .toEqual([...SHARED_BUSINESS_SCOPES, "diag.production.read", "ops.alerts.read"]);
-    for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE, "imports.template.read", "cases.legal-files-online.read"]) {
+    for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE, "imports.template.read",
+      "cases.legal-files-online.read", SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, "management.funnel.read"]) {
       const offered = [...SHARED_BUSINESS_SCOPES, scope];
       expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: [scope] }))).toEqual(offered);
       expect(effectiveSharedScopes(["ops.alerts.read"], offered)).toEqual([]);
@@ -58,10 +60,10 @@ describe("AI access request contract", () => {
     expect(readOfferedSharedScopes(null)).toEqual([]);
   });
 
-  it("reserves the call quality aggregate for the current workspace owner or admin", () => {
-    for (const role of ["OWNER", "ADMIN"]) expect(sharedScopeAllowedForRole(CALL_QC_READOUT_SCOPE, role)).toBe(true);
-    for (const role of ["MEMBER", "OPERATOR", null]) {
-      expect(sharedScopeAllowedForRole(CALL_QC_READOUT_SCOPE, role)).toBe(false);
+  it.each([CALL_QC_READOUT_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE])("reserves %s for the current workspace owner or admin", (scope) => {
+    for (const role of ["OWNER", "ADMIN"]) expect(sharedScopeAllowedForRole(scope, role)).toBe(true);
+    for (const role of ["MEMBER", "OPERATOR", "BILLING_ADMIN", null]) {
+      expect(sharedScopeAllowedForRole(scope, role)).toBe(false);
       expect(sharedScopeAllowedForRole("identity.read", role)).toBe(true);
     }
   });
