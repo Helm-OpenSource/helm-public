@@ -16,7 +16,6 @@ import type {
   PublisherProfileStatus,
   RevenueBeneficiaryType,
   SalesReferralStatus,
-  WorkspaceRole,
 } from "@prisma/client";
 import { toast } from "sonner";
 import {
@@ -116,9 +115,7 @@ import {
   returnSkillFormalReviewForHardeningAction,
   switchOrganizationAction,
   updateOrganizationMembershipLifecycleAction,
-  updateOrganizationMemberGoalProfileAction,
-  updateMemberGroupTagAction,
-  updateOrganizationMembershipRoleAction,
+  updateMemberBasicsAction,
   updateBeneficiaryPayoutProfileStatusAction,
   updateCustomEngagementStatusAction,
   updatePolicyRuleAction,
@@ -1828,6 +1825,7 @@ export function SettingsClient({
   const updateMemberLifecycle = (
     membershipId: string,
     nextStatus: MembershipStatus,
+    close: () => void,
   ) => {
     startTransition(async () => {
       const result = await updateOrganizationMembershipLifecycleAction({
@@ -1855,94 +1853,27 @@ export function SettingsClient({
               ? "Member moved to inactive"
               : "成员已设为非活跃";
       toast.success(successMessage);
+      close();
       router.refresh();
     });
   };
 
-  const updateMemberRole = (
-    membershipId: string,
-    currentRole: WorkspaceRole,
-    nextRole: WorkspaceRole,
-  ) => {
-    if (currentRole === nextRole) {
-      return;
-    }
-
-    const confirmationMessage = english
-      ? `Change this member from ${roleLabelsByLocale[currentRole]} to ${roleLabelsByLocale[nextRole]}?`
-      : `确认将该成员从${roleLabelsByLocale[currentRole]}切换为${roleLabelsByLocale[nextRole]}吗？`;
-
-    if (!window.confirm(confirmationMessage)) {
-      return;
-    }
-
+  const updateMemberBasics = (input: Parameters<typeof updateMemberBasicsAction>[0], close: () => void) => {
     startTransition(async () => {
-      const result = await updateOrganizationMembershipRoleAction({
-        membershipId,
-        nextRole,
-      });
+      const result = await updateMemberBasicsAction(input);
       if (!result.ok) {
-        toast.error(
-          result.error ??
-            (english ? "Failed to update member role" : "更新成员角色失败"),
-        );
+        toast.error(result.error);
         return;
       }
-
-      toast.success(english ? "Member role updated" : "成员角色已更新");
+      toast.success(english ? "Member updated" : "成员信息已更新");
+      close();
       router.refresh();
     });
   };
 
-  const updateMemberGoalProfile = (input: {
-    membershipId: string;
-    goalTitle: string;
-    goalDescription: string;
-    goalItems: string[];
-    jobResponsibilities: string;
-  }) => {
+  const transferOwnership = (membershipId: string, ownerId: string, close: () => void) => {
     startTransition(async () => {
-      const result = await updateOrganizationMemberGoalProfileAction(input);
-      if (!result.ok) {
-        toast.error(
-          result.error ??
-            (english ? "Failed to update member goal profile" : "更新成员目标信息失败"),
-        );
-        return;
-      }
-
-      toast.success(
-        english
-          ? "Member goal profile updated"
-          : "成员目标与职责已更新",
-      );
-      router.refresh();
-    });
-  };
-
-  const updateMemberGroupTag = (input: {
-    membershipId: string;
-    groupTag: string;
-  }) => {
-    startTransition(async () => {
-      const result = await updateMemberGroupTagAction(input);
-      if (!result.ok) {
-        toast.error(
-          result.error ??
-            (english ? "Failed to update member group tag" : "更新成员分组标签失败"),
-        );
-        return;
-      }
-      toast.success(english ? "Member group tag updated" : "成员分组标签已更新");
-      router.refresh();
-    });
-  };
-
-  const transferOwnership = (membershipId: string) => {
-    startTransition(async () => {
-      const result = await transferOrganizationOwnershipAction({
-        membershipId,
-      });
+      const result = await transferOrganizationOwnershipAction({ membershipId, ownerId });
       if (!result.ok) {
         toast.error(
           result.error ??
@@ -1951,6 +1882,7 @@ export function SettingsClient({
         return;
       }
 
+      close();
       toast.success(
         english ? "Organization ownership transferred" : "组织所有权已转移",
       );
@@ -2733,10 +2665,8 @@ export function SettingsClient({
               rolePresetOptions={rolePresetOptions}
               setMemberDraft={setMemberDraft}
               transferOwnership={transferOwnership}
-              updateMemberGoalProfile={updateMemberGoalProfile}
-              updateMemberGroupTag={updateMemberGroupTag}
+              updateMemberBasics={updateMemberBasics}
               updateMemberLifecycle={updateMemberLifecycle}
-              updateMemberRole={updateMemberRole}
             />
             {(() => {
               const currentMembership =

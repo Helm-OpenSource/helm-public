@@ -199,6 +199,38 @@ CEO 电脑上的控制面至少提供：
 
 目录登记不需要连接器凭据。资产被盘点不代表被授权或已接入。
 
+盘点状态 `inventoried` 之上还有 `confirmed`，表示工作区 OWNER 已确认这条资产的盘点。凡是接受
+`inventoried` 的读方都接受 `confirmed`，`excluded` 仍在范围外；模型出域只接受 `confirmed`。
+
+- 读方共用一个谓词（`isInScopeInventoryStatus` 和存储形式的 `isInScopeStoredInventoryStatus`）：协作投影的
+  当前授权判断、观察来源登记、运行认领和目录认领都用它。
+- 初始化评估（G0）的投影用同一谓词把 `confirmed` 归一成 `inventoried`，评估器本身不变，已记录的评估按原输入
+  重放，哈希不变。代价：G0 输入里看不出资产是否已确认；此前绕过服务写成 `CONFIRMED` 的资产原先会让已接受的
+  G0 读成 stale，升级后读回 accepted（stale 每次按当前投影算，不落库）。因授权到期、证据过期等原因 stale 的
+  G0 不受影响。
+- 受控命令行提供只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
+- 确认和撤回的写入口（操作台和命令行）暂缓：项目负责人裁定写入口暂缓，等安全评审和放行后另行提供。在此之前
+  Core 里没有受治理的路径能写出 `confirmed`。
+
+Above `inventoried` sits `confirmed`: the workspace OWNER has confirmed the asset's inventory. Every
+reader that accepts `inventoried` accepts `confirmed`, `excluded` stays out of scope, and model egress
+accepts only `confirmed`.
+
+- The readers share one predicate (`isInScopeInventoryStatus`, and `isInScopeStoredInventoryStatus` for
+  the stored form): the collaboration projection's current-authorization check, observation source
+  registration, the run claim and the catalog claim.
+- The initialization assessment (G0) projection maps `confirmed` to `inventoried` with the same
+  predicate; the evaluator itself is unchanged, and recorded assessments replay from their stored input
+  with the same hashes. Costs: the G0 input does not show whether an asset is confirmed; and an asset
+  written as `CONFIRMED` outside the service before this change, which made an accepted G0 read stale,
+  reads accepted again after the upgrade (staleness is computed from the current projection and is not
+  stored). A G0 that is stale for any other reason, such as an expired mandate or stale evidence, stays
+  stale.
+- The controlled CLI offers the read-only query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no
+  audit written).
+- The confirmation and withdrawal write entry points (console and CLI) are deferred by the project lead
+  until a security review and release. Until then nothing governed in Core writes `confirmed`.
+
 ### 5.3 来源访问模式
 
 继续复用 Public Core 已存在的四种只读模式：

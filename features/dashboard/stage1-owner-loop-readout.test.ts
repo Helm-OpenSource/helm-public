@@ -56,9 +56,25 @@ describe("Stage 1 owner-loop dashboard readout", () => {
     const readout = build({
       programs: [
         {
+          id: "program-active",
+          authorizationVersion: 1,
           status: "ACTIVE",
           startsAt: new Date("2026-07-18T00:00:00.000Z"),
           expiresAt: new Date("2026-07-19T00:00:00.000Z"),
+        },
+        {
+          id: "program-expired",
+          authorizationVersion: 1,
+          status: "ACTIVE",
+          startsAt: new Date("2026-06-01T00:00:00.000Z"),
+          expiresAt: new Date("2026-07-01T00:00:00.000Z"),
+        },
+        {
+          id: "program-revoked",
+          authorizationVersion: 2,
+          status: "REVOKED",
+          startsAt: new Date("2026-06-01T00:00:00.000Z"),
+          expiresAt: new Date("2026-08-01T00:00:00.000Z"),
         },
       ],
       sources: [
@@ -92,6 +108,15 @@ describe("Stage 1 owner-loop dashboard readout", () => {
       ],
     });
 
+    // Expired and revoked programs stay readable, with their id, version and expiry.
+    expect(readout.observation.programs).toEqual([
+      { id: "program-revoked", status: "REVOKED", state: "revoked", authorizationVersion: 2,
+        startsAt: "2026-06-01T00:00:00.000Z", expiresAt: "2026-08-01T00:00:00.000Z" },
+      { id: "program-active", status: "ACTIVE", state: "active", authorizationVersion: 1,
+        startsAt: "2026-07-18T00:00:00.000Z", expiresAt: "2026-07-19T00:00:00.000Z" },
+      { id: "program-expired", status: "ACTIVE", state: "expired", authorizationVersion: 1,
+        startsAt: "2026-06-01T00:00:00.000Z", expiresAt: "2026-07-01T00:00:00.000Z" },
+    ]);
     expect(readout.observation).toMatchObject({
       activePrograms: 1,
       totalSources: 3,

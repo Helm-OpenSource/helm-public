@@ -10,8 +10,9 @@ import { canonicalJson, sha256 } from "@/lib/expert-capability/hashing";
 import type { GovernedModelAdapterResult, GovernedModelProviderAdapter, GovernedModelReadinessProbeObservation } from "./governed-model-adapter-registry.service";
 import type { ModelEgressCostBand } from "./model-egress-contracts";
 import {
-  MODEL_GOVERNANCE_PERSISTED_INT_MAX, computeGovernedModelAdapterRegistrationHash, modelRouteCostCurrency,
-  validateGovernedModelAdapterRegistration, type GovernedModelAdapterRegistration, type ModelDeploymentForm, type TenantModelRoute,
+  MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS, MODEL_GOVERNANCE_PERSISTED_INT_MAX, computeGovernedModelAdapterRegistrationHash,
+  modelRouteCostCurrency, validateGovernedModelAdapterRegistration,
+  type GovernedModelAdapterRegistration, type ModelDeploymentForm, type TenantModelRoute,
 } from "./model-route-contracts";
 import { PRICING_TABLE_VERSION, resolveTokenCost } from "./token-cost-table";
 import type { DashScopeUsageCapture, DashScopeUsageCall, DashScopeUsageCollector, DashScopeUsageRecord } from "./trusted-usage-evidence";
@@ -51,7 +52,15 @@ const MAX_PAYLOAD_BYTES = 131_072;
 const MAX_CREDENTIAL_LENGTH = 4_096;
 const MAX_PROVIDER_REF_LENGTH = 4_096;
 const MAX_ATTEMPTED_KEYS = 65_536;
-const READINESS_TTL_MS = 15 * 60_000;
+/**
+ * Readiness validity window. The default is unchanged; a reviewed composer may choose another value inside the
+ * bounds. The window is written into the receipt's `expiresAt`, which is covered by the receipt hash that an
+ * owner-approved route policy pins, so a longer window is still an owner decision made at activation. It is a
+ * deployment parameter, not part of the implementation hash: changing it must not re-key the registration.
+ */
+export const GOVERNED_DASHSCOPE_DEFAULT_READINESS_TTL_MS = 15 * 60_000;
+export const GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS = 60_000;
+export const GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS = MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS;
 /** Characters per token used by `estimateInputTokensFromText`; conservative so estimates over-count. */
 const CHARS_PER_TOKEN = 1.5;
 /** OpenAI-compatible statuses that never carry a completion, so the provider did not accept the request. */
@@ -245,6 +254,11 @@ function routeBinding(registration: GovernedModelAdapterRegistration, route: Ten
 export function createGovernedDashScopeAdapter(provided: {
   registration: GovernedModelAdapterRegistration; endpoint: string; endpointFingerprint: string;
   resolveCredential: GovernedDashScopeCredentialResolver; timeoutMs: number; maximumResponseBytes: number; now?: () => Date;
+  /**
+   * Validity window of each readiness receipt this adapter probes, in milliseconds. Omitted means the default.
+   * Outside [`GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS`, `GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS`] is refused.
+   */
+  readinessTtlMs?: number;
   /** Optional only for composition without settlement; see the module comment for what omitting it means. */
   usageCollector?: DashScopeUsageCollector;
   /**
@@ -268,6 +282,11 @@ export function createGovernedDashScopeAdapter(provided: {
     !Number.isSafeInteger(provided.timeoutMs) || provided.timeoutMs < 1 || provided.timeoutMs > MAX_TIMEOUT_MS ||
     !Number.isSafeInteger(provided.maximumResponseBytes) || provided.maximumResponseBytes < 1 || provided.maximumResponseBytes > MAX_RESPONSE_BYTES
   ) refuse("dashscope_transport_bounds_invalid");
+  const readinessTtlMs = provided.readinessTtlMs ?? GOVERNED_DASHSCOPE_DEFAULT_READINESS_TTL_MS;
+  if (
+    !Number.isSafeInteger(readinessTtlMs) || readinessTtlMs < GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS ||
+    readinessTtlMs > GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS
+  ) refuse("dashscope_readiness_ttl_invalid");
   const { origin, path } = parseEndpoint(provided.endpoint);
   const fingerprint = computeGovernedDashScopeEndpointFingerprint(provided.endpoint);
   if (fingerprint !== provided.endpointFingerprint) refuse("dashscope_endpoint_binding_invalid");
@@ -315,7 +334,7 @@ export function createGovernedDashScopeAdapter(provided: {
       const checkedAt = now();
       const observation = (credentialConfigured: boolean, modelProbeStatus: "ready" | "not_ready", capabilityRefs: string[], evidenceRefs: string[]) => ({
         endpointFingerprint: fingerprint, credentialConfigured, modelProbeStatus, capabilityRefs, evidenceRefs,
-        checkedAt: checkedAt.toISOString(), expiresAt: new Date(checkedAt.getTime() + READINESS_TTL_MS).toISOString(),
+        checkedAt: checkedAt.toISOString(), expiresAt: new Date(checkedAt.getTime() + readinessTtlMs).toISOString(),
       });
       const binding = routeBinding(registration, route);
       if (binding) return observation(false, "not_ready", [], [`dashscope-probe:${binding}`]);

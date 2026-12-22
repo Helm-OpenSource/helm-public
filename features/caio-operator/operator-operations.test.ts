@@ -23,6 +23,30 @@ describe("CAIO operator operation catalog", () => {
     ]);
   });
 
+  it("offers no observation program renewal write entry (deferred)", async () => {
+    const actionModule = await import("./actions");
+    const observationModule = await import("@/lib/stage1-owner-loop/observation.service");
+    expect(actionModule).not.toHaveProperty("renewObservationProgramAction");
+    expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key)).not.toContain("renewObservationProgram");
+    expect(schemas).not.toHaveProperty("renewObservationProgramSchema");
+    expect(observationModule).not.toHaveProperty("renewEnterpriseObservationProgram");
+  });
+
+  it("offers no inventory confirmation or withdrawal write entry (deferred)", async () => {
+    const actionModule = await import("./actions");
+    const catalogModule = await import("@/lib/stage1-owner-loop/data-asset-catalog.service");
+    for (const name of ["confirmCatalogInventoryAction", "withdrawCatalogInventoryConfirmationAction"]) {
+      expect(actionModule).not.toHaveProperty(name);
+    }
+    for (const key of ["confirmCatalogInventory", "withdrawCatalogInventoryConfirmation"]) {
+      expect(CAIO_OPERATOR_OPERATIONS.map((operation) => operation.key)).not.toContain(key);
+    }
+    expect(schemas).not.toHaveProperty("catalogInventoryConfirmationSchema");
+    for (const name of ["confirmDataAssetInventory", "withdrawDataAssetInventoryConfirmation"]) {
+      expect(catalogModule).not.toHaveProperty(name);
+    }
+  });
+
   it.each(CAIO_OPERATOR_OPERATIONS.map((operation) => [operation.key, operation] as const))(
     "%s template parses with its schema so the panel never ships a drifted example",
     (_key, operation) => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS,
   compareFallbackRouteSafety,
   computeGovernedModelAdapterRegistrationHash,
   computeModelRoutePolicyApprovalReceiptHash,
@@ -594,6 +595,84 @@ describe("provider readiness receipt", () => {
     expect(validateProviderAdapterReadinessReceipt(receipt).errors).toContain(
       "model_probe_status_invalid",
     );
+  });
+
+  it("accepts a validity window up to the maximum and refuses one beyond it", () => {
+    const target = route();
+    const checkedAt = Date.parse("2026-07-23T00:00:00.000Z");
+    const atMaximum = readiness(target, {
+      expiresAt: new Date(
+        checkedAt + MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS,
+      ).toISOString(),
+    });
+    expect(validateProviderAdapterReadinessReceipt(atMaximum)).toEqual({
+      valid: true,
+      errors: [],
+    });
+    const beyond = readiness(target, {
+      expiresAt: new Date(
+        checkedAt + MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS + 1,
+      ).toISOString(),
+    });
+    expect(validateProviderAdapterReadinessReceipt(beyond).errors).toEqual([
+      "readiness_validity_exceeds_maximum",
+    ]);
+    // The same refusal holds at route decision time, before expiry is even reached.
+    expect(
+      readinessReceiptMatchesRoute({
+        receipt: beyond,
+        route: { ...target, readinessReceiptHash: beyond.contentHash },
+        now: new Date(checkedAt + 60_000),
+      }).errors,
+    ).toContain("readiness_validity_exceeds_maximum");
+  });
+
+  it("still refuses a long-lived receipt once it expires, and pins its expiry by hash", () => {
+    const target = route();
+    const checkedAt = Date.parse("2026-07-23T00:00:00.000Z");
+    const expiresAt = checkedAt + 7 * 24 * 60 * 60_000;
+    const receipt = readiness(target, {
+      expiresAt: new Date(expiresAt).toISOString(),
+    });
+    const pinned = { ...target, readinessReceiptHash: receipt.contentHash };
+    expect(
+      readinessReceiptMatchesRoute({
+        receipt,
+        route: pinned,
+        now: new Date(expiresAt - 1),
+      }),
+    ).toEqual({ valid: true, errors: [] });
+    expect(
+      readinessReceiptMatchesRoute({
+        receipt,
+        route: pinned,
+        now: new Date(expiresAt),
+      }).errors,
+    ).toEqual(["readiness_expired"]);
+    // Extending expiry after the owner pinned the receipt breaks the hash binding,
+    // whether or not the content hash is recomputed.
+    const extended = {
+      ...receipt,
+      expiresAt: new Date(expiresAt + 60_000).toISOString(),
+    };
+    expect(
+      readinessReceiptMatchesRoute({
+        receipt: extended,
+        route: pinned,
+        now: new Date(expiresAt),
+      }).errors,
+    ).toEqual(["readiness_hash_mismatch"]);
+    const rehashed = {
+      ...extended,
+      contentHash: computeProviderAdapterReadinessHash(extended),
+    };
+    expect(
+      readinessReceiptMatchesRoute({
+        receipt: rehashed,
+        route: pinned,
+        now: new Date(expiresAt),
+      }).errors,
+    ).toEqual(["readiness_receipt_hash_mismatch"]);
   });
 });
 
