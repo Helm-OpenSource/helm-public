@@ -2720,6 +2720,35 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(await db.lLMSpendLedgerEntry.count({ where: { workspaceId, budgetCurrency: "USD" } })).toBe(0);
   });
 
+  it("refuses a terminal whose reservation is in another currency than the route, even when the receipt matches the route", async () => {
+    // No supported writer produces this pairing (dispatch and claim refuse it); an owner-level writer forces it here,
+    // replacing the month's counter and the reservation with USD, to prove the store's own terminal check holds.
+    await initializeFixture(`cny-ledger-mismatch-${suffix}`, { costCurrency: "CNY" });
+    const cnyAuthority: GovernedSpendAuthority = { ...syntheticSpendAuthority, resolveDispatch: async (input) => {
+      const resolved = await syntheticSpendAuthority.resolveDispatch(input);
+      return { ...resolved, quote: { ...resolved.quote, budgetCurrency: "CNY", providerCurrency: "CNY" } };
+    } };
+    const prepared = await prepareAllowed(`cny-ledger-mismatch-${suffix}`);
+    const claim = await actualClaimModelRouteDispatch({ authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyAuthority, workspaceId,
+      decisionId: prepared.decision.decisionId, gatewayRef: "gateway:cny-ledger-mismatch", runtime: runtimeDescriptor(new Date()) });
+    const reserved = await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { workspaceId_attemptRef: { workspaceId, attemptRef: claim.providerIdempotencyKey } } });
+    const counterKey = { workspaceId_periodKey: { workspaceId, periodKey: reserved.periodKey } };
+    const { id: _counterId, createdAt: _counterCreatedAt, updatedAt: _counterUpdatedAt, ...counter } =
+      await db.lLMSpendPeriodCounter.findUniqueOrThrow({ where: counterKey });
+    await db.lLMSpendPeriodCounter.delete({ where: counterKey });
+    await db.lLMSpendPeriodCounter.create({ data: { ...counter, budgetCurrency: "USD" } });
+    await db.lLMSpendLedgerEntry.update({ where: { id: reserved.id }, data: { budgetCurrency: "USD", providerCurrency: "USD" } });
+    const finished = new Date();
+    await expect(actualRecordModelEgressTerminalReceipt({ authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyAuthority, workspaceId,
+      decisionId: prepared.decision.decisionId, gatewayRef: "gateway:cny-ledger-mismatch", dispatchClaimHash: claim.claimHash,
+      idempotencyKey: "terminal:cny-ledger-mismatch", outcome: "success", resolutionSource: "invoke", requestDisposition: "accepted",
+      providerRequestRefHash: HASH_C, finishedAt: finished, latencyMs: 1, promptTokens: 10, completionTokens: 10,
+      ...LOW_COST_EVIDENCE, costCurrency: "CNY", costBand: "low", errorCode: null, recordedAt: finished,
+    })).rejects.toThrow("terminal_spend_currency_mismatch");
+    expect(await db.modelEgressReceipt.count({ where: { decisionId: prepared.decision.decisionId, sequence: 2 } })).toBe(0);
+    expect(await db.lLMSpendLedgerEntry.findUniqueOrThrow({ where: { id: reserved.id } })).toMatchObject({ state: "reserved", budgetCurrency: "USD" });
+  });
+
   it("withholds the actual ordinary bridge after registered C4 cannot attest terminal usage", async () => {
     const writerUrl = process.env.ORDINARY_PAID_WRITER_DATABASE_URL;
     const chargeUrl = process.env.MODEL_EGRESS_RUNTIME_DATABASE_URL;

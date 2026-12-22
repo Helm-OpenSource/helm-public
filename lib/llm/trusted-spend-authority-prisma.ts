@@ -170,6 +170,9 @@ export function createRegisteredGovernedSpendAuthority(config: TrustedSpendRegis
       // admits no FX record into a CNY budget). A mismatch is refused here, before any reservation or provider
       // request. A route without a cost currency is a USD route.
       if (resolved.quote.budgetCurrency !== modelRouteCostCurrency(route)) refuse("egress_cost_currency_mismatch");
+      // Not reachable today: resolveTrustedSpendInTransaction runs assertAdmissibleCurrencies, which admits a CNY
+      // budget only with a CNY price and no FX record (price_budget_currency_mismatch, fx_binding_invalid). It is
+      // kept so this boundary does not depend on that helper staying as strict.
       if (resolved.quote.budgetCurrency === "CNY" &&
           (resolved.quote.providerCurrency !== "CNY" || resolved.quote.fxSnapshotRef !== null)) refuse("egress_cost_currency_mismatch");
       return resolved;

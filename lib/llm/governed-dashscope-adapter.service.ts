@@ -201,7 +201,7 @@ function readUsage(body: Record<string, unknown> | null): { prompt: number; comp
  * readiness receipts that cite them valid. Like the USD table it only bounds preflight and readings without a usage
  * collector; settlement re-prices from the signed price record and refuses a terminal that disagrees with it.
  */
-const CNY_LIST_PRICE_PER_MILLION: Readonly<Record<string, { inputPerMillion: number; outputPerMillion: number }>> = {
+export const GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION: Readonly<Record<string, { inputPerMillion: number; outputPerMillion: number }>> = {
   "qwen4-max": { inputPerMillion: 10, outputPerMillion: 30 },
   "qwen3.8-max": { inputPerMillion: 12, outputPerMillion: 36 },
   "qwen3.7-max": { inputPerMillion: 12, outputPerMillion: 36 },
@@ -214,7 +214,8 @@ function costMicros(route: Pick<TenantModelRoute, "modelId" | "costCurrency">, p
   // so with a usage collector a success carries the collector's amount and this reading only bounds preflight and
   // failures.
   const price = modelRouteCostCurrency(route) === "CNY"
-    ? Object.prototype.hasOwnProperty.call(CNY_LIST_PRICE_PER_MILLION, route.modelId) ? CNY_LIST_PRICE_PER_MILLION[route.modelId] : null
+    ? Object.prototype.hasOwnProperty.call(GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION, route.modelId)
+      ? GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION[route.modelId] : null
     : resolveTokenCost(GOVERNED_DASHSCOPE_PROVIDER, route.modelId);
   if (!price) return null;
   // Currency units per million tokens times tokens is exactly micro-units of that currency.

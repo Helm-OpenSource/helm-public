@@ -7,6 +7,7 @@ import { canonicalJson, sha256 } from "@/lib/expert-capability/hashing";
 
 import {
   GOVERNED_DASHSCOPE_ADAPTER_KEY,
+  GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION,
   GOVERNED_DASHSCOPE_DEFAULT_ENDPOINT,
   buildGovernedDashScopeAdapterRegistration,
   computeGovernedDashScopeEndpointFingerprint,
@@ -14,6 +15,7 @@ import {
   governedDashScopeRequestModel,
 } from "./governed-dashscope-adapter.service";
 import { isSafeModelGovernanceRef, type TenantModelRoute } from "./model-route-contracts";
+import { findLLMCostProfile } from "@/lib/self-tenant-health/cost";
 import { authorityHash } from "./trusted-spend-authority";
 
 const HASH_A = sha256("a");
@@ -456,7 +458,23 @@ describe("governed DashScope adapter on a CNY route", () => {
       requestDisposition: "not_accepted", actualCostUsdMicros: 0, costCurrency: "CNY" });
   });
 
+  it("keeps the CNY price table equal to the recorded CNY list prices, both pinned", () => {
+    // Pinned here so a change to either table turns this red: the adapter's table and the repository's recorded
+    // CNY list prices (lib/self-tenant-health/cost.ts, minor units per million tokens) must move together.
+    expect(GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION).toEqual({
+      "qwen4-max": { inputPerMillion: 10, outputPerMillion: 30 },
+      "qwen3.8-max": { inputPerMillion: 12, outputPerMillion: 36 },
+      "qwen3.7-max": { inputPerMillion: 12, outputPerMillion: 36 },
+    });
+    for (const [model, price] of Object.entries(GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION)) {
+      expect(findLLMCostProfile("qwen", model), model).toMatchObject({
+        promptMinorUnitPerMillionTokens: price.inputPerMillion * 100, completionMinorUnitPerMillionTokens: price.outputPerMillion * 100 });
+    }
+  });
+
   it("leaves the implementation and registration hash unchanged by the CNY price table", () => {
-    expect(buildGovernedDashScopeAdapterRegistration({ registrationRef: "adapter-registration:dashscope-test" })).toEqual(REGISTRATION);
+    // Literal values computed before the CNY table existed; the table must not re-key existing registrations.
+    expect(REGISTRATION.implementationHash).toBe("sha256:971cdc9d69188e8c8b32e1bfc822f6a02742233bcf07ef1b5e090a23a299ceae");
+    expect(REGISTRATION.contentHash).toBe("sha256:f05c58c629d7adb44e61eba619d7a09f96a57881bd194f617131832cb582a26c");
   });
 });
