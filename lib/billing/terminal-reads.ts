@@ -8,7 +8,7 @@ import {
   type BusinessActionRouteCaller,
 } from "@/lib/ai-device/business-action-caller";
 import { db } from "@/lib/db";
-import { readTopupOrderForSession } from "./topup/topup-orders";
+import { readTopupOrderSnapshot } from "./topup/topup-orders";
 import { getWalletInTransaction } from "./wallet/wallet";
 
 /**
@@ -56,12 +56,12 @@ export async function readWalletForTerminal(caller: TerminalCaller, request: Req
 
 /**
  * No query string. Another workspace's order, a missing one and a malformed ID all answer the same bodiless 404.
- * The read reuses the website's locking read, which holds the member and order rows for its short transaction.
+ * The read takes no row lock (readTopupOrderSnapshot), so a polling terminal does not contend with notify, verify or close.
  */
 export async function readTopupOrderForTerminal(caller: TerminalCaller, request: Request, params: Promise<{ id: string }>) {
   if (new URL(request.url).search !== "") return invalidQuery();
   const { id } = await params;
   return terminalRead(caller, async () => ({
-    order: await readTopupOrderForSession(db, { actorUserId: caller.user.id, workspaceId: caller.workspace.id, paymentOrderId: id }),
+    order: await readTopupOrderSnapshot(db, { actorUserId: caller.user.id, workspaceId: caller.workspace.id, paymentOrderId: id }),
   }), { role: "topup_forbidden", missing: ["topup_input_invalid", "topup_order_unknown"] });
 }

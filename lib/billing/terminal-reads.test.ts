@@ -7,19 +7,19 @@ vi.mock("@/lib/audit", () => ({ writeAuditLog: vi.fn(async () => undefined) }));
 vi.mock("@/lib/billing/wallet/wallet", () => ({ getWalletInTransaction: vi.fn() }));
 vi.mock("@/lib/billing/topup/topup-orders", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/billing/topup/topup-orders")>();
-  return { TopupRefusal: actual.TopupRefusal, readTopupOrderForSession: vi.fn() };
+  return { TopupRefusal: actual.TopupRefusal, readTopupOrderSnapshot: vi.fn() };
 });
 
 import type { Membership, Workspace } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
-import { readTopupOrderForSession, TopupRefusal } from "@/lib/billing/topup/topup-orders";
+import { readTopupOrderSnapshot, TopupRefusal } from "@/lib/billing/topup/topup-orders";
 import { getWalletInTransaction } from "@/lib/billing/wallet/wallet";
 import { readTopupOrderForTerminal, readWalletForTerminal } from "./terminal-reads";
 
 const audit = vi.mocked(writeAuditLog);
 const wallet = vi.mocked(getWalletInTransaction);
-const order = vi.mocked(readTopupOrderForSession);
+const order = vi.mocked(readTopupOrderSnapshot);
 const caller = (route: string, capability: string) => ({
   kind: "business_action" as const, user: { id: "user-1", name: "Reader" }, membership: { id: "membership-1" } as Membership,
   workspace: { id: "workspace-1" } as Workspace, connectionId: "connection-1", capability, route,

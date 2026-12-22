@@ -1,4 +1,4 @@
-import { MembershipStatus, WorkspaceRole } from "@prisma/client";
+import { MembershipStatus, PrismaClient, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Call counters around the real session, billing reads, classifier and audit writer.
@@ -12,7 +12,12 @@ vi.mock("@/lib/billing/wallet/wallet", async (importOriginal) => {
 });
 vi.mock("@/lib/billing/topup/topup-orders", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/billing/topup/topup-orders")>();
-  return { ...actual, readTopupOrderForSession: vi.fn(actual.readTopupOrderForSession) };
+  return { ...actual, readTopupOrderForSession: vi.fn(actual.readTopupOrderForSession),
+    readTopupOrderSnapshot: vi.fn(actual.readTopupOrderSnapshot) };
+});
+vi.mock("@/lib/billing/payer/payer-accounts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/billing/payer/payer-accounts")>();
+  return { ...actual, readBillingAuthority: vi.fn(actual.readBillingAuthority) };
 });
 vi.mock("@/lib/ai-device/business-action-device", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ai-device/business-action-device")>();
@@ -31,8 +36,8 @@ import { GET as walletRoute } from "@/app/api/billing/v1/wallet/route";
 import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspaceSessionOrNull } from "@/lib/auth/session";
 import { postFundsTransactionInTransaction } from "@/lib/billing/funds/funds-journal";
-import { bindScope, createPayerAccount } from "@/lib/billing/payer/payer-accounts";
-import { createOrReplayTopupOrder, readTopupOrderForSession } from "@/lib/billing/topup/topup-orders";
+import { bindScope, createPayerAccount, readBillingAuthority } from "@/lib/billing/payer/payer-accounts";
+import { createOrReplayTopupOrder, readTopupOrderForSession, readTopupOrderSnapshot } from "@/lib/billing/topup/topup-orders";
 import { getWalletInTransaction } from "@/lib/billing/wallet/wallet";
 import { db } from "@/lib/db";
 import { revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
@@ -83,7 +88,8 @@ describeOperatorReadRoutes<Seeded>("operator terminal on the wallet and top-up o
       reached: vi.mocked(getWalletInTransaction), shows: (marker) => `"availableFen":"${walletTotal(marker)}"`,
       terminal: (website) => ({ success: true, data: website }) },
     { key: orderKey, capability: orderRead, path: (seeded) => `/api/billing/v1/topup-orders/${seeded.orderId}`, get: orderGet,
-      reached: vi.mocked(readTopupOrderForSession), shows: (marker) => `"amountFen":"${amounts[marker].order}"`,
+      reached: vi.mocked(readTopupOrderForSession), terminalReached: vi.mocked(readTopupOrderSnapshot),
+      shows: (marker) => `"amountFen":"${amounts[marker].order}"`,
       terminal: (website) => ({ success: true, data: website }), missing: { orderId: "fixture-order-missing" } },
   ],
 });
@@ -197,14 +203,77 @@ const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
     expect(await refusals()).toEqual([]);
   });
 
+  // A terminal may poll. Its order read takes no row lock, so it neither waits for nor holds the rows that payment
+  // notifications, verify and close lock; the website read keeps its locking read.
+  it("reads the order without waiting for rows another transaction holds, while the website read still waits", async () => {
+    const holder = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+    let release = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let markLocked = () => {};
+    const locked = new Promise<void>((resolve) => { markLocked = resolve; });
+    const holding = holder.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM PaymentOrder WHERE id = ${seeded.orderId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM Membership WHERE id = ${reader.membershipId} FOR UPDATE`;
+      markLocked();
+      await released;
+    }, { maxWait: 5000, timeout: 60_000 });
+    const within = <T>(promise: Promise<T>, ms: number) =>
+      Promise.race([promise, new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), ms))]);
+    let website: Promise<Response> | null = null;
+    try {
+      await locked;
+      const terminal = await within(order(seeded.orderId), 3000);
+      expect(terminal, "the terminal read waited for a row lock").not.toBe("waiting");
+      expect((terminal as Response).status).toBe(200);
+      website = asWebsite(() => order(seeded.orderId, "", null));
+      expect(await within(website, 1500)).toBe("waiting");
+    } finally {
+      release();
+      await holding;
+      await holder.$disconnect();
+    }
+    expect((await website!).status).toBe(200);
+  });
+
+  it("holds no lock on the order or the member while its read transaction is open", async () => {
+    const actual = await vi.importActual<typeof import("@/lib/billing/payer/payer-accounts")>("@/lib/billing/payer/payer-accounts");
+    let markEntered = () => {};
+    const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    // Pauses the terminal's transaction after both of its reads.
+    vi.mocked(readBillingAuthority).mockImplementationOnce(async (...args) => {
+      await actual.readBillingAuthority(...args);
+      markEntered();
+      await gate;
+    });
+    const holder = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+    const reading = order(seeded.orderId);
+    try {
+      const reached = await Promise.race([entered.then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), 3000))]);
+      expect(reached, "the terminal read did not reach the unlocked authority read").toBe(true);
+      const lockedRows = await holder.$transaction(async (tx) => [
+        await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM PaymentOrder WHERE id = ${seeded.orderId} FOR UPDATE NOWAIT`,
+        await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM Membership WHERE id = ${reader.membershipId} FOR UPDATE NOWAIT`,
+      ], { maxWait: 5000, timeout: 5000 });
+      expect(lockedRows.map((rows) => rows.map((row) => row.id))).toEqual([[seeded.orderId], [reader.membershipId]]);
+    } finally {
+      open();
+      await holder.$disconnect();
+    }
+    expect((await reading).status).toBe(200);
+  });
+
   it("keeps the gate-closed 404 for both callers", async () => {
     vi.stubEnv("HELM_BILLING_TOPUP_ALIPAY_ENABLED", "false");
     try {
       vi.mocked(readTopupOrderForSession).mockClear();
+      vi.mocked(readTopupOrderSnapshot).mockClear();
       expect(await outward(await order(seeded.orderId))).toEqual(notFound);
       const browser = await asWebsite(() => order(seeded.orderId, "", null));
       expect([browser.status, await browser.text()]).toEqual([404, "Not Found"]);
       expect(readTopupOrderForSession).not.toHaveBeenCalled();
+      expect(readTopupOrderSnapshot).not.toHaveBeenCalled();
     } finally {
       vi.stubEnv("HELM_BILLING_TOPUP_ALIPAY_ENABLED", "true");
     }

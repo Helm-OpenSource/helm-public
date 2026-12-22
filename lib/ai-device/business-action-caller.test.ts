@@ -15,6 +15,7 @@ vi.mock("@/lib/audit", async (importOriginal) => {
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { writeAuditLog } from "@/lib/audit";
+import { BUSINESS_CAPABILITY_LABELS } from "@/lib/member-mcp/capability-catalog";
 import { MEMBER_MCP_TOKEN_PREFIX } from "@/lib/member-mcp/contract";
 import { BUSINESS_ACTION_ROUTES, readBusinessActionRoutes, resolveBusinessActionCaller } from "./business-action-caller";
 import { isCapabilityId, mintBusinessActionSecret } from "./business-action-contract";
@@ -126,6 +127,8 @@ describe("business action route entry: configuration", () => {
     const blockerHandler = readFileSync(path.join(root, "lib/memory/terminal-blocker-status.ts"), "utf8");
     for (const [key, capability] of Object.entries(BUSINESS_ACTION_ROUTES)) {
       expect(isCapabilityId(capability), capability).toBe(true);
+      // Every admitted capability has a display name for the access request and approval pages.
+      expect(Object.hasOwn(BUSINESS_CAPABILITY_LABELS, capability), capability).toBe(true);
       const [routePath, method] = key.split(":");
       const source = readFileSync(path.join(root, "app/api", routePath ?? "", "route.ts"), "utf8");
       if (Object.hasOwn(blockerDelegates, key)) {

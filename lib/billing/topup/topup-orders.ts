@@ -5,7 +5,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { repayArrearsFromInflowInTransaction } from "../credit/inflow-repay";
 import { FundsRefusal, postFundsTransactionInTransaction, runFundsTransactionWithRetry } from "../funds/funds-journal";
-import { lockBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { lockBillingAuthority, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { observeAlipayTrade, observeWeChatPayTransaction, type MerchantRefLookup, type ObservedPayment, type ObservedRefund,
   type ObservedStatus, type TopupProvider } from "./provider-observation";
 
@@ -160,6 +160,27 @@ async function lockSessionOrder(tx: Prisma.TransactionClient, input: SessionOrde
 
 export async function readTopupOrderForSession(client: PrismaClient, input: SessionOrderInput) {
   return client.$transaction(async tx => view(await lockSessionOrder(tx, input)), { maxWait: 5000, timeout: 10000 });
+}
+
+/**
+ * The same view and the same refusals as readTopupOrderForSession, from one REPEATABLE READ snapshot with no row lock:
+ * for an operator terminal that may poll, so it neither waits for nor blocks notify, verify or close on the order and
+ * member rows. The order is read before the reader's standing so that both come from the same snapshot; a refused
+ * reader still gets topup_forbidden whether or not the order exists. Nothing is written in this transaction.
+ */
+export async function readTopupOrderSnapshot(client: PrismaClient, input: SessionOrderInput) {
+  reference(input.actorUserId); reference(input.workspaceId); reference(input.paymentOrderId);
+  return client.$transaction(async tx => {
+    const [row] = await tx.$queryRaw<SessionOrder[]>`SELECT id, provider, providerOrderNo, state, amountFen, expiresAt, createdAt,
+      lastQueriedAt, queryWindowStartedAt, queryCount FROM PaymentOrder WHERE id = ${input.paymentOrderId}
+      AND workspaceId = ${input.workspaceId} AND orderType = 'wallet_topup'`;
+    try { await readBillingAuthority(tx, input.actorUserId, [input.workspaceId], canManageWorkspaceBilling); } catch (error) {
+      if (error instanceof Error && error.message === "payer_binding_forbidden") refuse("topup_forbidden");
+      throw error;
+    }
+    if (!row) refuse("topup_order_unknown");
+    return view({ ...row, amountFen: BigInt(row.amountFen) });
+  }, { maxWait: 5000, timeout: 10000, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
 
 /**
