@@ -10,7 +10,7 @@ vi.mock("@/lib/auth/session", async (importOriginal) => {
 });
 vi.mock("@/lib/audit", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/audit")>();
-  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog), insertAuditLog: vi.fn(actual.insertAuditLog) };
 });
 vi.mock("@/lib/memory/blocker.service", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/memory/blocker.service")>();
@@ -57,7 +57,7 @@ import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as memoryFactsRoute } from "@/app/api/memory/facts/route";
 import { GET as memoryTimelineRoute } from "@/app/api/memory/timeline/route";
 import { GET as explanationRoute } from "@/app/api/recommendations/[id]/explanation/route";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { getBlockers } from "@/lib/memory/blocker.service";
@@ -325,7 +325,7 @@ const unavailable = [503, "no-store", JSON.stringify({ error: { code: "temporari
       supportingFactIds: JSON.stringify([7, { id: ref("fact", 1) }]), blockerIds: JSON.stringify({ id: ref("blocker", 1) }), commitmentIds: null,
     } })).id;
   });
-  afterEach(() => vi.mocked(writeAuditLog).mockClear());
+  afterEach(() => { vi.mocked(writeAuditLog).mockClear(); vi.mocked(insertAuditLog).mockClear(); });
   afterAll(async () => {
     vi.unstubAllEnvs();
     await db.$disconnect();
@@ -439,7 +439,8 @@ const unavailable = [503, "no-store", JSON.stringify({ error: { code: "temporari
   it("answers 503 with no data when the read's audit row cannot be written", async () => {
     for (const kind of kinds) {
       const before = await readAudits(connections.admin!);
-      vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error(`${mark} audit fixture`));
+      // The read audit inside the read's transaction goes through the insert-only path.
+      vi.mocked(insertAuditLog).mockRejectedValueOnce(new Error(`${mark} audit fixture`));
       expect([kind, ...await answer(await call(kind, plain(kind), tokens.admin!))]).toEqual([kind, ...unavailable]);
       expect(await readAudits(connections.admin!)).toBe(before);
     }
@@ -485,8 +486,9 @@ const unavailable = [503, "no-store", JSON.stringify({ error: { code: "temporari
           cursors.push(next);
           query = `${base(kind)}cursor=${next}`;
         }
-        vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error(`${mark} ${contactId} audit fixture`));
+        vi.mocked(insertAuditLog).mockRejectedValueOnce(new Error(`${mark} ${contactId} audit fixture`));
         answers.push(await (await call(kind, plain(kind), tokens.admin!)).text());
+        expect(answers.at(-1)).toBe(JSON.stringify({ error: { code: "temporarily_unavailable" } }));
         answers.push(await (await call(kind, `${base(kind)}query=${mark}`, tokens.admin!)).text());
         answers.push(await (await call(kind, plain(kind), tokens.MEMBER!)).text());
       }

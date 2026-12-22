@@ -1,7 +1,7 @@
 import "server-only";
 
 import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
 import { readBusinessActionConfig } from "./business-action-contract";
@@ -171,12 +171,17 @@ async function refuseIdentified(
   return answer(REFUSALS[reason]);
 }
 
-/** Return a terminal read only after recording its identified access. */
-export async function auditedBusinessActionRead(
+/**
+ * Return a terminal read only after recording its identified access. A route
+ * whose terminal answer has its own established shape passes `respond`; the
+ * default is the `{ success, data }` envelope.
+ */
+export async function auditedBusinessActionRead<Data>(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
-  read: () => Promise<unknown>,
+  read: () => Promise<Data>,
   notFound?: () => Response,
   client?: Prisma.TransactionClient,
+  respond: (data: Data) => Response = (data) => Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } }),
 ): Promise<Response> {
   let event = "read_failed";
   try {
@@ -188,9 +193,11 @@ export async function auditedBusinessActionRead(
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
-    if (client) await writeAuditLog(input, { client });
+    // Inside the read's transaction the row is inserted without reading it back, so a
+    // narrowly scoped database identity needs INSERT on AuditLog and nothing more.
+    if (client) await insertAuditLog(input, { client });
     else await writeAuditLog(input);
-    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+    return respond(data);
   } catch (error) {
     log(event, { route: caller.route, error: errorForm(error) });
     return answer("temporarily_unavailable");

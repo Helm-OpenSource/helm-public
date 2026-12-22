@@ -15,7 +15,7 @@ vi.mock("@/lib/ai-device/device-clock", async (importOriginal) => {
 // Call counters around the real session functions and the real read services.
 vi.mock("@/lib/audit", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/audit")>();
-  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog), insertAuditLog: vi.fn(actual.insertAuditLog) };
 });
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
@@ -65,7 +65,7 @@ import { GET as readPromotion, POST as runPromotion } from "@/app/api/helm-v2/ru
 import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, getCurrentWorkspaceSessionOrNull, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { PROBLEM_SPACE_BRIEF_REVISION_HEADER } from "@/lib/helm-v2/problem-space-brief-generation";
@@ -973,15 +973,19 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
     expect(await db.memoryPromotion.count({ where: { workspaceId } })).toBe(2);
     expect(await db.runtimeEvent.count({ where: { workspaceId, eventType: "memory-promotion.approved" } })).toBe(1);
     expect(await db.auditLog.count({ where: { workspaceId, actionType: "MEETING_MEMORY_PROMOTION_METRICS_FINALIZED" } })).toBe(1);
-    audit.mockImplementation(async (data, options) => {
+    // The read audit inside the read's transaction goes through the insert-only path.
+    const readAudit = vi.mocked(insertAuditLog);
+    const originalReadAudit = readAudit.getMockImplementation()!;
+    readAudit.mockImplementation(async (data, options) => {
       if (data.actionType === "BUSINESS_ACTION_READ_SUCCEEDED") throw new Error("Fixture read-audit interruption");
-      return originalAudit(data, options);
+      return originalReadAudit(data, options);
     });
     try {
       const reply = await get(selected.id, key);
       expect([reply.status, await reply.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      expect(readAudit).toHaveBeenCalledWith(expect.objectContaining({ actionType: "BUSINESS_ACTION_READ_SUCCEEDED" }), expect.anything());
     } finally {
-      audit.mockImplementation(originalAudit);
+      readAudit.mockImplementation(originalReadAudit);
     }
     expect(await db.auditLog.count({ where: { workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" } })).toBe(1);
   });
