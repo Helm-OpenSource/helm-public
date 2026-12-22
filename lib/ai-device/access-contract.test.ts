@@ -40,14 +40,16 @@ describe("AI access request contract", () => {
   it("offers additional named read scopes only by explicit workspace policy", () => {
     expect(SHARED_BUSINESS_SCOPES).toContain("ops.lines.read");
     expect(POLICY_SHARED_SCOPES).toEqual(["diag.production.read", "tenant.analytics.read", "ops.alerts.read", "cases.material.list",
-      "seat.call-note.list", "ops.call-qc.readout", "imports.template.read", "cases.legal-files-online.read", "cases.seat-roster.directory", "cases.outsource-agency.list", "management.funnel.read"]);
+      "seat.call-note.list", "ops.call-qc.readout", "imports.template.read", "cases.legal-files-online.read", "cases.seat-roster.directory", "cases.outsource-agency.list", "management.funnel.read",
+      "ops.dispatch-coverage.read", "ops.dispatch-why.read", "ops.dispatch-plans.read", "ops.dispatch-queue.read", "ops.dispatch-health.read"]);
     expect(POLICY_SHARED_SCOPES.some((scope) => (SHARED_BUSINESS_SCOPES as readonly string[]).includes(scope))).toBe(false);
     const policy = { sharedBusinessAiAccess: true, sharedBusinessAiDestinationPolicies: { codex: "fixture.managed.v1" } };
     expect(readOfferedSharedScopes(JSON.stringify(policy))).toEqual([...SHARED_BUSINESS_SCOPES]);
     expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: ["ops.alerts.read", "diag.production.read"] })))
       .toEqual([...SHARED_BUSINESS_SCOPES, "diag.production.read", "ops.alerts.read"]);
     for (const scope of ["cases.material.list", "seat.call-note.list", CALL_QC_READOUT_SCOPE, "imports.template.read",
-      "cases.legal-files-online.read", SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, "management.funnel.read"]) {
+      "cases.legal-files-online.read", SEAT_ROSTER_DIRECTORY_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, "management.funnel.read",
+      "ops.dispatch-coverage.read", "ops.dispatch-why.read", "ops.dispatch-plans.read", "ops.dispatch-queue.read", "ops.dispatch-health.read"]) {
       const offered = [...SHARED_BUSINESS_SCOPES, scope];
       expect(readOfferedSharedScopes(JSON.stringify({ ...policy, sharedBusinessAiPolicyScopes: [scope] }))).toEqual(offered);
       expect(effectiveSharedScopes(["ops.alerts.read"], offered)).toEqual([]);

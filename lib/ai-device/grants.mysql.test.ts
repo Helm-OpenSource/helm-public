@@ -322,6 +322,11 @@ mysql("shared AI grant persistence", () => {
     [SEAT_ROSTER_DIRECTORY_SCOPE, "查看主管坐席目录"],
     [OUTSOURCE_AGENCY_LIST_SCOPE, "查看在役委外机构和团队计数"],
     ["management.funnel.read", "查看经营漏斗汇总"],
+    ["ops.dispatch-coverage.read", "查看外呼覆盖率账"],
+    ["ops.dispatch-why.read", "查询案件派单原因"],
+    ["ops.dispatch-plans.read", "查看派单计划"],
+    ["ops.dispatch-queue.read", "查看派单队列"],
+    ["ops.dispatch-health.read", "查看派单健康状态"],
   ])("requires approval for %s and withdraws it immediately from live grants", async (optedInScope, label) => {
     const agencyList = optedInScope === OUTSOURCE_AGENCY_LIST_SCOPE;
     const managerOnly = agencyList || optedInScope === CALL_QC_READOUT_SCOPE || optedInScope === SEAT_ROSTER_DIRECTORY_SCOPE;
