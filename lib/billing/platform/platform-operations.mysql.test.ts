@@ -5,9 +5,11 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { grantPlatformFinanceRole, revokePlatformFinanceRole } from "../bank-receipts/bank-receipts";
 import { changeCreditFacility, proposeCreditFacility } from "../credit/credit-facilities";
-import { changeSpendGrant, createSpendGrant, createSpendGrantInTransaction, publishPriceVersion } from "../grants/price-grants";
+import { changeSpendGrant, createSpendGrant, createSpendGrantInTransaction, publishPriceVersion,
+  publishPriceVersionInTransaction } from "../grants/price-grants";
 import { revokeBinding } from "../payer/payer-accounts";
-import { parseOperationList, runPlatformBatch, type PlatformBatchArgs } from "./platform-batch";
+import { readApprovedBillingPrice } from "./approved-price";
+import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch, type PlatformBatchArgs } from "./platform-batch";
 import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 
 // Runs only against a fully migrated, explicitly isolated database; never DATABASE_URL or the app's connection.
@@ -128,6 +130,175 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
   });
 
   const day = 86_400_000;
+  const priceStart = Date.now() + day;
+  const instant = (offset: number) => new Date(priceStart + offset);
+  const publication = (productCode: string, version: number, start: number, end: number | null) => ({
+    kind: "price_publish", productCode, version, priceLabel: "approved_billing_price", approvalRef: "approval:synthetic",
+    billingEventRef: "event:parsed", meterUnit: "document", acceptanceRef: "acceptance:readable",
+    unitPriceFenNumerator: "17", unitPriceDenominator: "2", effectiveFrom: instant(start).toISOString(),
+    effectiveUntil: end === null ? null : instant(end).toISOString(),
+  } as const);
+  const lookup = (productCode: string, offset = 0) => ({ productCode, billingEventRef: "event:parsed",
+    meterUnit: "document", at: instant(offset), quantity: BigInt(3) });
+  const publish = async (request: PlatformOperationRequest) => {
+    await draft(request);
+    return (await review(request)).operation;
+  };
+
+  it("cannot promote an estimate by changing its label, reusing its reference or matching its amount", async () => {
+    const code = id("estimate");
+    const requested = publication(code, 1, 0, day);
+    const estimate = { ...requested, priceLabel: "planning_estimate_not_a_quote" } as const;
+    await draft(estimate);
+    await expect(review(requested)).rejects.toThrow("platform_operation_conflict");
+    const planned = (await review(estimate)).operation;
+    const old = await a.billingPriceVersion.findUniqueOrThrow({ where: { id: planned.resultRef! } });
+    const relabelled = parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: ruling, entries: [requested] })));
+    await expect(runPlatformBatch(a, { command: "draft", listFile: "-", actorUserId: maker, apply: false, listSha: null,
+      planSha: null, decision: null, reviewEvidenceRef: null, confirmEnforce: false }, relabelled))
+      .resolves.toMatchObject({ ok: false, applied: false, code: "platform_operation_conflict" });
+    await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
+    const other = { request: requested, evidenceRef: id("new-ruling") };
+    await draftPlatformOperation(a, { ...other, actorUserId: maker });
+    await expect(reviewPlatformOperation(a, { ...other, actorUserId: checker, reviewEvidenceRef: "review:synthetic",
+      decision: "approve" })).rejects.toThrow("price_version_conflict");
+    const second = { ...requested, version: 2 };
+    await draft(second);
+    await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
+    await expect(review(second, owner)).rejects.toThrow("platform_operation_forbidden");
+    const approved = (await review(second)).operation;
+    expect((await review(second)).replayed).toBe(true);
+    await expect(readApprovedBillingPrice(a, lookup(code))).resolves.toMatchObject({ priceVersionId: approved.resultRef,
+      version: 2, priceLabel: "approved_billing_price", approvalRef: second.approvalRef, evidenceRef: ruling,
+      operationId: approved.id, reviewEvidenceRef: "review:synthetic", reviewedAt: approved.reviewedAt, chargeFen: BigInt(26) });
+    await expect(readApprovedBillingPrice(a, { ...lookup(code), priceVersionId: old.id, priceContentHash: old.contentHash }))
+      .rejects.toThrow("price_version_mismatch");
+    expect(await a.billingPriceVersion.findUniqueOrThrow({ where: { id: old.id } })).toEqual(old);
+    expect((await review(estimate)).replayed).toBe(true);
+  });
+
+  it("requires the applied operation, not a catalog actor, approval reference, draft or rejected decision", async () => {
+    const code = id("rejected");
+    const request = publication(code, 1, 0, day);
+    const pending = (await draft(request)).operation;
+    const catalog = { actor: { type: "SYSTEM" as const, ref: `platform-op:${pending.id}` }, productCode: code,
+      version: 1, billingEventRef: request.billingEventRef, meterUnit: request.meterUnit, acceptanceRef: request.acceptanceRef,
+      scopeKind: "workspace" as const, unitPriceFenNumerator: BigInt(17), unitPriceDenominator: BigInt(2),
+      effectiveFrom: instant(0), effectiveUntil: instant(day), approvalRef: request.approvalRef };
+    await expect(publishPriceVersion(a, { ...catalog, priceLabel: "approved_billing_price" })).rejects.toThrow("price_approval_required");
+    await expect(a.$transaction(tx => publishPriceVersionInTransaction(tx, { ...catalog, priceLabel: "approved_billing_price" },
+      pending))).rejects.toThrow("price_approval_required");
+    await publishPriceVersion(a, catalog);
+    await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
+    await review(request, checker, { decision: "reject" });
+    await expect(review(request)).rejects.toThrow("platform_operation_not_pending");
+    await expect(readApprovedBillingPrice(a, lookup(code))).rejects.toThrow("price_version_not_effective");
+  });
+
+  it("recomputes each line from its original version, refusing gaps, stale references and meter drift", async () => {
+    const code = id("history");
+    const first = await publish(publication(code, 1, 0, day));
+    const before = await readApprovedBillingPrice(a, lookup(code, day - 1));
+    const pin = { priceVersionId: before.priceVersionId, priceContentHash: before.priceContentHash };
+    expect(before).toMatchObject({ priceVersionId: first.resultRef, version: 1, effectiveFrom: instant(0), effectiveUntil: instant(day),
+      unitPriceFenNumerator: BigInt(17), unitPriceDenominator: BigInt(2), chargeFen: BigInt(26), acceptanceRef: "acceptance:readable" });
+    const next = await publish({ ...publication(code, 2, day, 2 * day), unitPriceFenNumerator: "11", approvalRef: "approval:second" });
+    await expect(readApprovedBillingPrice(b, { ...lookup(code, day - 1), ...pin })).resolves.toEqual(before);
+    await expect(readApprovedBillingPrice(b, lookup(code, day))).resolves.toMatchObject({ priceVersionId: next.resultRef,
+      version: 2, chargeFen: BigInt(17), approvalRef: "approval:second" });
+    for (const offset of [-1, 2 * day]) {
+      await expect(readApprovedBillingPrice(a, lookup(code, offset))).rejects.toThrow("price_version_not_effective");
+    }
+    await expect(readApprovedBillingPrice(a, { ...lookup(code, day), ...pin })).rejects.toThrow("price_version_mismatch");
+    await expect(readApprovedBillingPrice(a, { ...lookup(code), ...pin, priceContentHash: "0".repeat(64) }))
+      .rejects.toThrow("price_version_mismatch");
+    for (const changed of [{ meterUnit: "page" }, { billingEventRef: "event:Parsed" }]) {
+      await expect(readApprovedBillingPrice(a, { ...lookup(code), ...changed })).rejects.toThrow("price_meter_mismatch");
+    }
+    await expect(readApprovedBillingPrice(a, { ...lookup(code), at: new Date(NaN) })).rejects.toThrow("price_input_invalid");
+    await expect(readApprovedBillingPrice(a, { ...lookup(code), quantity: BigInt(0) })).rejects.toThrow("price_input_invalid");
+  });
+
+  it("refuses expired, overlapping or incompatible approvals atomically and recovers with a corrected ruling", async () => {
+    const code = id("windows");
+    await publish(publication(code, 1, 0, day));
+    const next = publication(code, 2, day, null);
+    const bad = [
+      [publication(code, 2, -3 * day, -2 * day), "price_version_not_effective"],
+      [publication(code, 2, day - 1, null), "price_window_overlap"],
+      [publication(code, 2, -1, day + 1), "price_window_overlap"],
+      [{ ...next, meterUnit: "page" }, "price_meter_mismatch"],
+      [{ ...next, billingEventRef: "event:other" }, "price_meter_mismatch"],
+    ] as const;
+    for (const [index, [request, failure]] of bad.entries()) {
+      const common = { request, evidenceRef: id(`ruling-${index}`) };
+      const pending = (await draftPlatformOperation(a, { ...common, actorUserId: maker })).operation;
+      const check = { ...common, actorUserId: checker, reviewEvidenceRef: "review:synthetic" };
+      await expect(reviewPlatformOperation(a, { ...check, decision: "approve" })).rejects.toThrow(failure);
+      expect(await b.platformBillingOperation.findUniqueOrThrow({ where: { id: pending.id } }))
+        .toMatchObject({ state: "drafted", resultRef: null });
+      await reviewPlatformOperation(a, { ...check, decision: "reject" });
+    }
+    const second = await publish(next);
+    await expect(readApprovedBillingPrice(a, lookup(code, day))).resolves.toMatchObject({ priceVersionId: second.resultRef });
+    await expect(publish(publication(code, 3, 5 * day, 6 * day))).rejects.toThrow("price_window_overlap");
+  });
+
+  it("keeps a now-expired price available only for its original interval", async () => {
+    const code = id("expired");
+    const request = publication(code, 1, -4 * day, -2 * day);
+    // One private connection simulates the original decision. Other clients keep the current DB clock.
+    const pastUrl = new URL(url);
+    pastUrl.searchParams.set("connection_limit", "1");
+    const past = new PrismaClient({ datasources: { db: { url: pastUrl.toString() } } });
+    try {
+      await past.$executeRaw`SET timestamp = ${Math.floor(instant(-5 * day).getTime() / 1000)}`;
+      await draft(request, maker, { client: past });
+      await review(request, checker, { client: past });
+    } finally { await past.$disconnect(); }
+    await expect(readApprovedBillingPrice(b, lookup(code, -3 * day))).resolves.toMatchObject({ version: 1, chargeFen: BigInt(26) });
+    await expect(readApprovedBillingPrice(a, { ...lookup(code), at: new Date() })).rejects.toThrow("price_version_not_effective");
+  });
+
+  it("serializes overlapping approvals, including a reviewer with an older transaction snapshot", async () => {
+    const code = id("race");
+    await publish(publication(code, 1, 0, day));
+    const second = publication(code, 2, day, 3 * day);
+    const third = publication(code, 3, 2 * day, 4 * day);
+    await draft(second);
+    await draft(third);
+    const results = await Promise.allSettled([review(second), review(third, checker, { client: b })]);
+    expect(results[0].status).toBe("fulfilled");
+    expect(results[1]).toMatchObject({ status: "rejected", reason: { code: expect.stringMatching(/^price_(window_overlap|version_sequence_invalid)$/) } });
+    await expect(review(third)).rejects.toThrow("price_window_overlap");
+    await expect(readApprovedBillingPrice(a, lookup(code, 2 * day))).resolves.toMatchObject({ version: 2 });
+  });
+
+  it("checks one original approved list entry as a finance operator, without writing or disclosing a replacement rate", async () => {
+    const code = id("operator");
+    const entry = publication(code, 1, -day, day);
+    const approved = await publish(entry);
+    const check = (user: string, changes: object = {}) => {
+      const list = parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: ruling, entries: [{ ...entry, ...changes }] })));
+      const args = parsePlatformBatchArgs(["--command=price-check", "--list-file=price.json", `--actor-user-id=${user}`,
+        `--at=${instant(0).toISOString()}`, "--quantity=3"]);
+      if ("invalid" in args) throw new Error(args.invalid);
+      return runPlatformBatch(a, args, list);
+    };
+    const counts = () => Promise.all([a.platformBillingOperation.count(), a.billingPriceVersion.count(), a.auditLog.count()]);
+    const initial = await counts();
+    for (const user of [maker, checker]) {
+      const result = await check(user);
+      expect(JSON.parse(JSON.stringify(result))).toMatchObject({ ok: true, applied: false, price: { priceVersionId: approved.resultRef,
+        priceContentHash: expect.stringMatching(/^[a-f0-9]{64}$/), operationId: approved.id, chargeFen: "26", quantity: "3" } });
+    }
+    await expect(check(owner)).resolves.toMatchObject({ ok: false, code: "platform_operation_forbidden" });
+    await expect(check(maker, { unitPriceFenNumerator: "23" })).resolves.toMatchObject({ ok: false, code: "platform_operation_conflict" });
+    await expect(check(maker, { priceLabel: "planning_estimate_not_a_quote" })).resolves.toMatchObject({ ok: false, code: "price_approval_required" });
+    expect(await counts()).toEqual(initial);
+    await expect(readApprovedBillingPrice(a, lookup(code, -day))).rejects.toThrow("price_approval_required");
+  });
+
   /** Publishes a price (one product per call, shared event) and opens an active grant valid from `from` via the customer path. */
   async function grant(payerAccountId: string, product: string, from = Date.now() - day) {
     const { priceVersion } = await publishPriceVersion(a, { actor: { type: "SYSTEM", ref: "synthetic" }, productCode: `${product}-${run}`,

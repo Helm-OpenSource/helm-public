@@ -1,12 +1,13 @@
 import "server-only";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ActorType, Prisma, type PlatformBillingOperation, type PrismaClient } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { findPlatformFinanceActorInTransaction, type PlatformFinanceRoleName } from "../bank-receipts/bank-receipts";
 import { availableCreditFen } from "../credit/credit-facilities";
 import { MAX_FEN } from "../funds/money";
 import { changeSpendGrantInTransaction, createSpendGrantInTransaction, normalizePriceVersion,
-  publishPriceVersionInTransaction } from "../grants/price-grants";
+  publishPriceVersionInTransaction, type PriceLabel } from "../grants/price-grants";
+import { assertApprovedPriceWindow } from "./approved-price";
 
 /**
  * Billing V1 E1a platform billing operations: a platform finance maker drafts, a different checker approves or rejects; approval
@@ -30,9 +31,11 @@ export type PlatformOperationRequest =
       approvalRef: string; priceLabel: PriceLabel }
   | { kind: "spend_grant"; workspaceId: string; productCode: string; priceVersion: number; validFrom: string; validUntil: string;
       perChargeLimitFen: string; dailyLimitFen: string; monthlyLimitFen: string };
-/** Closed set; the owner-chosen price (财模规划价) is a planning estimate. The ruling itself goes in the list's `approvalRef`. */
-export type PriceLabel = "planning_estimate_not_a_quote";
-export const PRICE_LABEL_TEXT: Record<PriceLabel, string> = { planning_estimate_not_a_quote: "规划试算价，不作为报价" };
+export type { PriceLabel };
+export const PRICE_LABEL_TEXT: Record<PriceLabel, string> = {
+  planning_estimate_not_a_quote: "规划试算价，不作为报价",
+  approved_billing_price: "正式计费价，须经双人审批并在有效期内使用",
+};
 export type PlatformOperationRefusalCode = "platform_operation_input_invalid" | "platform_operation_forbidden" |
   "platform_operation_self_review_forbidden" | "platform_operation_conflict" | "platform_operation_unavailable" |
   "platform_operation_not_pending" | "platform_enforce_not_confirmed" | "platform_write_conflict" | "billing_mode_conflict" |
@@ -66,7 +69,7 @@ const priceInput = (request: Extract<PlatformOperationRequest, { kind: "price_pu
   billingEventRef: request.billingEventRef, meterUnit: request.meterUnit, acceptanceRef: request.acceptanceRef, scopeKind: "workspace" as const,
   unitPriceFenNumerator: BigInt(request.unitPriceFenNumerator), unitPriceDenominator: BigInt(request.unitPriceDenominator),
   effectiveFrom: new Date(request.effectiveFrom), effectiveUntil: request.effectiveUntil === null ? null : new Date(request.effectiveUntil),
-  approvalRef: request.approvalRef });
+  approvalRef: request.approvalRef, priceLabel: request.priceLabel });
 
 /**
  * Pure validation. The operation key is derived from (evidence, kind, workspace, mode step), so a re-run of the same ruling finds the
@@ -81,7 +84,7 @@ export function normalizePlatformOperation(evidenceRef: unknown, request: Platfo
   if (request.kind === "price_publish") {
     digits(request.unitPriceFenNumerator); digits(request.unitPriceDenominator); isoTime(request.effectiveFrom);
     if (request.effectiveUntil !== null) isoTime(request.effectiveUntil);
-    if (!Object.hasOwn(PRICE_LABEL_TEXT, request.priceLabel)) refuse("platform_operation_input_invalid");
+    if (typeof request.priceLabel !== "string" || !Object.hasOwn(PRICE_LABEL_TEXT, request.priceLabel)) refuse("platform_operation_input_invalid");
     // A zero price can never be used (reserve refuses grant_charge_zero), so it is never published through this path.
     if (request.unitPriceFenNumerator === "0") refuse("price_zero_refused");
     canonical = { kind: request.kind, productCode: request.productCode, version: request.version, billingEventRef: request.billingEventRef,
@@ -229,13 +232,21 @@ export async function reviewPlatformOperation(client: PrismaClient, input: Revie
     }
     if (row.state !== "drafted") refuse("platform_operation_not_pending");
     if (row.draftedByUserId === input.actorUserId) refuse("platform_operation_self_review_forbidden");
-    const resultRef = approve ? await applyInTransaction(tx, op.request, row, input.actorUserId) : null;
+    // Bind the approved price id before appending. Both records and the audit commit or roll back together.
+    const approvedPrice = approve && op.request.kind === "price_publish" && op.request.priceLabel === "approved_billing_price"
+      ? op.request : null;
+    const resultRef = approvedPrice ? randomUUID() : approve ? await applyInTransaction(tx, op.request, row, input.actorUserId) : null;
     const decided = await tx.$executeRaw`UPDATE PlatformBillingOperation SET state = ${approve ? "applied" : "rejected"},
       reviewedByUserId = ${input.actorUserId}, reviewEvidenceRef = ${input.reviewEvidenceRef}, reviewedAt = UTC_TIMESTAMP(3),
       resultRef = ${resultRef}, version = version + 1, updatedAt = UTC_TIMESTAMP(3)
       WHERE id = ${row.id} AND state = 'drafted' AND version = ${row.version}
         AND CAST(draftedByUserId AS BINARY) <> CAST(${input.actorUserId} AS BINARY)`;
     if (decided !== 1) refuse("platform_write_conflict");
+    if (approvedPrice) {
+      const { priceVersion } = await publishPriceVersionInTransaction(tx, priceInput(approvedPrice, `platform-op:${row.id}`), row);
+      // The product lock is still held. A competing review sees this interval only after commit.
+      await assertApprovedPriceWindow(tx, priceVersion);
+    }
     await audit(tx, [reservedWorkspaceId, row.workspaceId], input.actorUserId,
       approve ? "BILLING_PLATFORM_OPERATION_APPLIED" : "BILLING_PLATFORM_OPERATION_REJECTED",
       { type: "PlatformBillingOperation", id: row.id }, { ...op.request, resultRef, evidenceRef: row.evidenceRef,
