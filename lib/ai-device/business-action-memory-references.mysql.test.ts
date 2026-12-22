@@ -91,9 +91,12 @@ const kinds = [
       const browser = await item.legacy(new Request(url + "?query=Synthetic"));
       expect(browser.status).toBe(200);
       expect(JSON.stringify(await browser.json())).toContain("Synthetic private title");
+      // The list keeps its own capability; its terminal answer carries no title.
       const legacy = await item.legacy(businessRequest(url, old));
       expect(legacy.status).toBe(200);
-      expect(JSON.stringify(await legacy.json())).toContain("Synthetic private title");
+      const listed = JSON.stringify(await legacy.json());
+      expect(listed).toContain(id(item.route === "blockers" ? "blocker" : "commitment", 51));
+      for (const text of ["Synthetic private", "synthetic-private"]) expect(listed).not.toContain(text);
 
       enableBusinessActionChannel(["blockers:GET", "commitments:GET"]);
       const off = await get(item, scoped);
