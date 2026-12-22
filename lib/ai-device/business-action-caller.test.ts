@@ -113,6 +113,8 @@ describe("business action route entry: configuration", () => {
       "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
       "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
       "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
+      "billing/v1/wallet:GET": "money.wallet.query",
+      "billing/v1/topup-orders/[id]:GET": "money.topup-order.query",
     });
     const blockerDelegates: Record<string, string> = {
       "commitments/[id]/terminal-status:GET": "commitmentStatusRead",
@@ -192,6 +194,16 @@ describe("business action route entry: configuration", () => {
       } else {
         expect(body, key).toMatch(/if \(caller\.kind === "business_action"\) return refuseBusinessActionRole\(caller\);/);
       }
+    }
+    // The billing reads refuse inside their services (the wallet and top-up order role rule). Their
+    // terminal branch maps that refusal to refuseBusinessActionRole in one shared helper.
+    const billingTerminal = readFileSync(path.join(root, "lib/billing/terminal-reads.ts"), "utf8");
+    expect(billingTerminal).toContain("if (code === codes.role) return refuseBusinessActionRole(caller);");
+    for (const [key, call] of [["billing/v1/wallet:GET", "return readWalletForTerminal(caller, request);"],
+      ["billing/v1/topup-orders/[id]:GET", "return readTopupOrderForTerminal(caller, request, params);"]] as const) {
+      const source = readFileSync(path.join(root, "app/api", key.split(":")[0] ?? "", "route.ts"), "utf8");
+      expect(source, key).toContain(`if (caller.kind === "business_action") ${call}`);
+      expect(refusing).not.toContain(key);
     }
     // The handlers known to refuse on their own; a key added here is checked above.
     expect(refusing.sort()).toEqual([
