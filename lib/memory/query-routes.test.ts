@@ -224,4 +224,47 @@ describe("memory query routes", () => {
       }),
     );
   });
+
+  // Each source either narrows to the requested object or is not read at all.
+  const id = "object-1";
+  const direct = (key: string, relatedKey: string) => ({
+    memoryEntry: { [key]: id },
+    commitment: { [relatedKey]: id }, blocker: { [relatedKey]: id },
+  });
+  it.each([
+    ["CONTACT", { ...direct("contactId", "relatedContactId"), meeting: { contacts: { some: { id } } },
+      actionItem: { contactId: id }, approvalTask: { actionItem: { contactId: id } }, emailThread: { contactId: id } }],
+    ["COMPANY", { ...direct("companyId", "relatedCompanyId"), meeting: { companyId: id }, emailThread: { companyId: id } }],
+    ["OPPORTUNITY", { ...direct("opportunityId", "relatedOpportunityId"), meeting: { opportunityId: id },
+      actionItem: { opportunityId: id }, approvalTask: { actionItem: { opportunityId: id } }, emailThread: { opportunityId: id } }],
+    ["MEETING", { ...direct("meetingId", "relatedMeetingId"), meeting: { id },
+      actionItem: { meetingId: id }, approvalTask: { actionItem: { meetingId: id } } }],
+    ...["ACTION_ITEM", "APPROVAL_TASK", "POLICY_RULE", "EMAIL_THREAD"].map((type) => [type, {}] as const),
+  ] as ReadonlyArray<readonly [string, Record<string, object>]>)("keeps a %s timeline to rows of that object", async (objectType, sources) => {
+    const response = await getMemoryTimelineRoute(
+      new Request(`http://localhost/api/memory/timeline?objectType=${objectType}&objectId=${id}`),
+    );
+
+    expect(response.status).toBe(200);
+    const wanted: Record<string, object> = {
+      ...sources,
+      memoryFact: { objectType, objectId: id },
+      memoryCorrection: { memoryFact: { objectType, objectId: id } },
+    };
+    for (const [source, { findMany }] of Object.entries(dbMock)) {
+      if (!wanted[source]) {
+        expect(findMany, source).not.toHaveBeenCalled();
+        continue;
+      }
+      expect(findMany, source).toHaveBeenCalledTimes(1);
+      expect(findMany.mock.calls[0][0].where, source).toMatchObject({ workspaceId: "workspace-1", ...wanted[source] });
+    }
+  });
+
+  it("reads every source of the workspace when no object is requested", async () => {
+    const response = await getMemoryTimelineRoute(new Request("http://localhost/api/memory/timeline"));
+
+    expect(response.status).toBe(200);
+    for (const [source, { findMany }] of Object.entries(dbMock)) expect(findMany, source).toHaveBeenCalledTimes(1);
+  });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   authorizeAutonomousAction,
   authorizeObservation,
+  observationProgramState,
   projectDecisionFollowThroughState,
   validateAutonomyPolicyEnvelope,
   validateEvidenceAnswerPacket,
@@ -531,5 +532,43 @@ describe("Public autonomy boundary", () => {
         request,
       }),
     ).toEqual({ authorized: true, reasons: [], externalReceiptRequired: true });
+  });
+});
+
+describe("observation program state", () => {
+  const now = new Date("2026-07-18T00:00:00.000Z");
+  const day = 86_400_000;
+  const at = (offsetDays: number) => new Date(now.getTime() + offsetDays * day);
+  const state = (status: string, startsAt: Date, expiresAt: Date) =>
+    observationProgramState({ status, startsAt, expiresAt }, now);
+
+  it("is active inside the window, from the start instant on", () => {
+    expect(state("ACTIVE", at(-1), at(1))).toBe("active");
+    expect(state("ACTIVE", now, at(1))).toBe("active");
+  });
+
+  it("is not_started before the start of an ACTIVE program", () => {
+    expect(state("ACTIVE", at(1), at(30))).toBe("not_started");
+    expect(state("ACTIVE", new Date(now.getTime() + 1), at(30))).toBe("not_started");
+  });
+
+  it("is expired at and after the expiry instant, even when it never started", () => {
+    expect(state("ACTIVE", at(-10), now)).toBe("expired");
+    expect(state("ACTIVE", at(-10), at(-1))).toBe("expired");
+    expect(state("ACTIVE", at(1), at(-1))).toBe("expired");
+  });
+
+  it("is revoked for a REVOKED program whatever its window", () => {
+    expect(state("REVOKED", at(-1), at(1))).toBe("revoked");
+    expect(state("REVOKED", at(1), at(30))).toBe("revoked");
+    expect(state("REVOKED", at(-10), at(-1))).toBe("revoked");
+  });
+
+  it("is inactive for any other stored status, before the window is looked at", () => {
+    for (const status of ["DRAFT", "SUSPENDED", "", "active"]) {
+      expect(state(status, at(-1), at(1))).toBe("inactive");
+      expect(state(status, at(1), at(30))).toBe("inactive");
+      expect(state(status, at(-10), at(-1))).toBe("inactive");
+    }
   });
 });

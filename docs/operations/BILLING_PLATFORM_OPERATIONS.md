@@ -52,7 +52,8 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
 - Audit in the same transaction: `BILLING_PLATFORM_OPERATION_DRAFTED | APPLIED | REJECTED` in the reserved and the target workspace,
   plus `BILLING_PAYER_SCOPE_BOUND` or `BILLING_PAYER_MODE_CHANGED` in the target workspace.
 - Idempotency: `operationKey` derives from (ruling, kind, workspace, mode step). The same request replays; the same key with other
-  content refuses `platform_operation_conflict`; the same checker repeating a decision replays. Repeating a mode step already taken
+  content refuses `platform_operation_conflict`. The same checker can replay a decision. For `price_publish`, the review evidence
+  reference must also match the original approval or rejection. Repeating a mode step already taken
   under one ruling replays it; if the mode has moved since, the draft and the checker's replay refuse `platform_operation_stale_replay` (E1b), so a second identical
   step (e.g. a second rollback) needs a new ruling reference. A rejected operation likewise needs a new reference to be drafted again.
 
@@ -62,12 +63,24 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
   effectiveFrom, effectiveUntil, approvalRef, priceLabel }`: approval appends that version through the S3-a
   `publishPriceVersionInTransaction` (actor `SYSTEM:platform-op:<operation id>`, filed under the reserved workspace). Amounts are decimal
   strings, times ISO-8601 UTC. A zero numerator refuses `price_zero_refused` (reserve would refuse it as `grant_charge_zero`). Versions stay
-  append-only; same content replays, other content `price_version_conflict`.
-- `priceLabel` is a closed set that is part of the reviewed content; today only `planning_estimate_not_a_quote`, printed as
-  **「规划试算价，不作为报价」**; the owner ruling behind the price is carried by the list's ASCII `approvalRef`, not by code. The owner-chosen price is 财模规划价 0.35 元/分钟 = `unitPriceFenNumerator "35"`,
-  `unitPriceDenominator "1"`, `meterUnit "minute"`, `billingEventRef "service-billing-event-v1:robot_call_minute"`. These literals are the
-  observer's provisional names and **must equal the Pack E4 event list** (`service-billing-event-v1`) before use; a mismatch makes quote
-  find no grant (`grant_not_active`). `approvalRef` is ASCII, e.g. `<ruling ref>:planning-estimate-not-a-quote`.
+  append-only. Replay the original operation for the same version. A different issuing operation cannot replace an approved
+  version (`price_version_conflict`). Reusing a draft key with changed price terms or a different label fails even in preview
+  (`platform_operation_conflict`).
+- `priceLabel` has two reviewed values. `planning_estimate_not_a_quote` stays **「规划试算价，不作为报价」** even after review.
+  `approved_billing_price` requests a **正式计费价**. A draft, a label, an amount or an ASCII approval reference alone cannot establish it.
+  Use a new version. Operators must verify that a fresh ruling authorizes formal billing. Record the price approval in
+  `approvalRef`, the list decision in `evidenceRef` and the independent check in `--review-evidence-ref`.
+  Core records these references and requires a separate review for each version. It cannot verify the documents or tell
+  whether a repeated reference covers a new version.
+- 从试算价改为正式价时，运营须核实新的正式计费裁定，分别记录发价、清单和复核依据。系统允许不同版本引用相同编号，
+  不核验材料真伪或授权范围，复用编号也不会继承原审批。缺少明确的正式定价授权时不要制单或批准。
+- 同一笔发价复核重试时，须使用原复核人、原决定和原 `--review-evidence-ref`。仅更换复核依据会返回
+  `platform_operation_conflict`，原记录保持不变。批准或拒绝的执行回执和重放回执均返回已保存的 `reviewEvidenceRef`。
+- 正式价须由平台财务制单、另一位复核通过。按产品追加版本，沿用首个正式版本的计费事件和单位。
+  生效期按 UTC 左闭右开，同一产品的正式价不得重叠。相邻区间可以衔接，试算价不占正式价区间。
+  复核时已到期的正式价拒绝发布，复核前发生的用量不能追溯套用新价。到期时间为 `null` 表示无截止时间，会挡住后续重叠版本，调价前请明确截止时间。
+  审批拒绝或校验失败不会发价。校验失败的草稿仍待处理，复核人拒绝后，按新的裁定编号重新制单。
+  价格回查见[价格版本契约](BILLING_PRICE_GRANTS.md)。发价本身不授予消费权限，也不改变任何账户模式。
 - `spend_grant { workspaceId, productCode, priceVersion, validFrom, validUntil, perChargeLimitFen, dailyLimitFen, monthlyLimitFen }`:
   approval runs the S3-a service steps create (disabled) -> `set_limits` -> `activate` under the `platform_checker` authority (the active
   checker grant is re-checked inside `price-grants.ts`; customer OWNER/BILLING_ADMIN paths are unchanged), each audited in the workspace.
@@ -105,13 +118,15 @@ The roster is supplied by operations from the owner ruling; nothing in code name
               { "kind": "billing_mode", "workspaceId": "<workspace id>", "fromMode": "off", "toMode": "enforce" }] }
 ```
 
-A price list entry (one per product version; approve it before the grants that use it, e.g. earlier in the same list):
+A synthetic price-only list for the existing draft and review commands. Match the event, unit and acceptance rule to the meter before approval.
 
 ```json
-{ "kind": "price_publish", "productCode": "robot-call-minute", "version": 1,
-  "billingEventRef": "service-billing-event-v1:robot_call_minute", "meterUnit": "minute", "acceptanceRef": "<acceptance ref>",
-  "unitPriceFenNumerator": "35", "unitPriceDenominator": "1", "effectiveFrom": "<ISO UTC>", "effectiveUntil": null,
-  "approvalRef": "<ruling ref>:planning-estimate-not-a-quote", "priceLabel": "planning_estimate_not_a_quote" }
+{ "evidenceRef": "decision:synthetic", "entries": [
+  { "kind": "price_publish", "productCode": "synthetic.parse", "version": 1,
+    "billingEventRef": "event:parsed", "meterUnit": "document", "acceptanceRef": "acceptance:readable",
+    "unitPriceFenNumerator": "17", "unitPriceDenominator": "2", "effectiveFrom": "2030-01-01T00:00:00.000Z",
+    "effectiveUntil": "2030-02-01T00:00:00.000Z", "approvalRef": "approval:example", "priceLabel": "approved_billing_price" }
+] }
 ```
 
 1. Dry run (default, read-only): `npm run billing:platform-ops -- --command=draft --list-file=list.json --actor-user-id=<maker>`
@@ -124,6 +139,29 @@ A price list entry (one per product version; approve it before the grants that u
 - One transaction per entry in file order; stops at the first refusal (`stoppedAt`); re-running the same list resumes (committed entries
   replay; take the new `planSha`). Put at most **one mode step per workspace** in a list: a second step for the same workspace only
   drafts after the first is approved, and replays of earlier steps refuse once the mode has moved on. A changed list has a new sha and is dry-run again. Fields are closed, refs ASCII; output carries ids, states and codes only.
+
+## Recalculate one line / 单条用量回查
+
+An active platform finance maker or checker can use the same CLI with the original evidence reference and **one** approved
+`price_publish` entry. Supply the metering instant and positive whole units. The example uses synthetic data.
+
+```bash
+npm run billing:platform-ops -- --command=price-check --list-file=list.json --actor-user-id="$PLATFORM_ACTOR_ID" \
+  --at=2030-01-02T00:00:00.000Z --quantity=3
+```
+
+此命令只读，拒绝 `--apply`。上例按每份 17/2 分、3 份整行四舍五入得 26 分。核对回执里的 `priceVersionId`、
+`priceContentHash`、`operationId`、`approvalRef`、`reviewEvidenceRef` 和 `chargeFen`。已到期版本可按原有效期回查。
+回查先核对原版本 ID 和价格摘要，再计算金额。错用另一版本的计量时间时，即使按该版本计算会越界，也会先返回
+`price_version_mismatch`。价格、版本或审批清单不匹配时，先查原记录，不能改用最新价。回查结果仅说明给定时间和数量的计价，不证明用量已发生或已结算。
+
+| Refusal | What to check |
+| --- | --- |
+| `price_approval_required` | Locate the applied decision and both evidence references. An estimate needs a separate approval and version. |
+| `price_version_not_effective` | Check the metering instant against the effective window and the approval time. |
+| `price_window_overlap` | Check existing approved windows for this product. A new interval can start exactly at the prior end. |
+| `price_meter_mismatch` | Verify the event identifier and meter unit against the product. No unit conversion is inferred. |
+| `price_version_mismatch` | Check the original version and digest for this line before recalculating. |
 
 ## Verification and rollback / 验证与回滚
 

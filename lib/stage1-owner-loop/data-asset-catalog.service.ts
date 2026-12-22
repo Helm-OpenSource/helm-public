@@ -1,5 +1,7 @@
 import "server-only";
 
+import { createHash } from "node:crypto";
+
 import {
   ActorType,
   type DataAssetCatalogEntry as StoredDataAssetCatalogEntry,
@@ -507,12 +509,169 @@ async function assertActiveOwnerInTransaction(
   }
 }
 
+type InventoryConfirmationInput = {
+  workspaceId: string;
+  assetId: string;
+  expectedVersion: number;
+  reason: string;
+  evidenceRefs: string[];
+  actorName: string;
+  actorUserId: string;
+  english?: boolean;
+};
+
+/**
+ * Moves ONE asset between `inventoried` and `confirmed`. Only an ACTIVE
+ * workspace OWNER may do it, re-checked inside the transaction after the row
+ * lock. There is deliberately no batch form.
+ *
+ * The asset `version` is NOT incremented. Stage receipts chain on it (the
+ * initialization receipt's resultingVersion must equal the asset version), so
+ * bumping it would make an initialized asset's receipts unresolvable. Under
+ * the row lock the caller's `expectedVersion` must equal the stored version
+ * (no stage change since its read) and the asset must be in the transition's
+ * source state; of two concurrent identical transitions one lands and the
+ * other is refused. A repeat of a transition that already landed (same
+ * asset, same version) writes nothing and is refused with
+ * `asset_already_confirmed` or `asset_not_confirmed`, so a retry after a lost
+ * response is safe. What this cannot detect is confirm -> withdraw -> confirm
+ * between a caller's read and its write (ABA); every transition is audited
+ * with actor, both states, the version and the database time taken under the
+ * lock, so the sequence can be reconstructed. The audit keeps only the
+ * reason's length and the evidence refs' count and SHA-256: both are
+ * free-form and may carry personal data, and no business record keeps them.
+ *
+ * Model egress needs no version change to notice a withdrawal: a claim
+ * recomputes the asset's binding, which carries `inventoryStatus: confirmed`,
+ * and refuses while it no longer matches the decision. The same ABA applies
+ * there: once the asset is confirmed again at the same version, a decision
+ * bound before the withdrawal matches again.
+ */
+async function transitionInventoryConfirmation(
+  input: InventoryConfirmationInput & {
+    from: "INVENTORIED" | "CONFIRMED";
+    to: "INVENTORIED" | "CONFIRMED";
+  },
+): Promise<StoredDataAssetCatalogEntry> {
+  const actorUserId = await assertPolicyAccess(input);
+  const reason = input.reason.trim();
+  const evidenceRefs = uniqueNonEmpty(input.evidenceRefs);
+  const errors: string[] = [];
+  if (!reason) errors.push("inventory_confirmation_reason_required");
+  if (evidenceRefs.length === 0) {
+    errors.push("inventory_confirmation_evidence_required");
+  }
+  if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1) {
+    errors.push("expected_version_invalid");
+  }
+  if (errors.length > 0) throw new DataAssetCatalogContractError(errors);
+
+  return runWithWriteConflictRetry(() =>
+    db.$transaction(async (tx) => {
+      await lockCatalogEntryRow(tx, {
+        workspaceId: input.workspaceId,
+        assetId: input.assetId,
+      });
+      await assertActiveOwnerInTransaction(tx, {
+        workspaceId: input.workspaceId,
+        actorUserId,
+      });
+      // Database time, read under the lock, so the audit order matches the
+      // order in which transitions on this row were serialized.
+      const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+      const stored = await tx.dataAssetCatalogEntry.findFirst({
+        where: { id: input.assetId, workspaceId: input.workspaceId },
+      });
+      if (!stored) {
+        throw new DataAssetCatalogTransitionError(["asset_not_found"]);
+      }
+      if (stored.version !== input.expectedVersion) {
+        throw new DataAssetCatalogConflictError(["asset_version_conflict"]);
+      }
+      if (stored.inventoryStatus !== input.from) {
+        throw new DataAssetCatalogTransitionError([
+          input.to === "CONFIRMED"
+            ? stored.inventoryStatus === "CONFIRMED"
+              ? "asset_already_confirmed"
+              : "asset_not_inventoried"
+            : "asset_not_confirmed",
+        ]);
+      }
+      assertValidEntry({
+        ...toContract(stored),
+        inventoryStatus: input.to === "CONFIRMED" ? "confirmed" : "inventoried",
+      });
+      // The row lock is held and version and state were checked under it;
+      // the workspace stays in the write condition as well.
+      const entry = await tx.dataAssetCatalogEntry.update({
+        where: { id: stored.id, workspaceId: input.workspaceId },
+        data: { inventoryStatus: input.to },
+      });
+      const confirming = input.to === "CONFIRMED";
+      await writeAuditLog(
+        {
+          workspaceId: input.workspaceId,
+          userId: actorUserId,
+          actor: input.actorName,
+          actorType: ActorType.USER,
+          actionType: confirming
+            ? "DATA_ASSET_INVENTORY_CONFIRMED"
+            : "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN",
+          targetType: "DataAssetCatalogEntry",
+          targetId: input.assetId,
+          summary: input.english
+            ? confirming
+              ? "Owner confirmed the inventoried data asset"
+              : "Owner withdrew the data asset's inventory confirmation"
+            : confirming
+              ? "一把手已确认该数据资产的盘点"
+              : "一把手已撤回该数据资产的盘点确认",
+          // Free text and evidence refs may carry personal data. The audit keeps the reason's length
+          // only (an unkeyed digest of short text can be guessed back) and the refs' count and digest.
+          payload: {
+            reasonLength: reason.length,
+            evidenceRefCount: evidenceRefs.length,
+            evidenceRefsSha256: createHash("sha256")
+              .update(JSON.stringify([...evidenceRefs].sort()), "utf8")
+              .digest("hex"),
+            previousInventoryStatus: input.from,
+            inventoryStatus: input.to,
+            version: stored.version,
+            transitionedAt: clock.now.toISOString(),
+          },
+        },
+        { client: tx },
+      );
+      return entry;
+    }),
+  );
+}
+
+/** OWNER confirms one inventoried asset (`inventoried` -> `confirmed`). */
+export function confirmDataAssetInventory(input: InventoryConfirmationInput) {
+  return transitionInventoryConfirmation({
+    ...input,
+    from: "INVENTORIED",
+    to: "CONFIRMED",
+  });
+}
+
+/** OWNER withdraws one asset's confirmation (`confirmed` -> `inventoried`). */
+export function withdrawDataAssetInventoryConfirmation(
+  input: InventoryConfirmationInput,
+) {
+  return transitionInventoryConfirmation({
+    ...input,
+    from: "CONFIRMED",
+    to: "INVENTORIED",
+  });
+}
+
 /**
  * Read-only: one asset's inventory status and version, for the controlled
  * CLI. Same authority as the operator console: an ACTIVE workspace OWNER,
  * re-checked in the read transaction. An asset of another workspace reads
- * exactly like a missing one. Core offers no governed write of `confirmed`
- * yet: the owner confirmation and withdrawal entry points are deferred.
+ * exactly like a missing one.
  */
 export async function readDataAssetInventoryConfirmation(input: {
   workspaceId: string;

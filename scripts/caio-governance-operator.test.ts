@@ -12,13 +12,14 @@ const dir = mkdtempSync(path.join(tmpdir(), "caio-governance-cli-"));
 const inputFile = path.join(dir, "input.json");
 writeFileSync(inputFile, JSON.stringify({}));
 
-function cli(args: string[], env: Record<string, string> = {}) {
+function cli(args: string[], env: Record<string, string> = {}, input?: string) {
   const run = spawnSync(process.execPath, [
     "--import", "tsx", "--import", "./scripts/node-hooks/allow-server-only.mjs", "scripts/caio-governance-operator.ts", ...args,
   ], {
     cwd: process.cwd(),
     encoding: "utf8",
     timeout: 60_000,
+    input,
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", DATABASE_URL: UNREACHABLE, ...env },
   });
   return { status: run.status, stdout: run.stdout, stderr: run.stderr };
@@ -103,11 +104,33 @@ describe("caio governance CLI output", () => {
     expectNoLeak(run.stderr);
   }, 90_000);
 
+  it("reads a write's input from stdin, so the reason never sits in the arguments, and never echoes it", () => {
+    const writeArgs = ["--operation=confirmCatalogInventory", "--workspace-id=workspace-1", "--actor-user-id=user-1",
+      "--input-file=/dev/stdin", "--apply", "--json"];
+    const input = JSON.stringify({ assetId: "asset-1", expectedVersion: 1, reason: "stdin-only reason", evidenceRefs: ["evidence:stdin"] });
+    // Valid JSON on stdin: the run gets as far as the database, which is unreachable here.
+    const reached = cli(writeArgs, { NODE_ENV: "development" }, input);
+    expect(reached.status).toBe(1);
+    expect(JSON.parse(reached.stdout)).toEqual({ operation: "confirmCatalogInventory", applied: false, ok: false, code: "unavailable" });
+    expect(reached.stderr).toBe("");
+    expectNoLeak(reached.stdout);
+    // Not JSON on stdin: refused before any database access, without echoing what was sent.
+    const garbled = cli(writeArgs, { NODE_ENV: "development" }, "stdin-only reason, not JSON");
+    expect(garbled.status).toBe(1);
+    expect(JSON.parse(garbled.stdout)).toEqual({
+      operation: "confirmCatalogInventory", applied: false, ok: false, code: "input_invalid", reason: "input_file_unreadable_or_not_json",
+    });
+    for (const run of [reached, garbled]) expect(run.stdout).not.toContain("stdin-only");
+  }, 90_000);
+
   it("prints help offline", () => {
     const run = cli(["--help"]);
     expect(run.status).toBe(0);
     expect(run.stdout).toContain("readObservationPrograms");
     expect(run.stdout).toContain("readAssetInventoryConfirmation");
+    expect(run.stdout).toContain("confirmCatalogInventory");
+    expect(run.stdout).toContain("withdrawCatalogInventoryConfirmation");
+    expect(run.stdout).toContain("renewObservationProgram");
     expect(run.stderr).toBe("");
   }, 90_000);
 });

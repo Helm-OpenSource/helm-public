@@ -1,5 +1,6 @@
 import { Prisma, WorkspaceRole } from "@prisma/client";
 import {
+  auditedBusinessActionRead,
   businessActionNotFound,
   businessActionUnavailable,
   refuseBusinessActionRole,
@@ -26,8 +27,7 @@ export async function GET(request: Request) {
       if (member.kind === "refused") return member.response;
       if (member.kind === "browser") return businessActionNotFound();
       if (member.membership.role !== WorkspaceRole.OWNER && member.membership.role !== WorkspaceRole.ADMIN) return member;
-      const data = await getPlayerCoachQueueReferences(client, member.workspace.id);
-      return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+      return auditedBusinessActionRead(member, () => getPlayerCoachQueueReferences(client, member.workspace.id), undefined, client);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     return result instanceof Response ? result : refuseBusinessActionRole(result);
   } catch {

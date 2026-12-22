@@ -15,21 +15,13 @@ vi.mock("@/lib/ai-device/device-clock", async (importOriginal) => {
 // Call counters around the real session functions and the real read services.
 vi.mock("@/lib/audit", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/audit")>();
-  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog), insertAuditLog: vi.fn(actual.insertAuditLog) };
 });
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
   return { ...actual, requireCurrentUser: vi.fn(actual.requireCurrentUser), getCurrentWorkspace: vi.fn(actual.getCurrentWorkspace),
     getCurrentWorkspaceSession: vi.fn(actual.getCurrentWorkspaceSession),
     getCurrentWorkspaceSessionOrNull: vi.fn(actual.getCurrentWorkspaceSessionOrNull) };
-});
-vi.mock("@/lib/memory/blocker.service", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memory/blocker.service")>();
-  return { ...actual, getBlockers: vi.fn(actual.getBlockers) };
-});
-vi.mock("@/lib/memory/commitment.service", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/memory/commitment.service")>();
-  return { ...actual, getCommitments: vi.fn(actual.getCommitments) };
 });
 vi.mock("@/lib/helm-v2/runtime-upgrade", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/helm-v2/runtime-upgrade")>();
@@ -62,8 +54,6 @@ import { POST as createMeetingCommitment } from "@/app/api/meetings/[id]/commitm
 import { GET as meetingResult } from "@/app/api/meetings/[id]/memory-result/route";
 import { refreshEvolutionState } from "@/lib/evolution/pattern-detection.service";
 import { createMeetingMemoryFromBrowser, readMeetingMemoryFromBrowser } from "@/lib/memory/meeting-memory-write";
-import { GET as blockersRoute } from "@/app/api/blockers/route";
-import { GET as commitmentsRoute } from "@/app/api/commitments/route";
 import { GET as cacheHealthRoute } from "@/app/api/helm-v2/runtime/cache-health/route";
 import { GET as consolidationJobsRoute } from "@/app/api/helm-v2/runtime/consolidation/jobs/route";
 import { GET as briefGenerationResult, POST as generateBrief } from "@/app/api/helm-v2/runtime/problem-spaces/[id]/brief/generate/route";
@@ -75,7 +65,7 @@ import { GET as readPromotion, POST as runPromotion } from "@/app/api/helm-v2/ru
 import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { aiDeviceNow } from "@/lib/ai-device/device-clock";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspace, getCurrentWorkspaceSession, getCurrentWorkspaceSessionOrNull, requireCurrentUser } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { PROBLEM_SPACE_BRIEF_REVISION_HEADER } from "@/lib/helm-v2/problem-space-brief-generation";
@@ -90,8 +80,6 @@ import {
   listTerminalRuntimeJobsForWorkspace,
   readProblemSpaceEdgeBrief,
 } from "@/lib/helm-v2/runtime-upgrade";
-import { getBlockers } from "@/lib/memory/blocker.service";
-import { getCommitments } from "@/lib/memory/commitment.service";
 import { describeOperatorReadRoutes } from "./business-action-read-routes.mysql-test-harness";
 import {
   addBusinessMember, businessRequest, claimBusinessAccessToken, createBusinessWorkspace,
@@ -131,9 +119,6 @@ const jobReads = runtimeJobRoutes.map(({ kind, key, capability, path, get, reach
 describeOperatorReadRoutes("operator terminal on the workspace list read routes", {
   website: { requireCurrentUser: vi.mocked(requireCurrentUser), getCurrentWorkspace: vi.mocked(getCurrentWorkspace) },
   async seed(workspaceId, marker, suffix) {
-    const source = { sourceType: "MEETING_NOTE", sourceId: "fixture" } as const;
-    await db.blocker.create({ data: { workspaceId, title: `Blocker ${marker}`, blockerType: "fixture", blockerText: "fixture", ...source } });
-    await db.commitment.create({ data: { workspaceId, title: `Commitment ${marker}`, commitmentText: "fixture", ...source } });
     await db.promptCacheTelemetry.create({ data: {
       workspaceId, cacheKey: `cache-${marker}-${suffix}`, promptLabel: "fixture", cacheStatus: "hit",
       tokensBefore: 10_000, tokensAfter: 10_000 - tokensSaved[marker], tokensSaved: tokensSaved[marker],
@@ -164,10 +149,6 @@ describeOperatorReadRoutes("operator terminal on the workspace list read routes"
     return null;
   },
   routes: [
-    { key: "blockers:GET", capability: "platform.blocker.list", path: () => "/api/blockers",
-      get: (request) => blockersRoute(request), reached: vi.mocked(getBlockers) },
-    { key: "commitments:GET", capability: "platform.commitment.list", path: () => "/api/commitments",
-      get: (request) => commitmentsRoute(request), reached: vi.mocked(getCommitments) },
     { key: "helm-v2/runtime/cache-health:GET", capability: "platform.runtime-cache.health", path: () => "/api/helm-v2/runtime/cache-health",
       get: (request) => cacheHealthRoute(request), reached: vi.mocked(getRuntimeCacheHealth),
       shows: (marker) => `"tokensSaved":${tokensSaved[marker]}` },
@@ -992,15 +973,19 @@ const promotionScopes = ["platform.runtime-memory.promote-meeting", "platform.ru
     expect(await db.memoryPromotion.count({ where: { workspaceId } })).toBe(2);
     expect(await db.runtimeEvent.count({ where: { workspaceId, eventType: "memory-promotion.approved" } })).toBe(1);
     expect(await db.auditLog.count({ where: { workspaceId, actionType: "MEETING_MEMORY_PROMOTION_METRICS_FINALIZED" } })).toBe(1);
-    audit.mockImplementation(async (data, options) => {
+    // The read audit inside the read's transaction goes through the insert-only path.
+    const readAudit = vi.mocked(insertAuditLog);
+    const originalReadAudit = readAudit.getMockImplementation()!;
+    readAudit.mockImplementation(async (data, options) => {
       if (data.actionType === "BUSINESS_ACTION_READ_SUCCEEDED") throw new Error("Fixture read-audit interruption");
-      return originalAudit(data, options);
+      return originalReadAudit(data, options);
     });
     try {
       const reply = await get(selected.id, key);
       expect([reply.status, await reply.json()]).toEqual([503, { error: { code: "temporarily_unavailable" } }]);
+      expect(readAudit).toHaveBeenCalledWith(expect.objectContaining({ actionType: "BUSINESS_ACTION_READ_SUCCEEDED" }), expect.anything());
     } finally {
-      audit.mockImplementation(originalAudit);
+      readAudit.mockImplementation(originalReadAudit);
     }
     expect(await db.auditLog.count({ where: { workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED" } })).toBe(1);
   });

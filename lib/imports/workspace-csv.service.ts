@@ -4,8 +4,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ActorType, ImportJobStatus, ImportMatchStatus, ImportSourceType, Prisma, UsageType } from "@prisma/client";
 import {
-  businessActionNotFound, CONTACT_CSV_CAPABILITIES, MEETING_CSV_CAPABILITIES, MEETING_CSV_ROUTES, OPPORTUNITY_CSV_CAPABILITIES,
-  refuseBusinessActionRole, resolveBusinessActionCaller, resolveDedicatedMeetingCaller,
+  auditedBusinessActionRead, businessActionNotFound, CONTACT_CSV_CAPABILITIES, MEETING_CSV_CAPABILITIES, MEETING_CSV_ROUTES,
+  OPPORTUNITY_CSV_CAPABILITIES, refuseBusinessActionRole, resolveBusinessActionCaller, resolveDedicatedMeetingCaller,
   type BusinessActionRouteCaller, type DedicatedMeetingRefusalAudit,
 } from "@/lib/ai-device/business-action-caller";
 import { readBusinessActionConfig } from "@/lib/ai-device/business-action-contract";
@@ -1703,7 +1703,8 @@ export async function workspaceCsvTerminal(request: Request, type: DurableCsvTyp
         : await readWorkspaceCsvResult(actor, type, key.data, condition.data);
       // An older server can answer this GET while ignoring an unknown header.
       // The caller may trust this proof only after the digest was checked above.
-      return Response.json(receipt, { headers: condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" } });
+      return auditedBusinessActionRead(caller, async () => receipt, undefined, undefined, (data) =>
+        Response.json(data, { headers: condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" } }));
     }
     const body = await readBody(request);
     if (operation === "preview") {

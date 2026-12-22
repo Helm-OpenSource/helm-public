@@ -817,7 +817,7 @@ jobs:
           LLM_ENABLED: 'false'
         run: npm run test:billing:mysql
 
-      - name: The inflow-repay rollback refuses while repayment rows exist and keeps the kind ENUM, triggers and migration record
+      - name: Revert reconciliation indexes before verifying the inflow-repay rollback refuses on recorded repayments
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
@@ -828,6 +828,10 @@ jobs:
             --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
           state="SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'FundsTransaction' AND COLUMN_NAME = 'kind'; SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN ('FundsAccountProjection', 'CreditFacility') ORDER BY TRIGGER_NAME; SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '20261115120000_billing_inflow_repay'"
           before="$(q -e "${state}")" || exit 1
+          indexes="SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'BillingReservation' AND INDEX_NAME IN ('BillingReservation_workspace_day_time_id_idx', 'BillingReservation_workspace_operation_day_idx')"
+          [ "$(q -N -e "${indexes}")" = 2 ] || exit 1
+          q <prisma/rollback/20261222_rollback_billing_reconciliation_indexes.sql || exit 1
+          [ "$(q -N -e "${indexes}")" = 0 ] || exit 1
           if output="$(q <prisma/rollback/20261115_rollback_billing_inflow_repay.sql 2>&1)"; then
             echo "rollback ran although repayment rows exist" >&2; exit 1
           fi
@@ -987,6 +991,14 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-session-receipt.mysql.test.ts
 
+      - name: Verify operator terminal wallet and top-up order reads against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-billing-read-routes.mysql.test.ts
+
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 
@@ -1069,6 +1081,14 @@ jobs:
           MEMBER_MCP_DATABASE_URL: ${{ env.DATABASE_URL }}
           HELM_EXTERNAL_STANDING_MYSQL_TEST: '1'
         run: npx vitest run lib/ai-device/business-action-external-standing.mysql.test.ts lib/ai-device/business-action-external-connections.mysql.test.ts --config vitest.public.config.ts
+
+      - name: Verify operator terminal memory and recommendation reads against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false lib/ai-device/business-action-memory-read-routes.mysql.test.ts lib/ai-device/business-action-memory-references.mysql.test.ts
 
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
