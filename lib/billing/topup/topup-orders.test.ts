@@ -2,7 +2,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { FundsRefusal, isRetryableFundsConflict, runFundsTransactionWithRetry } from "../funds/funds-journal";
 import { observeAlipayTrade, observeWeChatPayTransaction, yuanToFenExact, type ObservedPayment } from "./provider-observation";
-import { checkTopupAmountFen, createTopupOrder, defineTopupProviderAdapter, nextUnpaidState, verifyTopupCallback } from "./topup-orders";
+import { checkTopupAmountFen, createTopupOrder, defineTopupProviderAdapter, nextUnpaidState, readTopupOrderSnapshot, verifyTopupCallback } from "./topup-orders";
 
 const refs = (mch: string, app: string) => (mch === "mch-1" && app === "app-1" ? { merchantRef: "merchant:a", appRef: "app:a" } : null);
 const ctx = { source: "callback" as const, refs };
@@ -64,6 +64,17 @@ describe("top-up trust boundary", () => {
   it("accepts only whole multiples of 100 yuan with no business cap (owner 2026-11-12), one rule for every provider", () => {
     for (const fen of [10_000, 50_000, 1_000_000_000, 10_000_000_000]) expect(() => checkTopupAmountFen(BigInt(fen))).not.toThrow();
     for (const fen of [10_050, 15_000, 99_999, 1_000_000_001]) expect(() => checkTopupAmountFen(BigInt(fen))).toThrow("topup_amount_not_multiple");
+  });
+});
+
+describe("top-up order snapshot", () => {
+  it("reads in one named REPEATABLE READ transaction, after the references are checked", async () => {
+    const client = { $transaction: vi.fn(async () => "view") };
+    await expect(readTopupOrderSnapshot(db(client), { actorUserId: "u", workspaceId: "w", paymentOrderId: "p" })).resolves.toBe("view");
+    expect(client.$transaction).toHaveBeenCalledExactlyOnceWith(expect.any(Function),
+      expect.objectContaining({ isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }));
+    await expect(readTopupOrderSnapshot(db(client), { actorUserId: "u", workspaceId: "w", paymentOrderId: "" })).rejects.toThrow("topup_input_invalid");
+    expect(client.$transaction).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -165,8 +165,8 @@ export async function readTopupOrderForSession(client: PrismaClient, input: Sess
 /**
  * The same view and the same refusals as readTopupOrderForSession, from one REPEATABLE READ snapshot with no row lock:
  * for an operator terminal that may poll, so it neither waits for nor blocks notify, verify or close on the order and
- * member rows. The order is read before the reader's standing so that both come from the same snapshot; a refused
- * reader still gets topup_forbidden whether or not the order exists. Nothing is written in this transaction.
+ * member rows. Order and standing come from the same snapshot, and the standing is judged first: a refused
+ * reader gets topup_forbidden whether or not the order exists. Nothing is written in this transaction.
  */
 export async function readTopupOrderSnapshot(client: PrismaClient, input: SessionOrderInput) {
   reference(input.actorUserId); reference(input.workspaceId); reference(input.paymentOrderId);
