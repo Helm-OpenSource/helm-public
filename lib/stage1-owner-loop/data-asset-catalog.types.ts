@@ -42,6 +42,38 @@ export const DATA_ASSET_INVENTORY_STATUSES = [
 export type DataAssetInventoryStatus =
   (typeof DATA_ASSET_INVENTORY_STATUSES)[number];
 
+/**
+ * Inventory states in which an asset is in scope. `confirmed` is the stronger
+ * state: the workspace owner confirmed an inventoried asset (its governed
+ * write entry points are deferred; see the requirements doc). Readers that
+ * accept an inventoried asset accept a confirmed one; `excluded` stays out of
+ * scope. Model egress additionally requires `confirmed` on its own.
+ */
+export const DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES = [
+  "inventoried",
+  "confirmed",
+] as const satisfies readonly DataAssetInventoryStatus[];
+
+/** True for an in-scope inventory status in contract form (`inventoried`, `confirmed`). */
+export function isInScopeInventoryStatus(status: string): boolean {
+  return (DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES as readonly string[]).includes(
+    status,
+  );
+}
+
+/** The same in-scope states in stored form, for database filters. */
+export const DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES =
+  DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES.map(
+    (status) => status.toUpperCase() as Uppercase<typeof status>,
+  );
+
+/** True for an in-scope inventory status as stored (`INVENTORIED`, `CONFIRMED`). */
+export function isInScopeStoredInventoryStatus(stored: string): boolean {
+  return (DATA_ASSET_IN_SCOPE_STORED_INVENTORY_STATUSES as readonly string[]).includes(
+    stored,
+  );
+}
+
 export const DATA_ASSET_CLASSIFICATION_STATUSES = [
   "pending",
   "classified",

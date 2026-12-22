@@ -87,7 +87,7 @@ async function loadOwnerLoopRows(
   ] = await Promise.all([
     tx.enterpriseObservationProgram.findMany({
       where: { workspaceId },
-      select: { status: true, startsAt: true, expiresAt: true },
+      select: { id: true, authorizationVersion: true, status: true, startsAt: true, expiresAt: true },
     }),
     tx.observationSource.findMany({
       where: { workspaceId },

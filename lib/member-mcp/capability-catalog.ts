@@ -47,6 +47,8 @@ export const BUSINESS_CAPABILITY_LABELS: Readonly<Record<string, string>> = Obje
   "platform.strategy-suggestion.list": "查看策略建议",
   "platform.support-pack.export-guide": "查看支持包导出指引",
   "platform.support-pack.export-receipt": "查看本人支持包回执",
+  "money.topup-order.query": "查看充值订单",
+  "money.wallet.query": "查看组织钱包与流水",
 });
 
 export const SHARED_CAPABILITY_LABELS = {
@@ -60,6 +62,12 @@ export const SHARED_CAPABILITY_LABELS = {
   "ops.alerts.read": "查看运营告警",
   "cases.material.list": "查看案件材料状态",
   "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
+  "cases.legal-files-online.read": "View online legal case file references and status",
+  "cases.seat-roster.directory": "查看主管坐席目录",
+  "cases.outsource-agency.list": "查看在役委外机构和团队计数",
+  "ops.call-qc.readout": "查看通话质检统计",
+  "imports.template.read": "下载导入模板",
+  "management.funnel.read": "查看经营漏斗汇总",
 } as const;
 
 export type CapabilityCatalogEntry = {

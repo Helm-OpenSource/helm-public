@@ -7,6 +7,7 @@ import { POST as previewRoute } from "@/app/api/imports/csv/contacts/preview/rou
 import { contactCsvBrowserStateAction, previewCsvImportAction, runCsvImportAction } from "@/features/imports/actions";
 import { getCrmImportData, getImportJobDetail } from "@/features/imports/queries";
 import { getSettingsData } from "@/features/settings/queries";
+import { writeAuditLog } from "@/lib/audit";
 import { getCurrentWorkspaceSession, getSessionId } from "@/lib/auth/session";
 import { db } from "@/lib/db";
 import { addBusinessMember, claimBusinessAccessToken, createBusinessWorkspace, databaseNow, enableBusinessActionChannel,
@@ -15,6 +16,10 @@ import { rerunImportWarmup } from "@/lib/imports/crm-entry.service";
 import { CONTACT_CSV_CAPABILITIES, CONTACT_CSV_ROUTES } from "@/lib/ai-device/business-action-caller";
 
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("@/lib/audit", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+});
 vi.mock("@/lib/auth/session", async importOriginal => {
   const sessionModule = await importOriginal<typeof import("@/lib/auth/session")>();
   return {
@@ -58,6 +63,7 @@ const read = (credential: string, operationKey: string) =>
   let member: FixtureMember;
   let admin: FixtureMember;
   let credential: string;
+  let credentialConnection: string;
   let secondary: string;
   let nonAdmin: string;
   let seat: string;
@@ -79,7 +85,7 @@ const read = (credential: string, operationKey: string) =>
     member = await addBusinessMember(workspaceId, email("member"), WorkspaceRole.MEMBER, now);
     const outsider = await addBusinessMember(anotherWorkspace, email("other-admin"), WorkspaceRole.ADMIN, now);
     const otherOwner = await addBusinessMember(anotherWorkspace, email("other-owner"), WorkspaceRole.OWNER, now);
-    credential = (await claimBusinessAccessToken(admin, owner, capabilities, now)).accessToken;
+    ({ accessToken: credential, connectionId: credentialConnection } = await claimBusinessAccessToken(admin, owner, capabilities, now));
     secondary = (await claimBusinessAccessToken(owner, admin, capabilities, now)).accessToken;
     nonAdmin = (await claimBusinessAccessToken(operator, owner, capabilities, now)).accessToken;
     seat = (await claimBusinessAccessToken(member, owner, capabilities, now)).accessToken;
@@ -197,6 +203,71 @@ const read = (credential: string, operationKey: string) =>
     } finally {
       await db.membership.update({ where: { id: admin.membershipId }, data: { role: "ADMIN" } });
     }
+  }, 60_000);
+
+  it("audits each successful terminal result read before answering, apart from the import's own records", async () => {
+    const readAudits = async () => (await db.auditLog.findMany({
+      where: { workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetId: credentialConnection },
+      select: { id: true, userId: true, actorType: true, targetType: true, summary: true, payload: true,
+        sourcePage: true, relatedObjectType: true, relatedObjectId: true },
+    })).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
+    const expectedRow = {
+      userId: admin.actor.userId, actorType: "USER", targetType: "MemberAgentConnection", summary: "业务操作终端读取",
+      payload: { route: CONTACT_CSV_ROUTES.result, capability: CONTACT_CSV_CAPABILITIES.result },
+      sourcePage: null, relatedObjectType: null, relatedObjectId: null,
+    };
+    const operationKey = "audit-" + randomUUID();
+    const csvText = `name,email\nAudited fixture ${suffix},${email("audited")}`;
+    const digest = (await (await post(credential, { csvText }, true)).json()).contentHash;
+    const command = { csvText, operationKey, expectedHash: digest };
+    const applied = await post(credential, command);
+    expect(applied.status).toBe(200);
+    const receipt = await applied.json();
+    const job = await db.importJob.findFirstOrThrow({ where: { workspaceId, operationKey }, select: { id: true } });
+    const importRecords = () => Promise.all([
+      db.importJob.count({ where: { workspaceId } }), db.importItem.count({ where: { importJobId: job.id } }),
+      db.usageLedger.count({ where: { workspaceId, usageType: "CRM_IMPORT" } }),
+      db.auditLog.count({ where: { workspaceId, targetId: job.id } }), db.eventLog.count({ where: { workspaceId, targetId: job.id } }),
+    ]);
+    const before = await readAudits();
+    const records = await importRecords();
+    expect(records[3]).toBe(1);
+
+    const ordinary = await read(credential, operationKey);
+    expect([ordinary.status, ordinary.headers.get("cache-control"), ordinary.headers.get("x-import-hash-verified")])
+      .toEqual([200, "no-store", null]);
+    expect(await ordinary.json()).toEqual(receipt);
+    const verified = await resultRoute(new Request(url + `?operationKey=${encodeURIComponent(operationKey)}`,
+      { headers: { ...headers(credential), "X-Import-Expected-Hash": digest } }));
+    expect([verified.status, verified.headers.get("x-import-hash-verified")]).toEqual([200, "1"]);
+    expect(await verified.json()).toEqual(receipt);
+    // Missing, malformed, conflicting and refused reads keep their answers and leave no read audit.
+    expect((await read(credential, "audit-" + randomUUID())).status).toBe(404);
+    expect((await read(credential, "")).status).toBe(400);
+    const conflicting = await resultRoute(new Request(url + `?operationKey=${encodeURIComponent(operationKey)}`,
+      { headers: { ...headers(credential), "X-Import-Expected-Hash": "f".repeat(64) } }));
+    expect([conflicting.status, await conflicting.json()]).toEqual([409, { error: { code: "operation_conflict" } }]);
+    expect((await read(nonAdmin, operationKey)).status).toBe(403);
+
+    const added = (await readAudits()).filter(({ id }) => !before.some(row => row.id === id));
+    expect(added.map(({ id: _id, ...row }) => row)).toEqual([expectedRow, expectedRow]);
+    for (const value of [operationKey, digest, job.id, csvText, `Audited fixture ${suffix}`]) {
+      expect(JSON.stringify(added)).not.toContain(value);
+    }
+    // The read audit rows are not import records: a replay answers as before and records nothing new.
+    expect(await importRecords()).toEqual(records);
+    const replayed = await post(credential, command);
+    expect([replayed.status, await replayed.json()]).toEqual([200, receipt]);
+    expect(await importRecords()).toEqual(records);
+    expect(await db.auditLog.count({ where: { workspaceId, actionType: "CSV_IMPORT_COMPLETED", targetId: job.id } })).toBe(1);
+
+    // Without its audit row the read answers the closed 503 and carries no receipt.
+    vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error("Fixture audit failure"));
+    const unaudited = await read(credential, operationKey);
+    expect([unaudited.status, unaudited.headers.get("cache-control"), unaudited.headers.get("x-import-hash-verified"),
+      await unaudited.text()]).toEqual([503, "no-store", null, JSON.stringify({ error: { code: "temporarily_unavailable" } })]);
+    expect((await readAudits()).length).toBe(before.length + 2);
+    expect(await importRecords()).toEqual(records);
   }, 60_000);
 
   it("preserves the existing website's operator permission and requires a live authenticated subject", async () => {

@@ -203,6 +203,60 @@ describe("summarizeOperationResult", () => {
     expect(summarizeOperationResult({ programId: "p1", sourceId: "src1", status: "active" }))
       .toEqual({ programId: "p1", sourceId: "src1", status: "active" });
   });
+
+  it("returns a program's expiry as an ISO string, and summarizes each listed row with the same whitelist", () => {
+    expect(summarizeOperationResult({ id: "p1", status: "ACTIVE", expiresAt: new Date("2027-01-01T00:00:00.000Z"), purpose: "private" }))
+      .toEqual({ id: "p1", status: "ACTIVE", expiresAt: "2027-01-01T00:00:00.000Z" });
+    expect(summarizeOperationResult({ expiresAt: new Date(Number.NaN) })).toEqual({});
+    expect(summarizeOperationResult({ items: [{ programId: "p1", state: "expired", reason: "private" }, "skip", null] }))
+      .toEqual({ itemCount: 3, totalCount: 3, truncated: false, "items.0.programId": "p1", "items.0.state": "expired" });
+    const many = summarizeOperationResult({ items: Array.from({ length: 60 }, (_, index) => ({ programId: `p${index}` })) });
+    expect(many.itemCount).toBe(50);
+    expect(many).not.toHaveProperty("items.50.programId");
+    // Cut by the summary itself: the rows left out are still counted and flagged.
+    expect(many).toMatchObject({ totalCount: 60, truncated: true });
+  });
+
+  it("lets expiresAt out as the only timestamp, in rows, wrappers and at the top, and drops every other Date", () => {
+    const expiry = new Date("2027-01-01T00:00:00.000Z");
+    const other = new Date("2026-01-01T00:00:00.000Z");
+    expect(summarizeOperationResult({
+      programId: "p1", expiresAt: expiry, startsAt: other, createdAt: other, revokedAt: other,
+      // A whitelisted name carrying a Date that is not expiresAt stays out too.
+      id: other, status: other,
+    })).toEqual({ programId: "p1", expiresAt: "2027-01-01T00:00:00.000Z" });
+    expect(summarizeOperationResult({ program: { id: "p1", expiresAt: expiry, startsAt: other } }))
+      .toEqual({ "program.id": "p1", "program.expiresAt": "2027-01-01T00:00:00.000Z" });
+    expect(summarizeOperationResult({ items: [{ programId: "p1", expiresAt: expiry, startsAt: other }, { programId: "p2", expiresAt: new Date(Number.NaN) }] }))
+      .toEqual({
+        itemCount: 2, totalCount: 2, truncated: false,
+        "items.0.programId": "p1", "items.0.expiresAt": "2027-01-01T00:00:00.000Z",
+        "items.1.programId": "p2",
+      });
+    // A string or null expiresAt passes as the scalar it is.
+    expect(summarizeOperationResult({ expiresAt: null })).toEqual({ expiresAt: null });
+  });
+
+  it("carries the service's total and truncation next to a listing", () => {
+    const rows = [{ programId: "p1" }, { programId: "p2" }];
+    expect(summarizeOperationResult({ items: rows, totalCount: 75, truncated: true }))
+      .toMatchObject({ itemCount: 2, totalCount: 75, truncated: true });
+    expect(summarizeOperationResult({ items: rows, totalCount: 2, truncated: false }))
+      .toMatchObject({ itemCount: 2, totalCount: 2, truncated: false });
+    // A total the service did not report, or one smaller than the rows it sent, is not trusted.
+    for (const totalCount of [undefined, 1, -1, 2.5, "75", Number.NaN]) {
+      expect(summarizeOperationResult({ items: rows, totalCount })).toMatchObject({ itemCount: 2, totalCount: 2, truncated: false });
+    }
+    // A total above the rows marks truncation even without the service flag.
+    expect(summarizeOperationResult({ items: rows, totalCount: 3 })).toMatchObject({ totalCount: 3, truncated: true });
+    // The service's own truncation flag is kept when its total is missing or unusable.
+    for (const totalCount of [undefined, 1, 2.5, "9"]) {
+      expect(summarizeOperationResult({ items: rows, totalCount, truncated: true }))
+        .toMatchObject({ itemCount: 2, totalCount: 2, truncated: true });
+    }
+    // Results without a listing carry none of the three keys.
+    expect(summarizeOperationResult({ programId: "p1", totalCount: 9, truncated: true })).toEqual({ programId: "p1" });
+  });
 });
 
 describe.each(allCases)("$name action", ({ action, service, input, access, rejection, dateFields, summary }) => {

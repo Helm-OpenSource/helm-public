@@ -77,3 +77,31 @@ describe("workspace account switcher", () => {
     await waitFor(() => expect(screen.getByRole("combobox").hasAttribute("disabled")).toBe(false));
   });
 });
+
+it("keeps the unit accessible through the authenticated switch and its scoped landing page", async () => {
+  mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/units/manage" });
+  render(<WorkspaceAccountSwitcher {...props} options={[
+    props.options[0],
+    { ...props.options[1], workspaceName: "Alpha", detailLabel: "North",
+      switchTarget: { label: "Manage unit", path: "/units/manage" } },
+  ]} />);
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("option", { name: /Alpha.*Manage unit.*North/ }));
+  await waitFor(() => expect(mocks.navigate).toHaveBeenCalledWith("/units/manage"));
+  expect(mocks.choose).toHaveBeenCalledExactlyOnceWith({ workspaceId: "beta", locale: "zh-CN" }, "/units/manage");
+});
+
+it("distinguishes same-named organizations and keeps original unit names without details", async () => {
+  mocks.choose.mockResolvedValue({ ok: true, redirectTo: "/dashboard" });
+  const unit = { ...props.options[0], workspaceName: "Shared", organizationKey: "one", organizationDetail: "ID 1" };
+  render(<WorkspaceAccountSwitcher {...props} options={[
+    { ...unit, workspaceFallbackLabel: "North" },
+    { ...unit, workspaceId: "beta", workspaceFallbackLabel: "South" },
+    { ...unit, workspaceId: "gamma", organizationKey: "two", organizationDetail: "ID 2", workspaceFallbackLabel: "South" },
+  ]} />);
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+  expect(await screen.findByRole("option", { name: /Shared.*ID 1.*North/ })).toBeTruthy();
+  expect(screen.getByRole("option", { name: /Shared.*ID 1.*South/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole("option", { name: /Shared.*ID 2.*South/ }));
+  await waitFor(() => expect(mocks.choose).toHaveBeenCalledExactlyOnceWith({ workspaceId: "gamma", locale: "zh-CN" }));
+});

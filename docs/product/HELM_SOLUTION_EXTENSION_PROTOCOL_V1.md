@@ -373,6 +373,14 @@ External member landing takes precedence over deployment home and Core onboardin
 
 An extension requiring per-action confirmation passes a fixed `{ externalMemberSurface }` from its server composition. Its terminal caller uses the identity and current credential classified for that same surface and rechecks role, object and version in the business transaction. The extension website uses a valid password session on a registered path to display, confirm or reject a member's own ticket. The website records the decision, and the server consumes the ticket in the same transaction as the business write when the terminal resubmits the same action. Missing registration or approved capability closes the surface. Public Core confirmation entries remain internal-only.
 
+扩展的服务端可为外部业务连接申请及业务设备配对传入额外资格检查。检查在 Core 的同一事务内执行，使用传入的事务客户端读取当前业务资格，返回假时拒绝此次办理。Core 仍执行原有的连接资格、配对与口令会话检查。依赖事务内检查的扩展须先确认运行版本提供 `BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK`，再开放对应入口。
+
+Extension server code may supply an additional eligibility check for external business connection requests and business device pairing. It reads current business eligibility using the transaction client supplied by Core. A false result rejects the request in that transaction. Core continues enforcing its connection, pairing and password-session requirements. Before enabling an entry point that relies on the check, the extension must verify that the runtime provides `BUSINESS_ACTION_TRANSACTION_ACCESS_CHECK`.
+
+已登记的外部成员面可用 `guardedBusinessActionCredential` 一并登记能力和只读资格检查。依赖检查的能力只放在此处，旧运行版本会忽略整项登记。首次领证或续证时，Core 完成自身资格检查后，在签发事务内传入当前用户、工作区、成员引用和事务客户端。扩展只在业务资格有效时返回真，不保存传入的事务客户端。未获准的首次领证不会创建凭据，未获准的续证不会刷新凭据。业务交易仍须在办理事务内复核当前资格及对象权限。
+
+A registered external member surface may provide its capabilities with a read-only eligibility check through `guardedBusinessActionCredential`. Such a surface lists its capabilities only in that field, which older runtimes ignore entirely. After its own eligibility checks, Core passes the current user, workspace and membership references with the transaction client before issuing or renewing the credential. The extension returns true only for active business eligibility and does not retain the client. A denied claim creates no credential and a denied renewal leaves the grant unchanged. The business transaction checks current eligibility and access to its target.
+
 坐席客户端设备被撤销后，Core 可以通知一个观察者，由扩展在组合根用 `registerSeatDeviceRevocationObserver` 登记。只允许登记一次：同一个函数重复登记不报错，另一个函数登记会报错。没有登记时，撤销与原来完全相同。
 
 - 何时调用：每条把设备置为已撤销的路径（设备用刷新令牌自撤、成员或管理员撤销、刷新时发现令牌复用或成员已失效、客户端取消一台从未使用过的设备），都在各自事务提交之后调用观察者一次，传入本次被撤销的设备列表；在调用方事务里批量撤销时，由调用方在提交后通知（见下条）。事务回滚或被重试的那次尝试不会通知。
@@ -420,3 +428,5 @@ Seat device approval offers audience options only from the registered `seatDevic
 ### 登录组织列表的展示名称
 
 服务端 Pack 可通过 `loginWorkspaceLabels` 为登录选择页提供主标题和可选说明。Core 只传入当前用户和通过部署筛选的成员工作区 ID，并保留原工作区 ID、角色及邀请状态。 提供方可以为同一组织的选项提供相同的非空 organizationKey。登录页将这些选项归入同一个组织入口，展开后可分别选择原工作区。组内未提供可选说明的工作区显示原工作区名称。未提供组织标识的选项单独展示，同名组织也按各自的标识展示。提供方可通过 organizationDetail 提供区分同名组织的展示文本，Core 只在组织名称重复时展示该文本。提供方应按用户和工作区重新核对关联关系。未注册、缺少映射、读取失败或等待超过 1.5 秒时，选择页显示工作区原名。
+
+同组所有选项显式提供 `organizationEntry` 时，登录页优先进入已激活的 `primary`，否则进入排序第一的已激活 `unit`。仅有邀请时保留逐项确认。登录后账号菜单保留全部身份和说明。已激活成员可附带 `switchTarget: { label, path }`，仅用于切换时的菜单文案和站内回跳，仍经过标准登录回跳校验和目标页面鉴权。
