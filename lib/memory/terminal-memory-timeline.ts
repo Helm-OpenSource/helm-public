@@ -51,8 +51,8 @@ const related = (scope: Scope) => scope && {
   [ObjectType.OPPORTUNITY]: { relatedOpportunityId: scope.objectId },
   [ObjectType.MEETING]: { relatedMeetingId: scope.objectId },
 }[scope.objectType];
-// The website applies no object filter to actions and approvals of a company, or to email threads of a meeting,
-// and so lists every such row of the workspace; the terminal lists none of them.
+// Actions and approvals have no link to a company, and email threads none to a meeting: such a timeline lists none of
+// them, on the website as here.
 const actionScope = (scope: Scope) => !scope ? {} : scope.objectType === ObjectType.COMPANY ? null : {
   [ObjectType.CONTACT]: { contactId: scope.objectId },
   [ObjectType.OPPORTUNITY]: { opportunityId: scope.objectId },
