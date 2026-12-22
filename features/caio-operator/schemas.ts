@@ -109,6 +109,15 @@ export const createObservationProgramSchema = z.object({
   authorizationRef: ref,
 }).strict();
 
+// Extends one program's expiresAt in place; the caller passes the authorizationVersion and expiresAt it read.
+export const renewObservationProgramSchema = z.object({
+  programId: ref,
+  expectedAuthorizationVersion: positiveInt(2_147_483_647),
+  expectedExpiresAt: instantDate,
+  expiresAt: instantDate,
+  reason: text(1000),
+}).strict();
+
 export const registerObservationSourceSchema = z.object({
   programId: ref,
   catalogEntryId: ref,

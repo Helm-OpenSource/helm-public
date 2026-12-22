@@ -8,6 +8,7 @@ import {
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import {
   ObservationAuthorizationDeniedError,
+  ObservationConflictError,
   ObservationContractError,
 } from "@/lib/stage1-owner-loop/observation.service";
 
@@ -35,6 +36,7 @@ export const CAIO_OPERATOR_ERROR_CODES = [
   "forbidden",
   "observation_rejected",
   "observation_denied",
+  "observation_conflict",
   "g0_not_accepted",
   "selection_rejected",
   "selection_conflict",
@@ -66,6 +68,7 @@ export function mapCaioOperatorError(error: unknown): CaioOperatorErrorCode {
   if (error instanceof DataAssetCatalogContractError || error instanceof DataAssetCatalogTransitionError) {
     return "catalog_rejected";
   }
+  if (error instanceof ObservationConflictError) return "observation_conflict";
   if (error instanceof ObservationAuthorizationDeniedError) return "observation_denied";
   if (error instanceof ObservationContractError) return "observation_rejected";
   if (error instanceof CaioOperatorPreconditionError) return error.code;
@@ -97,6 +100,15 @@ export function mapInventoryConfirmationError(error: unknown): CaioOperatorError
     const [code] = codes;
     if (codes.size === 1 && code) return code;
   }
+  return mapCaioOperatorError(error);
+}
+
+/**
+ * Observation program renewal: a policy-service refusal (for example an INVITED member) is a denial
+ * like the in-transaction owner check, not an unavailable service.
+ */
+export function mapObservationRenewalError(error: unknown): CaioOperatorErrorCode {
+  if (error instanceof WorkspaceServiceGovernanceError) return "observation_denied";
   return mapCaioOperatorError(error);
 }
 
@@ -132,6 +144,10 @@ const MESSAGES: Readonly<Record<CaioOperatorErrorCode, { zh: string; en: string 
   observation_denied: {
     zh: "观察授权不足，未登记。",
     en: "Observation authorization is insufficient; nothing was registered.",
+  },
+  observation_conflict: {
+    zh: "已被其他操作更新，请重新读取。",
+    en: "Another operation updated this record. Read it again.",
   },
   g0_not_accepted: {
     zh: "当前没有已受理的 G0 初始化验收，选题入口保持关闭。请先完成 G0 评估与 CEO 受理。",
