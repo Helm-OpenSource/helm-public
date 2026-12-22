@@ -174,12 +174,15 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
       programId: value[`items.${index}.programId`], state: value[`items.${index}.state`],
       version: value[`items.${index}.version`], expiresAt: value[`items.${index}.expiresAt`],
     }));
-    expect(rows).toEqual(expect.arrayContaining([
-      { programId: expired.id, state: "expired", version: 1, expiresAt: expired.expiresAt.toISOString() },
+    // Latest expiry first, as the owner readout lists them; nothing was cut.
+    expect(rows).toEqual([
       { programId: active.id, state: "active", version: 1, expiresAt: active.expiresAt.toISOString() },
-    ]));
-    // Only whitelisted per-row fields leave the server.
-    expect(Object.keys(value).every((key) => key === "itemCount" || /^items\.\d+\.(programId|status|state|version|expiresAt)$/u.test(key)))
+      { programId: expired.id, state: "expired", version: 1, expiresAt: expired.expiresAt.toISOString() },
+    ]);
+    expect(value).toMatchObject({ itemCount: 2, totalCount: 2, truncated: false });
+    // Only whitelisted per-row fields and the three listing keys leave the server.
+    expect(Object.keys(value).every((key) => ["itemCount", "totalCount", "truncated"].includes(key)
+      || /^items\.\d+\.(programId|status|state|version|expiresAt)$/u.test(key)))
       .toBe(true);
 
     await expect(list(reviewerId)).resolves.toMatchObject({ ok: false, code: "not_owner" });

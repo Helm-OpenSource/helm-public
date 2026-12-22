@@ -211,11 +211,11 @@ describe("read-only observation program listing", () => {
       { programId: "program_2", status: "ACTIVE", state: "active", version: 1, expiresAt: new Date("2027-01-01T00:00:00.000Z"),
         purpose: "private purpose" },
       { programId: "program_1", status: "ACTIVE", state: "expired", version: 1, expiresAt: new Date("2026-01-01T00:00:00.000Z") },
-    ] });
+    ], totalCount: 2, truncated: false });
     await expect(run("readObservationPrograms", false)).resolves.toEqual({
       ok: true,
       value: {
-        itemCount: 2,
+        itemCount: 2, totalCount: 2, truncated: false,
         "items.0.programId": "program_2", "items.0.status": "ACTIVE", "items.0.state": "active", "items.0.version": 1,
         "items.0.expiresAt": "2027-01-01T00:00:00.000Z",
         "items.1.programId": "program_1", "items.1.status": "ACTIVE", "items.1.state": "expired", "items.1.version": 1,
@@ -223,6 +223,13 @@ describe("read-only observation program listing", () => {
       },
     });
     expect(list).toHaveBeenCalledWith({ workspaceId: "workspace_1", actorUserId: "user_actor", english: false });
+  });
+
+  it("tells the caller when the listing was cut at its row limit", async () => {
+    list.mockResolvedValueOnce({ items: [{ programId: "program_9", status: "ACTIVE", state: "active", version: 1 }], totalCount: 51, truncated: true });
+    await expect(run("readObservationPrograms", false)).resolves.toMatchObject({
+      ok: true, value: { itemCount: 1, totalCount: 51, truncated: true },
+    });
   });
 
   it("refuses a non-owner before the read and an unregistered field without echoing it", async () => {

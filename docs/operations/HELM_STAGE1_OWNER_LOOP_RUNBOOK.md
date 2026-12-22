@@ -241,10 +241,11 @@ fail closed；已完成回执不重写。
 ### 计划只读查询
 
 命令行 `npm run caio:governance-operator` 提供只读查询 `readObservationPrograms`：只有 ACTIVE 的工作区
-OWNER 能读，不写审计，不接受 `--apply`；列出本工作区的计划（最多 50 条，新建的在前），每条给出计划 id、
-`status`、`state`（`active`、`not_started`、`expired`、`revoked`、`inactive`）、`version`（即
-`authorizationVersion`）和 `expiresAt`，已到期、已撤销的计划也列出。OWNER 读数（`observation.programs`）
-同样列出每个计划的 id、状态、版本和到期时间。
+OWNER 能读，不写审计，不接受 `--apply`；列出本工作区的计划（最多 50 条，到期时间晚的在前，到期时间相同按 id），
+每条给出计划 id、`status`、`state`（`active`、`not_started`、`expired`、`revoked`、`inactive`）、`version`（即
+`authorizationVersion`）和 `expiresAt`，已到期、已撤销的计划也列出。结果另带 `itemCount`（本次列出的条数）、
+`totalCount`（本工作区计划总数）和 `truncated`（超过 50 条、有计划未列出时为 `true`）；超出上限时未列出的是
+到期最早的那些。OWNER 读数（`observation.programs`）按同样的顺序列出每个计划的 id、状态、版本和到期时间。
 
 命令行的输出格式和输出流：结果只写 stdout，默认是缩进的多行 JSON；机器读取请加 `--json`，每次输出一行稳定
 的 JSON（`--template` 同样）。用法错误（退出码 2）、`input_invalid` 和 `unavailable`（退出码 1）也写
@@ -258,10 +259,12 @@ stderr；按旧格式解析的调用方要改成加 `--json` 并只读 stdout。
 
 The command line (`npm run caio:governance-operator`) offers the read-only query
 `readObservationPrograms`: ACTIVE workspace OWNER only, no audit written, `--apply` refused. It lists the
-workspace's programs (at most 50, newest first) with each program's id, `status`, `state` (`active`,
-`not_started`, `expired`, `revoked`, `inactive`), `version` (the `authorizationVersion`) and `expiresAt`;
-expired and revoked programs are included. The OWNER readout (`observation.programs`) lists the same id,
-status, version and expiry for every program.
+workspace's programs (at most 50, latest expiry first, ties by id) with each program's id, `status`, `state`
+(`active`, `not_started`, `expired`, `revoked`, `inactive`), `version` (the `authorizationVersion`) and
+`expiresAt`; expired and revoked programs are included. The result also carries `itemCount` (rows listed),
+`totalCount` (programs in the workspace) and `truncated` (`true` when more than 50 exist and some are not
+listed); past the limit, the programs left out are the earliest to expire. The OWNER readout
+(`observation.programs`) lists the same id, status, version and expiry for every program, in the same order.
 
 Output format and streams: results go to stdout only, as indented multi-line JSON by default; for
 machine reading pass `--json`, which prints one stable JSON line (also for `--template`). Usage errors
