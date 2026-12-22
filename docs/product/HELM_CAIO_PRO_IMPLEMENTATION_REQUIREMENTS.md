@@ -199,37 +199,59 @@ CEO 电脑上的控制面至少提供：
 
 目录登记不需要连接器凭据。资产被盘点不代表被授权或已接入。
 
-盘点状态 `inventoried` 之上还有 `confirmed`，表示工作区 OWNER 已确认这条资产的盘点。凡是接受
-`inventoried` 的读方都接受 `confirmed`，`excluded` 仍在范围外；模型出域只接受 `confirmed`。
+盘点状态 `inventoried` 之上还有 `confirmed`：由 ACTIVE 的工作区 OWNER 逐条确认
+（`confirmDataAssetInventory`，带 `expectedVersion` 比对，写审计，不提供批量），也可逐条撤回
+（`withdrawDataAssetInventoryConfirmation`，回到 `inventoried`）。凡是接受 `inventoried` 的
+读方都接受 `confirmed`；模型出域只接受 `confirmed`。
 
+- 确认和撤回不改资产 version，阶段回执链不受影响。每次转换写一条审计，记操作人、前后状态、version
+  和锁内取的数据库时间，「确认→撤回→再确认」靠审计还原。原因和证据引用是自由文本，审计只存原因
+  的长度、证据引用的个数和 SHA-256，原文不落库。同一资产、同一 version 重复确认不写任何东西，返回 `already_confirmed`。
+- 出域认领会重算资产绑定：撤回后，已准备的决策在认领时被拒绝。代价是 ABA：撤回后再确认，
+  version 没变，撤回前准备的决策会重新匹配；要区分只能看审计。
+- 初始化评估（G0）的投影把 `confirmed` 归一成 `inventoried`（用共用谓词），评估器本身不变。所以
+  已接受的 G0 在确认、撤回之后仍是 accepted，完成门的判断也不变；已记录的评估按原输入重放，哈希不变。
+  代价有两项：一是 G0 输入里看不出资产是否已确认，要查确认状态得看资产行和审计；二是在本变更之前
+  绕过服务写成 `CONFIRMED` 的资产，原先会让已接受的 G0 读成 stale，升级后按归一后的投影读回
+  accepted，因为 stale 是每次按当前投影算的，不落库。因授权到期、证据过期等原因 stale 的 G0 不受影响。
+- 编排顺序：先确认资产，再建出域路由和投影。
 - 读方共用一个谓词（`isInScopeInventoryStatus` 和存储形式的 `isInScopeStoredInventoryStatus`）：协作投影的
   当前授权判断、观察来源登记、运行认领和目录认领都用它。
-- 初始化评估（G0）的投影用同一谓词把 `confirmed` 归一成 `inventoried`，评估器本身不变，已记录的评估按原输入
-  重放，哈希不变。代价：G0 输入里看不出资产是否已确认；此前绕过服务写成 `CONFIRMED` 的资产原先会让已接受的
-  G0 读成 stale，升级后读回 accepted（stale 每次按当前投影算，不落库）。因授权到期、证据过期等原因 stale 的
-  G0 不受影响。
-- 受控命令行提供只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
-- 确认和撤回的写入口（操作台和命令行）暂缓：项目负责人裁定写入口暂缓，等安全评审和放行后另行提供。在此之前
-  Core 里没有受治理的路径能写出 `confirmed`。
+- 写入口在操作台（`confirmCatalogInventory`、`withdrawCatalogInventoryConfirmation`，每次一条资产）。受控命令行
+  提供只读查询 `readAssetInventoryConfirmation`（只有 ACTIVE 的 OWNER 能读，不写审计）。
+- 项目负责人已裁定恢复这两个写入口，前提是重新通过安全评审，合入前逐项放行。
 
-Above `inventoried` sits `confirmed`: the workspace OWNER has confirmed the asset's inventory. Every
-reader that accepts `inventoried` accepts `confirmed`, `excluded` stays out of scope, and model egress
-accepts only `confirmed`.
+Above `inventoried` sits `confirmed`: an ACTIVE workspace OWNER confirms one asset at a time
+(`confirmDataAssetInventory`, compare-and-swap on `expectedVersion`, audited, no batch form) and may
+withdraw it (`withdrawDataAssetInventoryConfirmation`, back to `inventoried`). Every reader that
+accepts `inventoried` accepts `confirmed`; model egress accepts only `confirmed`.
 
+- Confirming and withdrawing do not change the asset version, so the stage receipt chain is untouched.
+  Each transition writes one audit record with the actor, both states, the version and the database time
+  taken under the lock, so "confirm, withdraw, confirm again" can be reconstructed from the audit trail.
+  The reason and the evidence refs are free text: the audit keeps only the reason's length and the refs'
+  count and SHA-256, and the text is not stored. A repeated confirmation of the same asset at the same
+  version writes nothing and returns `already_confirmed`.
+- The egress claim recomputes asset bindings: after a withdrawal, a prepared decision is refused at
+  claim. The cost is ABA: after withdrawing and confirming again at the same version, a decision
+  prepared before the withdrawal matches again; only the audit trail tells them apart.
+- The initialization assessment (G0) projection maps `confirmed` to `inventoried` with the shared
+  predicate; the evaluator itself is unchanged. An accepted G0 therefore stays accepted across
+  confirmation and withdrawal, the completion gate's verdict does not change, and recorded assessments
+  replay from their stored input with the same hashes. Two costs: the G0 input does not show whether an
+  asset is confirmed (read the asset row and its audit for that); and an asset written as `CONFIRMED`
+  outside the service before this change, which made an accepted G0 read stale, reads accepted again
+  after the upgrade, because staleness is computed from the current projection and is not stored. A G0
+  that is stale for any other reason, such as an expired mandate or stale evidence, stays stale.
+- Order: confirm assets first, then create egress routes and projections.
 - The readers share one predicate (`isInScopeInventoryStatus`, and `isInScopeStoredInventoryStatus` for
   the stored form): the collaboration projection's current-authorization check, observation source
   registration, the run claim and the catalog claim.
-- The initialization assessment (G0) projection maps `confirmed` to `inventoried` with the same
-  predicate; the evaluator itself is unchanged, and recorded assessments replay from their stored input
-  with the same hashes. Costs: the G0 input does not show whether an asset is confirmed; and an asset
-  written as `CONFIRMED` outside the service before this change, which made an accepted G0 read stale,
-  reads accepted again after the upgrade (staleness is computed from the current projection and is not
-  stored). A G0 that is stale for any other reason, such as an expired mandate or stale evidence, stays
-  stale.
-- The controlled CLI offers the read-only query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no
-  audit written).
-- The confirmation and withdrawal write entry points (console and CLI) are deferred by the project lead
-  until a security review and release. Until then nothing governed in Core writes `confirmed`.
+- The write entry points are in the operator console (`confirmCatalogInventory`,
+  `withdrawCatalogInventoryConfirmation`, one asset per call). The controlled CLI offers the read-only
+  query `readAssetInventoryConfirmation` (ACTIVE OWNER only, no audit written).
+- The project lead ruled to restore both write entry points, subject to a fresh security review and an
+  item-by-item release before merge.
 
 ### 5.3 来源访问模式
 

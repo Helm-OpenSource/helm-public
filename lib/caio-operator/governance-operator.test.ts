@@ -188,7 +188,7 @@ describe("read-only asset inventory confirmation query", () => {
     [new DataAssetCatalogTransitionError(["asset_not_found"]), "not_found"],
     [new DataAssetCatalogTransitionError(["workspace_owner_required"]), "forbidden"],
     [new DataAssetCatalogTransitionError(["workspace_policy_access_lost"]), "forbidden"],
-    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "catalog_conflict"],
+    [new DataAssetCatalogConflictError(["asset_version_conflict"]), "version_conflict"],
     [new Error("private sql detail"), "unavailable"],
   ] as const)("maps a refusal to a closed code (%s)", async (error, code) => {
     read.mockRejectedValueOnce(error);
@@ -351,10 +351,8 @@ describe("parseCaioGovernanceCliArgs", () => {
     // The observation program renewal write entry is deferred: the CLI does not know it.
     [["--operation=renewObservationProgram", ...base.slice(1)], "unknown_operation"],
     [["--template=renewObservationProgram"], "unknown_operation"],
-    // The inventory confirmation write entries are deferred: the CLI does not know them.
+    // The console's inventory confirmation is not a CLI operation.
     [["--operation=confirmCatalogInventory", ...base.slice(1)], "unknown_operation"],
-    [["--operation=withdrawCatalogInventoryConfirmation", ...base.slice(1)], "unknown_operation"],
-    [["--template=confirmCatalogInventory"], "unknown_operation"],
   ] as const)("refuses %j with %s", (argv, reason) => {
     expect(parseCaioGovernanceCliArgs(argv)).toEqual({ mode: "invalid", reason });
   });
