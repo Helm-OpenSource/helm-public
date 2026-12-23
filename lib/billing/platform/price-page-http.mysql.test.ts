@@ -5,7 +5,7 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isHelmReservedWorkspace } from "@/lib/workspace-identity";
 import { grantPlatformFinanceRole } from "../bank-receipts/bank-receipts";
-import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
+import { draftPlatformOperation, normalizePlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 import type { PriceReauthentication } from "./price-page";
 import { beijingDateToUtcIso } from "./price-page-format";
 import { handlePricePageRequest, type PricePageDeps, type PricePageRoute, type PricePageSession } from "./price-page-http";
@@ -249,12 +249,14 @@ describe.skipIf(!url)("approved price page routes against MySQL", () => {
     expect(reauth).not.toHaveBeenCalled();
     const late = await decideAs(checker, operation.id, { decision: "approve", contentHash: operation.contentHash, password: TYPED_ENTRY });
     expect([late.response.status, JSON.parse(late.text)]).toEqual([409, { error: { code: "platform_operation_not_pending" } }]);
-    // An operator draft without an end time: approval refused before the password, rejection allowed.
+    // A historical operator draft without an end time: approval refused before the password, rejection allowed.
     const productCode = await approvedProduct();
     const request = { kind: "price_publish", productCode, version: 2, priceLabel: "approved_billing_price", approvalRef: "pricing-basis:operator",
       billingEventRef: "event:synthetic-call", meterUnit: "minute", acceptanceRef: "acceptance:synthetic-connected",
       unitPriceFenNumerator: "11", unitPriceDenominator: "1", effectiveFrom: midnight(20), effectiveUntil: null } as PlatformOperationRequest;
-    const open = (await draftPlatformOperation(a, { actorUserId: maker, evidenceRef: `operator-ruling:${randomUUID()}`, request })).operation;
+    const open = await a.platformBillingOperation.create({ data: {
+      ...normalizePlatformOperation(`operator-ruling:${randomUUID()}`, request),
+      workspaceId: reserved, kind: request.kind, draftedByUserId: maker } });
     const refused = await decideAs(checker, open.id, { decision: "approve", contentHash: open.contentHash, password: TYPED_ENTRY }, reauth);
     expect([refused.response.status, JSON.parse(refused.text)]).toEqual([409, { error: { code: "price_page_until_required" } }]);
     expect(reauth).not.toHaveBeenCalled();

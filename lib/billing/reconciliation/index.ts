@@ -8,6 +8,7 @@ import { chargeOperationKey, creditDrawOperationKey, settleDrawSourceRef } from 
 export const BILLING_RECONCILIATION_VERSION = "billing-reconciliation/v1";
 const ref = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/);
 const identity = z.strictObject({ userId: ref, workspaceId: ref });
+const expectedOwnership = z.strictObject({ workspaceId: ref, operationRef: ref, payerAccountId: ref, grantId: ref });
 const day = z.iso.date().regex(/^[1-9]/);
 const filters = z.strictObject({
   workspaceId: ref, fromDay: day, toDay: day, operationRef: ref.optional(),
@@ -19,6 +20,11 @@ export type BillingReconciliationQuery = z.input<typeof filters>;
 type Query = z.output<typeof filters>;
 type Failure = "request_invalid" | "reconciliation_forbidden" | "query_timeout" | "query_failed";
 export type BillingEvidenceStatus = "none" | "posted" | "mismatch";
+export type BillingOwnershipStatus = "match" | "mismatch" | "insufficient";
+export type BillingExpectedOwnership = z.infer<typeof expectedOwnership>;
+/** Synchronous lookup in the host's trusted, preloaded reservation history. Never use request values or live bindings. */
+export type BillingOwnershipResolver = (key: Readonly<Pick<BillingReconciliationRow,
+  "workspaceId" | "operationRef" | "reservationId" | "reservedAt" | "dayKey">>) => BillingExpectedOwnership | null | undefined;
 export type BillingReconciliationFundsKind = "charge" | "credit_draw" | "overdraft_draw";
 export type BillingReconciliationRow = Pick<BillingReservation,
   "operationRef" | "dayKey" | "state" | "billingMode" | "billingEventRef" | "meterUnit" | "priceVersionId" | "priceContentHash"> & {
@@ -38,6 +44,7 @@ export type BillingReconciliationRow = Pick<BillingReservation,
     entries: (Pick<FundsJournalEntry, "account" | "direction"> & { entryId: string; amountFen: string })[];
   }[];
   evidenceStatus: BillingEvidenceStatus;
+  ownershipStatus?: BillingOwnershipStatus;
 };
 export type BillingReconciliationResult =
   | { ok: false; code: Failure }
@@ -61,7 +68,8 @@ async function authorized(tx: Prisma.TransactionClient, actor: BillingReconcilia
     (member.accessScope === null || member.accessScope === "") && canManageWorkspaceBilling(member.role);
 }
 
-async function page(tx: Prisma.TransactionClient, actor: BillingReconciliationActor, q: Query, anchorId?: string)
+async function page(tx: Prisma.TransactionClient, actor: BillingReconciliationActor, q: Query, anchorId?: string,
+  resolveExpectedOwnership?: BillingOwnershipResolver)
   : Promise<BillingReconciliationResult> {
   if (!await authorized(tx, actor)) return { ok: false, code: "reconciliation_forbidden" };
   // Keep indexed equalities alongside byte checks: even the binary column collations can ignore trailing spaces.
@@ -83,11 +91,11 @@ async function page(tx: Prisma.TransactionClient, actor: BillingReconciliationAc
   const found = await tx.$queryRaw<ReservationRow[]>`
     SELECT /*+ MAX_EXECUTION_TIME(5000) */ id, subjectWorkspaceId, payerAccountId, operationRef, reservedAt,
       dayKey, state, resolvedAt, billingMode, admission, grantId, billingEventRef, meterUnit, quantity, chargeFen,
-      priceVersionId, priceContentHash
+      priceVersionId, priceContentHash, resolutionKey, resolutionEvidenceRef
     FROM BillingReservation WHERE ${scope} ${after}
     ORDER BY dayKey DESC, reservedAt DESC, id DESC LIMIT ${q.limit + 1}`;
   const selected = found.slice(0, q.limit);
-  const rows = selected.length ? await readEvidence(tx, selected, period) : [];
+  const rows = selected.length ? await readEvidence(tx, selected, period, resolveExpectedOwnership) : [];
   return { ok: true, version: BILLING_RECONCILIATION_VERSION, rows,
     nextCursor: found.length > q.limit ? cursorFor(actor.userId, q, selected[q.limit - 1].id) : null };
 }
@@ -103,11 +111,13 @@ function isTimeout(error: unknown) {
 
 /** Server only. The host supplies the authenticated member and current workspace separately from the untrusted filters. */
 export async function readBillingReconciliation(client: PrismaClient, actor: BillingReconciliationActor,
-  query: BillingReconciliationQuery): Promise<BillingReconciliationResult> {
+  query: BillingReconciliationQuery, resolveExpectedOwnership?: BillingOwnershipResolver): Promise<BillingReconciliationResult> {
   const who = identity.safeParse(actor);
   if (!who.success) return { ok: false, code: "reconciliation_forbidden" };
   const parsed = filters.safeParse(query);
-  if (!parsed.success) return { ok: false, code: "request_invalid" };
+  if (!parsed.success || (resolveExpectedOwnership !== undefined && typeof resolveExpectedOwnership !== "function")) {
+    return { ok: false, code: "request_invalid" };
+  }
   const q = parsed.data;
   if (who.data.workspaceId !== q.workspaceId) return { ok: false, code: "reconciliation_forbidden" };
   const anchorId = q.cursor?.slice(q.cursor.indexOf(".") + 1);
@@ -115,7 +125,7 @@ export async function readBillingReconciliation(client: PrismaClient, actor: Bil
     return { ok: false, code: "request_invalid" };
   }
   try {
-    return await client.$transaction(tx => page(tx, who.data, q, anchorId), {
+    return await client.$transaction(tx => page(tx, who.data, q, anchorId, resolveExpectedOwnership), {
       isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 5000, timeout: 10000,
     });
   } catch (error) {
@@ -125,14 +135,15 @@ export async function readBillingReconciliation(client: PrismaClient, actor: Bil
 
 type ReservationRow = Pick<BillingReservation, "id" | "subjectWorkspaceId" | "payerAccountId" | "operationRef" |
   "reservedAt" | "dayKey" | "state" | "resolvedAt" | "billingMode" | "billingEventRef" | "meterUnit" | "quantity" |
-  "chargeFen" | "grantId" | "admission" | "priceVersionId" | "priceContentHash">;
+  "chargeFen" | "grantId" | "admission" | "priceVersionId" | "priceContentHash" | "resolutionKey" | "resolutionEvidenceRef">;
 
 const chargeFields = {
   id: true, reservationId: true, payerAccountId: true, operationRef: true, billingMode: true, quantity: true, chargeFen: true,
   capFen: true, grantId: true, priceVersionId: true, priceContentHash: true, dayKey: true, createdAt: true, fundsTransactionId: true,
+  idempotencyKey: true, evidenceRef: true,
 } as const;
 const fundsFields = {
-  id: true, payerAccountId: true, operationKey: true, kind: true,
+  id: true, payerAccountId: true, operationKey: true, kind: true, evidenceRef: true,
   entries: { orderBy: { lineNo: "asc" }, select: {
     id: true, payerAccountId: true, account: true, direction: true, amountFen: true,
   } },
@@ -150,6 +161,11 @@ function keys(id: string) {
   return { charge: chargeOperationKey(id), credit_draw: creditDrawOperationKey(source), overdraft_draw: `overdraft-draw:${source}` };
 }
 
+// utf8mb4_bin ignores trailing ASCII spaces. Locate candidates like MySQL, then require the original bytes for attribution.
+function lookupKey(value: string) {
+  return value.replace(/ +$/, "");
+}
+
 const accounts = {
   charge: ["customer_wallet_available", "charge_revenue"],
   credit_draw: ["credit_receivable", "customer_wallet_available"],
@@ -158,6 +174,8 @@ const accounts = {
 
 function evidenceStatus(r: ReservationRow, charge: Charge | undefined, postings: SettlementPosting[]): BillingEvidenceStatus {
   if ((r.state === "settled") !== Boolean(charge)) return "mismatch";
+  if (charge && (!r.resolutionKey || charge.idempotencyKey !== r.resolutionKey ||
+      charge.evidenceRef !== r.resolutionEvidenceRef)) return "mismatch";
   if (charge && (charge.grantId !== r.grantId || charge.priceVersionId !== r.priceVersionId || charge.priceContentHash !== r.priceContentHash ||
       charge.billingMode !== r.billingMode || charge.dayKey !== r.dayKey || charge.capFen !== r.chargeFen ||
       charge.quantity > r.quantity)) return "mismatch";
@@ -165,7 +183,7 @@ function evidenceStatus(r: ReservationRow, charge: Charge | undefined, postings:
     return (!charge || charge.fundsTransactionId === null) && postings.length === 0 ? "none" : "mismatch";
   }
   const payment = postings.find(t => t.kind === "charge");
-  if (!payment || payment.id !== charge.fundsTransactionId) return "mismatch";
+  if (!payment || payment.id !== charge.fundsTransactionId || payment.evidenceRef !== charge.evidenceRef) return "mismatch";
   let drawn = BigInt(0);
   for (const t of postings) {
     if (t.kind === "overdraft_draw" && r.admission !== "post_delivery") return "mismatch";
@@ -181,8 +199,20 @@ function evidenceStatus(r: ReservationRow, charge: Charge | undefined, postings:
   return drawn <= charge.chargeFen ? "posted" : "mismatch";
 }
 
+// Compare only a complete pair for this exact operation against the immutable reservation, even before settlement.
+function compareOwnership(r: ReservationRow, resolve: BillingOwnershipResolver): BillingOwnershipStatus {
+  const parsed = expectedOwnership.safeParse(resolve({
+    workspaceId: r.subjectWorkspaceId, operationRef: r.operationRef,
+    reservationId: r.id, reservedAt: r.reservedAt.toISOString(), dayKey: r.dayKey,
+  }));
+  if (!parsed.success || parsed.data.workspaceId !== r.subjectWorkspaceId || parsed.data.operationRef !== r.operationRef ||
+      !ref.safeParse(r.payerAccountId).success || !ref.safeParse(r.grantId).success) return "insufficient";
+  return parsed.data.payerAccountId === r.payerAccountId && parsed.data.grantId === r.grantId ? "match" : "mismatch";
+}
+
 /** Operate on one authorized page. Never follow a charge pointer into another operation or return payer-wide data. */
-async function readEvidence(tx: Prisma.TransactionClient, reservations: ReservationRow[], period: Prisma.Sql)
+async function readEvidence(tx: Prisma.TransactionClient, reservations: ReservationRow[], period: Prisma.Sql,
+  resolveExpectedOwnership?: BillingOwnershipResolver)
   : Promise<BillingReconciliationRow[]> {
   // A payer change can duplicate an operation. Count only visible references, but across the original period, before and
   // after the cursor. Group byte-exact references separately even when the index considers them equal.
@@ -201,19 +231,20 @@ async function readEvidence(tx: Prisma.TransactionClient, reservations: Reservat
     where: { OR: reservations.map(r => ({ payerAccountId: r.payerAccountId, operationKey: { in: Object.values(keys(r.id)) } })) },
     select: fundsFields,
   });
-  const byReservation = new Map(charges.map(c => [c.reservationId, c]));
-  const byKey = new Map(transactions.map(t => [t.operationKey, t]));
+  const byReservation = new Map(charges.map(c => [lookupKey(c.reservationId), c]));
+  const byKey = new Map(transactions.map(t => [lookupKey(t.operationKey), t]));
   return reservations.map(r => {
     const operationCount = byRef.get(r.operationRef);
     if (!operationCount) throw new Error("reservation_count_missing");
-    const candidate = byReservation.get(r.id);
-    const charge = candidate?.payerAccountId === r.payerAccountId && candidate.operationRef === r.operationRef ? candidate : undefined;
+    const candidate = byReservation.get(lookupKey(r.id));
+    const charge = candidate?.reservationId === r.id && candidate.payerAccountId === r.payerAccountId &&
+      candidate.operationRef === r.operationRef ? candidate : undefined;
     let mismatch = candidate !== charge;
     const postings: SettlementPosting[] = [];
     for (const [kind, key] of Object.entries(keys(r.id))) {
-      const t = byKey.get(key);
+      const t = byKey.get(lookupKey(key));
       if (!t) continue;
-      if (!isSettlementPosting(t) || t.kind !== kind || t.payerAccountId !== r.payerAccountId ||
+      if (t.operationKey !== key || !isSettlementPosting(t) || t.kind !== kind || t.payerAccountId !== r.payerAccountId ||
           t.entries.some(e => e.payerAccountId !== r.payerAccountId)) {
         mismatch = true;
         continue;
@@ -233,6 +264,7 @@ async function readEvidence(tx: Prisma.TransactionClient, reservations: Reservat
         entryId: e.id, account: e.account, direction: e.direction, amountFen: e.amountFen.toString(),
       })) })),
       evidenceStatus: mismatch ? "mismatch" : evidenceStatus(r, charge, postings),
+      ...(resolveExpectedOwnership ? { ownershipStatus: compareOwnership(r, resolveExpectedOwnership) } : {}),
     };
   });
 }
