@@ -80,9 +80,17 @@ have a page and routes behind a default-off gate ([below](#approved-price-page--
   不核验材料真伪或授权范围，复用编号也不会继承原审批。缺少明确的正式定价授权时不要制单或批准。
 - 同一笔发价复核重试时，须使用原复核人、原决定和原 `--review-evidence-ref`。仅更换复核依据会返回
   `platform_operation_conflict`，原记录保持不变。批准或拒绝的执行回执和重放回执均返回已保存的 `reviewEvidenceRef`。
-- 正式价须由平台财务制单、另一位复核通过。按产品追加版本，沿用首个正式版本的计费事件和单位。
+- New `approved_billing_price` drafts and approvals require a UTC `effectiveUntil` strictly after `effectiveFrom`.
+  Preview checks the whole list before any write. The maker and checker transactions enforce the same rule.
+  Planning estimates may still specify `null`. Existing open-ended approvals retain their original interval, lookup and replay.
+- 正式价须由平台财务制单、另一位复核通过。制单和批准时必须填写晚于生效时间的截止时间。
+  缺字段、时间格式不合法或截止不晚于生效时，命令行返回 `list_invalid`。新正式价填 `null` 时，
+  预检返回 `platform_operation_input_invalid` 和条目下标，整批不写入。试算价仍可填 `null`。
+  旧草稿缺少截止时间时，只能重放制单或驳回。驳回后用新的裁定编号和完整有效期重新制单。
+  既有无截止时间的正式价仍可按原单回查和重放，也仍会阻止与其重叠的新版本。不要修改原单补填截止时间。
+  按产品追加版本，沿用首个正式版本的计费事件和单位。
   生效期按 UTC 左闭右开，同一产品的正式价不得重叠。相邻区间可以衔接，试算价不占正式价区间。
-  复核时已到期的正式价拒绝发布，复核前发生的用量不能追溯套用新价。到期时间为 `null` 表示无截止时间，会挡住后续重叠版本，调价前请明确截止时间。
+  复核时已到期的正式价拒绝发布，复核前发生的用量不能追溯套用新价。
   审批拒绝或校验失败不会发价。校验失败的草稿仍待处理，复核人拒绝后，按新的裁定编号重新制单。
   价格回查见[价格版本契约](BILLING_PRICE_GRANTS.md)。发价本身不授予消费权限，也不改变任何账户模式。
 - `spend_grant { workspaceId, productCode, priceVersion, validFrom, validUntil, perChargeLimitFen, dailyLimitFen, monthlyLimitFen }`:
@@ -135,7 +143,10 @@ A synthetic price-only list for the existing draft and review commands. Match th
 
 1. Dry run (default, read-only): `npm run billing:platform-ops -- --command=draft --list-file=list.json --actor-user-id=<maker>`
    prints `listSha` (sha256 of the file bytes), each entry's operation key and state, the workspace's current `payerAccountId`,
-   `bindingId` and mode, and `planSha` (sha256 of that plan). It only reads state: it does not predict draft or approval refusals.
+   `bindingId` and mode, and `planSha` (sha256 of that plan). Preview rejects conflicting price content under the same key
+   and checks the required end time for new formal price drafts and approvals. The transaction still checks permissions,
+   operation state and, on approval, overlapping price windows.
+   预检会拒绝同一操作键下的价格内容冲突，并检查新正式价的截止时间。执行时仍须校验权限和操作状态，批准时还会检查区间重叠。
 2. Maker: add `--apply --list-sha=<listSha> --plan-sha=<planSha>` (plus `--confirm-enforce` if any entry goes to enforce). The apply
    re-reads the plan first; any change since the dry run (a rebinding, another run, a mode change) refuses `plan_sha_mismatch` with no
    write, so dry-run again right before every apply.

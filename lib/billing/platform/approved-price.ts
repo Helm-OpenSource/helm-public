@@ -1,7 +1,7 @@
 import "server-only";
 import { Prisma, type BillingPriceVersion } from "@prisma/client";
 import { MAX_FEN } from "../funds/money";
-import { chargeFenForQuantity, matchesApprovedPriceRequest, normalizePriceVersion, SpendGrantRefusal } from "../grants/price-grants";
+import { assertPriceMeter, chargeFenForQuantity, matchesApprovedPriceRequest, normalizePriceVersion, SpendGrantRefusal } from "../grants/price-grants";
 
 // Follow both immutable links. An unrelated operation referencing this version, an actor string alone,
 // or a reviewed planning estimate must never supply an approved price. The operation id is a primary key.
@@ -66,6 +66,7 @@ export async function readApprovedBillingPrice(client: Prisma.TransactionClient,
   if (!input || typeof input.productCode !== "string" || !/^[a-z][a-z0-9_.-]{0,63}$/.test(input.productCode) ||
       !(input.at instanceof Date) || !Number.isFinite(input.at.getTime()) || typeof input.quantity !== "bigint" ||
       input.quantity <= BigInt(0) || input.quantity > MAX_FEN) throw new SpendGrantRefusal("price_input_invalid");
+  assertPriceMeter(input);
   const [price, other] = await client.$queryRaw<ReviewedPrice[]>`
     SELECT v.*, p.code AS productCode, o.id AS operationId, o.request, o.evidenceRef,
       o.draftedByUserId, o.reviewedByUserId, o.reviewedAt, o.reviewEvidenceRef
