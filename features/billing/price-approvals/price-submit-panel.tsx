@@ -65,7 +65,8 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
         router.push(`/admin/billing/price-approvals/${encodeURIComponent(answer.operation.id)}`);
         return;
       }
-      setMessage(priceErrorText(answer?.error, english));
+      // Without a usable receipt, or after a server failure, the draft may be stored: say so, a retry replays it.
+      setMessage(response.ok || response.status >= 500 ? t.network : priceErrorText(answer?.error, english));
     } catch {
       setMessage(t.network); // same content keeps the same clientRequestId: the retry replays
     } finally {

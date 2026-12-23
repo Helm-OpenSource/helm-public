@@ -9,11 +9,13 @@ import { priceCopy, priceErrorText } from "./copy";
 /** Refusals that mean the page shows an outdated record: the server page is rendered again. */
 const OUTDATED = new Set(["platform_operation_not_pending", "price_effective_time_passed", "price_page_until_required",
   "price_page_effective_until_too_far", "price_page_content_mismatch"]);
+/** The stored state each decision ends in. */
+const DECIDED = { approve: "applied", reject: "rejected" } as const;
 
 /**
  * Approve or reject one pending price. Approval needs the acknowledgement and the password typed again; the password is sent once
- * and cleared whatever the answer. A dropped connection or a server failure may hide a stored decision, so both re-read the record:
- * decided means reload, still pending means retry. `rejectOnly` is the reject reason the page preselects when approval is impossible.
+ * and cleared whatever the answer. Success is shown only on a receipt for this record in the decided state. A dropped connection, a
+ * server failure or any other receipt may hide a stored decision, so all re-read the record: decided means reload, pending means retry. `rejectOnly` is the reject reason the page preselects when approval is impossible.
  */
 export function PriceDecisionPanel({ english, operationId, contentHash, rejectOnly }: { english: boolean; operationId: string;
   contentHash: string; rejectOnly: PriceRejectReason | null }) {
@@ -33,9 +35,10 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
     try {
       const response = await fetch(url, { cache: "no-store" });
       const answer = await response.json().catch(() => null);
-      if (!response.ok) { setMessage(copy.checkFailed); return; } // whatever the reason, the decision itself is still unknown
-      if (answer?.state === "drafted") { setMessage(copy.stillPending); return; }
-      router.refresh();
+      const state = response.ok && answer?.id === operationId ? answer.state : null;
+      if (state === "drafted") setMessage(copy.stillPending);
+      else if (state === DECIDED.approve || state === DECIDED.reject) router.refresh();
+      else setMessage(copy.checkFailed); // whatever the reason, the decision itself is still unknown
     } catch { setMessage(copy.checkFailed); }
   }
 
@@ -48,12 +51,12 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
       const response = await fetch(`${url}/decision`, { method: "POST", cache: "no-store", headers: { "content-type": "application/json" },
         body: JSON.stringify(body) });
       const answer = await response.json().catch(() => null);
-      if (response.ok) {
+      if (response.ok && answer?.operation?.id === operationId && answer.operation.state === DECIDED[decision]) {
         setMessage(decision === "approve" ? copy.approve.done : copy.reject.done);
         router.refresh();
         return;
       }
-      if (response.status >= 500) { await recheck(); return; }
+      if (response.ok || response.status >= 500) { await recheck(); return; }
       setMessage(priceErrorText(answer?.error, english));
       if (OUTDATED.has(answer?.error?.code)) router.refresh();
     } catch {

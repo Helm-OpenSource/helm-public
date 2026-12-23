@@ -87,6 +87,21 @@ describe("price submit panel", () => {
     expect(ids[2]).not.toBe(ids[0]);
   });
 
+  it("treats a cut-off receipt or a server failure as unconfirmed, and retries with the same request id", async () => {
+    const view = await filledForm();
+    const answers = [() => new Response('{"operation":{"id":', { status: 201 }), () => json({ error: { code: "price_page_unavailable" } }, 503)];
+    const fetchMock = vi.fn(async () => answers[(fetchMock.mock.calls.length - 1) % 2]());
+    vi.stubGlobal("fetch", fetchMock);
+    for (let i = 0; i < 2; i++) {
+      await click(button(view, "提交审批"));
+      expect(view.textContent).toContain("结果未确认");
+      expect(view.textContent).not.toContain("操作没有完成");
+    }
+    const ids = bodies(fetchMock).map(body => body.clientRequestId);
+    expect(ids[1]).toBe(ids[0]);
+    expect(router.push).not.toHaveBeenCalled();
+  });
+
   it("stays usable when no request id can be made", async () => {
     const view = await filledForm();
     const fetchMock = vi.fn(async () => json({ operation: { id: "op-1" } }, 201));
@@ -212,6 +227,46 @@ describe("price decision panel", () => {
       expect(view.textContent).toContain("核对没有完成，请刷新页面查看最新状态。");
       expect(view.textContent).not.toContain("操作没有完成");
     }
+    expect(router.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([["approve", "批准", "已批准，价格版本已入库。", "applied", "rejected"], ["reject", "驳回", "已驳回。", "rejected", "applied"]])(
+    "never reports success for %s without a receipt of this record in its final state", async (decision, label, done, decided, other) => {
+      const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
+      const decideOnce = async () => {
+        if (decision === "approve") {
+          await type(view.querySelector("#price-password"), "synthetic-pass");
+          if (!(view.querySelector('input[type="checkbox"]') as HTMLInputElement).checked) await click(view.querySelector('input[type="checkbox"]'));
+        }
+        await click(button(view, label));
+      };
+      const cutOff = () => new Response(`{"operation":{"id":"op-1","state":"${decided}"`, { status: 200 });
+      const receipts = [cutOff, () => json({}), () => json({ operation: { id: "op-2", state: decided } }),
+        () => json({ operation: { id: "op-1", state: "drafted" } }), () => json({ operation: { id: "op-1", state: other } })];
+      // What the re-read answers, what the page then says, and whether it reloads the stored record.
+      const reads: Array<[() => Response, string, number]> = [
+        [() => json({ id: "op-1", state: "drafted" }), "核对完成：这条价格仍待审批，可以重试。", 0],
+        [() => json({ id: "op-1", state: decided }), "结果未确认，正在核对…", 1],
+        [() => new Response('{"id":"op-1"', { status: 200 }), "核对没有完成，请刷新页面查看最新状态。", 0],
+        [() => json({ id: "op-2", state: decided }), "核对没有完成，请刷新页面查看最新状态。", 0],
+        [() => json({ id: "op-1", state: "unknown" }), "核对没有完成，请刷新页面查看最新状态。", 0]];
+      for (const receipt of receipts) for (const [read, text, reloads] of reads) {
+        router.refresh.mockReset();
+        const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => init?.method === "POST" ? receipt() : read());
+        vi.stubGlobal("fetch", fetchMock);
+        await decideOnce();
+        expect(fetchMock).toHaveBeenCalledTimes(2); // the decision, then exactly one re-read
+        expect(view.querySelector('[role="status"]')!.textContent).toBe(text);
+        expect(view.textContent).not.toContain(done);
+        expect(router.refresh).toHaveBeenCalledTimes(reloads);
+      }
+    });
+
+  it("confirms a rejection on its own receipt", async () => {
+    const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
+    vi.stubGlobal("fetch", vi.fn(async () => json({ operation: { id: "op-1", state: "rejected" }, replayed: true })));
+    await click(button(view, "驳回"));
+    expect(view.querySelector('[role="status"]')!.textContent).toBe("已驳回。");
     expect(router.refresh).toHaveBeenCalledTimes(1);
   });
 
