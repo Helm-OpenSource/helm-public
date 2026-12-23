@@ -105,7 +105,7 @@ export function listPriceOperations(client: PrismaClient, input: { actorUserId: 
 }
 
 /** One operation with the charge for a few example quantities, at the stored fraction and the core's rounding. `firstPrice`: the
- * product has no approved version below this one, so the reviewer has nothing to compare it with. */
+ * product has no approved version (once decided: none below this one), so the reviewer has nothing to compare it with. */
 export function readPriceOperation(client: PrismaClient, input: { actorUserId: string; operationId: string }) {
   return read(client, async tx => {
     const row = await priceRow(tx, await financeActor(tx, input?.actorUserId, ["maker", "checker"]), input.operationId);
@@ -120,7 +120,7 @@ export function readPriceOperation(client: PrismaClient, input: { actorUserId: s
     }) : [];
     const request = operation.intact ? operation.request : null;
     const [product] = request ? await listApprovedPriceProducts(tx, request.productCode) : [];
-    const firstPrice = !!request && !product?.approved.some(approved => approved.version < request.version);
+    const firstPrice = !!request && !product?.approved.some(approved => row.state === "drafted" || approved.version < request.version);
     return { ...operation, examples, firstPrice };
   });
 }

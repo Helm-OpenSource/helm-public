@@ -33,7 +33,7 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
     try {
       const response = await fetch(url, { cache: "no-store" });
       const answer = await response.json().catch(() => null);
-      if (!response.ok) { setMessage(response.status >= 500 ? copy.checkFailed : priceErrorText(answer?.error, english)); return; }
+      if (!response.ok) { setMessage(copy.checkFailed); return; } // whatever the reason, the decision itself is still unknown
       if (answer?.state === "drafted") { setMessage(copy.stillPending); return; }
       router.refresh();
     } catch { setMessage(copy.checkFailed); }

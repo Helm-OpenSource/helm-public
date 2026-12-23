@@ -87,6 +87,17 @@ describe("price submit panel", () => {
     expect(ids[2]).not.toBe(ids[0]);
   });
 
+  it("stays usable when no request id can be made", async () => {
+    const view = await filledForm();
+    const fetchMock = vi.fn(async () => json({ operation: { id: "op-1" } }, 201));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(crypto, "randomUUID").mockImplementationOnce(() => { throw new TypeError("unavailable"); });
+    await click(button(view, "提交审批"));
+    expect(fetchMock).not.toHaveBeenCalled();
+    await click(button(view, "提交审批"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("shows the server's refusal in plain words, a chosen date instead of following, and blocks an invalid form", async () => {
     const view = await filledForm();
     vi.stubGlobal("fetch", vi.fn(async () => json({ error: { code: "price_page_pending_exists" } }, 409)));
@@ -192,10 +203,15 @@ describe("price decision panel", () => {
     await click(button(view, "批准"));
     expect(router.refresh).toHaveBeenCalledTimes(1);
     expect(view.textContent).not.toContain("操作没有完成");
-    answer = () => json({ error: { code: "price_page_unavailable" } }, 503);
-    await type(view.querySelector("#price-password"), "synthetic-pass");
-    await click(button(view, "批准"));
-    expect(view.textContent).toContain("核对没有完成，请刷新页面查看最新状态。");
+    // The session can end in between: the re-read then answers a bare 404, which says nothing about the approval.
+    for (const failed of [() => json({ error: { code: "price_page_unavailable" } }, 503), () => new Response(null, { status: 404 }),
+      () => json({ error: { code: "platform_operation_forbidden" } }, 403)]) {
+      answer = failed;
+      await type(view.querySelector("#price-password"), "synthetic-pass");
+      await click(button(view, "批准"));
+      expect(view.textContent).toContain("核对没有完成，请刷新页面查看最新状态。");
+      expect(view.textContent).not.toContain("操作没有完成");
+    }
     expect(router.refresh).toHaveBeenCalledTimes(1);
   });
 
@@ -221,6 +237,9 @@ describe("price decision panel", () => {
     vi.stubGlobal("fetch", fetchMock);
     await click(button(view, "驳回"));
     expect(bodies(fetchMock)[0]).toEqual({ decision: "reject", contentHash: HASH, reasonCode: "missing_end_date" });
+    await type(view.querySelector("#price-reason"), "wrong_price"); // the reviewer's own choice wins over the preselected reason
+    await click(button(view, "驳回"));
+    expect(bodies(fetchMock)[1]).toMatchObject({ reasonCode: "wrong_price" });
     expect(view.textContent).toContain("这条记录已由其他同事处理");
     expect(router.refresh).toHaveBeenCalled();
   });

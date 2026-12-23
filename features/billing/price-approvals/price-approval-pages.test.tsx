@@ -14,7 +14,7 @@ vi.mock("@/components/shared/public-locale-switcher", () => ({ PublicLocaleSwitc
 vi.mock("@/components/shared/theme-toggle", () => ({ ThemeToggle: () => null }));
 vi.mock("@/lib/billing/platform/price-page-runtime", () => ({
   pricePageViewer: async () => state.viewer, pricePageEnglish: async () => state.english, pricePageIsChecker: async () => state.checker,
-  pricePageNow: async () => Date.now(), pricePageMetadata: async () => ({}),
+  pricePageNow: async () => Date.now(), pricePageMetadata: async (title: (english: boolean) => string) => ({ guarded: title(false) }),
 }));
 vi.mock("@/lib/billing/platform/price-page", () => ({
   listPriceOperations: async () => { if (state.error) throw state.error; return state.list; },
@@ -22,9 +22,9 @@ vi.mock("@/lib/billing/platform/price-page", () => ({
 }));
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
 import { formatBeijing } from "@/lib/billing/platform/price-page-format";
-import ListPage from "@/app/admin/billing/price-approvals/page";
-import NewPage from "@/app/admin/billing/price-approvals/new/page";
-import DetailPage from "@/app/admin/billing/price-approvals/[id]/page";
+import ListPage, { generateMetadata as listMetadata } from "@/app/admin/billing/price-approvals/page";
+import NewPage, { generateMetadata as newMetadata } from "@/app/admin/billing/price-approvals/new/page";
+import DetailPage, { generateMetadata as detailMetadata } from "@/app/admin/billing/price-approvals/[id]/page";
 
 const DAY = 86_400_000;
 const iso = (days: number) => new Date(Math.floor(Date.now() / DAY) * DAY + days * DAY - 8 * 3_600_000).toISOString();
@@ -51,6 +51,11 @@ describe("approved-price pages", () => {
     await expect(ListPage()).rejects.toThrow("NEXT_NOT_FOUND");
     await expect(NewPage()).rejects.toThrow("NEXT_NOT_FOUND");
     await expect(DetailPage({ params: Promise.resolve({ id: "op-1" }) })).rejects.toThrow("NEXT_NOT_FOUND");
+  });
+
+  it("take their title from the guarded metadata, which leaves it out for anyone who does not get the page", async () => {
+    expect([await listMetadata(), await detailMetadata(), await newMetadata()]).toEqual([{ guarded: "正式价提交与审批" },
+      { guarded: "正式价提交与审批" }, { guarded: "提交新的正式价" }]);
   });
 
   it("shows no access to a reserved member without a grant, and an error state on any other failure", async () => {

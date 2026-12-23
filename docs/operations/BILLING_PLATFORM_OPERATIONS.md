@@ -177,8 +177,8 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 - **Gate**: `HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED` (capability `billing_platform_price_page`, off by default) and
   `HELM_FINANCIAL_ACTIONS_ENABLED`. Closed, or a session on any workspace other than the reserved one: every API route
   answers the same bare 404 and every page shows the app's not-found view, with no price data and no feature name in the title. The
-  page's HTTP status can still be 200, because the app streams its loading state first. Signed out, a page redirects to sign-in and
-  a route answers the bare 404. There is no navigation entry; use the links below. Rollback: set the gate to `false`; drafts stay
+  page's HTTP status can still be 200, because the app streams its loading state first. Without a session
+  cookie a page redirects to sign-in; an expired or revoked session gets the not-found view. Routes answer the bare 404 to both. There is no navigation entry; use the links below. Rollback: set the gate to `false`; drafts stay
   in the table and the CLI can still review them.
 - **Pages**: `/admin/billing/price-approvals` (pending and the latest 100 decided), `/admin/billing/price-approvals/new` (makers),
   `/admin/billing/price-approvals/<operation id>` (the stored record, example charges computed by the server, approve or reject).
@@ -194,15 +194,16 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
   and acceptance rule are carried from the approved version below it. The same `clientRequestId` replays its row; changed content
   refuses `platform_operation_conflict`. A second pending price for the same product and version refuses `price_page_pending_exists`. That check also counts drafts the page does not list, such as a planning
   estimate drafted on the CLI for the same product and version.
-- **Approve**: checks the record, the digest, self-review, the checker grant, an end time and a start still ahead before asking for
-  the password, so a refused approval never spends a login attempt. Only a password session can approve; the password is checked
+- **Approve**: checks the record, the digest, self-review, the checker grant, an end time, the 3 x 366-day limit (operator drafts
+  too) and a start still ahead before asking for the password, so a refused approval never spends a login attempt. Only a password session can approve; the password is checked
   for the session user with the shared login counter (8 wrong in 15 minutes locks sign-in for 15 minutes). The core then refuses a
   start at or before the approval time inside its transaction (`price_effective_time_passed`). The same reviewer repeating the same
   decision with the same digest gets the stored receipt without a password; another digest refuses `price_page_content_mismatch`.
   Reject needs no password and takes a fixed reason. A record whose stored request no longer re-derives its digest shows none of
   its content and cannot be approved.
-- **Page channel only**: the password step and "approve before the start" bind the page. The CLI `review` command is unchanged:
-  it asks for no password and does not refuse a start at or before the approval time (see the rules above).
+- **Page channel only**: the password step, the 3 x 366-day limit and "approve before the start" bind the page. The CLI `review`
+  command is unchanged: it asks for no password, sets no such limit and does not refuse a start at or before the approval time (see
+  the rules above).
 
 | Status | Codes |
 | --- | --- |

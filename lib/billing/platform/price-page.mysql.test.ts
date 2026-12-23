@@ -361,6 +361,9 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     expect(reauthenticated).toHaveBeenCalledTimes(1);
     expect(await versions(firstCode)).toBe(1);
     expect(await firstPrice()).toBe(true); // its own approved version is not an earlier one
+    // A second draft left over for the same version is no longer the first price.
+    const leftover = await operatorDraft(operatorPrice(firstCode, 1, midnight(1), midnight(4)));
+    expect((await readPriceOperation(a, { actorUserId: checker, operationId: leftover.operation.id })).firstPrice).toBe(false);
 
     const other = await approvedProduct();
     const page = (await submit(maker, submission(other))).operation;
