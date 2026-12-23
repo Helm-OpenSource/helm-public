@@ -4,8 +4,9 @@ import { dirname, join } from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { grantPlatformFinanceRole, revokePlatformFinanceRole } from "../bank-receipts/bank-receipts";
+import { publishPriceVersionInTransaction } from "../grants/price-grants";
 import { readApprovedBillingPrice } from "./approved-price";
-import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
+import { draftPlatformOperation, normalizePlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 import { decidePriceOperation, listPriceOperations, readPriceOperation, submitPriceOperation, type PriceReauthentication } from "./price-page";
 import { beijingDateToUtcIso, type PriceRejectReason } from "./price-page-format";
 
@@ -88,16 +89,30 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     kind: "price_publish", productCode, version, priceLabel: "approved_billing_price", approvalRef: "pricing-basis:operator",
     billingEventRef: "event:synthetic-call", meterUnit: "minute", acceptanceRef: "acceptance:synthetic-connected",
     unitPriceFenNumerator: "9", unitPriceDenominator: "1", effectiveFrom: from, effectiveUntil: until, ...extra,
-  }) as PlatformOperationRequest;
+  }) as Extract<PlatformOperationRequest, { kind: "price_publish" }>;
   const operatorDraft = (request: PlatformOperationRequest, evidenceRef = `operator-ruling:${randomUUID()}`) =>
     draftPlatformOperation(a, { actorUserId: maker, evidenceRef, request }).then(({ operation }) => ({ operation, evidenceRef }));
   const operatorReview = (request: PlatformOperationRequest, evidenceRef: string, decision: "approve" | "reject" = "approve", client = a) =>
     reviewPlatformOperation(client, { actorUserId: checker, evidenceRef, request, decision, reviewEvidenceRef: "review:operator" });
-  const approvedProduct = async (extra: object = {}, until: string | null = midnight(4)) => {
+  const approvedProduct = async (extra: object = {}) => {
     const code = product();
-    const request = operatorPrice(code, 1, midnight(1), until, extra);
+    const request = operatorPrice(code, 1, midnight(1), midnight(4), extra);
     const { evidenceRef } = await operatorDraft(request);
     await operatorReview(request, evidenceRef);
+    return code;
+  };
+  // Reconstruct records from before the operator path required an end date.
+  const historicalOpenProduct = async () => {
+    const code = product();
+    const request = operatorPrice(code, 1, midnight(1), null);
+    const legacy = await a.platformBillingOperation.create({ data: {
+      ...normalizePlatformOperation(`operator-ruling:${randomUUID()}`, request), workspaceId: reserved, kind: request.kind,
+      draftedByUserId: maker, reviewedByUserId: checker, reviewedAt: new Date(), state: "applied",
+      resultRef: randomUUID(), reviewEvidenceRef: "review:operator", version: 2 } });
+    await a.$transaction(tx => publishPriceVersionInTransaction(tx, { ...request,
+      actor: { type: "SYSTEM", ref: `platform-op:${legacy.id}` }, scopeKind: "workspace",
+      unitPriceFenNumerator: BigInt(request.unitPriceFenNumerator), unitPriceDenominator: BigInt(request.unitPriceDenominator),
+      effectiveFrom: new Date(request.effectiveFrom), effectiveUntil: null }, legacy));
     return code;
   };
   const submission = (productCode: string, extra: object = {}) => ({ productCode, version: 2, fenPerMinute: "12.5",
@@ -117,7 +132,7 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
 
   it("lists only approved-price operations of the reserved workspace, with the products that can take a next version", async () => {
     const code = await approvedProduct();
-    const open = await approvedProduct({}, null);
+    const open = await historicalOpenProduct();
     const unsupported = await approvedProduct({ meterUnit: "document" });
     const page = (await submit(maker, submission(code))).operation;
     const estimateCode = product();
@@ -220,7 +235,7 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
       await expect(submit(maker, submission(code, { effectiveFromDate }))).rejects.toThrow("price_page_effective_from_invalid");
     }
     // An open-ended previous version has no end to follow.
-    await expect(submit(maker, submission(await approvedProduct({}, null)))).rejects.toThrow("price_page_effective_from_invalid");
+    await expect(submit(maker, submission(await historicalOpenProduct()))).rejects.toThrow("price_page_effective_from_invalid");
     const pending = await submit(maker, submission(code));
     await expect(submit(dual, submission(code))).rejects.toThrow("price_page_pending_exists");
     await expect(submit(maker2, submission(code, { effectiveFromDate: day(6) }))).rejects.toThrow("price_page_pending_exists");
@@ -327,7 +342,9 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
   it("only rejects an operator draft without an end time, and lets each channel review the other's draft", async () => {
     const code = await approvedProduct();
     const openEnded = operatorPrice(code, 2, midnight(4), null);
-    const { operation } = await operatorDraft(openEnded);
+    const operation = await a.platformBillingOperation.create({ data: {
+      ...normalizePlatformOperation(`operator-ruling:${randomUUID()}`, openEnded),
+      workspaceId: reserved, kind: openEnded.kind, draftedByUserId: maker } });
     const listed = (await listPriceOperations(a, { actorUserId: checker })).operations.find(row => row.id === operation.id);
     expect(listed).toMatchObject({ channel: "operator", intact: true, request: { effectiveUntil: null } });
     const calls = verified();
@@ -374,7 +391,7 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
   });
 
   it("rolls back overlapping or superseded versions and lets exactly one of two concurrent checkers approve", async () => {
-    const open = await approvedProduct({}, null);
+    const open = await historicalOpenProduct();
     const overlap = (await submit(maker, submission(open, { effectiveFromDate: day(6) }))).operation;
     await expect(decide(checker, overlap.id, overlap.contentHash)).rejects.toThrow("price_window_overlap");
     expect([await stateOf(overlap.id), await auditCount(overlap.id), await versions(open)]).toEqual(["drafted", 1, 1]);
