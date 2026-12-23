@@ -117,7 +117,8 @@ Route `POST /api/billing/v1/topup-orders` (`app/api/billing/v1/topup-orders/rout
 - **Gate**: the same `resolveAlipayTopup("create")` as the notify entry, plus `APP_URL` must be an https origin on the default port
   (`topupAppOrigin`); off → 404, incomplete → `503 {"error":"topup_unavailable"}` (充值暂不可用) and one alert. Nothing is created.
 - **Request**: session required (401); header `Idempotency-Key` (8–128 of `[A-Za-z0-9._:-]`, 400 without it); JSON body
-  `{"provider":"alipay","amountFen":"<integer string>"}`, anything else in the body is ignored. `wechat_pay` answers
+  `{"provider":"alipay","amountFen":"<integer string>"}`. Controlled links also require the opaque `target` described below.
+  Other fields cannot select a payer or identity. `wechat_pay` answers
   `topup_provider_unavailable` until its adapter lands. Workspace, payer, merchant/app refs and the order number are server-side.
 - **Rules** (`createOrReplayTopupOrder`, one transaction after the creator's membership row lock): OWNER/BILLING_ADMIN (403), payer
   bound and `shadow|enforce` (409 `topup_billing_off`); amount (`checkTopupAmountFen`, the one rule for every provider, owner
@@ -165,8 +166,8 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
   Members without OWNER/BILLING_ADMIN see who can top up instead of the form.
 - Amount: presets 100 / 500 / 1 000 / 5 000 yuan or typed (exact yuan → fen, no floating point), whole multiples of 100 yuan only
   (owner 2026-11-12, same rule as `checkTopupAmountFen`); prefilled from the server-issued `suggestedFen` rounded **up** to the next
-  whole 100 yuan (integer; only a prefill, never an authority). The panel sends only
-  `{provider:"alipay", amountFen}` with one `Idempotency-Key` per amount, then opens the returned cashier URL.
+  whole 100 yuan (integer; only a prefill, never an authority). The panel sends
+  `{provider:"alipay", amountFen}` and the verified `target` for controlled links, with one `Idempotency-Key` per amount.
 - WeChat Pay has a reserved, disabled slot on the same page (即将开通) until its slice wires it.
 - If the per-amount key replays an order that can no longer be paid (paid, closed or expired), the panel says so and the next click
   uses a new key (a new order).
@@ -174,6 +175,37 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
   「刷新状态」 calls `POST /{id}/verify`. Nothing in the return URL is ever a credit.
 - Client URL rule (contract S2D §10.3 as ruled by the owner 2026-11-12): `buildTopUpUrl(APP_URL origin, suggestedFen?)` and the
   reference check `isOpenableTopUpUrl` — https, port 443, the login host or an exact allow-listed host, no user name or password; **no path check**.
+
+### Server-issued destination / 服务端签发的充值目标
+
+**本地候选，未启用。** 服务端统一选择旧入口或强制核验。现有版本只选旧入口，未带目标的旧链接和请求格式保留，
+收到目标就拒绝。合成测试使用两个独立的企业账户和测试专用的个人标记，未开放个人账户、实际签发入口或收款。
+
+1. 受控模式由已认证的发起端提供用户与工作区。服务端核对权限和有效绑定，分别读取工作区、付款账户的个人标记。
+   任一标记未知、两者不符或个人账户不归本工作区管理时拒绝。通过后签发十分钟有效的 `target`。
+   链接不含用户、工作区或付款账户编号。`suggestedFen` 只预填金额。
+2. 页面用浏览器当前会话复核，显示“充值到：个人版”或“充值到：机构「机构名称」”。目标缺失、重复、被修改、过期或身份不符时不显示付款表单，
+   提示切换身份并重新获取链接。支付返回页可以继续查看原订单，不能用订单号代替目标。
+3. 下单和同号重放都在事务内重新核对会话、权限、付款账户、绑定及版本。目标无效返回 403，原操作号对应不同请求
+   返回 409，均不返回付款链接。旧入口也不再重放已换绑账户的付款链接。
+
+The deployment policy in `lib/billing/topup/topup-target-policy.ts` explicitly selects legacy mode. Only isolated tests supply
+the identity lookup and a per-run 32-byte key. A controlled deployment requires the target on every creation request, even
+when the query or body field is removed. Resolve the workspace and payer markers independently. An unknown marker,
+conflicting markers or a missing key fails closed. Personal payers must belong to the active workspace. Enterprise sharing
+still requires a valid binding. The page identifies an organization explicitly, even if its name matches the personal label.
+
+- Call `issueTopupTargetUrl(client, { actorUserId, workspaceId }, suggestedFen?)` in `topup-target-link.ts` from an authenticated
+  server context. It uses its own transaction, outside the lock-free balance read. Never source the actor or workspace from
+  browser input. The URL carries a version, issue time and HMAC-SHA256 over the time and server-resolved user, workspace,
+  identity marker, payer, binding and binding version. Do not log the link or forward the target to a payment provider.
+- The page and `createOrReplayTopupOrder` verify against current state. Send the unchanged token in the JSON `target` field.
+  A rejected target returns `403 topup_target_invalid`. A refreshed link for the same destination can replay the same request.
+  A changed binding or a different request under the same key conflicts. Legacy request hashes are unchanged.
+- Verify with `npm run test:billing:mysql` on an isolated migrated database and the top-up page and panel tests in `npm run test`.
+  Before activation, validate the authoritative personal marker and payer ownership, provision a dedicated key, and coordinate
+  every link producer with the page and order API. Do not mix legacy and controlled servers. To roll back, pause creation and
+  link issuance together, retire outstanding links and restore the matched versions. No schema change or ledger rewrite.
 
 ## WeChat Pay adapter and notify entry / 微信支付适配器与充值通知入口（S2-w1）
 
