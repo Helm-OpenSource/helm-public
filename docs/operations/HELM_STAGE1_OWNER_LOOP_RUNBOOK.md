@@ -238,7 +238,23 @@ UI 已可完成该流程。
 调用 `revokeEnterpriseObservationProgram`，记录撤销人、原因和时间。撤销后新运行必须
 fail closed；已完成回执不重写。
 
-### 计划只读查询
+### 授权续期
+
+调用 `renewEnterpriseObservationProgram`，由 ACTIVE 的工作区 OWNER 在计划到期之前原地延长 `expiresAt`。
+调用方带上读到的 `authorizationVersion` 和 `expiresAt` 作比对，不一致即拒绝（`observation_conflict`，
+重新读取后再决定）。新到期时间必须晚于当前值，且不超过续期时刻之后 3660 天；超过一年的续期在审计里
+标 `longHorizon: true`。审计只存原因的长度，不存原文，原因里不要填个人信息。
+计划 id、授权引用、范围和 `authorizationVersion` 都不变，已登记的来源继续挂在原计划下，已完成回执仍然
+有效。撤销会把 `authorizationVersion` 加 1，而只有 ACTIVE 的计划能续期，所以可续的计划 version 恒为 1。
+
+已到期的计划不能续期（`program_expired`，到期那一刻也算到期；按取到行锁之后的数据库时间判定，等锁期间到期的也拒绝），要新建计划；到期之后到新计划生效之前
+的空档里，来源不能开跑（`outside_authorization_window`）。绑定在旧计划上的外部智能体连接也随之失效
+（认证返回 `EXPIRED`，失败码 `OBSERVATION_PROGRAM_INACTIVE`），要在新计划下重新建立。已撤销的计划不能续期
+（`program_not_active`）。两个基于同一读数的续期并发时只有一个成功，另一个报 `program_expiry_changed`。
+
+入口：操作台和命令行 `npm run caio:governance-operator` 都用同名的 OWNER 写操作 `renewObservationProgram`，调用同一个
+服务，权限相同。命令行默认只校验，带 `--apply` 才写；原因用 `--input-file=/dev/stdin` 从标准输入给出，不进命令行
+参数；操作人由 `--actor-user-id` 声明，不是登录认证，只有服务内的成员复核约束它。
 
 命令行 `npm run caio:governance-operator` 提供只读查询 `readObservationPrograms`：只有 ACTIVE 的工作区
 OWNER 能读，不写审计，不接受 `--apply`；列出本工作区的计划（最多 50 条，到期时间晚的在前，到期时间相同按 id），
@@ -254,8 +270,54 @@ stdout，拒绝时带 `operation`（未登记的操作记为 `null`，不回显�
 不含任何取值，其他情况下 stderr 为空。`--help` 离线输出用法。较早的版本里运行结果是单行 JSON、错误写在
 stderr；按旧格式解析的调用方要改成加 `--json` 并只读 stdout。
 
-原地续期计划的写入口（操作台和命令行）暂缓：项目负责人裁定写入口暂缓，等安全评审和放行后另行提供。在此之前，
-计划到期后按上文新建计划。
+续期清单（按顺序，每步都在计划到期之前完成；括号里是失败时返回的码）：
+
+1. 查当前状态：用 `readObservationPrograms` 或 OWNER 读数查计划的 id、`version` 和 `expiresAt`；在资产目录
+   查数据资产授权的到期时间（`authorizationValidUntil`）；在连接列表查外部智能体连接的 `expiresAt`；在
+   G0 状态读里查 G0 是否仍是 accepted。（`not_owner`、`observation_denied`）
+2. 续数据资产授权：`recordCatalogAuthorization`，资产 version 加 1。（`catalog_conflict`：version 已变，
+   重新读取；`catalog_rejected`：字段或阶段顺序不满足）
+3. 用新的授权回执重录连接回执和初始化回执：`recordCatalogConnection`、`recordCatalogInitialization`，
+   每步 version 再加 1。（`catalog_conflict`、`catalog_rejected`）
+4. 重新评估 G0，由 CEO 受理：`recordInitializationAssessment`、`acceptInitializationGate`。资产 version
+   变了，旧的 G0 会读成 stale，要重新评估。（`initialization_rejected`，例如评估过期要重新评估；
+   `not_owner`）
+5. 续计划：`renewObservationProgram`。（`observation_conflict`：重新读取后再试；`observation_denied`：
+   计划已到期 `program_expired`，要新建计划，或已撤销 `program_not_active`、不存在 `program_not_found`、
+   不是 OWNER `workspace_owner_required`；`observation_rejected`：没有延后 `renewal_must_extend_expiry`，
+   或超过上限 `renewal_expiry_too_far`）
+6. 轮换连接：`rotateQoderWorkConnection`，新令牌有效 30 天。（`NOT_FOUND`、`MANAGEMENT_FORBIDDEN`；
+   过期未轮换的连接认证返回 `EXPIRED`）
+
+数据资产授权和计划可能同一天到期。只续计划不够：资产授权过期后，来源开跑会报
+`asset_authorization_window_inactive`，要第 2、3 步也做完才能继续。
+
+外部智能体连接的令牌有效期固定为 30 天，续期计划不会延长它。计划即使续到十年，连接也要每月轮换一次
+（十年约 120 次），否则认证返回 `EXPIRED`。
+
+Renewal: an ACTIVE workspace OWNER calls `renewEnterpriseObservationProgram` before the program expires
+to extend `expiresAt` in place. The caller passes the `authorizationVersion` and `expiresAt` it read; a
+mismatch is refused (`observation_conflict`; re-read before deciding). The new expiry must be later than
+the current one and at most 3660 days after the renewal; a renewal more than a year ahead is marked
+`longHorizon: true` in the audit. The audit keeps only the reason's length, not the text, so
+the reason must not carry personal information. The program id, authorization ref, scope and
+`authorizationVersion` are unchanged, so registered sources stay bound and completed receipts stay valid.
+Revocation bumps `authorizationVersion` and only an ACTIVE program can be renewed, so a renewable
+program always has version 1.
+
+An expired program cannot be renewed (`program_expired`, including at the instant of expiry, judged by
+database time read after the row lock, so one that expires during the lock wait is refused too); create a
+new program instead. In the gap between expiry and a new program, no source run starts
+(`outside_authorization_window`). External agent connections bound to the old program stop
+authenticating as well (`EXPIRED`, failure code `OBSERVATION_PROGRAM_INACTIVE`) and are set up again
+under the new program. A revoked program cannot be renewed (`program_not_active`). Of two concurrent
+renewals read from the same state one lands and the other gets `program_expiry_changed`.
+
+Entry points: the console and the command line (`npm run caio:governance-operator`) both use the OWNER
+write `renewObservationProgram`, which calls the same service with the same authority. The command line
+validates only unless `--apply` is given; pass the reason on stdin with `--input-file=/dev/stdin`, never
+in the arguments. Its actor is declared with `--actor-user-id`, not authenticated; only the service's
+membership re-check constrains it.
 
 The command line (`npm run caio:governance-operator`) offers the read-only query
 `readObservationPrograms`: ACTIVE workspace OWNER only, no audit written, `--apply` refused. It lists the
@@ -275,9 +337,66 @@ discarded while an operation runs; stderr carries only the database client's str
 otherwise empty. `--help` prints usage offline. Earlier versions printed a run result as one JSON line
 and errors on stderr; a caller parsing that format should pass `--json` and read stdout only.
 
-The write entry points for renewing a program in place (console and command line) are deferred by the
-project lead until a security review and release. Until then, create a new program after one expires,
-as above.
+Renewal checklist, in order, each step before the program expires (the code returned on failure in
+brackets):
+
+1. Read the current state: the program's id, `version` and `expiresAt` from `readObservationPrograms` or
+   the OWNER readout; the data asset authorization's expiry (`authorizationValidUntil`) in the asset
+   catalog; each external agent connection's `expiresAt` in the connection list; whether G0 still reads
+   accepted. (`not_owner`, `observation_denied`)
+2. Renew the data asset authorization: `recordCatalogAuthorization`; the asset version goes up by one.
+   (`catalog_conflict`: the version changed, re-read; `catalog_rejected`: fields or stage order not met)
+3. Record the connection receipt and the initialization receipt again against the new authorization
+   receipt: `recordCatalogConnection`, `recordCatalogInitialization`; each bumps the version again.
+   (`catalog_conflict`, `catalog_rejected`)
+4. Re-assess G0 and have the CEO accept it: `recordInitializationAssessment`,
+   `acceptInitializationGate`. The asset version changed, so the old G0 reads stale until re-assessed.
+   (`initialization_rejected`, for example when the assessment must be redone; `not_owner`)
+5. Renew the program: `renewObservationProgram`. (`observation_conflict`: re-read, then retry;
+   `observation_denied`: expired `program_expired`, so create a new program, or revoked
+   `program_not_active`, missing `program_not_found`, not the owner `workspace_owner_required`;
+   `observation_rejected`: not later `renewal_must_extend_expiry`, or past the cap
+   `renewal_expiry_too_far`)
+6. Rotate the connections: `rotateQoderWorkConnection`; the new token is valid for 30 days.
+   (`NOT_FOUND`, `MANAGEMENT_FORBIDDEN`; a connection left to expire authenticates with `EXPIRED`)
+
+The data asset authorization and the program can expire on the same day. Renewing only the program is
+not enough: once the asset authorization lapsed, a source run reports
+`asset_authorization_window_inactive` until steps 2 and 3 are done.
+
+An external agent connection token is valid for a fixed 30 days and renewing the program does not extend
+it. Even with a program renewed for ten years, each connection is rotated every month (about 120 times
+over ten years), or it authenticates with `EXPIRED`.
+
+### 资产盘点确认与撤回（命令行）
+
+命令行 `npm run caio:governance-operator` 提供与操作台同名、同权的两个写操作：`confirmCatalogInventory`（已盘点 →
+已确认）和 `withdrawCatalogInventoryConfirmation`（已确认 → 已盘点）。每次一条资产；输入为 `assetId`、
+`expectedVersion`（先用 `readAssetInventoryConfirmation` 读出）、`reason` 和至少一条 `evidenceRefs`。只有 ACTIVE 的
+工作区 OWNER 能写，服务在写事务内复核；资产 version 不变，审计只记原因长度和证据引用的个数与摘要。默认只校验，带
+`--apply` 才写。原因不要写个人信息，并从标准输入给出，不放进参数：
+
+```bash
+npm run caio:governance-operator -- --operation=confirmCatalogInventory --workspace-id=<id> \
+  --actor-user-id=<owner-user-id> --input-file=/dev/stdin --apply --json < confirm-input.json
+```
+
+拒绝只回闭集码：`not_owner`、`input_invalid`、`not_found`（含其他工作区的资产）、`forbidden`、`already_confirmed`、
+`not_confirmed`、`not_inventoried`（含已排除的资产）、`version_conflict`、`unavailable`，不回显输入。操作人由
+`--actor-user-id` 声明，不是登录认证；只有服务内的成员复核约束它，所以命令行只交给有库访问权限的受控操作员。
+
+The command line (`npm run caio:governance-operator`) offers the console's two writes under the same names
+and with the same authority: `confirmCatalogInventory` (inventoried to confirmed) and
+`withdrawCatalogInventoryConfirmation` (confirmed to inventoried). One asset per call; the input is
+`assetId`, `expectedVersion` (read it first with `readAssetInventoryConfirmation`), `reason` and at least one
+`evidenceRefs` entry. Only an ACTIVE workspace OWNER may write, re-checked by the service inside the write
+transaction; the asset version does not change, and the audit keeps only the reason's length and the evidence
+refs' count and digest. Without `--apply` it only validates. Keep personal information out of the reason and
+pass it on stdin, not in the arguments (`--input-file=/dev/stdin`, as above). Refusals are closed codes only
+(`not_owner`, `input_invalid`, `not_found` including another workspace's asset, `forbidden`,
+`already_confirmed`, `not_confirmed`, `not_inventoried` including an excluded asset, `version_conflict`,
+`unavailable`) and never echo the input. The actor is declared with `--actor-user-id`, not authenticated; only
+the service's membership re-check constrains it, so the CLI is for controlled operators with database access.
 
 ### 应用回滚
 

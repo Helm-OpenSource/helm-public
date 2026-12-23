@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import type { DecisionObject } from "@/lib/agentos-decision-supervision/types";
 import type { CaioAccessPrincipal } from "@/lib/caio-access-gateway/token-store.service";
+import { WorkspaceServiceGovernanceError } from "@/lib/auth/service-governance";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import {
@@ -47,7 +48,10 @@ import {
   beginObservationSourceRun,
   completeObservationSourceRun,
   createEnterpriseObservationProgram,
+  ObservationAuthorizationDeniedError,
+  ObservationConflictError,
   registerObservationSource,
+  renewEnterpriseObservationProgram,
   revokeEnterpriseObservationProgram,
 } from "./observation.service";
 import {
@@ -944,6 +948,342 @@ describeMysql("Stage 1 owner loop with an isolated MySQL database", () => {
     ).rejects.toMatchObject({
       reasons: ["catalog_asset_not_authorized"],
     });
+  });
+
+  it("renews an unexpired program in place so its bound source runs past the old expiry, refuses a lapsed one, and serializes renewal against renewal and revocation", async () => {
+    const firstExpiry = new Date("2026-08-01T00:00:00.000Z");
+    const program = await createEnterpriseObservationProgram({
+      workspaceId,
+      purpose: "Observe a synthetic source across a renewed authorization",
+      scopeRefs: ["scope:synthetic-renewal"],
+      dataCategories: ["synthetic-record"],
+      startsAt: new Date("2026-07-01T00:00:00.000Z"),
+      expiresAt: firstExpiry,
+      retentionDays: 30,
+      authorizationRef: `authorization:renew-${suffix}`,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+    });
+    const sourceKey = `synthetic-renew-${suffix}`;
+    const catalog = await createAuthorizedCatalogAsset({
+      sourceKey,
+      authorizationRef: program.authorizationRef,
+      validFrom: program.startsAt,
+      validUntil: PROGRAM_EXPIRES_AT,
+    });
+    const source = await registerObservationSource({
+      workspaceId,
+      programId: program.id,
+      catalogEntryId: catalog.entry.id,
+      sourceKey,
+      sourceKind: "crm",
+      accessMode: "read_only_api",
+      ownerRef: ownerUserId,
+      freshnessSlaMinutes: 60,
+      sensitivity: "confidential",
+      authorizationRef: program.authorizationRef,
+      secretRef: `secret-manager:${sourceKey}`,
+      retentionDays: 30,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: new Date("2026-07-18T00:00:00.000Z"),
+    });
+    await recordDataAssetConnectionReceipt({
+      workspaceId,
+      assetId: catalog.entry.id,
+      receiptId: `connection-${sourceKey}`,
+      idempotencyKey: `connection:${sourceKey}:v1`,
+      expectedVersion: 3,
+      connectionStatus: "connected",
+      accessMode: "read_only_api",
+      connectorRef: `connector:${sourceKey}`,
+      secretRef: `secret-manager:${sourceKey}`,
+      authorizationReceiptRef: catalog.authorizationReceiptId,
+      observationSourceRef: source.id,
+      reasonCodes: [],
+      evidenceRefs: [`evidence:connection:${sourceKey}`],
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: new Date("2026-07-18T00:00:00.000Z"),
+    });
+    const runAt = (at: string, executionKey: string) => beginObservationSourceRun({
+      workspaceId,
+      sourceKey,
+      executionKey,
+      windowStart: new Date(new Date(at).getTime() - 2 * 60 * 60_000),
+      windowEnd: new Date(new Date(at).getTime() - 60 * 60_000),
+      now: new Date(at),
+    });
+    const renewedAudits = () => db.auditLog.count({
+      where: { workspaceId, targetId: program.id, actionType: "ENTERPRISE_OBSERVATION_RENEWED" },
+    });
+    const beforeExpiry = new Date("2026-07-25T00:00:00.000Z");
+    const renewal = {
+      workspaceId,
+      programId: program.id,
+      expectedAuthorizationVersion: 1,
+      expectedExpiresAt: firstExpiry,
+      expiresAt: new Date("2026-09-01T00:00:00.000Z"),
+      reason: "Synthetic business authorization renewed",
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: beforeExpiry,
+    };
+    // A reviewer fails the outer policy gate; an ACTIVE admin passes it but is not the workspace owner.
+    const byReviewer = renewEnterpriseObservationProgram({ ...renewal, actorUserId: reviewerUserId });
+    await expect(byReviewer).rejects.toBeInstanceOf(WorkspaceServiceGovernanceError);
+    await expect(byReviewer).rejects.toMatchObject({ code: "WORKSPACE_SERVICE_GOVERNANCE_REQUIRED" });
+    const admin = await db.user.create({ data: { name: "Stage 1 Admin", email: `stage1-admin-renew-${suffix}@example.test` } });
+    await db.membership.create({ data: { workspaceId, userId: admin.id, role: WorkspaceRole.ADMIN, status: MembershipStatus.ACTIVE } });
+    await expect(renewEnterpriseObservationProgram({ ...renewal, actorUserId: admin.id }))
+      .rejects.toMatchObject({ reasons: ["workspace_owner_required"] });
+    expect(await renewedAudits()).toBe(0);
+
+    const renewed = await renewEnterpriseObservationProgram(renewal);
+    // Replaying the same request is a stale read now: a conflict, and no second audit record.
+    const replay = renewEnterpriseObservationProgram(renewal);
+    await expect(replay).rejects.toBeInstanceOf(ObservationConflictError);
+    await expect(replay).rejects.toMatchObject({ reasons: ["program_expiry_changed"] });
+    expect(renewed).toMatchObject({
+      id: program.id,
+      status: "ACTIVE",
+      authorizationRef: program.authorizationRef,
+      authorizationVersion: 1,
+      startsAt: program.startsAt,
+      expiresAt: renewal.expiresAt,
+    });
+    expect(await renewedAudits()).toBe(1);
+    expect(await db.observationSource.findUniqueOrThrow({ where: { id: source.id } })).toMatchObject({
+      programId: program.id,
+      status: "ACTIVE",
+    });
+    // Past the old expiry, the renewed program authorizes the same bound source.
+    expect(await runAt("2026-08-02T00:00:00.000Z", "after-first-expiry"))
+      .toMatchObject({ programId: program.id, sourceId: source.id, authorizationVersion: 1, status: "RUNNING" });
+
+    // Two renewals from the same read, even to the same target: exactly one lands, the other conflicts.
+    const racing = await Promise.allSettled([
+      renewEnterpriseObservationProgram({ ...renewal, expectedExpiresAt: renewal.expiresAt, expiresAt: new Date("2026-10-01T00:00:00.000Z") }),
+      renewEnterpriseObservationProgram({ ...renewal, expectedExpiresAt: renewal.expiresAt, expiresAt: new Date("2026-10-01T00:00:00.000Z") }),
+    ]);
+    expect(racing.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+    const lost = racing.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult;
+    expect(lost.reason).toBeInstanceOf(ObservationConflictError);
+    expect(lost.reason).toMatchObject({ reasons: ["program_expiry_changed"] });
+    expect(await renewedAudits()).toBe(2);
+    const secondExpiry = new Date("2026-10-01T00:00:00.000Z");
+    expect((await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).expiresAt).toEqual(secondExpiry);
+
+    // Once the program has lapsed it cannot be renewed, not even at the very instant of expiry, and the
+    // gap stays closed: no run starts after the expiry, before or after the refused renewal.
+    const lapsed = new Date("2026-10-02T00:00:00.000Z");
+    await expect(runAt(lapsed.toISOString(), "in-the-gap-1")).rejects.toMatchObject({ reasons: ["outside_authorization_window"] });
+    for (const at of [secondExpiry, lapsed]) {
+      await expect(renewEnterpriseObservationProgram({
+        ...renewal, expectedExpiresAt: secondExpiry, expiresAt: new Date("2026-12-01T00:00:00.000Z"), now: at,
+      })).rejects.toMatchObject({ reasons: ["program_expired"] });
+    }
+    await expect(runAt(lapsed.toISOString(), "in-the-gap-2")).rejects.toMatchObject({ reasons: ["outside_authorization_window"] });
+    expect(await renewedAudits()).toBe(2);
+    expect((await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).expiresAt).toEqual(secondExpiry);
+
+    // One millisecond before expiry it is still renewable (this restores the window for the revocation race).
+    const thirdExpiry = new Date("2026-11-01T00:00:00.000Z");
+    await renewEnterpriseObservationProgram({
+      ...renewal, expectedExpiresAt: secondExpiry, expiresAt: thirdExpiry, now: new Date(secondExpiry.getTime() - 1),
+    });
+    expect(await renewedAudits()).toBe(3);
+
+    // Renewal racing revocation, both read from the same state. Whatever the order the row lock picks, the
+    // program ends REVOKED at version 2, and the outcome is fully determined by that order.
+    const [renewalOutcome, revocation] = await Promise.allSettled([
+      renewEnterpriseObservationProgram({
+        ...renewal, expectedExpiresAt: thirdExpiry, expiresAt: new Date("2027-12-01T00:00:00.000Z"), now: beforeExpiry,
+      }),
+      revokeEnterpriseObservationProgram({
+        workspaceId,
+        programId: program.id,
+        reason: "Synthetic owner revocation",
+        actorName: "Stage 1 Owner",
+        actorUserId: ownerUserId,
+      }),
+    ]);
+    expect(revocation.status).toBe("fulfilled");
+    const final = await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } });
+    expect(final).toMatchObject({ status: "REVOKED", authorizationVersion: 2 });
+    expect(await db.auditLog.count({
+      where: { workspaceId, targetId: program.id, actionType: "ENTERPRISE_OBSERVATION_REVOKED" },
+    })).toBe(1);
+    if (renewalOutcome.status === "fulfilled") {
+      // The renewal took the lock first (a renewal after the revocation is always refused): it extended
+      // the expiry, then the revocation ended the program.
+      expect(final.expiresAt).toEqual(new Date("2027-12-01T00:00:00.000Z"));
+      expect(await renewedAudits()).toBe(4);
+    } else {
+      // The revocation took the lock first: the renewal is refused exactly as not active and changes nothing.
+      expect(renewalOutcome.reason).toBeInstanceOf(ObservationAuthorizationDeniedError);
+      expect(renewalOutcome.reason).toMatchObject({ reasons: ["program_not_active"] });
+      expect(final.expiresAt).toEqual(thirdExpiry);
+      expect(await renewedAudits()).toBe(3);
+    }
+    await expect(renewEnterpriseObservationProgram({
+      ...renewal,
+      expectedAuthorizationVersion: 2,
+      expectedExpiresAt: final.expiresAt,
+      expiresAt: new Date("2028-01-01T00:00:00.000Z"),
+    })).rejects.toMatchObject({ reasons: ["program_not_active"] });
+  });
+
+  it("refuses a renewal whose program expires while it waits for the row lock", async () => {
+    const [clock] = await db.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+    const expiresAt = new Date(clock.now.getTime() + 2_000);
+    const program = await createEnterpriseObservationProgram({
+      workspaceId,
+      purpose: "Observe a synthetic source whose program lapses during a lock wait",
+      scopeRefs: ["scope:synthetic-lock-wait"],
+      dataCategories: ["synthetic-record"],
+      startsAt: new Date(clock.now.getTime() - 60_000),
+      expiresAt,
+      retentionDays: 30,
+      authorizationRef: `authorization:lock-wait-${suffix}`,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+    });
+    let renewal: Promise<unknown> | undefined;
+    await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM EnterpriseObservationProgram WHERE id = ${program.id} FOR UPDATE`;
+      // Started before the expiry, held back by this lock until after it.
+      const [started] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+      expect(started.now.getTime()).toBeLessThan(expiresAt.getTime());
+      renewal = renewEnterpriseObservationProgram({
+        workspaceId,
+        programId: program.id,
+        expectedAuthorizationVersion: 1,
+        expectedExpiresAt: expiresAt,
+        expiresAt: new Date(expiresAt.getTime() + 86_400_000),
+        reason: "Synthetic renewal that waited past the expiry",
+        actorName: "Stage 1 Owner",
+        actorUserId: ownerUserId,
+      });
+      renewal.catch(() => undefined);
+      await tx.$queryRaw`SELECT SLEEP(3)`;
+    }, { timeout: 10_000 });
+    await expect(renewal).rejects.toMatchObject({ reasons: ["program_expired"] });
+    expect((await db.enterpriseObservationProgram.findUniqueOrThrow({ where: { id: program.id } })).expiresAt).toEqual(expiresAt);
+    expect(await db.auditLog.count({
+      where: { workspaceId, targetId: program.id, actionType: "ENTERPRISE_OBSERVATION_RENEWED" },
+    })).toBe(0);
+  });
+
+  it("needs both renewals when the asset authorization and the program expire on the same day", async () => {
+    const sameDay = new Date("2027-03-01T00:00:00.000Z");
+    const program = await createEnterpriseObservationProgram({
+      workspaceId,
+      purpose: "Observe a synthetic source whose asset authorization lapses with the program",
+      scopeRefs: ["scope:synthetic-same-day"],
+      dataCategories: ["synthetic-record"],
+      startsAt: new Date("2027-01-01T00:00:00.000Z"),
+      expiresAt: sameDay,
+      retentionDays: 30,
+      authorizationRef: `authorization:same-day-${suffix}`,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+    });
+    const sourceKey = `synthetic-same-day-${suffix}`;
+    const catalog = await createAuthorizedCatalogAsset({
+      sourceKey,
+      authorizationRef: program.authorizationRef,
+      validFrom: program.startsAt,
+      validUntil: sameDay,
+    });
+    const source = await registerObservationSource({
+      workspaceId,
+      programId: program.id,
+      catalogEntryId: catalog.entry.id,
+      sourceKey,
+      sourceKind: "crm",
+      accessMode: "read_only_api",
+      ownerRef: ownerUserId,
+      freshnessSlaMinutes: 60,
+      sensitivity: "confidential",
+      authorizationRef: program.authorizationRef,
+      secretRef: `secret-manager:${sourceKey}`,
+      retentionDays: 30,
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: new Date("2027-01-10T00:00:00.000Z"),
+    });
+    const connect = (version: number, authorizationReceiptRef: string, label: string, at: Date) => recordDataAssetConnectionReceipt({
+      workspaceId,
+      assetId: catalog.entry.id,
+      receiptId: `connection-${sourceKey}-${label}`,
+      idempotencyKey: `connection:${sourceKey}:${label}`,
+      expectedVersion: version,
+      connectionStatus: "connected",
+      accessMode: "read_only_api",
+      connectorRef: `connector:${sourceKey}`,
+      secretRef: `secret-manager:${sourceKey}`,
+      authorizationReceiptRef,
+      observationSourceRef: source.id,
+      reasonCodes: [],
+      evidenceRefs: [`evidence:connection:${sourceKey}:${label}`],
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: at,
+    });
+    await connect(3, catalog.authorizationReceiptId, "v1", new Date("2027-01-10T00:00:00.000Z"));
+    const runAt = (at: string, executionKey: string) => beginObservationSourceRun({
+      workspaceId,
+      sourceKey,
+      executionKey,
+      windowStart: new Date(new Date(at).getTime() - 2 * 60 * 60_000),
+      windowEnd: new Date(new Date(at).getTime() - 60 * 60_000),
+      now: new Date(at),
+    });
+    const dayAfter = "2027-03-02T00:00:00.000Z";
+    await expect(runAt(dayAfter, "same-day-before-renewals"))
+      .rejects.toMatchObject({ reasons: ["asset_authorization_window_inactive"] });
+
+    // Renewing only the program is not enough: the asset authorization lapsed the same day.
+    const beforeExpiry = new Date("2027-02-20T00:00:00.000Z");
+    await renewEnterpriseObservationProgram({
+      workspaceId,
+      programId: program.id,
+      expectedAuthorizationVersion: 1,
+      expectedExpiresAt: sameDay,
+      expiresAt: new Date("2028-03-01T00:00:00.000Z"),
+      reason: "Synthetic program renewal",
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: beforeExpiry,
+    });
+    await expect(runAt(dayAfter, "same-day-program-only"))
+      .rejects.toMatchObject({ reasons: ["asset_authorization_window_inactive"] });
+
+    // Renewing the asset authorization bumps the asset version; the connection receipt is recorded again
+    // against the new authorization receipt, and then the source runs past the old day.
+    const renewedAuthorizationId = `authorization-${sourceKey}-renewed`;
+    await recordDataAssetAuthorizationReceipt({
+      workspaceId,
+      assetId: catalog.entry.id,
+      receiptId: renewedAuthorizationId,
+      idempotencyKey: `authorization:${sourceKey}:renewed`,
+      expectedVersion: 4,
+      authorizationStatus: "authorized",
+      authorizationRef: program.authorizationRef,
+      scopeRefs: ["scope:synthetic-crm"],
+      consentRefs: [],
+      validFrom: program.startsAt,
+      validUntil: new Date("2028-03-01T00:00:00.000Z"),
+      reasonCodes: [],
+      evidenceRefs: [`evidence:authorization:${sourceKey}:renewed`],
+      actorName: "Stage 1 Owner",
+      actorUserId: ownerUserId,
+      now: beforeExpiry,
+    });
+    await connect(5, renewedAuthorizationId, "v2", beforeExpiry);
+    expect(await runAt(dayAfter, "same-day-both-renewed"))
+      .toMatchObject({ programId: program.id, sourceId: source.id, authorizationVersion: 1, status: "RUNNING" });
   });
 
   it("never leaves an ACTIVE source when registration races revocation", async () => {

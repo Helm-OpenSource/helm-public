@@ -11,7 +11,11 @@
  * controlled CLI `npm run caio:governance-operator`. These actions grant no runtime permission and
  * trigger no execution or outbound effect.
  */
-import { CaioOperatorPreconditionError } from "@/lib/caio-operator/operator-error-codes";
+import {
+  CaioOperatorPreconditionError,
+  mapInventoryConfirmationError,
+  mapObservationRenewalError,
+} from "@/lib/caio-operator/operator-error-codes";
 import {
   acceptCaioInitializationGate,
   getCaioInitializationGateStatus,
@@ -23,14 +27,17 @@ import {
   selectCaioOperatingQuestions,
 } from "@/lib/stage1-owner-loop/caio-operating-question-store.service";
 import {
+  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
+  withdrawDataAssetInventoryConfirmation,
   recordDataAssetClassificationReceipt,
   recordDataAssetConnectionReceipt,
   recordDataAssetInitializationReceipt,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import {
   createEnterpriseObservationProgram,
+  renewEnterpriseObservationProgram,
   registerObservationSource,
 } from "@/lib/stage1-owner-loop/observation.service";
 
@@ -42,8 +49,10 @@ import {
   catalogClassificationSchema,
   catalogConnectionSchema,
   catalogInitializationSchema,
+  catalogInventoryConfirmationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
+  renewObservationProgramSchema,
   recordInitializationAssessmentSchema,
   registerObservationSourceSchema,
   revokeInitializationGateSchema,
@@ -105,12 +114,42 @@ export async function recordCatalogInitializationAction(rawInput: unknown) {
   });
 }
 
+export async function confirmCatalogInventoryAction(rawInput: unknown) {
+  return runOwnerOperation({
+    access: "owner",
+    schema: catalogInventoryConfirmationSchema,
+    rawInput,
+    invoke: (ctx, input) => confirmDataAssetInventory({ ...input, ...actor(ctx) }),
+    mapError: mapInventoryConfirmationError,
+  });
+}
+
+export async function withdrawCatalogInventoryConfirmationAction(rawInput: unknown) {
+  return runOwnerOperation({
+    access: "owner",
+    schema: catalogInventoryConfirmationSchema,
+    rawInput,
+    invoke: (ctx, input) => withdrawDataAssetInventoryConfirmation({ ...input, ...actor(ctx) }),
+    mapError: mapInventoryConfirmationError,
+  });
+}
+
 export async function createObservationProgramAction(rawInput: unknown) {
   return runOwnerOperation({
     access: "owner",
     schema: createObservationProgramSchema,
     rawInput,
     invoke: (ctx, input) => createEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
+  });
+}
+
+export async function renewObservationProgramAction(rawInput: unknown) {
+  return runOwnerOperation({
+    access: "owner",
+    schema: renewObservationProgramSchema,
+    rawInput,
+    invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...actor(ctx) }),
+    mapError: mapObservationRenewalError,
   });
 }
 
