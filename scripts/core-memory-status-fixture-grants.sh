@@ -15,7 +15,7 @@ for table in Membership Workspace; do
 done
 cat <<SQL
 GRANT SELECT (id, name, passwordSetAt) ON \`${schema}\`.\`User\` TO ${principal};
-GRANT SELECT (id, audience, revokedAt, expiresAt, accessExpiresAt, accessDigest, connectionId, connectionVersion, passwordSetAt, membershipJoinedAt) ON \`${schema}\`.AiDeviceGrant TO ${principal};
+GRANT SELECT (id, audience, revokedAt, issuedAt, lastRefreshAt, expiresAt, accessExpiresAt, accessDigest, connectionId, connectionVersion, passwordSetAt, membershipJoinedAt) ON \`${schema}\`.AiDeviceGrant TO ${principal};
 GRANT SELECT (id, userId, workspaceId, membershipId, clientType, resourceType, status, scopesJson, decidedAt, claimDeadlineAt, version, deviceLabel) ON \`${schema}\`.MemberAgentConnection TO ${principal};
 GRANT SELECT (id, workspaceId, status, resolvedAt, updatedAt, resolutionNote, title, blockerType, severity, relatedOpportunityId), UPDATE (status, resolvedAt, resolutionNote, updatedAt) ON \`${schema}\`.Blocker TO ${principal};
 GRANT INSERT (id, workspaceId, actorType, actorId, eventType, objectType, objectId, sourceType, sourceId, payload, importance, createdAt), SELECT (id) ON \`${schema}\`.DeltaEvent TO ${principal};

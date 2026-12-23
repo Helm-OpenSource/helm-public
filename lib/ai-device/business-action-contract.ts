@@ -159,16 +159,18 @@ const SESSION_SECONDS = /^[1-9][0-9]{0,6}$/;
 
 export type BusinessActionSessionLimits = { sessionSeconds: number; idleSeconds: number };
 
-// Unset or empty means the default. A value that is set but malformed or out
-// of range turns the channel off rather than falling back to a longer default.
+// Unset or empty means the default; an unset idle limit never exceeds a shorter
+// configured session. A value that is set but malformed or out of range turns
+// the channel off rather than falling back to a longer default.
 export function readBusinessActionSessionLimits(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): BusinessActionSessionLimits | null {
   const read = (raw: string | undefined, fallback: number) =>
     raw === undefined || raw === "" ? fallback : SESSION_SECONDS.test(raw) ? Number(raw) : null;
   const sessionSeconds = read(env.HELM_BUSINESS_ACTION_SESSION_SECONDS, BUSINESS_ACTION_SESSION_TTL_DEFAULT);
-  const idleSeconds = read(env.HELM_BUSINESS_ACTION_IDLE_SECONDS, BUSINESS_ACTION_IDLE_TTL_DEFAULT);
-  if (sessionSeconds === null || idleSeconds === null) return null;
+  if (sessionSeconds === null) return null;
+  const idleSeconds = read(env.HELM_BUSINESS_ACTION_IDLE_SECONDS, Math.min(sessionSeconds, BUSINESS_ACTION_IDLE_TTL_DEFAULT));
+  if (idleSeconds === null) return null;
   if (sessionSeconds < BUSINESS_ACTION_ACCESS_TTL || sessionSeconds > BUSINESS_ACTION_SESSION_TTL_DEFAULT) return null;
   if (idleSeconds < BUSINESS_ACTION_ACCESS_TTL || idleSeconds > Math.min(sessionSeconds, BUSINESS_ACTION_IDLE_TTL_DEFAULT)) return null;
   return { sessionSeconds, idleSeconds };

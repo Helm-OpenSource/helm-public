@@ -139,6 +139,9 @@ describe("business action deployment switch", () => {
     expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "43200", HELM_BUSINESS_ACTION_IDLE_SECONDS: "3600" }))
       .toEqual({ sessionSeconds: 43200, idleSeconds: 3600 });
     expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_IDLE_SECONDS: "900" })).toEqual({ sessionSeconds: 604800, idleSeconds: 900 });
+    // Shortening only the session below the default idle limit shortens the idle limit with it.
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "43200" })).toEqual({ sessionSeconds: 43200, idleSeconds: 43200 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "172800" })).toEqual({ sessionSeconds: 172800, idleSeconds: 86400 });
     // Empty, as copied from the example file, is unset.
     expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "", HELM_BUSINESS_ACTION_IDLE_SECONDS: "" }))
       .toEqual({ sessionSeconds: 604800, idleSeconds: 86400 });
