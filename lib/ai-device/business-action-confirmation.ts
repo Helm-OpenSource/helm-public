@@ -1,6 +1,7 @@
 import "server-only";
 
 import { Prisma, type BusinessActionConfirmation } from "@prisma/client";
+import { allowsMemberAction, isMemberWriteScope } from "@/lib/auth/member-action-policy";
 import { insertAuditLog } from "@/lib/audit";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { db } from "@/lib/db";
@@ -383,6 +384,13 @@ async function connectionStanding(
   const config = readBusinessActionConfig();
   if (!config || (surface && !isInternal(surface) && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
   if (isInternal(surface)) await requireInternalStanding(tx, actor, surface[internalSurface]);
+  if (isMemberWriteScope(actor.capability)) {
+    const member = await tx.membership.findUnique({
+      where: { workspaceId_userId: { workspaceId: actor.workspaceId, userId: actor.userId } },
+      select: { role: true, status: true, accessScope: true },
+    });
+    if (!allowsMemberAction(member, actor.capability)) throw new BusinessActionConfirmationError("not_found");
+  }
   const connection = await tx.memberAgentConnection.findFirst({
     where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
     select: { ...businessActionStandingColumns, version: true, deviceLabel: true },
@@ -1050,10 +1058,29 @@ export async function decideContactBlockReviewConfirmationForWebsite(
   return { confirmationRef, state, prepareExpiresAt: state === "confirmed" ? null : expiresAt, executeExpiresAt: state === "confirmed" ? expiresAt : null };
 }
 
+// Recheck after the host acquired the delivery lock, without opening a second connection.
+export async function requireActivationClaim(tx: Prisma.TransactionClient, website: WebsiteSession, ref: string) {
+  const row = await findTicket(tx, website, ref, true);
+  if (row.capability !== "account.member-activation.issue" || row.status !== "consumed" ||
+      row.confirmedSessionId !== website.authSessionId || !row.reauth || !row.passwordVerifiedAt) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const now = await aiDeviceNow(tx);
+  await loadWebsiteSession(tx, website, now);
+  await connectionStanding(tx, row, now, undefined, {grantId:row.grantId});
+}
+
+export function confirmPrivateCredential(website: WebsiteSession, ref:string, password:string, capability:string, check:(tx:Prisma.TransactionClient)=>Promise<void>) {
+  return decideWebsiteConfirmation(website,ref,{kind:"confirm",password},undefined,undefined,{capability,check});
+}
+
 async function decideWebsiteConfirmation(
-  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost,
+  website: WebsiteSession, ref: string, decision: Decision, surface?: Surface, host?: WebsiteTransactionHost, credential?: {capability:string;check:(tx:Prisma.TransactionClient)=>Promise<void>},
 ) {
   const { row: preview, now: previewedAt } = await (host ? loadHostedWebsiteTicket(host, website, ref, surface) : loadWebsiteTicket(website, ref, surface));
+  const sensitive = ["account.member.reset-password","account.member-activation.issue"].includes(preview.capability);
+  if (decision.kind === "confirm" && (sensitive ? !preview.reauth || credential?.capability !== preview.capability : credential !== undefined))
+    throw new BusinessActionConfirmationError("not_found");
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
   const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
@@ -1072,6 +1099,7 @@ async function decideWebsiteConfirmation(
     if (decision.kind === "confirm" && row.reauth && !devicePasswordProofMatches(proof, website.userId, passwordSetAt, now)) {
       throw new BusinessActionConfirmationError("reauthentication_required");
     }
+    if (credential) await credential.check(tx);
     const deadline = session.expiresAt < authorizationExpiresAt ? session.expiresAt : authorizationExpiresAt;
     const executeDeadline = isInternal(surface) && surface[internalSurface] === "contact_block_review"
       ? Prisma.sql`LEAST(DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 5 MINUTE), ${deadline})`
