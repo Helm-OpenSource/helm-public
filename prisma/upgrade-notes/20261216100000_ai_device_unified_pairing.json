@@ -23,8 +23,8 @@
       "codeDefault": "false",
       "enablePrerequisites": [
         {
-          "zh": "迁移已应用；网页数据库身份能读写两张新表；共享只读设备通道已开启并验收。",
-          "en": "Apply the migration; the website database role can read and write both new tables; the shared-read device channel is on and accepted."
+          "zh": "迁移已应用；网页数据库身份对两张新表有 SELECT、INSERT、UPDATE，对统一配对表另需 DELETE；开关打开后，原有的单族配对入口也会在配对预算里清理过期的统一配对行，所以运行原有配对入口的身份同样需要统一配对表的 SELECT 和 DELETE；共享只读设备通道已开启并验收。",
+          "en": "Apply the migration; the website database role has SELECT, INSERT and UPDATE on both new tables and DELETE on the unified pairing table; once the switch is on, the existing single-family pairing entries also delete expired unified pairing rows in the shared pairing budget, so the identities running them need SELECT and DELETE on the unified pairing table too; the shared-read device channel is on and accepted."
         }
       ]
     },

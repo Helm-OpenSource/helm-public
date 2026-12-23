@@ -16,8 +16,9 @@ export const UNIFIED_RECEIPT_TTL = 30;
 const prefix = { poll: "hup_", receipt: "hur_" } as const;
 const secret = (kind: keyof typeof prefix) => z.string().regex(new RegExp(`^${prefix[kind]}[A-Za-z0-9_-]{43}$`));
 
-// Exact loopback forms only: no localhost, user info, other path, query or fragment.
-const LOOPBACK = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/callback$/;
+// One exact loopback form, IPv4 only (the terminal binds 127.0.0.1): no
+// localhost, IPv6, user info, other path, query or fragment.
+const LOOPBACK = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/callback$/;
 
 export function parseLoopbackCallback(raw: string): string | null {
   const match = LOOPBACK.exec(raw);

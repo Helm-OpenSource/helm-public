@@ -487,7 +487,9 @@ mysql("unified terminal sign-in", () => {
       method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.40" }, body: JSON.stringify(body),
     });
     const base = { clientType: "codex", deviceLabel: "Fixture laptop" };
-    for (const callbackUri of ["http://localhost:53682/callback", "http://127.0.0.1:53682/callback?next=x", "https://127.0.0.1:53682/callback"]) {
+    for (const callbackUri of [
+      "http://localhost:53682/callback", "http://[::1]:53682/callback", "http://127.0.0.1:53682/callback?next=x", "https://127.0.0.1:53682/callback",
+    ]) {
       expect((await handleUnifiedPairRequest("pair", post({ ...base, callbackUri, codeChallenge: challenge }))).status).toBe(400);
     }
     expect((await handleUnifiedPairRequest("pair", post({ ...base, callbackUri: callback }))).status).toBe(400);
