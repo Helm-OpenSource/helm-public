@@ -13,10 +13,14 @@ const approvedSource = Prisma.sql`
     AND o.request->>'$.priceLabel' = 'approved_billing_price'
     AND v.scopeKind = 'workspace'`;
 
-/** Called before the review commits, under the product lock. Use a current read, even under repeatable read. */
-export async function assertApprovedPriceWindow(tx: Prisma.TransactionClient, price: BillingPriceVersion) {
+/** Called before the review commits, under the product lock. Use a current read, even under repeatable read.
+ * `requireFutureEffectiveFrom` (page approvals) also refuses a start at or before this transaction's database time: use before
+ * approval is refused anyway, so such a version could never be used from its start. */
+export async function assertApprovedPriceWindow(tx: Prisma.TransactionClient, price: BillingPriceVersion,
+  options: { requireFutureEffectiveFrom?: boolean } = {}) {
   const [{ now }] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
   if (price.effectiveUntil && price.effectiveUntil <= now) throw new SpendGrantRefusal("price_version_not_effective");
+  if (options.requireFutureEffectiveFrom === true && price.effectiveFrom <= now) throw new SpendGrantRefusal("price_effective_time_passed");
   const [conflict] = await tx.$queryRaw<Array<{ billingEventRef: string; meterUnit: string }>>`
     SELECT v.billingEventRef, v.meterUnit ${approvedSource}
     WHERE v.productId = ${price.productId} AND v.id <> ${price.id}
@@ -29,6 +33,22 @@ export async function assertApprovedPriceWindow(tx: Prisma.TransactionClient, pr
     const drift = conflict.billingEventRef !== price.billingEventRef || conflict.meterUnit !== price.meterUnit;
     throw new SpendGrantRefusal(drift ? "price_meter_mismatch" : "price_window_overlap");
   }
+}
+
+/** Products with at least one approved price, through the same source as the window check: approved versions newest first, and
+ * the highest version of any label, which the next version must follow. A display and prefill read only; review re-checks all. */
+export async function listApprovedPriceProducts(client: Prisma.TransactionClient, productCode?: string) {
+  const rows = await client.$queryRaw<Array<BillingPriceVersion & { productCode: string; latestVersion: number | bigint }>>`
+    SELECT v.*, p.code AS productCode, (SELECT MAX(x.version) FROM BillingPriceVersion x WHERE x.productId = v.productId) AS latestVersion
+    ${approvedSource} JOIN BillingProduct p ON p.id = v.productId
+    ${productCode === undefined ? Prisma.empty : Prisma.sql`WHERE p.code = ${productCode}`} ORDER BY p.code, v.version DESC`;
+  const products = new Map<string, { productCode: string; latestVersion: number; approved: BillingPriceVersion[] }>();
+  for (const { productCode: code, latestVersion, ...price } of rows) {
+    const entry = products.get(code) ?? { productCode: code, latestVersion: Number(latestVersion), approved: [] };
+    entry.approved.push(price);
+    products.set(code, entry);
+  }
+  return [...products.values()];
 }
 
 export type ApprovedBillingPriceInput = {
