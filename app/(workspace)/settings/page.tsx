@@ -1,3 +1,4 @@
+import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import type { AccessState, WorkspaceRole } from "@prisma/client";
 import { canAdministerWorkspaceSettings } from "@/lib/auth/settings-governance";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
@@ -5,7 +6,7 @@ import { getSettingsData } from "@/features/settings/queries";
 import { SettingsClient } from "@/features/settings/settings-client";
 import { isDingTalkDirectorySyncConfigured, isDingTalkMcpConfigured, isDingTalkOauthConfigured } from "@/lib/connectors/dingtalk";
 import { isAliyunMailConfigured } from "@/lib/connectors/google";
-import { canResetMember } from "@/lib/auth/password-management";
+import { managesResets } from "@/lib/auth/managed-reset";
 import { isSeatDeviceAuthDeploymentEnabled } from "@/lib/seat-device/contract";
 import { db } from "@/lib/db";
 import { hasMailboxSettingsEntry } from "@/lib/mail/connect";
@@ -62,15 +63,12 @@ export default async function SettingsPage({
   const activationEnabled = process.env.HELM_AUTH_MEMBER_ACTIVATION_ENABLED === "true";
   const showSeatDevices = active && isSeatDeviceAuthDeploymentEnabled();
   const teamTab = !props.connectorState.tab || props.connectorState.tab === "permissions";
-  const candidates = administrative && teamTab ? await db.membership.findMany({
+  const candidates = administrative && teamTab && activationEnabled ? await db.membership.findMany({
     where: {
       workspaceId: session.workspace.id,
       id: { in: props.data.memberships.map(member => member.id) },
-      OR: [
-        { status: "ACTIVE", accessScope: null, userId: { not: session.user.id }, user: { passwordHash: { not: null } } },
-        ...(activationEnabled ? [{ status: "INVITED" as const, user: { passwordHash: null } }] : []),
-      ],
-      user: { memberships: { none: { workspaceId: { not: session.workspace.id }, status: { not: "INACTIVE" } } } },
+      status: "INVITED", role: { in: activationTargetRoles(session.membership.role) },
+      user: { passwordHash: null, memberships: { none: { workspaceId: { not: session.workspace.id }, status: { not: "INACTIVE" } } } },
     },
     select: { id: true, status: true, role: true },
   }) : [];
@@ -79,9 +77,7 @@ export default async function SettingsPage({
     showSeatDevices={showSeatDevices}
     showMailboxEntry={showMailboxEntry}
     showAiAccess={active && process.env.HELM_MEMBER_MCP_ENABLED === "true"}
-    passwordResetMemberIds={candidates.filter(member =>
-      member.status === "ACTIVE" && canResetMember(session.membership.role, member.role),
-    ).map(member => member.id)}
+    managedReset={administrative && managesResets(session.workspace.id)}
     activationMemberIds={candidates.filter(member => member.status === "INVITED").map(member => member.id)}
   />;
 

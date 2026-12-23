@@ -5,8 +5,11 @@ import {
   type CaioOperatingQuestionReadout,
   type CaioQuestionSelectionHeadReadRow,
 } from "@/features/dashboard/caio-operating-question-readout";
+import { observationProgramState } from "@/lib/stage1-owner-loop/contracts";
 
 export type Stage1ObservationProgramRow = {
+  id: string;
+  authorizationVersion: number;
   status: string;
   startsAt: Date;
   expiresAt: Date;
@@ -123,6 +126,18 @@ export type Stage1OwnerLoopReadout = {
   boundary: "review_first";
   observation: {
     activePrograms: number;
+    /**
+     * Every program, newest expiry first, including expired and revoked ones (read-only), with
+     * what a renewal echoes back: id, authorizationVersion and expiresAt.
+     */
+    programs: Array<{
+      id: string;
+      status: string;
+      state: ReturnType<typeof observationProgramState>;
+      authorizationVersion: number;
+      startsAt: string;
+      expiresAt: string;
+    }>;
     totalSources: number;
     healthy: number;
     stale: number;
@@ -370,6 +385,16 @@ export function buildStage1OwnerLoopReadout(input: {
     boundary: "review_first",
     observation: {
       activePrograms,
+      programs: [...input.programs]
+        .sort((left, right) => right.expiresAt.getTime() - left.expiresAt.getTime() || left.id.localeCompare(right.id))
+        .map((program) => ({
+          id: program.id,
+          status: program.status,
+          state: observationProgramState(program, input.now),
+          authorizationVersion: program.authorizationVersion,
+          startsAt: program.startsAt.toISOString(),
+          expiresAt: program.expiresAt.toISOString(),
+        })),
       totalSources: input.sources.length,
       healthy,
       stale,

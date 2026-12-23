@@ -1,7 +1,7 @@
 import "server-only";
 
 import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
 import { readBusinessActionConfig } from "./business-action-contract";
@@ -95,6 +95,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
   "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+  "billing/v1/wallet:GET": "money.wallet.query",
+  "billing/v1/topup-orders/[id]:GET": "money.topup-order.query",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes
@@ -120,7 +122,7 @@ export type BusinessActionRouteCaller =
   | { kind: "business_action"; user: Pick<User, "id" | "name">; membership: Membership; workspace: Workspace; connectionId: string; capability: string; route: string }
   | { kind: "refused"; response: Response };
 
-const BROWSER: BusinessActionRouteCaller = { kind: "browser" };
+const BROWSER = { kind: "browser" } as const;
 
 // HELM_BUSINESS_ACTION_ROUTES: comma-separated route keys, empty by default. A
 // value that is not a key misconfigures the entry instead of being ignored.
@@ -143,7 +145,7 @@ function log(event: string, fields: Record<string, string>) {
   console.warn("[business-action]", JSON.stringify({ event, ...fields }));
 }
 
-function refuse(reason: RefusalReason, route: string): BusinessActionRouteCaller {
+function refuse(reason: RefusalReason, route: string): Extract<BusinessActionRouteCaller, { kind: "refused" }> {
   log("call_refused", { reason, route });
   return { kind: "refused", response: answer(REFUSALS[reason]) };
 }
@@ -169,12 +171,17 @@ async function refuseIdentified(
   return answer(REFUSALS[reason]);
 }
 
-/** Return a terminal read only after recording its identified access. */
-export async function auditedBusinessActionRead(
+/**
+ * Return a terminal read only after recording its identified access. A route
+ * whose terminal answer has its own established shape passes `respond`; the
+ * default is the `{ success, data }` envelope.
+ */
+export async function auditedBusinessActionRead<Data>(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
-  read: () => Promise<unknown>,
+  read: () => Promise<Data>,
   notFound?: () => Response,
   client?: Prisma.TransactionClient,
+  respond: (data: Data) => Response = (data) => Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } }),
 ): Promise<Response> {
   let event = "read_failed";
   try {
@@ -186,9 +193,11 @@ export async function auditedBusinessActionRead(
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
-    if (client) await writeAuditLog(input, { client });
+    // Inside the read's transaction the row is inserted without reading it back, so a
+    // narrowly scoped database identity needs INSERT on AuditLog and nothing more.
+    if (client) await insertAuditLog(input, { client });
     else await writeAuditLog(input);
-    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+    return respond(data);
   } catch (error) {
     log(event, { route: caller.route, error: errorForm(error) });
     return answer("temporarily_unavailable");
@@ -224,6 +233,30 @@ function errorForm(error: unknown) {
   return typeof code === "string" && /^[A-Z0-9_]{1,16}$/.test(code) ? `${name}:${code}` : name;
 }
 
+type CallerOptions = { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient };
+type IdentifiedRefusal = "scope_missing" | "standing_lost" | "role_refused";
+type RefusalIdentity = Pick<BusinessActionCaller, "workspaceId" | "userId" | "connectionId">;
+
+async function identifyBusinessAction(request: Request, route: string, options: CallerOptions):
+  Promise<Extract<BusinessActionRouteCaller, { kind: "browser" | "refused" }> |
+    { kind: "identified"; caller: BusinessActionCaller; capability: string }> {
+  if (!readBusinessActionConfig()) return BROWSER;
+  const header = request.headers.get("authorization");
+  if (header === null) return BROWSER;
+  const table = options.table ?? BUSINESS_ACTION_ROUTES;
+  const routes = readBusinessActionRoutes(process.env, table);
+  if (routes === null) return refuse("misconfigured", route);
+  if (!Object.hasOwn(table, route)) return refuse("route_unknown", route);
+  if (!routes.includes(route)) return refuse("route_not_listed", route);
+  if (request.headers.has("cookie") || request.headers.has("origin")
+    || BROWSER_CONTEXTS.has(request.headers.get("sec-fetch-site") ?? "")) return refuse("browser_context", route);
+  const bearer = /^Bearer (hba_\S+)$/.exec(header);
+  if (!bearer) return refuse("malformed", route);
+  const caller = options.client ? await classifyBusinessActionAccessToken(bearer[1], { client: options.client })
+    : await classifyBusinessActionAccessToken(bearer[1]);
+  return caller.ok ? { kind: "identified", caller, capability: table[route] } : refuse(caller.code, route);
+}
+
 /**
  * Who is calling a route. With the channel off, or without an Authorization
  * header, the caller is the browser and the route resolves its session as
@@ -238,25 +271,12 @@ function errorForm(error: unknown) {
  * authorization reads in the business action's transaction.
  */
 export async function resolveBusinessActionCaller(
-  request: Request, route: string, options: { table?: Readonly<Record<string, string>>; client?: Prisma.TransactionClient } = {},
+  request: Request, route: string, options: CallerOptions = {},
 ): Promise<BusinessActionRouteCaller> {
-  if (!readBusinessActionConfig()) return BROWSER;
-  const header = request.headers.get("authorization");
-  if (header === null) return BROWSER;
-  const table = options.table ?? BUSINESS_ACTION_ROUTES;
-  const routes = readBusinessActionRoutes(process.env, table);
-  if (routes === null) return refuse("misconfigured", route);
-  if (!Object.hasOwn(table, route)) return refuse("route_unknown", route);
-  if (!routes.includes(route)) return refuse("route_not_listed", route);
-  if (request.headers.has("cookie") || request.headers.has("origin")
-    || BROWSER_CONTEXTS.has(request.headers.get("sec-fetch-site") ?? "")) return refuse("browser_context", route);
-  const bearer = /^Bearer (hba_\S+)$/.exec(header);
-  if (!bearer) return refuse("malformed", route);
-  const capability = table[route];
   try {
-    const caller = options.client ? await classifyBusinessActionAccessToken(bearer[1], { client: options.client })
-      : await classifyBusinessActionAccessToken(bearer[1]);
-    if (!caller.ok) return refuse(caller.code, route);
+    const identity = await identifyBusinessAction(request, route, options);
+    if (identity.kind !== "identified") return identity;
+    const { caller, capability } = identity;
     if (!caller.scopes.includes(capability)) {
       return { kind: "refused", response: await refuseIdentified("scope_missing", caller, route, capability, options.client) };
     }
@@ -273,5 +293,69 @@ export async function resolveBusinessActionCaller(
   } catch (error) {
     console.error("[business-action]", JSON.stringify({ event: "call_failed", route, error: errorForm(error) }));
     return { kind: "refused", response: answer("temporarily_unavailable") };
+  }
+}
+
+/** Implemented by the dedicated authenticator's independent refusal audit sink.
+ * This data is emitted only after Core has identified the terminal. */
+export type DedicatedMeetingRefusalAudit = (event: Readonly<RefusalIdentity & {
+  route: typeof MEETING_CSV_ROUTES.import;
+  capability: typeof MEETING_CSV_CAPABILITIES.import;
+  code: IdentifiedRefusal;
+}>) => Promise<void>;
+
+async function refuseDedicatedMeetingCaller(
+  code: IdentifiedRefusal, { workspaceId, userId, connectionId }: RefusalIdentity, audit?: DedicatedMeetingRefusalAudit,
+): Promise<Extract<BusinessActionRouteCaller, { kind: "refused" }>> {
+  const route = MEETING_CSV_ROUTES.import;
+  if (!audit) log("refusal_audit_failed", { route, error: "dedicated_audit_unavailable" });
+  else {
+    try {
+      await audit({ workspaceId, userId, connectionId, route, capability: MEETING_CSV_CAPABILITIES.import, code });
+    } catch (error) {
+      log("refusal_audit_failed", { route, error: errorForm(error) });
+    }
+  }
+  return { kind: "refused", response: answer(REFUSALS[code]) };
+}
+
+type DedicatedMeetingCaller = Extract<BusinessActionRouteCaller, { kind: "browser" | "refused" }> | {
+  kind: "business_action";
+  user: { id: string };
+  workspace: { id: string };
+  membership: { id: string };
+  connectionId: string;
+  capability: string;
+};
+
+/** The private meeting preparation service uses a column-limited reader.
+ * It never falls back to Core's app database or inserts into AuditLog. */
+export async function resolveDedicatedMeetingCaller(
+  request: Request, client: Prisma.TransactionClient, audit?: DedicatedMeetingRefusalAudit,
+): Promise<DedicatedMeetingCaller> {
+  const route = MEETING_CSV_ROUTES.import;
+  if (!client) return { kind: "refused" as const, response: answer("temporarily_unavailable") };
+  try {
+    const identity = await identifyBusinessAction(request, route, { client });
+    if (identity.kind !== "identified") return identity;
+    const { caller, capability } = identity;
+    if (!caller.scopes.includes(capability)) return await refuseDedicatedMeetingCaller("scope_missing", caller, audit);
+    const membership = await client.membership.findUnique({
+      where: { id: caller.membershipId, workspaceId: caller.workspaceId, userId: caller.userId },
+      select: { id: true, role: true, status: true, accessScope: true },
+    });
+    if (!membership || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
+      return await refuseDedicatedMeetingCaller("standing_lost", caller, audit);
+    }
+    if (membership.role !== "ADMIN" && membership.role !== "OWNER") {
+      return await refuseDedicatedMeetingCaller("role_refused", caller, audit);
+    }
+    return {
+      kind: "business_action" as const, user: { id: caller.userId }, workspace: { id: caller.workspaceId },
+      membership: { id: membership.id }, connectionId: caller.connectionId, capability,
+    };
+  } catch (error) {
+    console.error("[business-action]", JSON.stringify({ event: "call_failed", route, error: errorForm(error) }));
+    return { kind: "refused" as const, response: answer("temporarily_unavailable") };
   }
 }

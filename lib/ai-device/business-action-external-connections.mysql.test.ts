@@ -152,6 +152,25 @@ mysql("external member connection requests and decisions against MySQL", () => {
     expect(await db.aiDeviceGrant.count({ where: { connectionId: row.id } })).toBe(0);
   });
 
+  it("checks additional external eligibility in the connection request transaction", async () => {
+    registerSurface([read, update]);
+    const application = { ...requestBody, ...external, externalMemberSurface: surface, now };
+    await db.membership.update({ where: { id: external.membershipId }, data: { groupTag: null } });
+    const before = await db.auditLog.count({ where: { workspaceId } });
+    await expect(requestMemberAgentConnection(application, async (tx) => {
+      expect(tx).not.toBe(db);
+      const membership = await tx.membership.findUniqueOrThrow({
+        where: { id: external.membershipId }, select: { groupTag: true },
+      });
+      return membership.groupTag === groupTag;
+    })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(await db.memberAgentConnection.count({ where: { workspaceId } })).toBe(0);
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(before);
+    const row = await requestMemberAgentConnection(application, async () => true);
+    expect(row).toMatchObject({ status: "requested" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: row.id } })).toBe(0);
+  });
+
   it("keeps the internal capability catalog requestable after a member leaves an external surface", async () => {
     const approvedScope = "platform.blocker.list", pendingScope = "platform.commitment.list";
     registerSurface([approvedScope, pendingScope]);

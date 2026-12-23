@@ -39,7 +39,12 @@ export type SpendChargeQuote = {
   quoteRef: string;
   quoteHash: string;
   maximumChargeMicros: bigint;
-  budgetCurrency: "USD";
+  /** Currency of the budget and of every micro amount on this attempt. */
+  budgetCurrency: "USD" | "CNY";
+  /**
+   * Currency of the signed price record: equal to `budgetCurrency` with no FX record, or a CNY price in a USD
+   * budget converted through the FX record locked at issuance.
+   */
   providerCurrency: "USD" | "CNY";
   priceBookRef: string;
   priceBookVersion: string;
@@ -65,7 +70,7 @@ export type ReserveSpendRecord = SpendChargeQuote & {
 
 export type AtomicReservationResult =
   | "reserved" | "duplicate" | "conflict" | "period_policy_conflict"
-  | "budget_config_conflict" | "legacy_period_requires_reconciliation"
+  | "budget_config_conflict" | "period_currency_conflict" | "legacy_period_requires_reconciliation"
   | "spend_invariant_breach" | "budget_exhausted";
 
 export type SpendReservationStore = {
@@ -86,7 +91,7 @@ export type ReservationOutcome =
 export type ReservationRefusalReason =
   | "budget_unconfigured" | "maximum_charge_invalid" | "charge_quote_invalid"
   | "budget_policy_invalid" | "budget_exhausted" | "attempt_already_reserved"
-  | "attempt_conflict" | "period_policy_conflict" | "budget_config_conflict"
+  | "attempt_conflict" | "period_policy_conflict" | "budget_config_conflict" | "period_currency_conflict"
   | "legacy_period_requires_reconciliation" | "spend_invariant_breach";
 
 function nonblank(value: string, maxLength = 191): boolean {
@@ -107,16 +112,18 @@ function quoteInvalidReason(
   if (quote.maximumChargeMicros < BigInt(0) || quote.maximumChargeMicros > MAX_MICROS) {
     return "maximum_charge_invalid";
   }
-  if (quote.contractVersion !== 2 || quote.budgetCurrency !== "USD" ||
+  if (quote.contractVersion !== 2 || (quote.budgetCurrency !== "USD" && quote.budgetCurrency !== "CNY") ||
       !nonblank(quote.operationRef) || !nonblank(quote.quoteRef) || !SHA256_REF.test(quote.quoteHash) ||
       !nonblank(quote.priceBookRef) || !nonblank(quote.priceBookVersion, 64) ||
       !SHA256_REF.test(quote.priceBookHash) || quote.policyApprovalRef !== policy.approvalRef) {
     return "charge_quote_invalid";
   }
+  // A price in the budget currency carries no FX record. The one converted pair is a CNY price in a USD budget,
+  // which must name the FX record locked at issuance. A CNY budget is never converted into.
   const hasFx = nonblank(quote.fxSnapshotRef ?? "") && SHA256_REF.test(quote.fxSnapshotHash ?? "");
-  if (quote.providerCurrency === "USD") {
+  if (quote.providerCurrency === quote.budgetCurrency) {
     if (quote.fxSnapshotRef !== null || quote.fxSnapshotHash !== null) return "charge_quote_invalid";
-  } else if (quote.providerCurrency === "CNY") {
+  } else if (quote.budgetCurrency === "USD" && quote.providerCurrency === "CNY") {
     if (!hasFx) return "charge_quote_invalid";
   } else {
     return "charge_quote_invalid";
@@ -161,6 +168,7 @@ export async function reserveSpend(input: {
       conflict: "attempt_conflict",
       period_policy_conflict: "period_policy_conflict",
       budget_config_conflict: "budget_config_conflict",
+      period_currency_conflict: "period_currency_conflict",
       legacy_period_requires_reconciliation: "legacy_period_requires_reconciliation",
       spend_invariant_breach: "spend_invariant_breach",
       budget_exhausted: "budget_exhausted",

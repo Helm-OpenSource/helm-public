@@ -1,4 +1,4 @@
-import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { auditedBusinessActionRead, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { authorizeSupportPackReader } from "@/lib/ai-device/support-pack-reads";
 
 export async function GET(request: Request) {
@@ -7,7 +7,6 @@ export async function GET(request: Request) {
   );
   if (caller instanceof Response) return caller;
 
-  return Response.json({ settingsPath: "/settings?tab=permissions" }, {
-    headers: { "Cache-Control": "no-store" },
-  });
+  return auditedBusinessActionRead(caller, async () => ({ settingsPath: "/settings?tab=permissions" }), undefined, undefined,
+    (data) => Response.json(data, { headers: { "Cache-Control": "no-store" } }));
 }

@@ -280,6 +280,36 @@ describe("reserveSpend", () => {
     });
   });
 
+
+  it("records a CNY budget priced in CNY with no FX snapshot, and refuses one that names FX", async () => {
+    const store = createStore();
+    const cny = { ...quote("cny-budget", BigInt(400)), budgetCurrency: "CNY" as const, providerCurrency: "CNY" as const };
+    const outcome = await reserveSpend({
+      store, policy: LIMITED, workspaceId: "ws", periodKey: "2026-09",
+      periodPolicyVersion: "asia-shanghai-month.v1", attemptRef: "cny-budget", quote: cny,
+      provider: "synthetic-provider", model: "synthetic-model", leaseMs: 60_000, now: NOW,
+    });
+    expect(outcome.admitted).toBe(true);
+    expect(store.entries.get("ws:cny-budget")).toMatchObject({
+      budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null, fxSnapshotHash: null,
+    });
+
+    for (const [attemptRef, invalid] of [
+      ["cny-budget-fx", { ...cny, quoteRef: "quote:cny-budget-fx", fxSnapshotRef: "fx-snapshot:synthetic",
+        fxSnapshotHash: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }],
+      ["cny-budget-usd-price", { ...cny, quoteRef: "quote:cny-budget-usd-price", providerCurrency: "USD" as const }],
+      ["eur-budget", { ...cny, quoteRef: "quote:eur-budget", budgetCurrency: "EUR" as unknown as "CNY", providerCurrency: "EUR" as unknown as "CNY" }],
+    ] as const) {
+      const refused = await reserveSpend({
+        store, policy: LIMITED, workspaceId: "ws", periodKey: "2026-09",
+        periodPolicyVersion: "asia-shanghai-month.v1", attemptRef, quote: invalid,
+        provider: "synthetic-provider", model: "synthetic-model", leaseMs: 60_000, now: NOW,
+      });
+      expect(refused).toEqual({ admitted: false, reason: "charge_quote_invalid" });
+    }
+    expect(store.entries.size).toBe(1);
+  });
+
   it("counts already-settled spend against the ceiling, not just live reservations", async () => {
     const store = createStore({ settled: BigInt(900) });
     const outcome = await reserve(store, "attempt-1", BigInt(200));

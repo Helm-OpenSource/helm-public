@@ -18,14 +18,16 @@ import {
 } from "@/lib/memory/query-contract";
 import { errorResponse, successResponse } from "@/lib/memory/shared";
 import { createMemoryFactSchema } from "@/lib/memory/schemas";
+import { readMemoryFactsForTerminal } from "@/lib/memory/terminal-memory-reads";
 import { canManageWorkspaceMemory, getMemoryManagementDeniedMessage } from "@/lib/memory/permissions";
 import { serverErrorMessage } from "@/lib/http/server-error";
 
 export async function GET(request: Request) {
   const caller = await resolveBusinessActionCaller(request, "memory/facts:GET");
   if (caller.kind === "refused") return caller.response;
-  const user = caller.kind === "business_action" ? caller.user : await requireCurrentUser();
-  const workspace = caller.kind === "business_action" ? caller.workspace : await getCurrentWorkspace();
+  if (caller.kind === "business_action") return readMemoryFactsForTerminal(request, caller);
+  const user = await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
   const english = isEnglishWorkspaceDefaultLocale(workspace.defaultLocale);
   const { searchParams } = new URL(request.url);
   const objectType = searchParams.get("objectType") as ObjectType | null;

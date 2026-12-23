@@ -13,6 +13,7 @@ import { isWorkspacePagePathname, shouldRedirectMissingWorkspaceSession } from "
 import * as audit from "@/lib/audit";
 import { hashPassword, verifyPassword } from "./formal-auth";
 import * as credentials from "./formal-auth";
+import { registerManagedReset, resolveReset } from "./managed-reset";
 import { changeMemberPassword } from "./password-management";
 import { hashLoginIdentifier } from "./login-rate-limit";
 import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
@@ -82,6 +83,12 @@ run("transactional password management on MySQL", () => {
     for (const secret of [old, next, u.passwordHash!]) expect(JSON.stringify(log)).not.toContain(secret);
     await expect(changeMemberPassword(actor.context, command())).rejects.toThrow();
   });
+  it("does not turn a reset into first credential issuance", async () => {
+    await db.membership.update({ where: { id: actor.m.id }, data: { role:"OWNER" } });
+    await db.user.update({ where: {id:target.user.id}, data: {passwordHash:null,passwordSetAt:null} });
+    await expect(changeMemberPassword(actor.context,{...command(),membershipId:target.m.id})).rejects.toThrow();
+    expect((await db.user.findUniqueOrThrow({where:{id:target.user.id}})).passwordHash).toBeNull();
+  });
   it.each(["OWNER", "ADMIN"] as const)("%s resets a member and revokes active/approved devices after commit", async role => {
     await db.membership.update({ where: { id: actor.m.id }, data: { role } });
     const access = mintSeatDeviceToken("access");
@@ -113,6 +120,40 @@ run("transactional password management on MySQL", () => {
   it("ordinary members cannot reset others", async () => {
     await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
     await expect(changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id })).rejects.toThrow(); await unchanged();
+  });
+  it("checks the managed seat again on submit and denies a privileged or unbound identity", async ({ onTestFinished }) => {
+    const managing = workspaceId;
+    const other = await db.workspace.create({ data: { name: "Synthetic seat", slug: `seat-${randomUUID()}` } });
+    workspaces.push(other.id);
+    await db.membership.update({ where: { id: target.m.id }, data: { workspaceId: other.id } });
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });
+    let bound = true;
+    const policyKey = Symbol.for("helm.managed-reset");
+    expect(Reflect.has(globalThis, policyKey)).toBe(false);
+    onTestFinished(() => { Reflect.deleteProperty(globalThis, policyKey); });
+    registerManagedReset({
+      manages: id => id === managing,
+      authorize: async (tx, input) => bound && input.userId === target.user.id &&
+        !!await tx.membership.findUnique({ where: { id: input.memberships[0].id } }),
+    });
+    const lookup = () => db.$transaction(tx => resolveReset(tx, actor.context, { email: target.user.email }));
+    const submit = () => changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id });
+    expect(await lookup()).toMatchObject({ ok: true, cross: true });
+    bound = false;
+    await expect(submit()).rejects.toThrow();
+    await unchanged();
+    bound = true;
+    const elevated = await db.membership.create({ data: { userId: target.user.id, workspaceId, role: "ADMIN" } });
+    await expect(submit()).rejects.toThrow();
+    await unchanged();
+    await db.membership.update({ where: { id: elevated.id }, data: { role: "MEMBER" } });
+    expect(await lookup()).toMatchObject({ ok: true, target: { id: elevated.id, workspaceId } });
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "MEMBER" } });
+    await expect(submit()).rejects.toThrow();
+    await db.membership.update({ where: { id: actor.m.id }, data: { role: "ADMIN" } });
+    expect(await submit()).toEqual({ ok: true, signInRequired: false });
+    expect((await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } })).revokedAt).not.toBeNull();
+    expect(verifyPassword(next, (await db.user.findUniqueOrThrow({ where: { id: target.user.id } })).passwordHash)).toBe(true);
   });
   it("refuses cross-workspace targets and shared identities", async () => {
     const w = await db.workspace.create({ data: { name: "Other synthetic workspace", slug: `password-${randomUUID()}` } }); workspaces.push(w.id);
@@ -172,6 +213,13 @@ run("transactional password management on MySQL", () => {
       const order = ++sequence;
       return original(async tx => callback(new Proxy(tx, { get(client, modelName) {
         const model = Reflect.get(client, modelName, client);
+        if (modelName === "$executeRaw") return async (sql: TemplateStringsArray, ...args: unknown[]) => {
+          const credential = /^UPDATE User SET passwordHash/.test(sql[0]);
+          if (credential && order === 2 && observeBefore === "credential.update") blocked.release();
+          const result = await client.$executeRaw(sql, ...args);
+          if (credential && order === 1 && pauseAfter === "credential.update") { held.release(); await bounded(release.ready); }
+          return result;
+        };
         if (modelName !== "user" && modelName !== "authSession") return typeof model === "function" ? model.bind(client) : model;
         return new Proxy(model, { get(delegate, method) {
           const operation = Reflect.get(delegate, method, delegate);
@@ -192,7 +240,7 @@ run("transactional password management on MySQL", () => {
   const loginTarget = () => createSession({ userId: target.user.id, email: target.user.email, workspaceId, providerType: "PASSWORD", expectedPasswordHash: target.user.passwordHash! });
   it("real login creation waits for reset commit and refuses the previously verified password", async () => {
     expect(verifyPassword(old, target.user.passwordHash)).toBe(true);
-    const gate = transactions("user.updateMany", "user.findUnique");
+    const gate = transactions("credential.update", "user.findUnique");
     const reset = resetTarget(); let login: Promise<unknown> | undefined;
     try {
       await bounded(gate.held); login = loginTarget(); const result = Promise.allSettled([reset, login]);
@@ -203,7 +251,7 @@ run("transactional password management on MySQL", () => {
   });
   it.each(["login", "rotation"] as const)("reset after real %s commit revokes the newly created session", async kind => {
     if (kind === "rotation") request.values.set("helm-auth-session", target.key);
-    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "user.updateMany");
+    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "credential.update");
     const first = kind === "login" ? loginTarget() : rotateCurrentAuthSession(); let reset: Promise<unknown> | undefined;
     try {
       await bounded(gate.held); reset = resetTarget(); const result = Promise.allSettled([first, reset]);
@@ -229,7 +277,7 @@ run("transactional password management on MySQL", () => {
   });
   it.each(["login", "rotation"] as const)("failed reset after real %s commit leaves no partial password/session changes", async kind => {
     if (kind === "rotation") request.values.set("helm-auth-session", target.key);
-    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "user.updateMany");
+    const gate = transactions(kind === "login" ? "authSession.create" : "authSession.update", "credential.update");
     const write = audit.writeAuditLog;
     vi.spyOn(audit, "writeAuditLog").mockImplementation((input, options) => {
       if (input.actionType === "MEMBER_PASSWORD_RESET") return Promise.reject(new Error("Synthetic reset audit failure"));
