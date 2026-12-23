@@ -89,7 +89,12 @@ have a page and routes behind a default-off gate ([below](#approved-price-page--
   approval runs the S3-a service steps create (disabled) -> `set_limits` -> `activate` under the `platform_checker` authority (the active
   checker grant is re-checked inside `price-grants.ts`; customer OWNER/BILLING_ADMIN paths are unchanged), each audited in the workspace.
   Refuses `price_version_unavailable`, `grant_limits_zero`, and `grant_active_exists` while the payer still has a disabled, active or
-  paused grant for the product: quote needs exactly one. Changing price means a new version plus revoking the old grant (later step).
+  paused grant for the product. It also refuses overlapping usable intervals across products with the same payer, event and unit.
+- For a price change or an extension, use [spend grant renewal](../../lib/billing/renewals/README.md) before the cutoff.
+  Keep the predecessor active. Its usable interval closes automatically. Pausing or revoking it blocks every successor,
+  including for the switch to enforce and pending estimates. Re-draft if the approved budget chain changes.
+  换价或续期须在到期前通过换新命令办理。保留旧授权，等原有效期自然结束。暂停或撤销前序授权会阻断后续各期。
+  制单后任一期的版本或有效额度发生变化，须拒绝原草稿，重新制单复核。
 - Limits apply in shadow and enforce alike and are checked when the after-the-call meter reserves. A use refused by a limit is **not
   charged (under-billed, never over-charged)** and goes to manual review; size limits from real daily volume. The dry run prints
   `limitUnits` (meter units each limit covers at the referenced price) as the basis.

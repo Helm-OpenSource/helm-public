@@ -10,6 +10,8 @@
 
 **License**: Apache-2.0 · **Repository posture**: open-source Core, public after owner Go/No-Go · **Helm Cloud / Enterprise**: optional commercial editions; do not replace open source
 
+[Spend grant renewals](lib/billing/renewals/README.md) support advance approval by a separate checker, scheduled cutover with shared daily and monthly limits, and original reservation lookup.
+
 > **Fastest way to understand it**: leaders should start with "why it matters" and the method below; delivery engineers can run `docker compose up` and the Golden Path; partners can evaluate consulting / delivery fit with public sample data only.
 
 ---
