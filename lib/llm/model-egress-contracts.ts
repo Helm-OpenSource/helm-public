@@ -6,10 +6,13 @@ import {
   MODEL_ROUTE_TASK_CLASSES,
   isSafeModelGovernanceIdentifier,
   isSafeModelGovernanceRef,
+  isModelRouteCostCurrency,
+  modelRouteCostCurrency,
   routeAllowsClassification,
   validateTenantModelRoute,
   type ContractValidationResult,
   type EffectiveModelDataClassification,
+  type ModelRouteCostCurrency,
   type ModelRouteTaskClass,
   type TenantModelRoute,
 } from "@/lib/llm/model-route-contracts";
@@ -188,8 +191,9 @@ export type ModelEgressReceipt = {
   completionTokens: number | null;
   /** Digest of the returned structured output. Omitted in existing v1 receipts. */
   outputContentHash?: string;
+  /** Cost in integer micro-units of `costCurrency` (the route's cost currency); the name predates CNY receipts. */
   actualCostUsdMicros: number | null;
-  costCurrency: "USD" | null;
+  costCurrency: ModelRouteCostCurrency | null;
   pricingVersion: string | null;
   costBand: ModelEgressCostBand;
   errorCode: string | null;
@@ -1429,7 +1433,7 @@ export function validateModelEgressReceipt(
     }
     if (
       receipt.actualCostUsdMicros === null ||
-      receipt.costCurrency !== "USD" ||
+      !isModelRouteCostCurrency(receipt.costCurrency) ||
       !receipt.pricingVersion ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,190}$/.test(
         receipt.pricingVersion,
@@ -1637,6 +1641,13 @@ export function validateModelEgressReceiptChain(input: {
       decision.routeSnapshot.pricingVersion
   ) {
     errors.push("receipt_chain_pricing_version_mismatch");
+  }
+  // The cost is in the route's currency or it is not comparable with the route's cap at all.
+  if (
+    decision.routeSnapshot &&
+    terminal.costCurrency !== modelRouteCostCurrency(decision.routeSnapshot)
+  ) {
+    errors.push("receipt_chain_cost_currency_mismatch");
   }
   if (
     decision.routeSnapshot &&

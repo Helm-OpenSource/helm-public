@@ -781,6 +781,37 @@ describe("governed model gateway", () => {
     );
   });
 
+  it("records a cost only in the route's currency and holds any other currency in doubt", async () => {
+    const usd = createHarness({});
+    const misreported = await createGovernedModelGateway({
+      adapters: [adapter({ selectedRoute: usd.primary, result: { ...successResult, costCurrency: "CNY" } })],
+      dependencies: usd.dependencies,
+    })(request());
+    expect(misreported.status).toBe("in_doubt");
+    expect(misreported.output).toBeNull();
+    expect(usd.dependencies.recordTerminal).not.toHaveBeenCalled();
+
+    const cny = createHarness({});
+    Object.assign(cny.primary, { costCurrency: "CNY" });
+    Object.assign(cny.fallback, { costCurrency: "CNY" });
+    const charged = await createGovernedModelGateway({
+      adapters: [adapter({ selectedRoute: cny.primary, result: { ...successResult, costCurrency: "CNY" } })],
+      dependencies: cny.dependencies,
+    })(request());
+    expect(charged.status).toBe("success");
+    const terminalInput = vi.mocked(cny.dependencies.recordTerminal).mock.calls[0]![0];
+    expect(terminalInput).toMatchObject({ costCurrency: "CNY", actualCostUsdMicros: 12_500 });
+
+    const cnyMisreported = createHarness({});
+    Object.assign(cnyMisreported.primary, { costCurrency: "CNY" });
+    Object.assign(cnyMisreported.fallback, { costCurrency: "CNY" });
+    expect((await createGovernedModelGateway({
+      adapters: [adapter({ selectedRoute: cnyMisreported.primary, result: successResult })],
+      dependencies: cnyMisreported.dependencies,
+    })(request())).status).toBe("in_doubt");
+    expect(cnyMisreported.dependencies.recordTerminal).not.toHaveBeenCalled();
+  });
+
   it("withholds a successful output when the terminal receipt cannot be persisted", async () => {
     const harness = createHarness({
       terminalWriteFails: true,

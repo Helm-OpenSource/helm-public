@@ -7,6 +7,7 @@ import { canonicalJson, sha256 } from "@/lib/expert-capability/hashing";
 
 import {
   GOVERNED_DASHSCOPE_ADAPTER_KEY,
+  GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION,
   GOVERNED_DASHSCOPE_DEFAULT_ENDPOINT,
   GOVERNED_DASHSCOPE_DEFAULT_READINESS_TTL_MS,
   GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS,
@@ -18,6 +19,7 @@ import {
   governedDashScopeRequestModel,
 } from "./governed-dashscope-adapter.service";
 import { MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS, isSafeModelGovernanceRef, type TenantModelRoute } from "./model-route-contracts";
+import { findLLMCostProfile } from "@/lib/self-tenant-health/cost";
 import { authorityHash } from "./trusted-spend-authority";
 
 const HASH_A = sha256("a");
@@ -356,7 +358,7 @@ describe("governed DashScope adapter with a usage collector port", () => {
         return { leaseRemainingMs: overrides.leaseRemainingMs ?? 60_000, record: async (exchange: Exchange) => {
           recorded.push(exchange);
           if (overrides.record) return overrides.record(exchange);
-          return { providerRequestRef: "chatcmpl-from-evidence", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 2_640 };
+          return { providerRequestRef: "chatcmpl-from-evidence", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 2_640, costCurrency: "USD" as const };
         } };
       }),
     } };
@@ -458,5 +460,73 @@ describe("governed DashScope adapter with a usage collector port", () => {
     gate = async () => null;
     expect(await instance.invoke(invokeInput())).toMatchObject({ outcome: "success" });
     expect(seen.filter((entry) => entry.method === "POST")).toHaveLength(1);
+  });
+  it("prices a CNY route from the evidence in CNY and keeps a USD reading off a CNY route", async () => {
+    const { endpoint } = await loopback((_req, res, body) => json(res, 200, completion(FLOAT_SCORE, { model: (JSON.parse(body) as { model: string }).model })));
+    const cnyRoute = route({ modelId: "qwen4-max", modelVersion: "qwen4-max", costCurrency: "CNY" });
+    const port = (costCurrency: "USD" | "CNY") => ({ ...usageCollector(endpoint).port, prepare: async () => ({ leaseRemainingMs: 60_000,
+      record: async () => ({ providerRequestRef: "chatcmpl-from-evidence", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 16_000, costCurrency }) }) });
+    expect(await adapter(endpoint, { usageCollector: port("CNY") }).invoke({ ...invokeInput(), route: cnyRoute })).toMatchObject({
+      outcome: "success", actualCostUsdMicros: 16_000, costCurrency: "CNY", pricingVersion: ROUTE_PRICING_VERSION });
+    // Evidence priced in another currency than the route's is not a cost this route can record.
+    expect(await adapter(endpoint, { usageCollector: port("USD") }).invoke({ ...invokeInput(undefined, "idem-2"), route: cnyRoute })).toMatchObject({
+      outcome: "unknown", actualCostUsdMicros: null, costCurrency: null, errorCode: "dashscope_usage_currency_mismatch" });
+    expect(await adapter(endpoint, { usageCollector: port("CNY") }).invoke(invokeInput(undefined, "idem-3"))).toMatchObject({
+      outcome: "unknown", errorCode: "dashscope_usage_currency_mismatch" });
+  });
+});
+
+describe("governed DashScope adapter on a CNY route", () => {
+  const bytes = Buffer.byteLength(canonicalJson(PAYLOAD), "utf8");
+  function preflightOn(r: TenantModelRoute) {
+    return adapter("http://127.0.0.1:9/compatible-mode/v1").preflight({ workspaceId: "workspace-1", route: r, taskClass: "reasoning_counterfactual",
+      projectedPayloadHash: PAYLOAD_HASH, projectedPayloadBytes: bytes, requestedMaxOutputTokens: 800 });
+  }
+
+  it("bounds preflight with the recorded CNY list price, not a USD conversion", async () => {
+    const usd = await preflightOn(route({ modelId: "qwen4-max" }));
+    const tokens = usd.estimatedInputTokens;
+    // 10 CNY in and 30 CNY out per million tokens is 10 and 30 CNY micro-units per token.
+    expect(await preflightOn(route({ modelId: "qwen4-max", costCurrency: "CNY" }))).toMatchObject({ estimatedMaxCostUsdMicros: tokens * 10 + 800 * 30 });
+    for (const modelId of ["qwen3.8-max", "qwen3.7-max"]) {
+      expect(await preflightOn(route({ modelId, costCurrency: "CNY" }))).toMatchObject({ estimatedMaxCostUsdMicros: tokens * 12 + 800 * 36 });
+    }
+    expect(usd.estimatedMaxCostUsdMicros).toBe(Math.ceil(tokens * 1.389 + 800 * 4.167));
+  });
+
+  it("refuses a CNY route on a model without a recorded CNY price instead of converting one", async () => {
+    await expect(preflightOn(route({ costCurrency: "CNY" }))).rejects.toThrow("dashscope_route_currency_price_unknown");
+    // An inherited property name is not a price entry.
+    await expect(preflightOn(route({ modelId: "toString", costCurrency: "CNY" }))).rejects.toThrow("dashscope_route_currency_price_unknown");
+  });
+
+  it("records a CNY cost without a collector and a zero CNY cost when nothing was accepted", async () => {
+    const { endpoint } = await loopback((_req, res, body) => json(res, 200, completion(JUDGEMENT, { model: (JSON.parse(body) as { model: string }).model })));
+    const cnyRoute = route({ modelId: "qwen4-max", modelVersion: "qwen4-max", costCurrency: "CNY" });
+    expect(await adapter(endpoint).invoke({ ...invokeInput(), route: cnyRoute })).toMatchObject({
+      outcome: "success", actualCostUsdMicros: 1_000 * 10 + 200 * 30, costCurrency: "CNY" });
+    const refused = await loopback((_req, res) => json(res, 401, { error: { message: "Incorrect API key", type: "invalid_request_error" } }));
+    expect(await adapter(refused.endpoint).invoke({ ...invokeInput(undefined, "idem-2"), route: cnyRoute })).toMatchObject({
+      requestDisposition: "not_accepted", actualCostUsdMicros: 0, costCurrency: "CNY" });
+  });
+
+  it("keeps the CNY price table equal to the recorded CNY list prices, both pinned", () => {
+    // Pinned here so a change to either table turns this red: the adapter's table and the repository's recorded
+    // CNY list prices (lib/self-tenant-health/cost.ts, minor units per million tokens) must move together.
+    expect(GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION).toEqual({
+      "qwen4-max": { inputPerMillion: 10, outputPerMillion: 30 },
+      "qwen3.8-max": { inputPerMillion: 12, outputPerMillion: 36 },
+      "qwen3.7-max": { inputPerMillion: 12, outputPerMillion: 36 },
+    });
+    for (const [model, price] of Object.entries(GOVERNED_DASHSCOPE_CNY_LIST_PRICE_PER_MILLION)) {
+      expect(findLLMCostProfile("qwen", model), model).toMatchObject({
+        promptMinorUnitPerMillionTokens: price.inputPerMillion * 100, completionMinorUnitPerMillionTokens: price.outputPerMillion * 100 });
+    }
+  });
+
+  it("leaves the implementation and registration hash unchanged by the CNY price table", () => {
+    // Literal values computed before the CNY table existed; the table must not re-key existing registrations.
+    expect(REGISTRATION.implementationHash).toBe("sha256:971cdc9d69188e8c8b32e1bfc822f6a02742233bcf07ef1b5e090a23a299ceae");
+    expect(REGISTRATION.contentHash).toBe("sha256:f05c58c629d7adb44e61eba619d7a09f96a57881bd194f617131832cb582a26c");
   });
 });

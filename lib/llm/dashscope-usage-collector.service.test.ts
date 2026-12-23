@@ -84,7 +84,7 @@ describe("governed DashScope usage collector", () => {
     const recorded = await capture.record({ requestBytes, responseBytes, output: OUTPUT });
     const charge = computeMaximumCharge(PRICE, FX, BigInt(1_000), BigInt(200), "USD");
     expect(charge).toBe(BigInt(2_640));
-    expect(recorded).toEqual({ providerRequestRef: "chatcmpl-1", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 2_640 });
+    expect(recorded).toEqual({ providerRequestRef: "chatcmpl-1", promptTokens: 1_000, completionTokens: 200, actualCostUsdMicros: 2_640, costCurrency: "USD" });
     const [id, workspaceId, decisionId, key, grantId, json, digest, signature] = writes[0] as string[];
     expect([id, workspaceId, decisionId, key, grantId]).toEqual(["usage:decision-1", "workspace-1", "decision-1", "attempt-1", GRANT.id]);
     const evidence: UsageEvidence = readUsageEvidence(json, signature, GRANT);

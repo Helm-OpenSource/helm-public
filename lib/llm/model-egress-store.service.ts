@@ -31,10 +31,13 @@ import {
   compareFallbackRouteSafety,
   deriveEffectiveModelDataClassification,
   isSafeModelGovernanceIdentifier,
+  isModelRouteCostCurrency,
   isSafeModelGovernanceRef,
   MODEL_GOVERNANCE_PERSISTED_INT_MAX,
+  modelRouteCostCurrency,
   readinessReceiptMatchesRoute,
   routeAllowsClassification,
+  type ModelRouteCostCurrency,
   type ModelRouteTaskClass,
   type TenantModelRoute,
   type TenantModelRoutePolicy,
@@ -2603,11 +2606,11 @@ export async function claimModelRouteDispatch(input: {
           throw new ModelEgressStoreError("spend_budget_policy_not_enforceable");
         }
         const spendPolicy = parsedSpend.declaration;
-        // The route cap is in USD micros, so the quote's maximum is compared with it only once the quote is known to
-        // be in USD (resolveDispatch already refuses any other budget currency).
+        // The route cap is in micro-units of the route's cost currency, so the quote's maximum is compared with it
+        // only once the quote's budget currency is known to be that currency (resolveDispatch refuses any other).
         if (spend.quote.policyApprovalRef !== spendPolicy.approvalRef ||
             spend.quote.operationRef !== decision.decisionId ||
-            spend.quote.budgetCurrency !== "USD" ||
+            spend.quote.budgetCurrency !== modelRouteCostCurrency(decision.routeSnapshot) ||
             spend.quote.maximumChargeMicros > BigInt(decision.routeSnapshot.maxCostUsdMicros) ||
             spend.quote.priceBookVersion !== decision.routeSnapshot.pricingVersion) {
           throw new ModelEgressStoreError("spend_quote_route_or_policy_mismatch");
@@ -2750,7 +2753,7 @@ function terminalInputMatches(input: {
   completionTokens: number | null;
   outputContentHash?: string;
   actualCostUsdMicros: number;
-  costCurrency: "USD";
+  costCurrency: ModelRouteCostCurrency;
   pricingVersion: string;
   costBand: ModelEgressCostBand;
   errorCode: string | null;
@@ -2807,8 +2810,9 @@ export async function recordModelEgressTerminalReceipt(input: {
   promptTokens: number | null;
   completionTokens: number | null;
   outputContentHash?: string;
+  /** Micro-units of `costCurrency`, which must be the route's cost currency and the reservation's budget currency. */
   actualCostUsdMicros: number;
-  costCurrency: "USD";
+  costCurrency: ModelRouteCostCurrency;
   pricingVersion: string;
   costBand: ModelEgressCostBand;
   errorCode: string | null;
@@ -2853,8 +2857,8 @@ export async function recordModelEgressTerminalReceipt(input: {
       !/^sha256:[a-f0-9]{64}$/.test(input.outputContentHash)) {
     throw new ModelEgressStoreError("terminal_output_content_hash_invalid");
   }
-  if (input.costCurrency !== "USD") {
-    throw new ModelEgressStoreError("cost_currency_must_be_usd");
+  if (!isModelRouteCostCurrency(input.costCurrency)) {
+    throw new ModelEgressStoreError("cost_currency_invalid");
   }
   if (
     !isSafeModelGovernanceIdentifier(input.pricingVersion)
@@ -2937,6 +2941,10 @@ export async function recordModelEgressTerminalReceipt(input: {
           throw new ModelEgressStoreError(
             "pricing_version_not_owner_approved",
           );
+        }
+        // A cost is compared with the route's cap only in the route's own currency.
+        if (input.costCurrency !== modelRouteCostCurrency(decision.routeSnapshot)) {
+          throw new ModelEgressStoreError("terminal_cost_currency_route_mismatch");
         }
         if (
           input.actualCostUsdMicros >
@@ -3054,6 +3062,10 @@ export async function recordModelEgressTerminalReceipt(input: {
             reserved.contractVersion !== 2 || reserved.provenanceState !== "complete" ||
             reserved.priceBookVersion !== input.pricingVersion) {
           throw new ModelEgressStoreError("terminal_spend_reservation_missing_or_changed");
+        }
+        // The measured amount is in the reservation's budget currency; the receipt must name that same currency.
+        if (reserved.budgetCurrency !== input.costCurrency) {
+          throw new ModelEgressStoreError("terminal_spend_currency_mismatch");
         }
         const measured = await input.spendAuthority!.verifyTerminal({
           tx, workspaceId: input.workspaceId, decision, reserved,

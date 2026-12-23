@@ -13,6 +13,7 @@ import {
   validateGovernedModelAdapterRegistration,
   validateProviderAdapterReadinessReceipt,
   type GovernedModelAdapterRegistration,
+  type ModelRouteCostCurrency,
   type ModelRouteTaskClass,
   type ProviderAdapterReadinessReceipt,
   type TenantModelRoute,
@@ -56,8 +57,9 @@ export type GovernedModelAdapterResult<
   providerRequestRef: string | null;
   promptTokens: number | null;
   completionTokens: number | null;
+  /** Micro-units of `costCurrency`, which must be the route's cost currency. */
   actualCostUsdMicros: number | null;
-  costCurrency: "USD" | null;
+  costCurrency: ModelRouteCostCurrency | null;
   pricingVersion: string | null;
   costBand: ModelEgressCostBand;
   errorCode: string | null;

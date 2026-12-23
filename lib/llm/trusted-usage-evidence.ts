@@ -1,7 +1,7 @@
 /** Metadata-only attestation, not a provider signature or production grant. */
 import { createHash, createPublicKey, verify } from "node:crypto";
 import type { TenantModelRoute } from "./model-route-contracts";
-import { authorityDate, authorityHash, authorityRef, canonicalAuthorityJson, exactObject, refuse } from "./trusted-spend-authority";
+import { authorityDate, authorityHash, authorityRef, canonicalAuthorityJson, exactObject, refuse, type SpendCurrency } from "./trusted-spend-authority";
 export const USAGE_SCHEMA = "helm.trusted-usage/v1" as const;
 export const USAGE_SOURCE = "helm.controlled-http-usage/v1" as const;
 /** Third-party response bytes: only their digest and counts are kept. Still our own capture, never a provider signature. */
@@ -124,7 +124,9 @@ export type DashScopeUsageCall = {
 };
 /** The exact bytes of one exchange plus the validated output the adapter is about to return. */
 export type DashScopeUsageExchange = { requestBytes: Uint8Array; responseBytes: Uint8Array; output: unknown };
-export type DashScopeUsageRecord = { providerRequestRef: string; promptTokens: number; completionTokens: number; actualCostUsdMicros: number };
+/** `actualCostUsdMicros` is in micro-units of `costCurrency`, the reservation's budget currency. */
+export type DashScopeUsageRecord = { providerRequestRef: string; promptTokens: number; completionTokens: number;
+  actualCostUsdMicros: number; costCurrency: SpendCurrency };
 export type DashScopeUsageCapture = { leaseRemainingMs: number; record: (exchange: DashScopeUsageExchange) => Promise<DashScopeUsageRecord> };
 /** Port between the provider adapter and its collector. It lives here so neither module has to import the other. */
 export type DashScopeUsageCollector = {

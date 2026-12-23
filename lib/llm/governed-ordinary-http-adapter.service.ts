@@ -8,7 +8,7 @@ import type { GovernedModelProviderAdapter } from "./governed-model-adapter-regi
 import type { OrdinaryPaidOutput, OrdinaryPaidPayload } from "./ordinary-paid-adapter-bridge.service";
 import type { GovernedModelAdapterRegistration } from "./model-route-contracts";
 import { validateGovernedModelAdapterRegistration } from "./model-route-contracts";
-import { authorityDate, authorityHash, canonicalAuthorityJson, computeMaximumCharge, refuse } from "./trusted-spend-authority";
+import { authorityDate, authorityHash, canonicalAuthorityJson, computeMaximumCharge, refuse, spendCurrency } from "./trusted-spend-authority";
 import { readTrustedSpendRecordInTransaction, type TrustedSpendRegistryConfig } from "./trusted-spend-authority-prisma";
 import { assertUsageCollectorRealm, readUsageClaimInTransaction, readUsageGrantInTransaction, type UsageRegistryConfig } from "./trusted-usage-evidence-prisma";
 import { bytesHash, decodeControlledResponse, readUsageEvidence, USAGE_SCHEMA, USAGE_SOURCE, type UsageEvidence } from "./trusted-usage-evidence";
@@ -137,7 +137,9 @@ export async function createGovernedOrdinaryHttpAdapter(provided: {
         return evidence;
       });
       return { outcome: "success", output: decoded.output, requestDisposition: "accepted", providerRequestRef: decoded.requestRef,
-        promptTokens: e.promptTokens, completionTokens: e.completionTokens, actualCostUsdMicros: Number(amount), costCurrency: "USD",
+        // The amount is in the reservation's budget currency; the store refuses it unless that is the route's currency.
+        promptTokens: e.promptTokens, completionTokens: e.completionTokens, actualCostUsdMicros: Number(amount),
+        costCurrency: spendCurrency(snapshot.ledger.budgetCurrency),
         pricingVersion: call.route.pricingVersion, costBand: "low", errorCode: null };
     },
   };
