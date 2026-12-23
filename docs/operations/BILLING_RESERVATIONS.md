@@ -141,6 +141,12 @@ const result = await readBillingReconciliation(client, actor, {
   linked, balanced charge. The read independently checks the three reservation operation keys above and their journal
   lines, even when the charge link is null. `mismatch` requires review. Unrelated identifiers are withheld. Evidence
   without any reservation cannot be attributed to a workspace by payer alone and is outside this query.
+- Every settled charge, including shadow and zero-fen charges, must match the reservation's resolution key and
+  evidence reference. The charge posting must carry the same evidence reference. Draws have separate references.
+  A database match that differs by trailing spaces in the reservation link or settlement operation key is a
+  `mismatch`. The reader withholds that ambiguous charge or posting. It never returns the internal keys or references.
+- 影子和零分结算也要核对预占与计费记录的结算幂等键、凭证引用。实际扣费流水须使用同一凭证。
+  关联键末尾的空格不能忽略。仅数据库判等、原值不一致时标为 `mismatch`，不返回归属不明的记录。
 - 授权查询成功且整段为空才表示查无记录。逐页按工作区和原单号比对，保留同号多笔。仅凭 Core 无法判断另一端是否收到了回执。
   核对失败不能当作未计费，也不能触发补扣。异常返回 `{ ok: false, code }` with `request_invalid` (including a bad cursor),
   `reconciliation_forbidden`, `query_timeout` or `query_failed`. Retry a failed read with the same parameters after recovery.
@@ -151,3 +157,38 @@ const result = await readBillingReconciliation(client, actor, {
   may remain or be removed with the linked rollback script before reverting earlier billing migrations.
 - 先加索引再启用查询。按冻结计费日、预占时间和 ID 倒序翻页，只对本页原单号统计原工作区与整个期间的出现次数。
   回退代码可保留索引。迁移和回滚均不改历史业务记录。
+
+### Verify frozen ownership / 核验预占时的归属
+
+The optional fourth argument is a server-side `BillingOwnershipResolver`. Preload an independent, trusted snapshot of
+the original requests for the authenticated workspace. Reuse it across pages. Only authorized rows on the returned
+page reach the synchronous lookup, which receives `workspaceId`, `operationRef`, `reservationId`, `reservedAt` and `dayKey`.
+Keep the lookup free of I/O and side effects. Never accept expected values from request filters or use today's binding.
+
+```ts
+// Synthetic snapshot captured at reservation time, keyed by the independently recorded receipt.
+const history = new Map([["reservation-1", {
+  workspaceId: "workspace-1", operationRef: "document:example-1", payerAccountId: "payer-1", grantId: "grant-1",
+}]]);
+const checked = await readBillingReconciliation(client, actor, {
+  workspaceId: actor.workspaceId, fromDay: "2026-11-01", toDay: "2026-11-30",
+}, key => history.get(key.reservationId));
+```
+
+Return exactly those four fields (`BillingExpectedOwnership`) or `null`/`undefined` if unavailable or ambiguous.
+Keep duplicate reservations separate. A thrown error fails the page. Missing history never authorizes a fallback to
+the current payer or grant.
+
+- `ownershipStatus: "match"` requires both ids to match the frozen reservation exactly, including while held.
+- `"mismatch"` means at least one id differs for the same workspace and operation with complete evidence.
+- `"insufficient"` covers missing or invalid evidence and history for another workspace or operation.
+
+三参数调用保持 v1 原结构。缺少 `ownershipStatus` 表示未核验，不能按错户或吻合处理。传入回调时，服务端只返回归属结论，
+不返回付款账户、消费授权或绑定标识。历史证据必须独立、可信且能唯一对应这次预占。缺证、歧义或格式不符均待核，
+不能用当前绑定补证。资金分录仍独立核验，影子结算可同时为 `ownershipStatus: "match"` 和
+`evidenceStatus: "none"`。先升级查询再传入第四参数。回退调用方时去掉第四参数，保留结算凭证检查。
+
+To reproduce with generated ids on an isolated, migrated MySQL test instance, set `BILLING_MYSQL_DATABASE_URL`
+to the isolated target and run `npm run test:billing:mysql -- -t "read-only billing reconciliation"`.
+Use the existing reservation, charge and journal schemas, including the resolution, idempotency and evidence fields.
+No new migration or change to the settlement writer is required.

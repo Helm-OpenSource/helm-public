@@ -152,7 +152,7 @@ describe("OpenClaw runtime routes", () => {
     });
     openClawServiceMock.syncOpenClawMemory.mockRejectedValue(
       new Error(
-        "openclaw exited with code 1: spawn /Users/tommyqian/.local/bin/openclaw --db /private/tmp/lancedb-pro",
+        "openclaw exited with code 1: spawn /Users/example/.local/bin/openclaw --db /private/tmp/lancedb-pro",
       ),
     );
 
@@ -172,7 +172,7 @@ describe("OpenClaw runtime routes", () => {
         "OpenClaw sync process failed before import completed. Review server-side audit and runtime logs for details.",
       errorCode: "OPENCLAW_MEMORY_SYNC_FAILED",
     });
-    expect(JSON.stringify(payload)).not.toContain("/Users/tommyqian");
+    expect(JSON.stringify(payload)).not.toContain("/Users/example");
     expect(JSON.stringify(payload)).not.toContain("/private/tmp");
     expect(JSON.stringify(payload)).not.toContain("spawn");
   });
@@ -196,7 +196,7 @@ describe("OpenClaw runtime routes", () => {
       }),
       lastRunStatus: ExternalSyncStatus.FAILED,
       lastError:
-        "openclaw exited with code 1: spawn /Users/tommyqian/.local/bin/openclaw --db /private/tmp/lancedb-pro",
+        "openclaw exited with code 1: spawn /Users/example/.local/bin/openclaw --db /private/tmp/lancedb-pro",
       isRunning: false,
       runStartedAt: new Date("2026-04-21T07:59:00.000Z"),
       runFinishedAt: new Date("2026-04-21T08:00:00.000Z"),
@@ -222,7 +222,7 @@ describe("OpenClaw runtime routes", () => {
     expect(payload.data.status.lastErrorSummary).toBe(
       "OpenClaw sync process failed before import completed. Review server-side audit and runtime logs for details.",
     );
-    expect(JSON.stringify(payload.data.status)).not.toContain("/Users/tommyqian");
+    expect(JSON.stringify(payload.data.status)).not.toContain("/Users/example");
     expect(JSON.stringify(payload.data.status)).not.toContain("/private/tmp");
   });
 });
