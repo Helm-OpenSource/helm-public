@@ -85,6 +85,10 @@ import {
   recordCaioInitializationAssessment,
   revokeCaioInitializationGate,
 } from "./caio-initialization-gate-store.service";
+import {
+  computeCaioInitializationAssessment,
+  type CaioInitializationAssessmentInput,
+} from "./caio-initialization-gate";
 import type { CaioInitializationGateReceipt } from "./caio-initialization-gate-receipt";
 import {
   createCaioOperatingQuestionImplementationPlan,
@@ -96,12 +100,15 @@ import {
   selectCaioOperatingQuestions,
 } from "./caio-operating-question-store.service";
 import { syntheticOperatingQuestionCandidate } from "./caio-operating-question.test-fixtures";
+import { recordCaioProV1CompletionAssessment } from "./caio-pro-completion-store.service";
 import {
+  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
   recordDataAssetClassificationReceipt,
   recordDataAssetConnectionReceipt,
   recordDataAssetInitializationReceipt,
+  withdrawDataAssetInventoryConfirmation,
 } from "./data-asset-catalog.service";
 import {
   beginObservationSourceRun,
@@ -823,6 +830,10 @@ describeMysql(
                     where: { id: receipt.id },
                   });
                 }
+                // Written by the inventory confirmation case, which re-derives the completion gate.
+                await tx.caioProV1CompletionAssessment.deleteMany({
+                  where: { workspaceId: cleanupWorkspaceId },
+                });
                 await tx.caioInitializationAssessment.deleteMany({
                   where: { workspaceId: cleanupWorkspaceId },
                 });
@@ -2454,6 +2465,184 @@ describeMysql(
       ).toBeNull();
       expect(await db.actionItem.count({ where: { workspaceId } })).toBe(0);
       expect(await db.approvalTask.count({ where: { workspaceId } })).toBe(0);
+    });
+
+    it("keeps an accepted G0 current when the owner confirms or withdraws an initialized asset", async () => {
+      await acceptCurrentG0ForP1c("inventory-confirmation", 60_000);
+      const statusAt = (offsetMs: number) =>
+        getCaioInitializationGateStatus({
+          workspaceId,
+          actorUserId: ownerUserId,
+          now: new Date(evaluatedAt.getTime() + offsetMs),
+        });
+      await expect(statusAt(60_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
+      // The completion gate re-derives asset-state completeness and the accepted G0 from the same projection.
+      const completionItemsAt = async (offsetMs: number, key: string) => {
+        const { assessment } = await recordCaioProV1CompletionAssessment({
+          workspaceId,
+          actorUserId: ownerUserId,
+          evaluationKey: `completion-inventory-confirmation-${key}-${suffix}`,
+          now: new Date(evaluatedAt.getTime() + offsetMs),
+        });
+        return assessment.items
+          .filter((item) => item.itemKey === "p4_asset_states_complete" || item.itemKey === "p5_g0_accepted")
+          .map((item) => [item.itemKey, item.status, item.reasonCodes]);
+      };
+      const completeItems = [
+        ["p4_asset_states_complete", "satisfied", []],
+        ["p5_g0_accepted", "satisfied", []],
+      ];
+      expect(await completionItemsAt(60_600, "before")).toEqual(completeItems);
+      const asset = await db.dataAssetCatalogEntry.findFirstOrThrow({
+        where: { workspaceId, assetKey: `asset-g0-${suffix}` },
+      });
+      expect(asset).toMatchObject({ inventoryStatus: "INVENTORIED", initializationStatus: "INITIALIZED" });
+      const request = {
+        workspaceId,
+        assetId: asset.id,
+        expectedVersion: asset.version,
+        reason: "Owner reviewed the initialized inventory",
+        evidenceRefs: [`evidence:g0-inventory-review:${suffix}`],
+        actorName: "CAIO G0 Owner",
+        actorUserId: ownerUserId,
+      };
+
+      await confirmDataAssetInventory(request);
+      // The version and the stage receipt chain are untouched, so the initialization receipt still resolves.
+      expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({
+        inventoryStatus: "CONFIRMED",
+        version: asset.version,
+        initializationReceiptRef: asset.initializationReceiptRef,
+      });
+      // The live re-assessment the status read performs is still ready with the same basis.
+      await expect(statusAt(61_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
+      expect(await completionItemsAt(61_600, "confirmed")).toEqual(completeItems);
+
+      await withdrawDataAssetInventoryConfirmation(request);
+      expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: asset.id } })).toMatchObject({
+        inventoryStatus: "INVENTORIED",
+        version: asset.version,
+      });
+      await expect(statusAt(62_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
+      expect(await completionItemsAt(62_600, "withdrawn")).toEqual(completeItems);
+    });
+
+    it("replays recorded G0 evaluations unchanged and never revives an expired G0 when an asset is confirmed", async () => {
+      await acceptCurrentG0ForP1c("inventory-replay", 60_000);
+      const statusAt = (offsetMs: number) =>
+        getCaioInitializationGateStatus({
+          workspaceId,
+          actorUserId: ownerUserId,
+          now: new Date(evaluatedAt.getTime() + offsetMs),
+        });
+      const asset = await db.dataAssetCatalogEntry.findFirstOrThrow({
+        where: { workspaceId, assetKey: `asset-g0-${suffix}` },
+      });
+      expect(asset.inventoryStatus).toBe("INVENTORIED");
+      const MANDATE_EXPIRED = 25 * 60 * 60_000;
+      const EVIDENCE_EXPIRED = 3 * 60 * 60_000;
+      try {
+        // Expired before the confirmation: past the mandate window and past the evidence freshness SLA.
+        const expiredBefore = await statusAt(MANDATE_EXPIRED);
+        const evidenceExpiredBefore = await statusAt(EVIDENCE_EXPIRED);
+        expect(expiredBefore.status).toBe("stale");
+        expect(evidenceExpiredBefore.status).toBe("stale");
+
+        await confirmDataAssetInventory({
+          workspaceId,
+          assetId: asset.id,
+          expectedVersion: asset.version,
+          reason: "Owner reviewed the initialized inventory",
+          evidenceRefs: [`evidence:g0-inventory-replay:${suffix}`],
+          actorName: "CAIO G0 Owner",
+          actorUserId: ownerUserId,
+        });
+
+        // Confirming revives neither: the same stale verdict, the same reasons.
+        expect(await statusAt(MANDATE_EXPIRED)).toEqual(expiredBefore);
+        expect(await statusAt(EVIDENCE_EXPIRED)).toEqual(evidenceExpiredBefore);
+        // Inside both windows the accepted G0 stays accepted.
+        await expect(statusAt(60_500)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
+
+        // Replaying the recorded evaluation key returns the stored assessment, with no error.
+        const replay = await recordCaioInitializationAssessment({
+          workspaceId,
+          mandateRecordId,
+          evaluationKey: `g0-evaluation-${suffix}`,
+          actorUserId: ownerUserId,
+          now: new Date(evaluatedAt.getTime() + 63_000),
+        });
+        expect(replay).toMatchObject({
+          replayed: true,
+          assessment: { assessmentId, decision: "ready_for_owner_acceptance" },
+        });
+
+        // An evaluation recorded by the earlier projector, which passed `confirmed` through to the gate,
+        // still replays: the gate itself is unchanged, so its stored input reproduces the same hashes and
+        // the same not_ready verdict. It is never turned into an accepted one.
+        const stored = await db.caioInitializationAssessment.findUniqueOrThrow({ where: { id: assessmentId } });
+        const envelope = JSON.parse(stored.inputJson) as {
+          input: CaioInitializationAssessmentInput;
+          diagnostics: string[];
+        };
+        envelope.input = {
+          ...envelope.input,
+          assets: envelope.input.assets.map((entry, index) =>
+            index === 0 ? { ...entry, inventoryStatus: "confirmed" } : entry,
+          ),
+        };
+        const legacy = computeCaioInitializationAssessment(envelope.input);
+        expect(legacy.decision).toBe("not_ready");
+        expect(legacy.failures).toContain("asset_state_incomplete");
+        const legacyKey = `g0-evaluation-legacy-confirmed-${suffix}`;
+        await db.caioInitializationAssessment.create({
+          data: {
+            id: legacy.assessmentId,
+            workspaceId,
+            mandateRecordId,
+            evaluationKey: legacyKey,
+            schemaVersion: legacy.schemaVersion,
+            evaluatorRevision: legacy.evaluatorRevision,
+            policyRef: legacy.policyRef,
+            policyHash: legacy.policyHash,
+            basisHash: legacy.basisHash,
+            decision: legacy.decision.toUpperCase(),
+            inputJson: JSON.stringify(envelope),
+            assessmentJson: JSON.stringify(legacy),
+            contentHash: legacy.contentHash,
+            authorityEffect: legacy.authorityEffect,
+            evaluatedAt: new Date(legacy.evaluatedAt),
+          },
+        });
+        const legacyReplay = await recordCaioInitializationAssessment({
+          workspaceId,
+          mandateRecordId,
+          evaluationKey: legacyKey,
+          actorUserId: ownerUserId,
+          now: new Date(evaluatedAt.getTime() + 63_500),
+        });
+        expect(legacyReplay).toMatchObject({
+          replayed: true,
+          assessment: { assessmentId: legacy.assessmentId, decision: "not_ready", basisHash: legacy.basisHash },
+        });
+
+        // A row set to CONFIRMED outside the service projects like an inventoried one, so the accepted G0
+        // still reads accepted: staleness is computed from the current projection, not stored.
+        await withdrawDataAssetInventoryConfirmation({
+          workspaceId,
+          assetId: asset.id,
+          expectedVersion: asset.version,
+          reason: "Owner withdrew",
+          evidenceRefs: [`evidence:g0-inventory-replay:${suffix}`],
+          actorName: "CAIO G0 Owner",
+          actorUserId: ownerUserId,
+        });
+        await db.dataAssetCatalogEntry.update({ where: { id: asset.id }, data: { inventoryStatus: "CONFIRMED" } });
+        await expect(statusAt(64_000)).resolves.toMatchObject({ status: "accepted", staleReasons: [] });
+        expect(await statusAt(MANDATE_EXPIRED)).toEqual(expiredBefore);
+      } finally {
+        await db.dataAssetCatalogEntry.update({ where: { id: asset.id }, data: { inventoryStatus: "INVENTORIED" } });
+      }
     });
 
     // Kept last: it appends observation runs to the shared source and restores a healthy latest run.

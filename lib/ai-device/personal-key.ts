@@ -1,21 +1,26 @@
 import "server-only";
 
+import { randomInt } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog } from "@/lib/audit";
+import { hashLoginIdentifier, type FailureLimit } from "@/lib/auth/login-rate-limit";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import { db } from "@/lib/db";
 import { runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import {
-  SeatDeviceAuthError, devicePasswordProofMatches, verifyDeviceConfirmationPassword,
+  SeatDeviceAuthError, countCodeEntryFailureInTx, devicePasswordProofMatches, isCodeEntryConflict, openCodeEntryInTx,
+  verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
 import { seatDeviceSourceBucket } from "@/lib/seat-device/contract";
 import { SHARED_ACTIVE, SHARED_APPROVED, SHARED_BUSINESS_READ_RESOURCE } from "./access-contract";
+import { isPersonalKeyScope } from "./personal-key-scopes";
 import {
   digestAiDeviceSecret, mintAiDeviceSecret, readAiDeviceIntrospectionCredential, type AiDeviceIdentity,
 } from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import {
   PERSONAL_KEY_ACCESS_TTL, PERSONAL_KEY_ACTIVE, PERSONAL_KEY_EXCHANGES_PER_KEY, PERSONAL_KEY_EXCHANGES_PER_SOURCE,
+  PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET, PERSONAL_KEY_FAILURE_LOCK_SECONDS, PERSONAL_KEY_FAILURE_WINDOW_SECONDS,
   PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_MAX_TTL_DAYS,
   PERSONAL_KEY_REVOKED, assertReadOnlyKeyScopes, mintPersonalKey, readPersonalKeyConfig, readStoredPersonalKeyScopes,
 } from "./personal-key-contract";
@@ -23,6 +28,15 @@ import { readSharedDeviceStanding, sharedDeviceStandingSelect } from "./shared-d
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
 const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
+
+// Each retry after a conflict starts at a random offset, so transactions that collided do not collide again in step.
+export function jittered<T>(thunk: () => Promise<T>) {
+  let attempt = 0;
+  return async () => {
+    if (attempt++ > 0) await new Promise((resolve) => setTimeout(resolve, randomInt(0, 50)));
+    return thunk();
+  };
+}
 const DAY_MS = 86_400_000;
 type KeyRow = Prisma.PersonalAccessKeyGetPayload<object>;
 type Generations = { passwordSetAt: Date | null; membershipJoinedAt: Date | null };
@@ -186,8 +200,10 @@ export async function generatePersonalKey(input: GenerateInput) {
     })).filter((row) => SOURCE_LIVE_PHASES.has(row.status) && (sourceEndpoint(row) ?? 0) > now.getTime()).map((row) => row.id));
     const counted = held.filter((key) => sameGenerations(key, standing.generations) && liveSources.has(key.sourceConnectionId));
     if (counted.length >= PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER) throw new PersonalKeyError("key_limit");
+    // The key never outlives the approval it comes from: with less of the approval left than the chosen days, the
+    // key ends with the approval (one with 24 hours left yields a key of at most 24 hours).
     const expiresAt = new Date(Math.min(now.getTime() + input.ttlDays * DAY_MS, standing.notAfter));
-    if (expiresAt.getTime() - now.getTime() < DAY_MS) throw new PersonalKeyError("state_conflict");
+    if (expiresAt.getTime() <= now.getTime()) throw new PersonalKeyError("state_conflict");
     if (!devicePasswordProofMatches(proof, input.userId, session.user.passwordSetAt, now)) {
       throw new PersonalKeyError("reauthentication_required");
     }
@@ -200,7 +216,7 @@ export async function generatePersonalKey(input: GenerateInput) {
       passwordSetAt: standing.generations.passwordSetAt, membershipJoinedAt: standing.generations.membershipJoinedAt,
       issuedAt: now, expiresAt,
     } });
-    await writeAuditLog({
+    await insertAuditLog({
       workspaceId: input.workspaceId, userId: input.userId, actor: session.user.name, actorType: "USER",
       actionType: "PERSONAL_ACCESS_KEY_CREATED", targetType: "PersonalAccessKey", targetId: created.id,
       summary: "生成个人访问密钥",
@@ -263,7 +279,9 @@ export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date })
     const sources = [];
     for (const row of candidates) {
       const standing = await readGenerationSource(tx, row, config.audience, now);
-      if (standing) sources.push({ id: row.id, clientType: row.clientType, deviceLabel: row.deviceLabel, scopes: standing.identity.scopes });
+      // Only the scopes a key may carry: anything else would be refused on generation.
+      const scopes = standing ? standing.identity.scopes.filter(isPersonalKeyScope) : [];
+      if (scopes.length > 0) sources.push({ id: row.id, clientType: row.clientType, deviceLabel: row.deviceLabel, scopes });
     }
     return { keys, sources, maxActive: PERSONAL_KEY_MAX_ACTIVE_PER_MEMBER };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
@@ -273,20 +291,22 @@ export async function listPersonalKeys(input: PersonalKeyActor & { now?: Date })
 // it stops at its next introspection, and deletes those credentials outright.
 export async function revokePersonalKey(input: PersonalKeyActor & { keyId: string; now?: Date }) {
   if (!readPersonalKeyConfig()) throw new PersonalKeyError("disabled");
-  return runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
+  return runWithWriteConflictRetry(jittered(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     const session = await loadSession(tx, input, now, false);
+    // Locked before it is read, like the exchange, so the two queue on the key row instead of deadlocking.
+    await tx.$queryRaw`SELECT id FROM PersonalAccessKey WHERE id = ${input.keyId} AND workspaceId = ${input.workspaceId} AND userId = ${input.userId} FOR UPDATE`;
     const row = await tx.personalAccessKey.findFirst({ where: { id: input.keyId, workspaceId: input.workspaceId, userId: input.userId } });
     if (!row) throw new PersonalKeyError("not_found");
     if (row.status !== PERSONAL_KEY_ACTIVE) throw new PersonalKeyError("state_conflict");
     const revoked = await revokeKeyInTx(tx, row, now, input.userId);
-    await writeAuditLog({
+    await insertAuditLog({
       workspaceId: row.workspaceId, userId: input.userId, actor: session.user.name, actorType: "USER",
       actionType: "PERSONAL_ACCESS_KEY_REVOKED", targetType: "PersonalAccessKey", targetId: row.id,
       summary: "吊销个人访问密钥", payload: { keyPrefix: row.keyPrefix, reason: "member_revoked" },
     }, { client: tx });
     return serializePersonalKey(revoked, "revoked");
-  }, TX), retries);
+  }, TX)), retries);
 }
 
 async function revokeKeyInTx(tx: Prisma.TransactionClient, row: KeyRow, now: Date, by: string) {
@@ -305,6 +325,59 @@ async function revokeKeyInTx(tx: Prisma.TransactionClient, row: KeyRow, now: Dat
 // Exchange: key in, one 900-second shared-read access credential out.
 // ---------------------------------------------------------------------------
 
+// Failed presentations per trusted source bucket, in the FailedLoginAttempt
+// counters seat and shared AI code entry use (see PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET).
+// A working credential never fails, so it is never counted and a locked bucket
+// still serves it: a shared exit keeps working while one of its hosts retries a
+// dead key. The lock changes only how a failure is answered: every unknown or
+// unusable credential from a locked bucket gets the same rate_limited answer,
+// so the answer tells nothing about which credentials exist. The count is
+// written after the refusal (and any revocation it made) committed, in its own
+// transaction, and the request is answered only once it is written: a failed
+// write fails the request. Without a trusted source there is no bucket and
+// nothing is counted, as for code entry: one shared counter would let any
+// caller lock everyone out.
+const SOURCE_FAILURE_LIMIT: FailureLimit = {
+  windowMs: PERSONAL_KEY_FAILURE_WINDOW_SECONDS * 1000,
+  maxAttempts: PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET,
+  lockMs: PERSONAL_KEY_FAILURE_LOCK_SECONDS * 1000,
+};
+
+export function personalKeyFailureKeys(surface: "exchange" | "terminal", source: string | null | undefined) {
+  const bucket = source ? seatDeviceSourceBucket(source) : null;
+  return bucket ? [{ identifierHash: hashLoginIdentifier(`personal-key-${surface}:ip:${bucket}`), limit: SOURCE_FAILURE_LIMIT }] : [];
+}
+
+const failureRetries = { ...retries, isConflict: isCodeEntryConflict } as const;
+
+// Counts one refused presentation; throws rate_limited while the bucket is locked.
+export async function countPersonalKeyRefusal(keys: ReturnType<typeof personalKeyFailureKeys>, fixtureNow?: Date) {
+  if (keys.length === 0) return;
+  const identifierHashes = keys.map((key) => key.identifierHash);
+  // The counter row exists before the counting transaction starts (an empty window from now; an existing row is left
+  // as it is), so the transaction can take its write lock first. A shared read followed by the write would let two
+  // concurrent refusals each hold a shared lock and deadlock when both upgrade it.
+  const opened = await aiDeviceNow(db, fixtureNow);
+  await db.failedLoginAttempt.createMany({
+    data: identifierHashes.map((identifierHash) => ({ identifierHash, attemptCount: 0, windowStartedAt: opened })),
+    skipDuplicates: true,
+  });
+  const lockedFor = await runWithWriteConflictRetry(jittered(() => db.$transaction(async (tx) => {
+    const now = await aiDeviceNow(tx, fixtureNow);
+    await tx.$queryRaw`SELECT id FROM FailedLoginAttempt WHERE identifierHash IN (${Prisma.join(identifierHashes)}) ORDER BY identifierHash FOR UPDATE`;
+    let counters: Awaited<ReturnType<typeof openCodeEntryInTx>>;
+    try {
+      counters = await openCodeEntryInTx(tx, keys, now);
+    } catch (error) {
+      if (error instanceof SeatDeviceAuthError && error.code === "rate_limited") return error.retryAfterSeconds ?? 1;
+      throw error;
+    }
+    await countCodeEntryFailureInTx(tx, keys, counters, now);
+    return 0;
+  }, TX)), failureRetries);
+  if (lockedFor > 0) throw new PersonalKeyError("rate_limited", lockedFor);
+}
+
 export type PersonalKeyExchangeAnswer = {
   status: "issued";
   accessToken: string;
@@ -322,16 +395,21 @@ export async function exchangePersonalKey(
   const keyDigest = digestAiDeviceSecret(input.key);
   const bucket = (input.source && seatDeviceSourceBucket(input.source)) || "unknown";
   const sourceDigest = digestAiDeviceSecret(`personal-key-source:${bucket}`);
-  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<PersonalKeyExchangeAnswer | null> => {
-    const row = await tx.personalAccessKey.findUnique({ where: { keyDigest } });
+  const failureKeys = personalKeyFailureKeys("exchange", input.source);
+  const answer = await runWithWriteConflictRetry(jittered(() => db.$transaction(async (tx): Promise<PersonalKeyExchangeAnswer | null> => {
     const now = await aiDeviceNow(tx, input.now);
+    // The key row is locked before it is read: concurrent exchanges and revocations of one key queue here instead of
+    // each taking a shared lock and deadlocking when they upgrade it. Exchange and revocation take this lock first;
+    // verifying an exchanged credential reads the credential row before the key row and is retried on a deadlock.
+    await tx.$queryRaw`SELECT id FROM PersonalAccessKey WHERE keyDigest = ${keyDigest} FOR UPDATE`;
+    const row = await tx.personalAccessKey.findUnique({ where: { keyDigest } });
     if (!row) return null;
     // The first exchange binds the key to its host. A different host later
     // means the key was copied: refuse and revoke (returned, so it commits).
     if (row.hostDigest !== null && row.hostDigest !== input.hostDigest) {
       if (row.status === PERSONAL_KEY_ACTIVE) {
         await revokeKeyInTx(tx, row, now, row.userId);
-        await writeAuditLog({
+        await insertAuditLog({
           workspaceId: row.workspaceId, userId: row.userId, actor: "Personal access key", actorType: "USER",
           actionType: "PERSONAL_ACCESS_KEY_REVOKED", targetType: "PersonalAccessKey", targetId: row.id,
           summary: "吊销个人访问密钥", payload: { keyPrefix: row.keyPrefix, reason: "host_mismatch" },
@@ -383,7 +461,7 @@ export async function exchangePersonalKey(
          WHERE id = ${row.id} AND version = ${row.version} AND status = ${PERSONAL_KEY_ACTIVE} AND hostDigest = ${row.hostDigest}`;
     if (touched !== 1) throw new PersonalKeyError("state_conflict");
     if (row.hostDigest === null) {
-      await writeAuditLog({
+      await insertAuditLog({
         workspaceId: row.workspaceId, userId: row.userId, actor: "Personal access key", actorType: "USER",
         actionType: "PERSONAL_ACCESS_KEY_HOST_BOUND", targetType: "PersonalAccessKey", targetId: row.id,
         summary: "个人访问密钥首次使用并绑定主机", payload: { keyPrefix: row.keyPrefix },
@@ -393,5 +471,9 @@ export async function exchangePersonalKey(
       status: "issued", accessToken: access.value, expiresIn,
       keyExpiresAt: row.expiresAt.toISOString(), identity: standing.identity,
     };
-  }, TX), retries);
+  }, TX)), retries);
+  if (answer) return answer;
+  // Every unusable key gets the same answer, given only once its count is written.
+  await countPersonalKeyRefusal(failureKeys, input.now);
+  return null;
 }

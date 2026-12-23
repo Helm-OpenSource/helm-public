@@ -31,7 +31,8 @@ import { readMeetingCsvDistillationReceipt } from "@/lib/imports/meeting-csv-dis
 import { bindMeetingCsvRow, prepareMeetingCsvRowWrite } from "@/lib/imports/meeting-csv-row-binding";
 import { readMeetingCsvFactLinksReceipt } from "@/lib/imports/meeting-csv-fact-links";
 import {
-  importMeetingCsvRows, isWorkspaceCsvType, prepareMeetingCsvForService, prepareMeetingCsvForServiceV2, previewMeetingCsvRows, previewWorkspaceCsvForBrowser, readMeetingCsvProgress,
+  importMeetingCsvRows, isWorkspaceCsvType, prepareDedicatedMeetingCsvForServiceV2, prepareMeetingCsvForService, prepareMeetingCsvForServiceV2,
+  previewMeetingCsvRows, previewWorkspaceCsvForBrowser, readMeetingCsvProgress,
   runMeetingCsvActivityStage, runMeetingCsvBlockerStage, runMeetingCsvBriefingStage, runMeetingCsvCommitmentStage, runMeetingCsvDeterministicSuggestionStage,
   runMeetingCsvDistillationStage,
   runMeetingCsvFactLinksStage, runMeetingCsvFactStage, runMeetingCsvSummaryStage, runMeetingCsvTimelineStage, settleMeetingCsvImport, type WorkspaceCsvActor,
@@ -2480,6 +2481,25 @@ async function inTimezone<T>(
         expect(Object.values(ready.proof)).not.toContain(writer.accessToken);
         expect(ready.rowBinding).toEqual({ version: 1, rows: [{ rowNumber: 2, digest: expect.stringMatching(/^[a-f0-9]{64}$/) }] });
         expect(JSON.stringify(ready.rowBinding)).not.toContain("Terminal confidential fixture");
+
+        const dedicated = await prepareDedicatedMeetingCsvForServiceV2(request(writer.accessToken, "", command), access);
+        expect(dedicated).toEqual(await prepareMeetingCsvForServiceV2(request(writer.accessToken, "", command), access));
+        const audit = vi.fn(async () => {});
+        const persistedRefusals = () => db.auditLog.count({
+          where: { workspaceId: main, actionType: "BUSINESS_ACTION_CALL_REFUSED" },
+        });
+        const beforeDedicated = await persistedRefusals();
+        const privateRefused = await prepareDedicatedMeetingCsvForServiceV2(request(preview.accessToken, "", command), access, audit);
+        expect(privateRefused.ok ? null : privateRefused.response.status).toBe(403);
+        expect(audit).toHaveBeenCalledExactlyOnceWith({
+          workspaceId: main, userId: member.actor.userId, connectionId: preview.connectionId,
+          route: MEETING_CSV_ROUTES.import, capability: MEETING_CSV_CAPABILITIES.import, code: "scope_missing",
+        });
+        expect(await persistedRefusals()).toBe(beforeDedicated);
+        const withoutSink = await prepareDedicatedMeetingCsvForServiceV2(request(preview.accessToken, "", command), access);
+        expect(withoutSink.ok ? null : withoutSink.response.status).toBe(403);
+        expect(await persistedRefusals()).toBe(beforeDedicated);
+
         for (const invalid of [
           request(preview.accessToken, "", command),
           request(reader.accessToken, "", command),
@@ -2533,7 +2553,22 @@ async function inTimezone<T>(
       expect(verified.headers.get("x-import-hash-verified")).toBe("1");
       expect(verified.headers.get("cache-control")).toBe("no-store");
       expect(await verified.json()).toEqual(receipt);
+      // Each successful read leaves one fixed-field audit row; refused, conflicting and foreign lookups leave none.
+      const readAudits = await db.auditLog.findMany({
+        where: { actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetId: { in: [
+          reader.connectionId, writer.connectionId, otherUser.connectionId, foreignReader.connectionId,
+        ] } },
+        select: { workspaceId: true, userId: true, targetId: true, payload: true, relatedObjectId: true },
+      });
+      const readRow = {
+        workspaceId: main, userId: member.actor.userId, targetId: reader.connectionId, relatedObjectId: null,
+        payload: { route: MEETING_CSV_ROUTES.result, capability: MEETING_CSV_CAPABILITIES.result },
+      };
+      expect(readAudits.map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown })))
+        .toEqual([readRow, readRow]);
+      for (const value of [operationKey, contentHash]) expect(JSON.stringify(readAudits)).not.toContain(value);
       expect(await (await meetingApplyRoute(request(writer.accessToken, "", command))).json()).toEqual(receipt);
+      expect(await db.auditLog.count({ where: { workspaceId: main, actionType: "CSV_IMPORT_COMPLETED" } })).toBe(1);
       await revokeMemberAgentConnection({ workspaceId: main, connectionId: reader.connectionId, actor: member.actor });
       const revoked = await lookup(reader.accessToken, contentHash);
       expect(revoked.status).toBe(401);

@@ -33,3 +33,19 @@ it("lists prefixes only and revokes only after an explicit confirmation", async 
   const revokeCalls = fetch.mock.calls.filter(([, init]) => JSON.parse(String(init?.body)).action === "revoke");
   expect(revokeCalls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ action: "revoke", keyId: "key-fixture" }]);
 });
+
+it("offers only the scopes a key may carry, so nothing listed is refused on generation", async () => {
+  const wider = { ...listing, sources: [{ ...listing.sources[0], scopes: ["identity.read", "diag.production.read", "principal.read"] }] };
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(wider), { status: 200 })));
+  const container = document.createElement("div");
+  document.body.append(container);
+  await act(async () => { createRoot(container).render(<PersonalKeysClient />); });
+  const select = container.querySelector("select")!;
+  await act(async () => {
+    select.value = "source-fixture";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  const offered = [...container.querySelectorAll("fieldset label")].map((label) => label.textContent?.trim());
+  expect(offered).toHaveLength(2);
+  expect(container.querySelector("fieldset")?.textContent).not.toMatch(/diag\.production\.read|生产诊断/u);
+});

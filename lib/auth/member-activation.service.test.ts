@@ -14,7 +14,7 @@ import { consumeMemberActivation, issueMemberActivation } from "./member-activat
 import { MemberActivationError, type MemberActivationFailureCode } from "./member-activation-error";
 const now = new Date("2026-01-01T00:00:00Z");
 const rawToken = Buffer.alloc(32, 2).toString("base64url");
-const member = () => ({ id: "m1", userId: "u1", workspaceId: "w1", status: "INVITED", updatedAt: now, user: { email: "member@example.com", passwordHash: null, memberships: [{ id: "m1", userId: "u1", workspaceId: "w1", status: "INVITED" }] } });
+const member = () => ({ id: "m1", role: "MEMBER", userId: "u1", workspaceId: "w1", status: "INVITED", updatedAt: now, user: { email: "member@example.com", passwordHash: null, memberships: [{ id: "m1", userId: "u1", workspaceId: "w1", status: "INVITED" }] } });
 const row = () => ({ id: "t1", userId: "u1", membershipId: "m1", workspaceId: "w1", issuerWorkspaceId: "w1", authorityBindingRef: null, authorityBindingVersion: null, issuedByUserId: "admin", issuedBySessionId: "s1", membershipUpdatedAt: now, emailHash: createHash("sha256").update("member@example.com").digest("hex"), consumedAt: null, revokedAt: null, expiresAt: new Date(now.getTime()+60000) });
 beforeEach(() => {
   vi.resetAllMocks(); vi.stubEnv("HELM_AUTH_MEMBER_ACTIVATION_ENABLED", "true");
@@ -61,6 +61,20 @@ describe("first-password activation service", () => {
   it("propagates audit failure so the surrounding transaction must roll back", async () => {
     mocks.audit.mockRejectedValue(new Error("audit unavailable"));
     await expect(consumeMemberActivation({ token: rawToken, password: "newPassword9" })).rejects.toThrow();
+  });
+  it.each(["ADMIN","OWNER"])("only an owner can issue or redeem on behalf of an invited %s",async role=>{
+    let issuerRole="ADMIN";
+    mocks.tx.membership.findUnique.mockImplementation(async (args: {where: {id?: string}}) => args.where.id
+      ? {...member(),role}
+      : { role:issuerRole,status:"ACTIVE",workspaceId:"w1",workspace:{status:"ACTIVE"} });
+    const issue=()=>issueMemberActivation({issuerUserId:"admin",issuerSessionId:"s1",workspaceId:"w1",membershipId:"m1",password:"adminPassword9"});
+    await expect(issue()).rejects.toThrow();
+    expect(mocks.tx.memberActivationToken.create).not.toHaveBeenCalled();
+    issuerRole="OWNER";
+    await expect(issue()).resolves.toMatchObject({activationId:"t2"});
+    issuerRole="ADMIN";
+    await expect(consumeMemberActivation({token:rawToken,password:"newPassword9"})).rejects.toThrow();
+    expect(mocks.tx.user.updateMany).not.toHaveBeenCalled();
   });
   it("issues only a hashed token and returns raw material once", async () => {
     const result = await issueMemberActivation({ issuerUserId: "admin", issuerSessionId: "s1", workspaceId: "w1", membershipId: "m1", password: "adminPassword9" });

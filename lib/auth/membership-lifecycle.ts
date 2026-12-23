@@ -51,7 +51,7 @@ export type OwnershipTransferGuardResult =
   | { ok: true }
   | {
       ok: false;
-      code: "OWNER_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED";
+      code: "ADMIN_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED";
     };
 
 export function validateOwnershipTransfer(input: {
@@ -61,8 +61,8 @@ export function validateOwnershipTransfer(input: {
   targetRole: WorkspaceRole;
   targetStatus: MembershipStatus;
 }): OwnershipTransferGuardResult {
-  if (input.actorRole !== WorkspaceRole.OWNER) {
-    return { ok: false, code: "OWNER_REQUIRED" };
+  if (input.actorRole !== WorkspaceRole.ADMIN) {
+    return { ok: false, code: "ADMIN_REQUIRED" };
   }
 
   if (input.actorUserId === input.targetUserId) {

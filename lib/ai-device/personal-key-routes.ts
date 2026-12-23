@@ -10,6 +10,18 @@ import {
 
 const notFound = () => new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
 
+let sourceLimitWarned = false;
+// Once per process: with the switch on and no trusted proxy hops, failed key presentations cannot be counted per
+// source. A fixed operator signal with nothing from any request; it does not refuse anything.
+export function warnWhenSourceLimitInactive() {
+  if (sourceLimitWarned || readSeatDeviceTrustedProxyHops() > 0) return;
+  sourceLimitWarned = true;
+  console.warn("[personal-key]", JSON.stringify({
+    event: "personal_key_source_limit_inactive",
+    detail: "HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS is 0, so failed key presentations are not limited per source",
+  }));
+}
+
 // Operator signal with fixed fields only: the class name and a driver code such
 // as P2024, never the message (it can quote SQL parameters) nor the request.
 function logUnexpected(surface: string, error: unknown) {
@@ -32,6 +44,7 @@ function failure(error: unknown, headers: Headers, surface: string) {
 export async function handlePersonalKeyWebsiteRequest(request: Request, session: () => Promise<PersonalKeyActor | null>) {
   const config = readPersonalKeyConfig();
   if (!config) return notFound();
+  warnWhenSourceLimitInactive();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
     if (request.headers.get("origin") !== config.issuer || request.headers.get("sec-fetch-site") !== "same-origin") {
@@ -54,6 +67,7 @@ export async function handlePersonalKeyWebsiteRequest(request: Request, session:
 // unusable key gets the same answer.
 export async function handlePersonalKeyExchangeRequest(request: Request) {
   if (!readPersonalKeyConfig()) return notFound();
+  warnWhenSourceLimitInactive();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
     const input = personalKeySchemas.exchange.safeParse(await readJson(request));

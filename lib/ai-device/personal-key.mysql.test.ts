@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
@@ -9,8 +9,14 @@ import { classifyBusinessActionAccessToken } from "./business-action-device";
 import { digestAiDeviceSecret } from "./device-contract";
 import { readAiDeviceIdentity } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
-import { exchangePersonalKey, generatePersonalKey, listPersonalKeys, revokePersonalKey, PersonalKeyError } from "./personal-key";
-import { PERSONAL_KEY_EXCHANGES_PER_SOURCE, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_PREFIX } from "./personal-key-contract";
+import * as storeAuthorize from "@/lib/seat-device/store-authorize";
+import {
+  exchangePersonalKey, generatePersonalKey, listPersonalKeys, personalKeyFailureKeys, revokePersonalKey, PersonalKeyError,
+} from "./personal-key";
+import {
+  PERSONAL_KEY_EXCHANGES_PER_SOURCE, PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET, PERSONAL_KEY_MAX_LIVE_TOKENS, PERSONAL_KEY_PREFIX,
+  mintPersonalKey,
+} from "./personal-key-contract";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const mysql = databaseUrl ? describe.sequential : describe.skip;
@@ -30,6 +36,7 @@ mysql("personal access keys", () => {
   let membershipId: string;
   let sessionId: string;
   let otherWorkspaceSessionId: string;
+  let otherWorkspaceId: string;
   let nonPasswordSessionId: string;
   let fixture = 0;
 
@@ -70,6 +77,7 @@ mysql("personal access keys", () => {
     const member = await newMember();
     ({ actor, membershipId, sessionId } = member);
     const other = await db.workspace.create({ data: { name: "Other fixture", slug: `personal-key-other-${suffix}` } });
+    otherWorkspaceId = other.id;
     otherWorkspaceSessionId = await member.session(other.id);
     nonPasswordSessionId = await member.session(workspaceId, AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY);
   });
@@ -264,6 +272,19 @@ mysql("personal access keys", () => {
     expect(listed.keys.find((key) => key.id === generated.id)).toMatchObject({ state: "source_ended" });
   });
 
+  it("ends a key with its approval when less than the chosen days remain, even under a day", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    await db.memberAgentConnection.update({ where: { id: source }, data: { claimDeadlineAt: new Date(now.getTime() + 12 * 3_600_000) } });
+    const generated = await generate(member, source, { ttlDays: 30 });
+    expect(new Date(generated.expiresAt).getTime()).toBe(now.getTime() + 12 * 3_600_000);
+    const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
+    expect(answer?.expiresIn).toBe(900);
+    // An approval already ended yields no key at all.
+    await expect(generate(member, source, { now: new Date(now.getTime() + 12 * 3_600_000) })).rejects.toMatchObject({ code: "forbidden" });
+    await revokeAll(member);
+  });
+
   it("refuses and revokes a key presented from a different host", async () => {
     const member = await newMember();
     const generated = await generate(member, await approvedSource(member));
@@ -339,6 +360,192 @@ mysql("personal access keys", () => {
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "198.51.100.20", now })).not.toBeNull();
     expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: "192.0.2.10", now: new Date(now.getTime() + 901_000) })).not.toBeNull();
     await revokeAll(member);
+  });
+
+  // Distinct /24 buckets per run, so a rerun on the same database starts with fresh counters.
+  const net = `10.${randomInt(256)}`;
+  const inBucket = (bucket: number, host: number) => `${net}.${bucket}.${host}`;
+  async function clearBuckets(surface: "exchange" | "terminal", ...sources: string[]) {
+    const identifierHash = { in: sources.flatMap((source) => personalKeyFailureKeys(surface, source).map((key) => key.identifierHash)) };
+    await db.failedLoginAttempt.deleteMany({ where: { identifierHash } });
+  }
+
+  it("locks a source bucket against unusable keys only, answers them alike, and keeps serving working keys", async () => {
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
+    for (let i = 0; i < PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET; i += 1) {
+      expect(await exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(1, 7), now })).toBeNull();
+    }
+    // The same /24 while locked: an unknown key is refused as rate limited, a working key is still served.
+    const unknown = await exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(1, 99), now }).catch((error) => error);
+    expect(unknown).toBeInstanceOf(PersonalKeyError);
+    expect(unknown).toMatchObject({ code: "rate_limited", retryAfter: 900 });
+    expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, source: inBucket(1, 99), now })).not.toBeNull();
+    // Another bucket is not affected, and the lock lifts after 15 minutes.
+    expect(await exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(2, 7), now })).toBeNull();
+    expect(await exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(1, 7), now: new Date(now.getTime() + 901_000) })).toBeNull();
+    await clearBuckets("exchange", inBucket(1, 7), inBucket(2, 7));
+    await revokeAll(member);
+  });
+
+  it("counts a key presented from another host and a key whose standing is gone, and still revokes a copy while locked", async () => {
+    const member = await newMember();
+    const copied = await generate(member, await approvedSource(member));
+    expect(await exchangePersonalKey({ key: copied.key, hostDigest: hostA, now })).not.toBeNull();
+    const source = await approvedSource(member);
+    const lapsed = await generate(member, source);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: source, actor: member.actor, now });
+    for (let i = 0; i < PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET - 2; i += 1) {
+      expect(await exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(3, 5), now })).toBeNull();
+    }
+    expect(await exchangePersonalKey({ key: lapsed.key, hostDigest: hostA, source: inBucket(3, 5), now })).toBeNull();
+    expect(await exchangePersonalKey({ key: copied.key, hostDigest: hostB, source: inBucket(3, 5), now })).toBeNull();
+    await expect(exchangePersonalKey({ key: lapsed.key, hostDigest: hostA, source: inBucket(3, 6), now })).rejects.toMatchObject({ code: "rate_limited" });
+    const working = await generate(member, await approvedSource(member));
+    expect(await exchangePersonalKey({ key: working.key, hostDigest: hostA, source: inBucket(3, 6), now })).not.toBeNull();
+    const copiedAgain = await generate(member, await approvedSource(member));
+    expect(await exchangePersonalKey({ key: copiedAgain.key, hostDigest: hostA, now })).not.toBeNull();
+    await expect(exchangePersonalKey({ key: copiedAgain.key, hostDigest: hostB, source: inBucket(3, 6), now })).rejects.toMatchObject({ code: "rate_limited" });
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: copiedAgain.id } })).status).toBe("revoked");
+    await clearBuckets("exchange", inBucket(3, 5));
+    await revokeAll(member);
+  });
+
+  it("refuses rather than answers when the failure count cannot be written", async () => {
+    const counting = vi.spyOn(storeAuthorize, "countCodeEntryFailureInTx").mockRejectedValueOnce(new Error("counter unavailable"));
+    try {
+      await expect(exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source: inBucket(4, 5), now })).rejects.toThrow("counter unavailable");
+      expect(counting).toHaveBeenCalledTimes(1);
+    } finally {
+      counting.mockRestore();
+    }
+    // The counter row may exist (opened empty before counting); no failure was recorded in it.
+    expect((await db.failedLoginAttempt.findMany({ where: { identifierHash: personalKeyFailureKeys("exchange", inBucket(4, 5))[0].identifierHash } }))
+      .map((counter) => counter.attemptCount)).toEqual([0]);
+  });
+
+  it("keeps a copied key revoked when the failure count cannot be written afterwards", async () => {
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
+    const answer = await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
+    const counting = vi.spyOn(storeAuthorize, "countCodeEntryFailureInTx").mockRejectedValueOnce(new Error("counter unavailable"));
+    try {
+      await expect(exchangePersonalKey({ key: generated.key, hostDigest: hostB, source: inBucket(5, 5), now })).rejects.toThrow("counter unavailable");
+      expect(counting).toHaveBeenCalledTimes(1);
+    } finally {
+      counting.mockRestore();
+    }
+    expect((await db.personalAccessKey.findUniqueOrThrow({ where: { id: generated.id } })).status).toBe("revoked");
+    expect(await readAiDeviceIdentity(answer!.accessToken, now)).toBeNull();
+    expect(await db.auditLog.count({ where: { targetType: "PersonalAccessKey", targetId: generated.id, actionType: "PERSONAL_ACCESS_KEY_REVOKED" } })).toBe(1);
+    await clearBuckets("exchange", inBucket(5, 5));
+  });
+
+  it("answers a website revocation of another member's key, or of the member's key in another workspace, as if it did not exist", async () => {
+    const owner = await newMember();
+    const other = await newMember();
+    const theirs = await generate(other, await approvedSource(other));
+    const mine = await generate(owner, await approvedSource(owner));
+    const { id: _id, ...template } = await db.personalAccessKey.findUniqueOrThrow({ where: { id: mine.id } });
+    const minted = mintPersonalKey();
+    const elsewhere = await db.personalAccessKey.create({ data: {
+      ...template, workspaceId: otherWorkspaceId, keyDigest: minted.digest, keyPrefix: minted.prefix, hostDigest: null, lastUsedAt: null,
+    } });
+    const revokeAs = (keyId: string) => revokePersonalKey({ authSessionId: owner.sessionId, userId: owner.actor.userId, workspaceId, keyId, now })
+      .then(() => null, (error: unknown) => error);
+    const missing = await revokeAs("missing-key-fixture");
+    expect(missing).toBeInstanceOf(PersonalKeyError);
+    for (const keyId of [theirs.id, elsewhere.id]) {
+      const answer = await revokeAs(keyId);
+      expect(answer).toBeInstanceOf(PersonalKeyError);
+      expect({ ...(answer as PersonalKeyError), message: (answer as Error).message })
+        .toEqual({ ...(missing as PersonalKeyError), message: (missing as Error).message });
+      expect(await db.personalAccessKey.findUniqueOrThrow({ where: { id: keyId } })).toMatchObject({ status: "active", revokedAt: null });
+      expect(await db.auditLog.count({ where: { targetType: "PersonalAccessKey", targetId: keyId, actionType: "PERSONAL_ACCESS_KEY_REVOKED" } })).toBe(0);
+    }
+    await db.personalAccessKey.update({ where: { id: elsewhere.id }, data: { status: "revoked" } });
+    await revokeAll(owner);
+    await revokeAll(other);
+  });
+
+  it("queues concurrent exchanges of one key on its row instead of deadlocking", async () => {
+    const member = await newMember();
+    const generated = await generate(member, await approvedSource(member));
+    const transactions = vi.spyOn(db, "$transaction");
+    try {
+      const answers = await Promise.all(Array.from({ length: 6 }, () => exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })));
+      expect(answers.map((answer) => answer?.status)).toEqual(Array(6).fill("issued"));
+      // One transaction per exchange: none had to be retried after a deadlock.
+      expect(transactions).toHaveBeenCalledTimes(6);
+    } finally {
+      transactions.mockRestore();
+    }
+    expect(await db.personalAccessKeyToken.count({ where: { keyId: generated.id, evictedAt: null, expiresAt: { gt: now } } }))
+      .toBe(PERSONAL_KEY_MAX_LIVE_TOKENS);
+    await revokeAll(member);
+  });
+
+  it("settles an exchange racing a revocation: the key ends revoked and no exchanged credential survives", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    for (let round = 0; round < 4; round += 1) {
+      const generated = await generate(member, source);
+      if (round % 2 === 1) await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now });
+      const transactions = vi.spyOn(db, "$transaction");
+      let settled: [Awaited<ReturnType<typeof exchangePersonalKey>>, Awaited<ReturnType<typeof revokePersonalKey>>];
+      try {
+        settled = await Promise.all([
+          exchangePersonalKey({ key: generated.key, hostDigest: hostA, now }),
+          revokePersonalKey({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, keyId: generated.id, now }),
+        ]);
+        expect(transactions).toHaveBeenCalledTimes(2);
+      } finally {
+        transactions.mockRestore();
+      }
+      const [answer, revoked] = settled;
+      expect(revoked.state).toBe("revoked");
+      if (answer) expect(await readAiDeviceIdentity(answer.accessToken, now)).toBeNull();
+      expect(await db.personalAccessKeyToken.count({ where: { keyId: generated.id } })).toBe(0);
+      expect(await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now })).toBeNull();
+    }
+  });
+
+  it("answers verification of an exchanged credential while its key is revoked, without a database error", async () => {
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const failures: unknown[] = [];
+    for (let round = 0; round < 12; round += 1) {
+      const generated = await generate(member, source);
+      const tokens = [];
+      for (let i = 0; i < 3; i += 1) tokens.push((await exchangePersonalKey({ key: generated.key, hostDigest: hostA, now }))!.accessToken);
+      const settled = await Promise.allSettled([
+        ...tokens.flatMap((token) => [readAiDeviceIdentity(token, now), readAiDeviceIdentity(token, now)]),
+        revokePersonalKey({ authSessionId: member.sessionId, userId: member.actor.userId, workspaceId, keyId: generated.id, now }),
+        exchangePersonalKey({ key: generated.key, hostDigest: hostA, now }),
+      ]);
+      failures.push(...settled.filter((result) => result.status === "rejected").map((result) => (result as PromiseRejectedResult).reason));
+      for (const token of tokens) expect(await readAiDeviceIdentity(token, now)).toBeNull();
+    }
+    expect(failures.map((error) => String((error as Error)?.message ?? error).slice(0, 120))).toEqual([]);
+  });
+
+  it("counts concurrent refusals from one source exactly, without a deadlock between them", async () => {
+    const source = inBucket(9, 5);
+    await clearBuckets("exchange", source);
+    const transactions = vi.spyOn(db, "$transaction");
+    let answers: unknown[];
+    try {
+      answers = await Promise.all(Array.from({ length: 8 }, () =>
+        exchangePersonalKey({ key: mintPersonalKey().value, hostDigest: hostA, source, now }).catch((error: unknown) => error)));
+      // One exchange and one counting transaction per refusal: none had to be retried.
+      expect(transactions).toHaveBeenCalledTimes(16);
+    } finally {
+      transactions.mockRestore();
+    }
+    expect(answers).toEqual(Array(8).fill(null));
+    const counter = await db.failedLoginAttempt.findUniqueOrThrow({ where: { identifierHash: personalKeyFailureKeys("exchange", source)[0].identifierHash } });
+    expect(counter.attemptCount).toBe(8);
+    await clearBuckets("exchange", source);
   });
 
   it("never returns or records the key outside the one generation answer", async () => {

@@ -22,12 +22,20 @@
       "key": "HELM_PERSONAL_KEY_ENABLED", "codeDefault": "false",
       "enablePrerequisites": [
         {
-          "zh": "迁移已应用；运行身份对两张新表有读写授权；共享 AI 设备通道和网关核验凭据已就绪。",
-          "en": "The migration is applied, the runtime identity can read and write both new tables, and the shared AI device channel with its gateway introspection credential is ready."
+          "zh": "迁移已应用；共享 AI 设备通道和网关核验凭据已就绪。",
+          "en": "The migration is applied, and the shared AI device channel with its gateway introspection credential is ready."
+        },
+        {
+          "zh": "运行身份的表权限：PersonalAccessKey 需要 SELECT、INSERT、UPDATE（行从不删除；锁定读取 SELECT ... FOR UPDATE 也依赖 UPDATE）；PersonalAccessKeyToken 需要 SELECT、INSERT、UPDATE（淘汰旧凭据）、DELETE（吊销和过期清理会删除凭据行）；已有的 FailedLoginAttempt 需要 SELECT、INSERT、UPDATE（按来源计数），已有的 AuditLog 只需要 INSERT（生成和吊销审计只写不回读）。核验访问凭据（网关自省）读取 PersonalAccessKeyToken 和 PersonalAccessKey，需要这两张表的 SELECT；自省若由单独的数据库身份运行，也要给它这两项。",
+          "en": "Runtime identity table privileges: PersonalAccessKey needs SELECT, INSERT and UPDATE (rows are never deleted; the locking read SELECT ... FOR UPDATE also relies on UPDATE); PersonalAccessKeyToken needs SELECT, INSERT, UPDATE (evicting older credentials) and DELETE (revocation and expiry cleanup delete credential rows); the existing FailedLoginAttempt needs SELECT, INSERT and UPDATE (per-source counting), and the existing AuditLog needs INSERT only (generation and revocation audit rows are written without reading them back). Verifying an access credential (gateway introspection) reads PersonalAccessKeyToken and PersonalAccessKey and needs SELECT on both; if introspection runs under a separate database identity, grant it these two as well."
         },
         {
           "zh": "网关已拒收 hpk_ 前缀的 Bearer 凭据，密钥不能直接用于网关。",
           "en": "The gateway refuses bearer credentials with the hpk_ prefix, so a key cannot be used against it directly."
+        },
+        {
+          "zh": "HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS 已按实际可信代理层数设置；为 0 时不按来源统计失败的密钥出示，来源限速不生效，进程会输出一次固定文案的告警 personal_key_source_limit_inactive，但不拒绝启用。",
+          "en": "HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS matches the trusted proxy hops; at 0 failed key presentations are not counted per source, the source limit does not apply, and the process logs the fixed warning personal_key_source_limit_inactive once without refusing to enable."
         }
       ]
     }

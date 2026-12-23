@@ -72,9 +72,25 @@ export function monthAt(now: Date, timezone: string): string {
   return `${parts.find((p) => p.type === "year")!.value}-${parts.find((p) => p.type === "month")!.value}`;
 }
 function ceil(n: bigint, d: bigint): bigint { return (n + d - BigInt(1)) / d; }
-export function computeMaximumCharge(priceValue: unknown, fxValue: unknown, input: bigint, output: bigint): bigint {
+/** Currencies a budget or a signed price record may be denominated in. Amounts are integer micro-units of that currency. */
+export const SPEND_CURRENCIES = ["USD", "CNY"] as const;
+export type SpendCurrency = (typeof SPEND_CURRENCIES)[number];
+export function spendCurrency(value: unknown): SpendCurrency {
+  if (typeof value !== "string" || !(SPEND_CURRENCIES as readonly string[]).includes(value)) refuse("currency_invalid");
+  return value as SpendCurrency;
+}
+/**
+ * Worst-case charge in the BUDGET currency's micro-units.
+ *
+ * A price denominated in the budget currency is used as is and must not carry an FX record. The one conversion is
+ * a CNY price into a USD budget through the signed CNY->USD record locked at issuance. No other pair converts: a
+ * CNY budget prices in CNY only.
+ */
+export function computeMaximumCharge(priceValue: unknown, fxValue: unknown, input: bigint, output: bigint,
+  budgetCurrencyValue: unknown): bigint {
+  const budgetCurrency = spendCurrency(budgetCurrencyValue);
   const price = exactObject(priceValue, ["billing", "provider", "model", "sku", "currency", "input", "output"]);
-  if (price.billing !== "input-output-only-v1" || !["USD", "CNY"].includes(String(price.currency))) refuse("billing_unbounded");
+  if (price.billing !== "input-output-only-v1" || !(SPEND_CURRENCIES as readonly string[]).includes(String(price.currency))) refuse("billing_unbounded");
   for (const k of ["provider", "model", "sku"]) authorityRef(price[k]);
   const charge = (value: unknown, units: bigint) => {
     const rate = exactObject(value, ["numerator", "denominator", "ceiling"]);
@@ -83,12 +99,26 @@ export function computeMaximumCharge(priceValue: unknown, fxValue: unknown, inpu
     return ceil(units * numerator, denominator);
   };
   let total = charge(price.input, input) + charge(price.output, output);
-  if (price.currency === "USD") { if (fxValue !== null) refuse("fx_unexpected"); }
-  else {
+  if (price.currency === budgetCurrency) { if (fxValue !== null) refuse("fx_unexpected"); }
+  else if (budgetCurrency === "USD" && price.currency === "CNY") {
     const fx = exactObject(fxValue, ["from", "to", "numerator", "denominator"]);
     if (fx.from !== "CNY" || fx.to !== "USD") refuse("fx_direction_invalid");
     total = ceil(total * natural(fx.numerator, false), natural(fx.denominator, false));
-  }
+  } else refuse("price_budget_currency_mismatch");
   if (total > MAX) refuse("maximum_out_of_range");
   return total;
+}
+/**
+ * The budget/price currency pairs admission accepts: the same currency with no FX record, or a CNY price in a USD
+ * budget with an FX record. Returns the budget currency.
+ */
+export function assertAdmissibleCurrencies(input: { budgetCurrency: unknown; priceCurrency: unknown; fxRef: unknown }): SpendCurrency {
+  const budgetCurrency = spendCurrency(input.budgetCurrency);
+  const priceCurrency = spendCurrency(input.priceCurrency);
+  if (priceCurrency === budgetCurrency) {
+    if (input.fxRef !== null) refuse("fx_binding_invalid");
+  } else if (budgetCurrency === "USD" && priceCurrency === "CNY") {
+    if (input.fxRef === null) refuse("fx_binding_invalid");
+  } else refuse("price_budget_currency_mismatch");
+  return budgetCurrency;
 }

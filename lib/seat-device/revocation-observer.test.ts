@@ -151,13 +151,21 @@ describe("callers of the low-level seat device revokes", () => {
 
   it("revokeSeatDevicesInTx: every caller passes onRevoked and notifies on the line after its transaction", () => {
     const found = calls("revokeSeatDevicesInTx");
-    expect(found).toEqual(["features/settings/actions.ts: await"]);
-    const action = readFileSync(path.join(root, "features/settings/actions.ts"), "utf8");
-    const call = action.slice(action.indexOf("revokeSeatDevicesInTx(tx,"));
-    expect(call.slice(0, call.indexOf("});"))).toContain("onRevoked:");
-    // The first statement closed at the function's indentation after the call
-    // is its transaction; the very next line notifies, before the audit write.
-    const afterTransaction = call.slice(call.indexOf("\n  });\n") + "\n  });\n".length);
-    expect(afterTransaction.split("\n")[0]).toBe("  notifySeatDevicesRevoked(revokedDevices);");
+    expect(found).toEqual(["features/settings/member-transitions.ts: await"]);
+    const settings = (file: string) => readFileSync(path.join(root, "features/settings", file), "utf8");
+    const transition = settings("member-transitions.ts");
+    const call = transition.slice(transition.indexOf("revokeSeatDevicesInTx(tx,"));
+    expect(call.slice(0, call.indexOf("});"))).toContain("onRevoked: isSeatDeviceRevocationObserved() ? (notice) => revoked.push(notice)");
+    expect(call).toContain("return { updated, revokedDevices: revoked }");
+    expect(calls("changeStatusInTx").sort()).toEqual([
+      "features/settings/actions.ts: ",
+      "features/settings/member-commands.ts: const { revokedDevices } = await",
+    ]);
+    expect(settings("actions.ts")).toContain(
+      "changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus));\n  notifySeatDevicesRevoked(revokedDevices);"
+    );
+    expect(settings("member-commands.ts")).toContain(
+      "changeStatusInTx(tx,workspace,user,target,nextStatus);\n      afterCommit(() => notifySeatDevicesRevoked(revokedDevices));"
+    );
   });
 });
