@@ -10,7 +10,6 @@ import {
   grantedBusinessCapabilities,
   isCapabilityId,
   mintBusinessActionSecret,
-  businessSessionIdle,
   readBusinessActionConfig,
   readBusinessActionSessionLimits,
   businessSessionAbsoluteEnd,
@@ -177,10 +176,9 @@ describe("business action deployment switch", () => {
     const limits = { sessionSeconds: 604800, idleSeconds: 86400 };
     const issuedAt = new Date("2026-01-01T00:00:00.000Z");
     const at = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
-    expect(businessSessionIdle({ issuedAt, lastRefreshAt: null }, at(86399), limits)).toBe(false);
-    expect(businessSessionIdle({ issuedAt, lastRefreshAt: null }, at(86400), limits)).toBe(true);
-    expect(businessSessionIdle({ issuedAt, lastRefreshAt: at(80000) }, at(86400), limits)).toBe(false);
-    expect(businessSessionIdle({ issuedAt, lastRefreshAt: at(80000) }, at(80000 + 86400), limits)).toBe(true);
+    const expiresAt = at(604800);
+    expect(businessSessionEnd({ issuedAt, lastRefreshAt: null, expiresAt }, limits)).toEqual(at(86400));
+    expect(businessSessionEnd({ issuedAt, lastRefreshAt: at(80000), expiresAt }, limits)).toEqual(at(80000 + 86400));
   });
 
   it("is off by default and needs both switches and one canonical HTTPS audience", () => {

@@ -18,7 +18,7 @@ export const ACTION_REQUESTED = "action_requested";
 export const ACTION_APPROVED = "action_approved";
 
 // An approval stays usable for this long; every pairing within it re-checks the
-// member's password, and each credential lives at most a few hours.
+// member's password, and each session lives at most the configured limits below.
 export const BUSINESS_ACTION_APPROVAL_DAYS = 30;
 
 // Input bounds, not product limits. One role may need several hundred
@@ -178,13 +178,6 @@ export function readBusinessActionSessionLimits(
 
 type SessionTimes = { lastRefreshAt: Date | null; issuedAt: Date; expiresAt: Date };
 
-// When a session last showed activity: its last refresh, else its issue.
-export function businessSessionIdle(
-  grant: Omit<SessionTimes, "expiresAt">, now: Date, limits: BusinessActionSessionLimits,
-) {
-  return now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= limits.idleSeconds * 1000;
-}
-
 // The absolute end under the current configuration: the expiry written at the
 // claim, cut to the issue time plus today's absolute limit. The pairing began
 // at most one pairing lifetime before the issue; its own time is not kept.
@@ -193,7 +186,7 @@ export function businessSessionAbsoluteEnd(grant: Pick<SessionTimes, "issuedAt" 
 }
 
 // When a session ends if nothing else happens: the earlier of its absolute
-// end and its idle cut-off.
+// end and its idle cut-off, counted from its last refresh or else its issue.
 export function businessSessionEnd(grant: SessionTimes, limits: BusinessActionSessionLimits) {
   const idleEnd = (grant.lastRefreshAt ?? grant.issuedAt).getTime() + limits.idleSeconds * 1000;
   return new Date(Math.min(businessSessionAbsoluteEnd(grant, limits).getTime(), idleEnd));

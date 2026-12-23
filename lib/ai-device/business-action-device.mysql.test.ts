@@ -153,7 +153,7 @@ mysql("business action device pairing and claim", () => {
     }
   });
 
-  it("binds in a fresh password session and claims one 900-second credential inside a 12-hour session", async () => {
+  it("binds in a fresh password session and claims one 900-second credential inside a 7-day session", async () => {
     const connection = await approved();
     const pair = await pairAt(now);
     const session = await passwordSession("bind");
@@ -434,6 +434,17 @@ mysql("business action device pairing and claim", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
+  it("still treats a replayed refresh credential as theft after the session ended by idleness", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const issuedAt = (await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).issuedAt;
+    const since = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    if (!(await refreshBusinessActionDevice(first.refreshToken, since(60)))) throw new Error("Missing rotation");
+    expect(await refreshBusinessActionDevice(first.refreshToken, since(60 + IDLE))).toBeNull();
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(since(60 + IDLE));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("revoked");
+  });
+
   it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
     const connection = await approved();
     const first = await claimed(connection);
@@ -693,7 +704,7 @@ mysql("business action device pairing and claim", () => {
     expect(await claimBusinessActionDevice((await bound(connection, at(60))).pollSecret, at(60))).toEqual({ status: "expired" });
     const renewed = await approved("business_action", at(60));
 
-    // A session invalidated by a password change does not hold the approval for the rest of its 12 hours.
+    // A session invalidated by a password change does not hold the approval until the session would have ended.
     const beforeReset = await claimed(renewed, at(60));
     expect(await classify(beforeReset.accessToken, at(61))).toMatchObject({ ok: true });
     const session = await passwordSession("password-change");
