@@ -232,6 +232,30 @@ mysql("business action device pairing and claim", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
+  it("takes the Secret Service class at its own pairing entry and caps the session at 24 hours", async () => {
+    const routed = await handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.241.7" },
+      body: JSON.stringify({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "linux-secret-service" }),
+    }));
+    expect(routed.status).toBe(200);
+    const { pollSecret } = await routed.json() as { pollSecret: string };
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    await cancelAiDevicePairing(pollSecret);
+
+    const connection = await approved();
+    const pair = await bound(connection, now, (when: Date) => requestBusinessActionPairing({
+      deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, storageClass: "linux-secret-service", now: when,
+    }));
+    const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
+    if (claimed.status !== "claimed") throw new Error(`Missing declared session: ${claimed.status}`);
+    const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
+    const end = new Date(pairing.createdAt.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    await revokeBusinessActionDevice(claimed.refreshToken, at(8));
+  });
+
   it("takes a declared storage class at its own pairing entry, applies the 24-hour cap and records the class in the claim audit", async () => {
     const pairRoute = (body: unknown) => handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
       method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.240.7" }, body: JSON.stringify(body),

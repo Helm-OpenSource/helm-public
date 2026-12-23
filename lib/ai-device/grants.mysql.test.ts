@@ -7,7 +7,7 @@ import {
   claimAiDevice, readAiDeviceIdentity, readAiDeviceIdentityInTransaction, refreshAiDevice, revokeAiDevice,
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret, type AiDeviceStorageClass } from "./device-contract";
 import { CALL_QC_READOUT_SCOPE, DISPATCH_HEALTH_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { claimBusinessAccessToken, databaseNow, enableBusinessActionChannel } from "./business-action.mysql-test-fixtures";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
@@ -59,7 +59,7 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"], storageClass?: "linux-file") {
+  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"], storageClass?: AiDeviceStorageClass) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
       resourceType: "shared_business_read", scopeIds, now,
@@ -291,6 +291,18 @@ mysql("shared AI grant persistence", () => {
     expect(await refreshAiDevice(lastSecond.refreshToken, end)).toBeNull();
     expect(await refreshAiDevice(lastSecond.refreshToken, new Date(end.getTime() + 1000))).toBeNull();
     await revokeAiDevice(lastSecond.refreshToken, end);
+  });
+
+  it("stores a declared Secret Service class at the shared pairing entry and caps its grant at 24 hours from pairing", async () => {
+    const declared = await requestBoundFixture(undefined, "linux-secret-service");
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(declared.pair.pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    const claimed = await claimAiDevice(declared.pair.pollSecret, new Date(now.getTime() + 60_000));
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    const end = new Date(now.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: declared.connection.id } })).expiresAt).toEqual(end);
+    await revokeAiDevice(claimed.refreshToken, now);
   });
 
   it("issues workspace-gated read scopes only while the workspace policy lists them", async () => {

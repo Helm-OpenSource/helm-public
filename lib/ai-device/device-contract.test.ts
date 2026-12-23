@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { generateSeatDevicePairingCode } from "@/lib/seat-device/contract";
 import {
   AI_DEVICE_LINUX_FILE_TTL,
+  AI_DEVICE_STORAGE_CLASSES,
   aiDeviceSchemas,
   readAiDeviceConfig,
   storageAnswer,
@@ -50,9 +53,26 @@ describe("shared AI device boundary", () => {
     expect(storageClassNotAfter("linux-file", paired)).toBe(paired.getTime() + 86400_000);
     expect(storageClassNotAfter("linux-secret-service", paired)).toBe(paired.getTime() + 86400_000);
     expect(storageClassNotAfter(null, paired)).toBe(Number.POSITIVE_INFINITY);
-    expect(storageClassNotAfter("keychain", paired)).toBe(Number.POSITIVE_INFINITY);
+    // A stored value this code does not know is still a declaration: capped, never unbounded.
+    expect(storageClassNotAfter("keychain", paired)).toBe(paired.getTime() + 86400_000);
+    expect(storageClassNotAfter("", paired)).toBe(paired.getTime() + 86400_000);
     expect(storageAnswer(null, paired)).toEqual({});
     expect(storageAnswer("linux-file", paired)).toEqual({ storageClass: "linux-file", refreshExpiresAt: paired.toISOString() });
+  });
+
+  it("fits every storage class in the columns that store it", () => {
+    const root = process.cwd();
+    const schema = readFileSync(join(root, "prisma/schema.prisma"), "utf8");
+    const migration = readFileSync(join(root, "prisma/migrations/20261216180000_ai_device_storage_class/migration.sql"), "utf8");
+    const widths = [
+      ...[...schema.matchAll(/^\s+storageClass\s+String\?\s+@db\.VarChar\((\d+)\)/gm)].map((match) => Number(match[1])),
+      ...[...migration.matchAll(/ADD COLUMN `storageClass` VARCHAR\((\d+)\)/g)].map((match) => Number(match[1])),
+    ];
+    // Two tables, each declared in the schema and in the migration.
+    expect(widths).toHaveLength(4);
+    for (const width of widths) {
+      for (const storageClass of AI_DEVICE_STORAGE_CLASSES) expect(storageClass.length, storageClass).toBeLessThanOrEqual(width);
+    }
   });
 
   it("requires both deployment opt-ins, a trusted issuer and one canonical HTTPS resource", () => {

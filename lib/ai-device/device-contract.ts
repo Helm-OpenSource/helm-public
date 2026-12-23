@@ -19,12 +19,13 @@ export type AiDeviceStorageClass = (typeof AI_DEVICE_STORAGE_CLASSES)[number];
 export const AI_DEVICE_LINUX_FILE_TTL = 24 * 3600;
 
 // The latest absolute end a grant may have for its declared storage, in epoch
-// milliseconds; unbounded when nothing (or an unknown value) was declared.
+// milliseconds. Unbounded only when nothing was declared: a stored value this
+// code does not know is still a declaration and gets the 24-hour cap.
 const isStorageClass = (value: string | null): value is AiDeviceStorageClass =>
   (AI_DEVICE_STORAGE_CLASSES as readonly (string | null)[]).includes(value);
 
 export function storageClassNotAfter(storageClass: string | null, pairedAt: Date) {
-  return isStorageClass(storageClass) ? pairedAt.getTime() + AI_DEVICE_LINUX_FILE_TTL * 1000 : Number.POSITIVE_INFINITY;
+  return storageClass === null ? Number.POSITIVE_INFINITY : pairedAt.getTime() + AI_DEVICE_LINUX_FILE_TTL * 1000;
 }
 
 // Separate opaque credential families; none is accepted by D1 or member MCP.

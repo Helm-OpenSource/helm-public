@@ -2,8 +2,8 @@
   "schema": "helm.upgrade-note/v1",
   "migration": "20261216180000_ai_device_storage_class",
   "summary": {
-    "zh": "给两张配对表各加一个可空列，记录终端声明的凭据存放类别；声明为 Linux 存放（文件，或部署开启的桌面密钥服务）的配对，其凭据的绝对有效期由 Core 压到配对后 24 小时。",
-    "en": "Adds one nullable column to each pairing table recording where the terminal declared it keeps its credential; for a pairing declared as Linux storage (a file, or the desktop Secret Service where the deployment enables it), Core caps the credential's absolute lifetime at 24 hours from pairing."
+    "zh": "给两张配对表各加一个可空列 storageClass VARCHAR(32)（容纳最长的 linux-secret-service），记录终端声明的凭据存放类别；声明为 Linux 存放（文件，或部署开启的桌面密钥服务）的配对，其凭据的绝对有效期由 Core 压到配对后 24 小时。",
+    "en": "Adds one nullable storageClass VARCHAR(32) column (wide enough for the longest value, linux-secret-service) to each pairing table recording where the terminal declared it keeps its credential; for a pairing declared as Linux storage (a file, or the desktop Secret Service where the deployment enables it), Core caps the credential's absolute lifetime at 24 hours from pairing."
   },
   "ddl": [
     {
@@ -36,8 +36,8 @@
       "en": "Deployments that grant the pairing tables column by column add grants after the migration and before the code switch: the identities running pairing, website binding and claim must read and write the new column. Table-level grants need no change."
     },
     {
-      "zh": "用声明 linux-file 的终端配对并领取，确认凭据在配对后 24 小时到期、到期前刷新不能延长；不声明的配对仍按原 30 天。",
-      "en": "Pair and claim with a terminal declaring linux-file and check the credential ends 24 hours after pairing and a refresh before then cannot extend it; a pairing without the declaration keeps the existing 30 days."
+      "zh": "分别用声明 linux-file 和 linux-secret-service 的终端配对并领取（共享只读、业务终端、统一登录三个入口），确认凭据在配对后 24 小时到期、到期前刷新不能延长；不声明的配对仍按原 30 天。",
+      "en": "Pair and claim with terminals declaring linux-file and linux-secret-service (shared read, business terminal and unified entries) and check the credential ends 24 hours after pairing and a refresh before then cannot extend it; a pairing without the declaration keeps the existing 30 days."
     },
     {
       "zh": "业务操作终端的单独配对入口同样接受存放类别并执行同一 24 小时上限；两类领取审计记录声明的类别，未声明时审计不变。",
