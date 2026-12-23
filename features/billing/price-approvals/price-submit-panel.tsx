@@ -20,7 +20,7 @@ const BASIS = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/;
  * connection replays the same submission and a changed form is a new one.
  */
 export function PriceSubmitPanel({ english, products, nowMs }: { english: boolean; products: PriceSubmitProduct[]; nowMs: number }) {
-  const copy = priceCopy(english), t = copy.submit;
+  const copy = priceCopy(english), t = copy.submit, colon = english ? ": " : "：";
   const router = useRouter();
   const open = products.filter(product => !product.hasPending);
   const [form, setForm] = useState<Record<Field, string>>({ productCode: open[0]?.productCode ?? "", fenPerMinute: "", fromMode: "follow",
@@ -87,7 +87,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
       </select>
       <p className="text-xs text-[color:var(--muted-foreground)]">{t.productHint}</p>
     </div>
-    {product && <p className="text-sm" data-testid="price-version">{t.version}: {t.versionValue.replace("{n}", String(product.nextVersion))}</p>}
+    {product && <p className="text-sm" data-testid="price-version">{t.version}{colon}{t.versionValue.replace("{n}", String(product.nextVersion))}</p>}
     <div className="space-y-1">
       <label className="block text-sm font-medium" htmlFor="price-fen">{t.price}</label>
       <Input id="price-fen" inputMode="decimal" autoComplete="off" value={form.fenPerMinute} onChange={set("fenPerMinute")} />
@@ -121,10 +121,10 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
     <section className="space-y-1 rounded-lg border border-[color:var(--border)] bg-[color:var(--surface-subtle)] p-4 text-sm"
       data-testid="price-preview">
       <p className="font-medium">{t.preview}</p>
-      <p>{t.recorded}: {fraction ? `${fraction.unitPriceFenNumerator}/${fraction.unitPriceDenominator} ${english ? "fen per" : "分/"}${unit}` : "—"}</p>
-      <p>{t.perMinute}: {price && yuan ? `${form.fenPerMinute} ${english ? "fen" : "分"} = ${yuan} ${english ? "yuan" : "元"}` : "—"}</p>
-      <p>{t.from}: {from ? `${t.beijing} ${beijingText(from)} · UTC ${from}` : "—"}</p>
-      <p>{copy.detail.until}: {until ? `${t.beijing} ${beijingText(until)} · UTC ${until}` : "—"}</p>
+      <p>{t.recorded}{colon}{fraction ? `${fraction.unitPriceFenNumerator}/${fraction.unitPriceDenominator} ${english ? "fen per" : "分/"}${unit}` : "—"}</p>
+      <p>{t.perMinute}{colon}{price && yuan ? `${form.fenPerMinute} ${english ? "fen" : "分"} = ${yuan} ${english ? "yuan" : "元"}` : "—"}</p>
+      <p>{t.from}{colon}{from ? `${t.beijing} ${beijingText(from)} · UTC ${from}` : "—"}</p>
+      <p>{copy.detail.until}{colon}{until ? `${t.beijing} ${beijingText(until)} · UTC ${until}` : "—"}</p>
       <p className="text-xs text-[color:var(--muted-foreground)]">{t.amountsNote}</p>
     </section>
     <div className="space-y-2">
