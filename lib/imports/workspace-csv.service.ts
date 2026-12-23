@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ActorType, ImportJobStatus, ImportMatchStatus, ImportSourceType, Prisma, UsageType } from "@prisma/client";
 import {
-  businessActionNotFound, CONTACT_CSV_CAPABILITIES, MEETING_CSV_CAPABILITIES, MEETING_CSV_ROUTES, OPPORTUNITY_CSV_CAPABILITIES,
-  refuseBusinessActionRole, resolveBusinessActionCaller, type BusinessActionRouteCaller,
+  auditedBusinessActionRead, businessActionNotFound, CONTACT_CSV_CAPABILITIES, MEETING_CSV_CAPABILITIES, MEETING_CSV_ROUTES,
+  OPPORTUNITY_CSV_CAPABILITIES, refuseBusinessActionRole, resolveBusinessActionCaller, resolveDedicatedMeetingCaller,
+  type BusinessActionRouteCaller, type DedicatedMeetingRefusalAudit,
 } from "@/lib/ai-device/business-action-caller";
 import { readBusinessActionConfig } from "@/lib/ai-device/business-action-contract";
 import { classifyBusinessActionAccessToken } from "@/lib/ai-device/business-action-device";
@@ -1590,20 +1591,40 @@ export function prepareMeetingCsvForService(request: Request, access: MeetingPre
   }));
 }
 
+function bindMeetingWriteRows(contentHash: string, rows: CsvRow[], starts: (Date | null)[]) {
+  const writes = rows.map((row, index) => prepareMeetingCsvRowWrite(contentHash, row, starts[index]));
+  return {
+    rowBinding: { version: 2 as const, rows: writes.map(({ rowNumber, digest }) => ({ rowNumber, digest })) },
+    rowWrites: writes.map(({ rowNumber, bytes }) => ({ rowNumber, bytes })),
+  };
+}
+
+async function authorizeMeetingTerminal(request: Request, client: Tx) {
+  const caller = await resolveBusinessActionCaller(request, MEETING_CSV_ROUTES.import, { client });
+  if (caller.kind === "business_action" && caller.membership.role !== "ADMIN" && caller.membership.role !== "OWNER") {
+    return { kind: "refused" as const, response: await refuseBusinessActionRole(caller, client) };
+  }
+  return caller;
+}
+
 /** Prepare write payloads for the independent writer on the v2 contract. */
 export function prepareMeetingCsvForServiceV2(request: Request, access: MeetingPreparationAccess) {
-  return prepareTrustedMeetingCsv(request, access, (contentHash, rows, starts) => {
-    const writes = rows.map((row, index) => prepareMeetingCsvRowWrite(contentHash, row, starts[index]));
-    return {
-      rowBinding: { version: 2 as const, rows: writes.map(({ rowNumber, digest }) => ({ rowNumber, digest })) },
-      rowWrites: writes.map(({ rowNumber, bytes }) => ({ rowNumber, bytes })),
-    };
-  });
+  return prepareTrustedMeetingCsv(request, access, bindMeetingWriteRows);
+}
+
+/** Private authenticator entry for the dedicated process's least-privilege reader.
+ * The audit sink is provisioned independently; absent or failed sinks never permit a refused call. */
+export function prepareDedicatedMeetingCsvForServiceV2(
+  request: Request, access: MeetingPreparationAccess, audit?: DedicatedMeetingRefusalAudit,
+) {
+  return prepareTrustedMeetingCsv(request, access, bindMeetingWriteRows,
+    (candidate, client) => resolveDedicatedMeetingCaller(candidate, client, audit));
 }
 
 async function prepareTrustedMeetingCsv<T extends object>(
   request: Request, access: MeetingPreparationAccess,
   bindRows: (contentHash: string, rows: CsvRow[], starts: (Date | null)[]) => T,
+  authorizeTerminal: typeof resolveDedicatedMeetingCaller = authorizeMeetingTerminal,
 ) {
   if (!access.client || request.method !== "POST" || request.signal.aborted) return refusedPreparation();
   try {
@@ -1629,12 +1650,9 @@ async function prepareTrustedMeetingCsv<T extends object>(
       proof = { channel: "web", credentialId: session.sessionId, digest: session.sessionKeyHash,
         workspaceId: session.workspaceId, userId: session.userId, audience: null };
     } else {
-      const caller = await resolveBusinessActionCaller(request, MEETING_CSV_ROUTES.import, { client: access.client });
+      const caller = await authorizeTerminal(request, access.client);
       if (caller.kind === "refused") return refusedPreparation(caller.response);
       if (caller.kind !== "business_action") return refusedPreparation();
-      if (caller.membership.role !== "ADMIN" && caller.membership.role !== "OWNER") {
-        return refusedPreparation(await refuseBusinessActionRole(caller, access.client));
-      }
       const config = readBusinessActionConfig();
       const token = /^Bearer (hba_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
       if (!config || !token) return refusedPreparation();
@@ -1685,7 +1703,8 @@ export async function workspaceCsvTerminal(request: Request, type: DurableCsvTyp
         : await readWorkspaceCsvResult(actor, type, key.data, condition.data);
       // An older server can answer this GET while ignoring an unknown header.
       // The caller may trust this proof only after the digest was checked above.
-      return Response.json(receipt, { headers: condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" } });
+      return auditedBusinessActionRead(caller, async () => receipt, undefined, undefined, (data) =>
+        Response.json(data, { headers: condition.data === undefined ? headers : { ...headers, "X-Import-Hash-Verified": "1" } }));
     }
     const body = await readBody(request);
     if (operation === "preview") {

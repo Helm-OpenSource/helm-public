@@ -425,7 +425,7 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(await books(q.payerAccountId)).toEqual({ wallet: fen(50), credit: fen(100), overdraft: fen(0) });
   });
 
-  it("orders the rollbacks: C-OD refuses while this migration is applied; this one refuses once a repayment exists", async () => {
+  it("orders billing rollbacks and independently refuses to remove recorded repayments", async () => {
     // CREATE PROCEDURE cannot run over the prepared-statement protocol, so evaluate each file's guards as written (as the
     // reservation tests do); the whole files were also run against a scratch MySQL by hand (PR body).
     const guards = (file: string) => {
@@ -441,7 +441,10 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     const [later, rows] = guards("20261115_rollback_billing_inflow_repay.sql");
     expect([later.message, rows.message]).toEqual(["rollback refused: a later billing migration is applied; roll it back first",
       "rollback refused: repayment rows exist; fix forward"]);
-    expect(await fires(later.condition)).toBe(0);
+    expect(await fires(later.condition)).toBe(1); // revert the reconciliation indexes first
+    const [indexes] = guards("20261222_rollback_billing_reconciliation_indexes.sql");
+    expect(indexes.message).toContain("later billing migration is applied");
+    expect(await fires(indexes.condition)).toBe(0);
     expect(await fires(rows.condition)).toBe(1); // the cases above recorded repayments
   });
 

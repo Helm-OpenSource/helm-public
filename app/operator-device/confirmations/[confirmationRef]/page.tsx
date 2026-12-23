@@ -1,3 +1,4 @@
+import { MemberCredential } from "@/features/settings/member-credential.client";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getCurrentBusinessActionConfirmationSessionOrNull } from "@/lib/auth/session";
@@ -65,8 +66,11 @@ export default async function BusinessActionConfirmationPage({ params }: { param
           <dd><time dateTime={ticket.createdAt}>{time.format(new Date(ticket.createdAt))} UTC</time></dd>
         </div>
       </dl>
-      <BusinessActionConfirmationActions confirmationRef={ticket.confirmationRef} initialState={ticket.state}
-        reauth={ticket.reauth} english={english} />
+      {["account.member.reset-password","account.member-activation.issue"].includes(ticket.capability)
+        ? <MemberCredential reference={ticket.confirmationRef} reset={ticket.capability==="account.member.reset-password"}
+            initial={ticket.state} english={english} />
+        : <BusinessActionConfirmationActions confirmationRef={ticket.confirmationRef} initialState={ticket.state}
+        reauth={ticket.reauth} english={english} />}
     </section>
   </main>;
 }

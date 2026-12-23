@@ -1454,7 +1454,7 @@ model BusinessActionConfirmation {
   route               String    @db.VarChar(191)
   operationKeyDigest  String    @db.Char(64)
   inputDigest         String    @db.Char(64)
-  summary             String    @db.VarChar(300)
+  summary             String    @db.VarChar(1024)
   reauth              Boolean
   status              String    @db.VarChar(16)
   createdAt           DateTime
@@ -2380,6 +2380,8 @@ model BillingReservation {
   @@unique([payerAccountId, unknownKey])
   @@unique([payerAccountId, resolutionKey])
   @@index([payerAccountId, state])
+  @@index([subjectWorkspaceId, dayKey, reservedAt, id], map: "BillingReservation_workspace_day_time_id_idx")
+  @@index([subjectWorkspaceId, operationRef, dayKey], map: "BillingReservation_workspace_operation_day_idx")
 }
 
 // Billing V1 settled charge (S3-b2): immutable, one per reservation; enforce charges have exactly one `charge` funds transaction.
@@ -8350,7 +8352,10 @@ model LLMSpendLedgerEntry {
   observedActualMicros BigInt?
   /// known | unknown | not_consumed — mirrors the in-process usage observation.
   usageState          String?
+  /// USD | CNY. Every micro amount on this row is denominated in it.
   budgetCurrency      String?   @db.VarChar(3)
+  /// Currency of the signed price record. Equal to budgetCurrency with no FX
+  /// record, or CNY in a USD budget with the FX record locked at issuance.
   providerCurrency    String?   @db.VarChar(3)
   budgetConfigVersion Int?
   budgetMode           String?   @db.VarChar(16)
@@ -8425,6 +8430,10 @@ model LLMSpendPeriodCounter {
   periodPolicyVersion String
   /// 1 = legacy unknown counter; 2 = C2 maximum-charge contract.
   contractVersion     Int      @default(1)
+  /// USD | CNY, fixed when the row is created: every micro amount on this
+  /// row is in it, and a period never mixes currencies. Rows created before
+  /// per-currency budgets, or by an older writer, are USD.
+  budgetCurrency      String   @default("USD") @db.VarChar(3)
   budgetConfigVersion Int?
   budgetMode          String?  @db.VarChar(16)
   budgetLimitMicros   BigInt?

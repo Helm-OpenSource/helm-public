@@ -46,9 +46,13 @@ export async function handleUnifiedPairRequest(operation: "pair" | "claim" | "ca
 const ref = z.string().min(3).max(191);
 const fields = { workspaceId: ref, userCode: z.string().min(1).max(32) };
 const websiteBody = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("lookup"), ...fields }).strict(),
+  // viaLink: the code came from the address the page was opened with.
+  z.object({ action: z.literal("lookup"), ...fields, viaLink: z.boolean().optional() }).strict(),
   z.object({
-    action: z.literal("bind"), ...fields, pairingId: ref, sharedConnectionId: ref.optional(), businessConnectionId: ref.optional(),
+    action: z.literal("bind"), ...fields, pairingId: ref,
+    // Any short text: a wrong or malformed entry answers like an unknown code, and counts.
+    matchCode: z.string().max(8),
+    sharedConnectionId: ref.optional(), businessConnectionId: ref.optional(),
     password: z.string().min(1).max(256).optional(),
   }).strict(),
   z.object({ action: z.literal("reject"), ...fields, pairingId: ref }).strict(),

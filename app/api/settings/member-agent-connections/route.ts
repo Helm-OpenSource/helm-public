@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   SHARED_BUSINESS_READ_RESOURCE,
   aiAccessRequestSchema,
+  readOfferedSharedScopes,
   readSharedBusinessDestinationPolicies,
 } from "@/lib/ai-device/access-contract";
 import {
@@ -93,7 +94,8 @@ export async function GET() {
     // Owners and admins only: protected-response reasons are shown here.
     manager ? listMemberResponsesNeedingHuman(workspace.id) : Promise.resolve(null),
     actor.membershipActive
-      ? listMyCapabilityCatalog({ ...membership, workspace }, businessPolicy?.capabilities ?? [], sharedDestinations, now)
+      ? listMyCapabilityCatalog({ ...membership, workspace }, businessPolicy?.capabilities ?? [], sharedDestinations, now,
+        readOfferedSharedScopes(workspace.featureFlagsJson))
       : Promise.resolve({ business: [], shared: [] }),
   ]);
   const businessIds = businessPolicy

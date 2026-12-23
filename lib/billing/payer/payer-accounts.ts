@@ -41,13 +41,33 @@ export const ownerOnly = (role: WorkspaceRole) => role === "OWNER";
 export async function lockBillingAuthority(tx: Prisma.TransactionClient, actorUserId: string, workspaceIds: string[],
   allowed: (role: WorkspaceRole) => boolean) {
   const ids = [...new Set(workspaceIds)].sort();
-  const rows = await tx.$queryRaw<Array<{ workspaceId: string; userId: string; role: WorkspaceRole;
-    status: string; accessScope: string | null; workspaceStatus: string }>>`
+  const rows = await tx.$queryRaw<BillingMember[]>`
     SELECT m.workspaceId, m.userId, m.role, m.status, m.accessScope, w.status AS workspaceStatus
     FROM Workspace w JOIN Membership m ON m.workspaceId = w.id
     WHERE m.userId = ${actorUserId} AND w.id IN (${Prisma.join(ids)})
       AND CAST(m.userId AS BINARY) = CAST(${actorUserId} AS BINARY)
     ORDER BY m.workspaceId FOR UPDATE OF m`;
+  requireBillingAuthority(rows, ids, actorUserId, allowed);
+}
+
+/**
+ * The same rule as lockBillingAuthority, read without a row lock: for a read-only caller that changes nothing and
+ * must not queue behind, or block, writers holding the actor's Membership rows. Never use it before a write.
+ */
+export async function readBillingAuthority(tx: Prisma.TransactionClient, actorUserId: string, workspaceIds: string[],
+  allowed: (role: WorkspaceRole) => boolean) {
+  const ids = [...new Set(workspaceIds)].sort();
+  const rows = await tx.$queryRaw<BillingMember[]>`
+    SELECT m.workspaceId, m.userId, m.role, m.status, m.accessScope, w.status AS workspaceStatus
+    FROM Workspace w JOIN Membership m ON m.workspaceId = w.id
+    WHERE m.userId = ${actorUserId} AND w.id IN (${Prisma.join(ids)})
+      AND CAST(m.userId AS BINARY) = CAST(${actorUserId} AS BINARY)`;
+  requireBillingAuthority(rows, ids, actorUserId, allowed);
+}
+
+type BillingMember = { workspaceId: string; userId: string; role: WorkspaceRole; status: string; accessScope: string | null;
+  workspaceStatus: string };
+function requireBillingAuthority(rows: BillingMember[], ids: string[], actorUserId: string, allowed: (role: WorkspaceRole) => boolean) {
   for (const id of ids) {
     const member = rows.find(row => row.workspaceId === id && row.userId === actorUserId);
     if (!member || member.status !== "ACTIVE" || member.workspaceStatus !== "ACTIVE" ||

@@ -16,6 +16,11 @@ import type {
   DataAssetInitializationReceipt,
   ObservationSourceCompatibilityReceipt,
 } from "./data-asset-catalog.types";
+import {
+  DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES,
+  isInScopeInventoryStatus,
+  isInScopeStoredInventoryStatus,
+} from "./data-asset-catalog.types";
 
 const entry: DataAssetCatalogEntry = {
   assetId: "asset:crm",
@@ -447,5 +452,21 @@ describe("pre-catalog ObservationSource compatibility receipt", () => {
         ],
       }).errors,
     ).toContain("compatibility_restriction_invalid");
+  });
+});
+
+describe("in-scope inventory status", () => {
+  it("accepts inventoried and owner-confirmed assets and nothing else", () => {
+    expect(DATA_ASSET_IN_SCOPE_INVENTORY_STATUSES).toEqual(["inventoried", "confirmed"]);
+    for (const status of ["inventoried", "confirmed"]) {
+      expect(isInScopeInventoryStatus(status)).toBe(true);
+      expect(isInScopeStoredInventoryStatus(status.toUpperCase())).toBe(true);
+    }
+    for (const status of ["excluded", "EXCLUDED", "INVENTORIED", "pending", "", " confirmed"]) {
+      expect(isInScopeInventoryStatus(status)).toBe(false);
+    }
+    for (const status of ["EXCLUDED", "inventoried", "Confirmed", "PENDING", ""]) {
+      expect(isInScopeStoredInventoryStatus(status)).toBe(false);
+    }
   });
 });

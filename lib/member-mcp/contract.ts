@@ -293,8 +293,11 @@ export function canManageMemberApproverGrants(role: WorkspaceRole) {
 export function normalizeDeviceLabel(value: string): string | null {
   const trimmed = value.trim().replace(/\s+/g, " ");
   if (trimmed.length < 2 || trimmed.length > 80) return null;
-  // Printable text only: no control characters in something shown to approvers.
-  return /[\u0000-\u001f\u007f]/.test(trimmed) ? null : trimmed;
+  // Printable text only: no control characters in something shown to approvers,
+  // and no invisible or direction-changing marks that could make one label pass
+  // for another. Checked on new requests only; stored labels are read as they are.
+  return /[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u.test(trimmed)
+    ? null : trimmed;
 }
 
 export function normalizeGroupTag(value: string): string | null {

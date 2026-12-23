@@ -70,9 +70,11 @@ import {
   revokeTenantModelRoutePolicy,
 } from "@/lib/llm/model-route-policy-store.service";
 import {
+  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
   recordDataAssetClassificationReceipt,
+  withdrawDataAssetInventoryConfirmation,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 
 const integrationDatabaseUrl =
@@ -664,6 +666,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     label: string;
     now: Date;
     validUntil: Date;
+    /** Confirm through the owner interface after authorization (version 3 -> 4) instead of the fixture shortcut. */
+    confirmThroughOwner?: boolean;
   }) {
     const entry = await createDataAssetCatalogEntry({
       workspaceId,
@@ -688,10 +692,12 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       actorUserId: ownerUserId,
       now: input.now,
     });
-    await db.dataAssetCatalogEntry.update({
-      where: { id: entry.id },
-      data: { inventoryStatus: "CONFIRMED" },
-    });
+    if (!input.confirmThroughOwner) {
+      await db.dataAssetCatalogEntry.update({
+        where: { id: entry.id },
+        data: { inventoryStatus: "CONFIRMED" },
+      });
+    }
     await recordDataAssetClassificationReceipt({
       workspaceId,
       assetId: entry.id,
@@ -725,6 +731,17 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       actorUserId: ownerUserId,
       now: input.now,
     });
+    if (input.confirmThroughOwner) {
+      await confirmDataAssetInventory({
+        workspaceId,
+        assetId: entry.id,
+        expectedVersion: 3,
+        reason: "Synthetic owner inventory review",
+        evidenceRefs: [`evidence:${input.label}:inventory-review`],
+        actorName: "Model egress owner",
+        actorUserId: ownerUserId,
+      });
+    }
     return entry.id;
   }
 
@@ -884,6 +901,126 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(prepared.decision.validUntil).toBe(
       authorizationExpiry.toISOString(),
     );
+  });
+
+  it("binds egress only to an owner-confirmed asset and fails closed when the confirmation is withdrawn", async () => {
+    const now = new Date();
+    const sourceAssetId = await createAuthorizedSourceAsset({
+      label: "owner-confirmed",
+      now,
+      validUntil: new Date(now.getTime() + 86_400_000),
+      confirmThroughOwner: true,
+    });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "CONFIRMED",
+      version: 3,
+    });
+    const evidenceRef = `evidence:owner-confirmed-${suffix}`;
+    const prepare = async (label: string, projectionReceiptRef: string) => prepareModelRouteDecision({
+      authority: GOVERNED_GATEWAY_AUTHORITY,
+      workspaceId,
+      policyKey: "caio-pro-default",
+      requestKey: `request:owner-confirmed-${label}-${suffix}`,
+      taskClass: "summary_briefing",
+      taskRef: `briefing:owner-confirmed-${label}-${suffix}`,
+      sourceAssetRefs: [sourceAssetId],
+      candidateEvidenceRefs: [evidenceRef],
+      selectedEvidenceRefs: [evidenceRef],
+      droppedEvidenceRefs: [],
+      projectionReceiptRef,
+      projectedPayloadHash: HASH_C,
+      promptInjectionScanStatus: "passed",
+      requestedMaxOutputTokens: REQUESTED_MAX_OUTPUT_TOKENS,
+      allowFallback: false,
+      now,
+    });
+    const prepared = await prepare(
+      "first",
+      await projection(evidenceRef, `projection:owner-confirmed-first-${suffix}`, undefined, sourceAssetId, now),
+    );
+    expect(prepared.decision.decision).toBe("allowed");
+    expect(prepared.decision.sourceAssetBindings).toEqual([
+      expect.objectContaining({ assetRef: sourceAssetId, assetVersion: 3, inventoryStatus: "confirmed" }),
+    ]);
+
+    // Two owners withdrawing from the same read: one lands, the other finds the asset no longer confirmed.
+    const withdrawal = {
+      workspaceId,
+      assetId: sourceAssetId,
+      expectedVersion: 3,
+      reason: "Synthetic owner withdrew the confirmation",
+      evidenceRefs: [`evidence:owner-confirmed:withdrawal:${suffix}`],
+      actorName: "Model egress owner",
+      actorUserId: ownerUserId,
+    };
+    const racing = await Promise.allSettled([
+      withdrawDataAssetInventoryConfirmation(withdrawal),
+      withdrawDataAssetInventoryConfirmation(withdrawal),
+    ]);
+    expect(racing.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+    expect((racing.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult).reason)
+      .toMatchObject({ reasons: ["asset_not_confirmed"] });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "INVENTORIED",
+      version: 3,
+    });
+    expect(await db.auditLog.count({ where: { workspaceId, targetId: sourceAssetId,
+      actionType: { in: ["DATA_ASSET_INVENTORY_CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"] } } })).toBe(2);
+    // An owner whose membership is not ACTIVE cannot confirm, even with the current version.
+    await expect(confirmDataAssetInventory({ ...withdrawal, actorUserId: invitedUserId }))
+      .rejects.toThrow();
+    // A caller holding a version older than the stored one is refused as a conflict.
+    await expect(confirmDataAssetInventory({ ...withdrawal, expectedVersion: 2 }))
+      .rejects.toMatchObject({ reasons: ["asset_version_conflict"] });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "INVENTORIED",
+      version: 3,
+    });
+
+    // The version did not change, yet the claim recomputes the binding and refuses the decision,
+    // and a new projection is refused.
+    await expect(
+      claimModelRouteDispatch({
+        authority: GOVERNED_GATEWAY_AUTHORITY,
+        workspaceId,
+        decisionId: prepared.decision.decisionId,
+        gatewayRef: "gateway:caio-withdrawn-confirmation",
+        runtime: runtimeDescriptor(new Date(now.getTime() + 2_000)),
+        now: new Date(now.getTime() + 2_000),
+      }),
+    ).rejects.toThrow("source_asset_authority_changed");
+    await expect(
+      projection(evidenceRef, `projection:owner-confirmed-withdrawn-${suffix}`, undefined, sourceAssetId, now),
+    ).rejects.toMatchObject({ reasons: expect.arrayContaining(["source_asset_not_confirmed"]) });
+
+    // Re-confirming binds again at the same version. The recomputed binding then equals the one the
+    // earlier decision pinned (the ABA the version-preserving design accepts).
+    await confirmDataAssetInventory({ ...withdrawal, reason: "Synthetic owner re-confirmed" });
+    const again = await prepare(
+      "again",
+      await projection(evidenceRef, `projection:owner-confirmed-again-${suffix}`, undefined, sourceAssetId, now),
+    );
+    expect(again.decision.decision).toBe("allowed");
+    expect(again.decision.sourceAssetBindings).toEqual([
+      expect.objectContaining({ assetRef: sourceAssetId, assetVersion: 3, inventoryStatus: "confirmed" }),
+    ]);
+    expect(again.decision.sourceAssetBindings).toEqual(prepared.decision.sourceAssetBindings);
+
+    // Every transition is audited with actor, both states, version and time, so the
+    // confirm -> withdraw -> confirm sequence can be rebuilt from the audit log.
+    const audits = await db.auditLog.findMany({
+      where: { workspaceId, targetId: sourceAssetId,
+        actionType: { in: ["DATA_ASSET_INVENTORY_CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"] } },
+    });
+    const transitions = audits
+      .map((audit) => ({ actionType: audit.actionType, userId: audit.userId, ...JSON.parse(String(audit.payload)) }))
+      .sort((left, right) => Date.parse(left.transitionedAt) - Date.parse(right.transitionedAt));
+    expect(transitions.map((row) => [row.actionType, row.userId, row.previousInventoryStatus, row.inventoryStatus, row.version]))
+      .toEqual([
+        ["DATA_ASSET_INVENTORY_CONFIRMED", ownerUserId, "INVENTORIED", "CONFIRMED", 3],
+        ["DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN", ownerUserId, "CONFIRMED", "INVENTORIED", 3],
+        ["DATA_ASSET_INVENTORY_CONFIRMED", ownerUserId, "INVENTORIED", "CONFIRMED", 3],
+      ]);
   });
 
   it("fails closed when source authorization is revoked after decision preparation", async () => {
@@ -2497,6 +2634,31 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(await db.lLMSpendLedgerEntry.count({ where: { workspaceId } })).toBe(before);
   });
 
+  it("refuses at the claim a quote in a budget currency other than USD, before reserving", async () => {
+    // The authority refuses a non-USD budget itself; this one returns a CNY quote anyway, so the claim's own check is
+    // what stops it: the route cap is in USD micros and the terminal receipt records USD only.
+    const prepared = await prepareAllowed(`spend-quote-currency-${suffix}`);
+    const counts = async () => [await db.lLMSpendLedgerEntry.count({ where: { workspaceId } }),
+      await db.lLMSpendPeriodCounter.count({ where: { workspaceId } })];
+    const before = await counts();
+    const cnyQuote: GovernedSpendAuthority = {
+      ...syntheticSpendAuthority,
+      resolveDispatch: async (input) => {
+        const resolved = await syntheticSpendAuthority.resolveDispatch(input);
+        return { ...resolved, quote: { ...resolved.quote, budgetCurrency: "CNY", providerCurrency: "CNY",
+          fxSnapshotRef: null, fxSnapshotHash: null } as typeof resolved.quote };
+      },
+    };
+    await expect(actualClaimModelRouteDispatch({
+      authority: GOVERNED_GATEWAY_AUTHORITY, spendAuthority: cnyQuote, workspaceId,
+      decisionId: prepared.decision.decisionId, gatewayRef: "gateway:quote-currency",
+      runtime: runtimeDescriptor(new Date()),
+    })).rejects.toThrow("spend_quote_route_or_policy_mismatch");
+    expect(await counts()).toEqual(before);
+    const decision = await db.modelRouteDecision.findUniqueOrThrow({ where: { id: prepared.decision.decisionId } });
+    expect(decision.dispatchProviderIdempotencyKey).toBeNull();
+  });
+
   it("persists an unknown provider outcome as a bound without inventing terminal cost", async () => {
     const prepared = await prepareAllowed(`spend-unknown-${suffix}`);
     const now = new Date();
@@ -2560,7 +2722,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     return target;
   }
 
-  async function provisionC4(label: string, finiteLimit: bigint | null = null, signed: { price: Record<string, unknown>; fx: Record<string, unknown> } | null = null) {
+  async function provisionC4(label: string, finiteLimit: bigint | null = null, signed: { price: Record<string, unknown>; fx: Record<string, unknown> } | null = null,
+    budgetCurrency: "USD" | "CNY" = "USD") {
     const now=new Date(), before=new Date(now.getTime()-60_000), until=new Date(now.getTime()+3_600_000);
     const scopedLabel = `${label}:${suffix}`;
     const keys=generateKeyPairSync("ed25519"), grantId=`issuer:${scopedLabel}`;
@@ -2576,10 +2739,10 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       return {ref,hash};
     };
     const period=await issue("period",`period:${scopedLabel}`,SPEND_PERIOD_VERSION,{algorithm:"calendar-month-v1",timezone:"Asia/Shanghai"});
-    const price=await issue("price",`price:${scopedLabel}`,PRICING_VERSION,signed?.price ?? {billing:"input-output-only-v1",provider:primaryRoute.provider,model:primaryRoute.modelId,sku:"text-only",currency:"USD",input:{numerator:"0",denominator:"1",ceiling:String(primaryRoute.maxInputTokens)},output:{numerator:"1",denominator:"1",ceiling:String(primaryRoute.maxOutputTokens)}});
+    const price=await issue("price",`price:${scopedLabel}`,PRICING_VERSION,signed?.price ?? {billing:"input-output-only-v1",provider:primaryRoute.provider,model:primaryRoute.modelId,sku:"text-only",currency:budgetCurrency,input:{numerator:"0",denominator:"1",ceiling:String(primaryRoute.maxInputTokens)},output:{numerator:"1",denominator:"1",ceiling:String(primaryRoute.maxOutputTokens)}});
     const fx=signed ? await issue("fx",`fx:${scopedLabel}`,"v1",signed.fx) : null;
-    await issue("budget",`approval:${scopedLabel}`,"v1",{configVersion:1,mode:finiteLimit === null ? "unlimited" : "limited",limitMicros:finiteLimit === null ? null : String(finiteLimit),currency:"USD",updatedBy:ownerUserId,updatedAt:now.toISOString(),periodRef:period.ref,periodHash:period.hash,priceRef:price.ref,priceHash:price.hash,fxRef:fx?.ref ?? null,fxHash:fx?.hash ?? null});
-    await db.workspace.update({where:{id:workspaceId},data:{llmBudgetMode:finiteLimit === null ? "unlimited" : "limited",llmMonthlyBudgetMicros:finiteLimit,llmBudgetApprovalRef:`approval:${scopedLabel}`,llmBudgetCurrency:"USD",llmBudgetUpdatedBy:ownerUserId,llmBudgetUpdatedAt:now,llmBudgetPriceBookRef:price.ref,llmBudgetFxPolicyRef:fx?.ref ?? null}});
+    await issue("budget",`approval:${scopedLabel}`,"v1",{configVersion:1,mode:finiteLimit === null ? "unlimited" : "limited",limitMicros:finiteLimit === null ? null : String(finiteLimit),currency:budgetCurrency,updatedBy:ownerUserId,updatedAt:now.toISOString(),periodRef:period.ref,periodHash:period.hash,priceRef:price.ref,priceHash:price.hash,fxRef:fx?.ref ?? null,fxHash:fx?.hash ?? null});
+    await db.workspace.update({where:{id:workspaceId},data:{llmBudgetMode:finiteLimit === null ? "unlimited" : "limited",llmMonthlyBudgetMicros:finiteLimit,llmBudgetApprovalRef:`approval:${scopedLabel}`,llmBudgetCurrency:budgetCurrency,llmBudgetUpdatedBy:ownerUserId,llmBudgetUpdatedAt:now,llmBudgetPriceBookRef:price.ref,llmBudgetFxPolicyRef:fx?.ref ?? null}});
     const registered=createRegisteredGovernedSpendAuthority({expectedPeriodPolicyVersion:SPEND_PERIOD_VERSION,trustedIssuerGrants:{[grantId]:grant.contentHash}});
     const authority: GovernedSpendAuthority={...registered,resolveDispatch:async(input)=>{
       // Assert the actual C3 transaction identity, not an unrelated negative
@@ -3356,8 +3519,12 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     }
   });
 
-  it.each(["valid", "wrong-source", "missing-usage", "duplicate-key", "too-large", "http-error", "timeout", "revoked-during-call", "wrong-output", "wrong-cost", "lost-terminal-ack", "collector-insert-failure", "collector-ack-loss", "attestor-expired-lockwait", "untrusted-root", "wrong-key", "wrong-endpoint", "same-principal", "finite-concurrent", "finite-unknown"])(
-    "runs trusted HTTP usage through actual bootstrap and committed readback: %s", async (mode) => {
+  it.each(["valid", "wrong-source", "missing-usage", "duplicate-key", "too-large", "http-error", "timeout", "revoked-during-call", "wrong-output", "wrong-cost", "lost-terminal-ack", "collector-insert-failure", "collector-ack-loss", "attestor-expired-lockwait", "untrusted-root", "wrong-key", "wrong-endpoint", "same-principal", "finite-concurrent", "finite-unknown",
+    // A CNY budget priced in CNY: refused before any reservation or provider request, since the receipt is USD-only.
+    "valid:CNY"])(
+    "runs trusted HTTP usage through actual bootstrap and committed readback: %s", async (modeCase) => {
+    const [mode, budgetCurrency = "USD"] = modeCase.split(":") as [string, ("USD" | "CNY")?];
+    const label = budgetCurrency === "USD" ? mode : `${mode}-cny`;
     assertTrustedUsageTestTargets();
     vi.resetModules();
     const writer = new PrismaClient({ datasources: { db: { url: process.env.ORDINARY_PAID_WRITER_DATABASE_URL! } } });
@@ -3380,7 +3547,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         const value: Record<string, unknown> = { schema: "helm.controlled-model-response/v1", requestId: parsed.requestId,
           requestRef: `synthetic:usage-${suffix}`, output, usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } };
         if (mode === "missing-usage" || mode === "finite-unknown") delete value.usage;
-        if (mode === "revoked-during-call") await db.$executeRaw`UPDATE LLMUsageAttestorGrant SET revokedAt=UTC_TIMESTAMP(3) WHERE id=${`usage-grant:${mode}:${suffix}`}`;
+        if (mode === "revoked-during-call") await db.$executeRaw`UPDATE LLMUsageAttestorGrant SET revokedAt=UTC_TIMESTAMP(3) WHERE id=${`usage-grant:${label}:${suffix}`}`;
         if (mode === "http-error") response.statusCode = 500;
         const bytes = mode === "too-large" ? " ".repeat(65_537) : mode === "duplicate-key" ? '{"schema":"ignored",' + canonicalAuthorityJson(value).slice(1) : canonicalAuthorityJson(value);
         if (mode === "finite-concurrent") await httpBarrier;
@@ -3392,12 +3559,12 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     if (!address || typeof address === "string") throw new Error("synthetic_loopback_unbound");
     try {
     const endpointFingerprint = authorityHash({ schema: "helm.controlled-http-endpoint/v1", origin: `http://127.0.0.1:${address.port}`, path: "/synthetic" });
-    await initializeFixture(`trusted-http-${mode}-${suffix}`, { primaryMaxOutputTokens: 8_192, primaryMaxConcurrency: mode.startsWith("finite-") ? 2 : undefined, endpointFingerprint });
-    const { registryConfig } = await provisionC4(`trusted-http-${mode}-${suffix}`, mode.startsWith("finite-") ? BigInt(1_536) : null);
+    await initializeFixture(`trusted-http-${label}-${suffix}`, { primaryMaxOutputTokens: 8_192, primaryMaxConcurrency: mode.startsWith("finite-") ? 2 : undefined, endpointFingerprint });
+    const { registryConfig } = await provisionC4(`trusted-http-${label}-${suffix}`, mode.startsWith("finite-") ? BigInt(1_536) : null, null, budgetCurrency);
     output = { rawOutput: JSON.stringify({ ...fallback, explanation: "charged synthetic" }),
       modelVersion: primaryRoute.modelVersion, promptTokens: 10, completionTokens: 10 };
     const usageKeys = generateKeyPairSync("ed25519");
-    const grant = { schema: "helm.usage-attestor-grant/v1" as const, id: `usage-grant:${mode}:${suffix}`, workspaceId,
+    const grant = { schema: "helm.usage-attestor-grant/v1" as const, id: `usage-grant:${label}:${suffix}`, workspaceId,
       source: mode === "wrong-source" ? DASHSCOPE_USAGE_SOURCE : USAGE_SOURCE, sourceHash: HASH_A, adapterKey: SYNTHETIC_REGISTRATION.adapterKey,
       registrationHash: SYNTHETIC_REGISTRATION.contentHash, provider: primaryRoute.provider, model: primaryRoute.modelId,
       modelVersion: primaryRoute.modelVersion, sku: "text-only", endpointFingerprint,
@@ -3405,7 +3572,13 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       validFrom: new Date(Date.now() - 60_000).toISOString(), validUntil: new Date(Date.now() + (mode === "attestor-expired-lockwait" ? 2_000 : 3_600_000)).toISOString() };
     const usage = { trustedAttestorGrants: { [grant.id]: authorityHash(grant) } };
     await db.$executeRaw`INSERT INTO LLMUsageAttestorGrant(id,workspaceId,envelopeJson,contentHash) VALUES (${grant.id},${workspaceId},${canonicalAuthorityJson(grant)},${authorityHash(grant)})`;
-    const authority = createRegisteredGovernedSpendAuthority({ ...registryConfig, usage });
+    const registeredAuthority = createRegisteredGovernedSpendAuthority({ ...registryConfig, usage });
+    // Records what the registered authority refused at dispatch, so a refusal is attributed to its own reason code.
+    const dispatchRefusals: string[] = [];
+    const authority: GovernedSpendAuthority = { ...registeredAuthority, resolveDispatch: async (input) => {
+      try { return await registeredAuthority.resolveDispatch(input); }
+      catch (error) { dispatchRefusals.push(error instanceof Error ? error.message : "non_error"); throw error; }
+    } };
     const installedCollector = mode.startsWith("collector-") ? new Proxy(collector, { get(target, property) {
       if (property === "$transaction") return async (...args: unknown[]) => {
         const [callback, ...options] = args as [(tx: Prisma.TransactionClient) => Promise<unknown>, ...unknown[]];
@@ -3483,6 +3656,29 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         projectedPayloadHash, Buffer.byteLength(canonicalJson(projectedPayload), "utf8"));
       await install({ operationWriterClient: writer, chargeClient: installedCharge, policyKey: "caio-pro-default",
         spendAuthority: authority, adapters: [adapter], issueProjection });
+      if (budgetCurrency === "CNY") {
+        const refused = await host({ workspaceId, userId: ownerUserId, objectLabel: "Synthetic", recommendationTitle: "Synthetic",
+          recommendationDescription: "Synthetic", deterministicExplanation: "Synthetic", policyResultLabel: "Suggest only",
+          fallback, recommendationLogId: source.id }).catch(() => null);
+        expect(refused?.success ?? false).toBe(false); expect(calls).toBe(0);
+        const decision = await charge.modelRouteDecision.findFirst({ where: { workspaceId } });
+        expect(decision?.dispatchProviderIdempotencyKey ?? null).toBeNull();
+        expect(await charge.lLMSpendLedgerEntry.count({ where: { workspaceId } })).toBe(0);
+        expect(await charge.lLMSpendPeriodCounter.count({ where: { workspaceId } })).toBe(0);
+        // The registered authority refused the dispatch for its currency, once.
+        expect(dispatchRefusals).toEqual(["spend_authority_egress_cost_currency_unsupported"]);
+        // The decision's dispatch-started receipt is written when the decision is prepared, before the dispatch claim
+        // consults the spend authority. It records no cost, and no terminal receipt follows.
+        const receipts = await charge.modelEgressReceipt.findMany({ where: { workspaceId } });
+        expect(receipts.map((r) => ({ sequence: r.sequence, phase: r.phase, outcome: r.outcome, resolutionSource: r.resolutionSource,
+          requestDisposition: r.requestDisposition, errorCode: r.errorCode, costCurrency: r.costCurrency,
+          actualCostUsdMicros: r.actualCostUsdMicros, costBand: r.costBand, pricingVersion: r.pricingVersion, finishedAt: r.finishedAt })))
+          .toEqual([{ sequence: 1, phase: "DISPATCH_STARTED", outcome: "UNKNOWN", resolutionSource: "NONE",
+            requestDisposition: "UNKNOWN", errorCode: null, costCurrency: null, actualCostUsdMicros: null, costBand: "UNKNOWN",
+            pricingVersion: null, finishedAt: null }]);
+        expect(receipts[0].decisionId).toBe(decision?.id);
+        return;
+      }
       if (mode.startsWith("finite-")) {
         const secondWriter = new PrismaClient({ datasources: { db: { url: process.env.ORDINARY_PAID_WRITER_DATABASE_URL! } } });
         const secondCharge = new PrismaClient({ datasources: { db: { url: process.env.MODEL_EGRESS_RUNTIME_DATABASE_URL! } } });
@@ -3536,6 +3732,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
         expect(decisions.every((decision) => decision.requestedMaxOutputTokens === 1_536)).toBe(true);
         const counter = await charge.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId } });
         expect(counter.budgetMode).toBe("limited"); expect(counter.budgetLimitMicros).toBe(BigInt(1_536));
+        expect(counter.budgetCurrency).toBe(budgetCurrency);
+        expect(ledgers[0]).toMatchObject({ budgetCurrency, providerCurrency: budgetCurrency, fxSnapshotRef: null });
         expect(counter.reservedMicros).toBe(BigInt(0));
         expect(counter.settledMicros).toBe(BigInt(mode === "finite-concurrent" ? 10 : 0));
         expect(counter.unknownBoundMicros).toBe(BigInt(mode === "finite-unknown" ? 1_536 : 0));
@@ -3567,6 +3765,9 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       const terminalCount = await charge.modelEgressReceipt.count({ where: { workspaceId, sequence: 2 } });
       if (mode === "valid" || mode === "lost-terminal-ack") {
         expect(ledger.state).toBe("settled"); expect(ledger.observedActualMicros).toBe(BigInt(10));
+        expect(ledger).toMatchObject({ budgetCurrency, providerCurrency: budgetCurrency, fxSnapshotRef: null });
+        expect(await charge.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId } }))
+          .toMatchObject({ budgetCurrency, settledMicros: BigInt(10), reservedMicros: BigInt(0) });
         expect(evidenceCount).toBe(1); expect(terminalCount).toBe(1);
         if (mode === "valid") { expect(result?.success).toBe(true); expect(result?.output.explanation).toBe("charged synthetic"); }
         else {
@@ -3703,7 +3904,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       const terminals = await charge.modelEgressReceipt.findMany({ where: { workspaceId, sequence: 2 } });
       expect(calls).toBe(1);
       if (mode === "valid") {
-        const expected = computeMaximumCharge(signedPrice, signedFx, BigInt(1_000), BigInt(200));
+        const expected = computeMaximumCharge(signedPrice, signedFx, BigInt(1_000), BigInt(200), "USD");
         expect(expected).toBe(BigInt(2_640));
         expect(outcome).toMatchObject({ status: "success", output: judgement });
         expect(ledger.state).toBe("settled"); expect(ledger.observedActualMicros).toBe(expected);
@@ -3717,6 +3918,7 @@ describeMysql("model egress store with an isolated MySQL database", () => {
           quoteHash: ledger.quoteHash, requestDigest: bytesHash(Buffer.from(sentBody)), responseDigest: bytesHash(Buffer.from(answered)), providerRequestRefHash: receipt.providerRequestRefHash,
           outputContentHash: receipt.outputContentHash, promptTokens: receipt.promptTokens, completionTokens: receipt.completionTokens });
         expect(ledger.fxSnapshotRef).not.toBeNull();
+        expect(ledger).toMatchObject({ budgetCurrency: "USD", providerCurrency: "CNY" });
       } else {
         if (mode === "collector-insert-failure") { expect(outcome).toMatchObject({ status: "in_doubt", output: null, attempts: [{ terminalReceipt: null }] }); expect(insertDenied).toBe(true); }
         else expect(outcome).toMatchObject({ message: "terminal_receipt_persistence_failed_output_withheld" });
