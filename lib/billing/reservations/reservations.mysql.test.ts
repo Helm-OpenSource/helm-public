@@ -10,7 +10,7 @@ import { postFundsTransactionInTransaction, postSettleChargeFundsInTransaction, 
 import { changeSpendGrant, createSpendGrant, publishPriceVersion } from "../grants/price-grants";
 import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import { readPayerBalanceSummaries } from "../balance/balance-status";
-import { readBillingReconciliation, type BillingReconciliationQuery } from "../reconciliation";
+import { readBillingReconciliation, type BillingOwnershipResolver, type BillingReconciliationQuery } from "../reconciliation";
 import { draftPlatformOperation, reviewPlatformOperation } from "../platform/platform-operations";
 import { markUnknown as markUnknownSpend, quote as quoteSpend, release as releaseSpend, type ReleaseReasonCode, reserve as reserveSpend,
   resolveUnknown as resolveSpend, settle as settleSpend } from "./reservations";
@@ -245,8 +245,9 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     .map(row => [row.account, row.balanceFen]));
   const settledBuckets = (reserved: number, settled: number) => counted(reserved).map(bucket => ({ ...bucket, settledFen: fen(settled) }));
   const window = (workspaceId: string) => ({ workspaceId, fromDay: "2026-11-30", toDay: "2026-11-30" });
-  const reconcile = (workspaceId: string, filters: Partial<BillingReconciliationQuery> = {}, userId = owner, client = a) =>
-    readBillingReconciliation(client, { workspaceId, userId }, { ...window(workspaceId), ...filters });
+  const reconcile = (workspaceId: string, filters: Partial<BillingReconciliationQuery> = {}, userId = owner, client = a,
+    resolveExpectedOwnership?: BillingOwnershipResolver) =>
+    readBillingReconciliation(client, { workspaceId, userId }, { ...window(workspaceId), ...filters }, resolveExpectedOwnership);
 
   it("settles exactly once into the journal, repriced for the used quantity, in the frozen periods", async () => {
     const ids = await setup("enforce", 1000);
@@ -595,6 +596,102 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       expect(await a.creditFacility.count({ where: { payerAccountId: ids.payerAccountId } })).toBe(0);
     });
 
+    it("checks frozen ownership without exposing the payer or grant, including before settlement", async () => {
+      const ids = await setup("shadow", 0), { workspaceId, payerAccountId, grantId, bindingId } = ids;
+      const operationRef = "ref:document";
+      const expected = { workspaceId, operationRef, payerAccountId, grantId };
+      const { reservationId } = await held(ids, "document", 1);
+      const reader = singleConnection();
+      try {
+        await reader.$executeRaw`SET SESSION TRANSACTION READ ONLY`;
+        const check = (resolve: BillingOwnershipResolver) => list(workspaceId, { operationRef }, owner, reader, resolve);
+        const original = await list(workspaceId, { operationRef }, owner, reader);
+        const verified = await check(key => {
+          expect(key).toEqual({ workspaceId, operationRef, reservationId, reservedAt: lateNov.toISOString(), dayKey: "2026-11-30" });
+          return expected;
+        });
+        expect(verified.rows).toEqual([{ ...original.rows[0], ownershipStatus: "match" }]);
+        expect(verified.rows[0]).toMatchObject({ state: "held", charge: null, funds: [], evidenceStatus: "none" });
+        for (const id of [payerAccountId, grantId, bindingId]) expect(JSON.stringify(verified)).not.toContain(id);
+        for (const wrong of [{ payerAccountId: "other-payer" }, { grantId: "other-grant" }]) {
+          expect((await check(() => ({ ...expected, ...wrong }))).rows).toEqual([{ ...original.rows[0], ownershipStatus: "mismatch" }]);
+        }
+        for (const missing of [null, undefined, { ...expected, grantId: "" }, { ...expected, payerAccountId: " " },
+          { ...expected, workspaceId: "other-workspace" }, { ...expected, operationRef: "ref:Document" }]) {
+          expect((await check(() => missing)).rows).toEqual([{ ...original.rows[0], ownershipStatus: "insufficient" }]);
+        }
+        expect(await reconcile(workspaceId, {}, owner, reader, () => { throw new Error("history unavailable"); }))
+          .toEqual(rejected("query_failed"));
+        expect((await check(() => expected)).rows).toEqual(verified.rows);
+        await settle(reservationId, "settle:document", "1");
+        expect((await check(() => expected)).rows).toMatchObject([{
+          state: "settled", ownershipStatus: "match", charge: { fundsTransactionId: null }, funds: [], evidenceStatus: "none",
+        }]);
+      } finally { await reader.$disconnect(); }
+    });
+
+    it.each([
+      ["enforce", "none", "posted"],
+      ["enforce", "charge key", "mismatch"],
+      ["enforce", "charge evidence", "mismatch"],
+      ["enforce", "journal evidence", "mismatch"],
+      ["shadow", "charge key", "mismatch"],
+      ["shadow", "charge evidence", "mismatch"],
+      ["shadow", "padded reservation link", "mismatch"],
+    ] as const)("checks settlement proof in %s with conflict: %s", async (billingMode, conflict, status) => {
+      const ids = await setup(billingMode, billingMode === "enforce" ? 100 : 0);
+      const { workspaceId, payerAccountId, grantId } = ids;
+      const { reservationId, priceContentHash } = await held(ids, "proof", 1);
+      const resolutionKey = "idem:proof-resolution", evidenceRef = "proof:accepted";
+      // Insert synthetic history directly: keep the links and balanced amounts intact, vary just one proof.
+      const payment = billingMode === "shadow" ? null : await a.fundsTransaction.create({ data: {
+        kind: "charge", operationKey: `charge:${reservationId}`, payerAccountId, createdBy: "synthetic",
+        evidenceRef: conflict === "journal evidence" ? "proof:other" : evidenceRef, contentHash: "0".repeat(64),
+        entries: { create: [
+          { payerAccountId, lineNo: 1, account: "customer_wallet_available", direction: "debit", amountFen: fen(100) },
+          { payerAccountId, lineNo: 2, account: "charge_revenue", direction: "credit", amountFen: fen(100) },
+        ] },
+      } });
+      await a.billingCharge.create({ data: {
+        reservationId: conflict === "padded reservation link" ? reservationId + " " : reservationId,
+        payerAccountId, grantId, operationRef: "ref:proof", billingMode, fundsTransactionId: payment?.id ?? null,
+        idempotencyKey: conflict === "charge key" ? resolutionKey + " " : resolutionKey,
+        evidenceRef: conflict === "charge evidence" ? "proof:Accepted" : evidenceRef,
+        priceVersionId: priceId, priceContentHash, quantity: fen(1), chargeFen: fen(100), capFen: fen(100),
+        dayKey: "2026-11-30", monthKey: "2026-11", createdBy: "synthetic",
+      } });
+      if (conflict === "padded reservation link") {
+        expect((await list(workspaceId)).rows).toMatchObject([{ reservationId, state: "held", evidenceStatus: status, charge: null }]);
+        return;
+      }
+      await a.billingReservation.update({ where: { id: reservationId }, data: {
+        state: "settled", resolutionKey, resolutionEvidenceRef: evidenceRef, resolvedBy: "synthetic",
+        resolvedAt: earlyDec, version: { increment: 1 },
+      } });
+      const { rows } = await list(workspaceId);
+      expect(rows).toMatchObject([{ reservationId, evidenceStatus: status }]);
+      expect(JSON.stringify(rows)).not.toMatch(/resolution|evidenceRef|idempotency|proof:accepted|proof:other/i);
+    });
+
+    it("flags space-padded settlement keys without attributing their transactions to the reservation", async () => {
+      const ids = await setup("shadow", 0);
+      const clean = await held(ids, "clean", 1);
+      for (const [kind, prefix] of [
+        ["charge", "charge:"], ["credit_draw", "credit-draw:reservation:"], ["overdraft_draw", "overdraft-draw:reservation:"],
+      ] as const) {
+        const { reservationId } = await held(ids, kind, 1);
+        await a.fundsTransaction.create({ data: {
+          kind, operationKey: prefix + reservationId + "  ", payerAccountId: ids.payerAccountId, createdBy: "synthetic",
+          evidenceRef: "proof:unexpected", contentHash: "0".repeat(64),
+        } });
+      }
+      const { rows } = await list(ids.workspaceId);
+      expect(rows).toHaveLength(4);
+      for (const row of rows) expect(row).toMatchObject({
+        state: "held", evidenceStatus: row.reservationId === clean.reservationId ? "none" : "mismatch", charge: null, funds: [],
+      });
+    });
+
     it("checks real journal lines for all three settlement keys, independent of nullable charge links", async () => {
       const ids = await setup("shadow", 0), { workspaceId, payerAccountId } = ids;
       const shadow = await held(ids, "shadow", 1);
@@ -644,6 +741,10 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
         { entryId: expect.any(String), account: "overdraft_receivable", direction: "debit", amountFen: "100" },
       ] }]);
       expect(JSON.stringify(rows)).not.toMatch(/balance|headroom|payer|subject-resv|evidenceRef|idempotency|topup|userId|createdBy/i);
+      const verified = await list(ids.workspaceId, { limit: 1 }, owner, a, () => ({
+        workspaceId: ids.workspaceId, operationRef: "ref:posted", payerAccountId: ids.payerAccountId, grantId: "wrong-grant",
+      }));
+      expect(verified.rows).toEqual([{ ...rows[0], ownershipStatus: "mismatch" }]);
     });
 
     it("returns a timeout on pool exhaustion, then recovers the same query without replaying a write", async () => {
@@ -677,7 +778,28 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       const rows = [...one.rows, ...two.rows, ...three.rows];
       expect(rows.map(r => r.reservationId)).toEqual([original, duplicate, third].map(r => r.reservationId).sort().reverse());
       expect(rows.filter(r => r.operationRef === "ref:repeat").map(r => r.operationCount)).toEqual([2, 2]);
-      expect((await list(workspaceId, { operationRef: "ref:repeat" })).rows).toHaveLength(2);
+      const operationRef = "ref:repeat";
+      const history = new Map([
+        [original.reservationId, { workspaceId, operationRef, payerAccountId: first.payerAccountId, grantId: first.grantId }],
+        [duplicate.reservationId, { workspaceId, operationRef, payerAccountId: second.payerAccountId, grantId: second.grantId }],
+      ]);
+      const seen: string[] = [];
+      const lookup: BillingOwnershipResolver = key => {
+        seen.push(key.reservationId);
+        return history.get(key.reservationId);
+      };
+      const exact = { operationRef, limit: 1 };
+      const start = await list(workspaceId, exact, owner, a, lookup);
+      expect(seen).toEqual([start.rows[0].reservationId]); // never consult the lookahead
+      const end = await list(workspaceId, { ...exact, cursor: start.nextCursor! }, owner, a, lookup);
+      expect(end.nextCursor).toBeNull();
+      expect(seen).toEqual(rows.filter(r => r.operationRef === operationRef).map(r => r.reservationId));
+      expect([...start.rows, ...end.rows]).toMatchObject([
+        { operationCount: 2, ownershipStatus: "match" }, { operationCount: 2, ownershipStatus: "match" },
+      ]);
+      const currentOnly = await list(workspaceId, { operationRef }, owner, a, () => history.get(duplicate.reservationId));
+      expect(currentOnly.rows.find(r => r.reservationId === original.reservationId)?.ownershipStatus).toBe("mismatch");
+      expect(currentOnly.rows.find(r => r.reservationId === duplicate.reservationId)?.ownershipStatus).toBe("match");
       expect((await list(workspaceId, { operationRef: "ref:sibling" })).rows).toEqual([]);
       for (const filters of [{ cursor: cursor + "x" }, { cursor, toDay: "2026-12-01" }, { cursor, operationRef: "ref:repeat" },
         { cursor, limit: 2 }]) expect(await reconcile(workspaceId, { limit: 1, ...filters })).toEqual(rejected("request_invalid"));
@@ -731,24 +853,31 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       await held({ ...ids, workspaceId: sibling }, "theirs", 1);
       const membership = { id: `reader-${run}`, workspaceId, userId: checker };
       const denied = rejected("reconciliation_forbidden");
-      expect(await reconcile(workspaceId, {}, checker)).toEqual(denied);
+      const seen: string[] = [];
+      const lookup: BillingOwnershipResolver = key => {
+        seen.push(key.operationRef);
+        return { workspaceId, operationRef: key.operationRef, payerAccountId: ids.payerAccountId, grantId: ids.grantId };
+      };
+      expect(await reconcile(workspaceId, {}, checker, a, lookup)).toEqual(denied);
       await a.membership.create({ data: { ...membership, role: "BILLING_ADMIN" } });
       const page = await list(workspaceId, { limit: 1 }, checker);
       expect(page.rows[0].workspaceId).toBe(workspaceId);
-      expect(await reconcile(workspaceId, { operationRef: "ref:theirs" }, checker)).toMatchObject({ ok: true, rows: [] });
-      expect(await reconcile(workspaceId, { workspaceId: sibling }, checker)).toEqual(denied);
-      expect(await reconcile(sibling, {}, checker)).toEqual(denied);
+      expect(await reconcile(workspaceId, { operationRef: "ref:theirs" }, checker, a, lookup)).toMatchObject({ ok: true, rows: [] });
+      expect(await reconcile(workspaceId, { workspaceId: sibling }, checker, a, lookup)).toEqual(denied);
+      expect(await reconcile(sibling, {}, checker, a, lookup)).toEqual(denied);
       expect(await reconcile(workspaceId, {}, checker.toUpperCase())).toEqual(denied);
       expect(await reconcile(workspaceId.toUpperCase(), {}, checker)).toEqual(denied);
-      const next = () => reconcile(workspaceId, { limit: 1, cursor: page.nextCursor! }, checker);
+      const next = () => reconcile(workspaceId, { limit: 1, cursor: page.nextCursor! }, checker, a, lookup);
       for (const change of [{ role: "ADMIN" }, { role: "MEMBER" }, { accessScope: "restricted" }, { status: "INACTIVE" }] as const) {
         await a.membership.update({ where: { id: membership.id }, data: { role: "BILLING_ADMIN", accessScope: null, status: "ACTIVE", ...change } });
         expect(await next()).toEqual(denied);
       }
+      expect(seen).toEqual([]);
       await a.membership.update({ where: { id: membership.id }, data: { status: "ACTIVE" } });
-      expect(await next()).toMatchObject({ ok: true, nextCursor: null });
+      expect(await next()).toMatchObject({ ok: true, nextCursor: null, rows: [{ ownershipStatus: "match" }] });
       await a.workspace.update({ where: { id: workspaceId }, data: { status: "SUSPENDED" } });
       expect(await next()).toEqual(denied);
+      expect(seen).toEqual([page.rows[0].operationRef === "ref:mine" ? "ref:mine-again" : "ref:mine"]);
     });
   });
 
