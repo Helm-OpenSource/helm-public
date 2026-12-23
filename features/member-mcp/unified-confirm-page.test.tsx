@@ -142,6 +142,7 @@ describe("unified terminal sign-in confirmation page", () => {
     const receipt = "hur_" + "R".repeat(43) + "&state=" + "C".repeat(43);
     for (const redirectUri of [`https://elsewhere.example.test/callback?receipt=${receipt}`,
       `http://127.0.0.1:53682/callback?receipt=${receipt}&next=x`, `http://localhost:53682/callback?receipt=${receipt}`,
+      `http://[::1]:53682/callback?receipt=${receipt}`,
       `http://127.0.0.1:1023/callback?receipt=${receipt}`, `http://127.0.0.1:70000/callback?receipt=${receipt}`,
       // Without the state, or with a short one.
       `http://127.0.0.1:53682/callback?receipt=hur_${"R".repeat(43)}`, `http://127.0.0.1:53682/callback?receipt=hur_${"R".repeat(43)}&state=short`]) {

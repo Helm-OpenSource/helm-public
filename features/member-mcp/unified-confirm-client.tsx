@@ -30,7 +30,7 @@ const messages: Record<string, string> = {
 const ENDPOINT = "/api/settings/ai-device/unified";
 // The server builds the address from the loopback callback and the code
 // challenge the terminal registered; the page follows nothing else.
-const LOOPBACK_RECEIPT = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}&state=[A-Za-z0-9_-]{43}$/;
+const LOOPBACK_RECEIPT = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}&state=[A-Za-z0-9_-]{43}$/;
 // The same port range the server accepts for the callback (unified-contract.ts).
 function loopbackReceipt(value: unknown): value is string {
   const port = typeof value === "string" ? LOOPBACK_RECEIPT.exec(value)?.[1] : undefined;
