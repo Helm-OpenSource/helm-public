@@ -4,15 +4,13 @@ import { Button } from "@/components/ui/button";
 import { db } from "@/lib/db";
 import { listPriceOperations, type PriceOperationView } from "@/lib/billing/platform/price-page";
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
-import { pricePageEnglish, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
+import { pricePageEnglish, pricePageMetadata, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
 import { priceCopy } from "@/features/billing/price-approvals/copy";
-import { beijingText } from "@/features/billing/price-approvals/format";
+import { beijingText, priceWindowTooLong } from "@/features/billing/price-approvals/format";
 import { PRICE_LIST_PATH, PriceNotice, PriceShell, PriceStatePill, priceText, windowText } from "@/features/billing/price-approvals/price-approval-views";
 
 export const dynamic = "force-dynamic";
-export async function generateMetadata() {
-  return { title: `${priceCopy(await pricePageEnglish()).title} | Helm`, robots: { index: false, follow: false }, referrer: "no-referrer" as const };
-}
+export const generateMetadata = () => pricePageMetadata(english => priceCopy(english).title);
 
 // Approved-price list: pending first, then the latest decided. No navigation entry links here in the first release; the gate
 // (off by default) and the reserved workspace both answer 404 otherwise.
@@ -63,7 +61,8 @@ function OperationTable({ english, viewerId, title, rows, now, empty, pending = 
             const request = row.intact ? row.request : null;
             const flags = [row.mine && copy.flags.mine, !row.intact && copy.flags.broken,
               request && request.effectiveUntil === null && copy.flags.noEnd,
-              request && Date.parse(request.effectiveFrom) <= now && copy.flags.passed].filter(Boolean) as string[];
+              request && Date.parse(request.effectiveFrom) <= now && copy.flags.passed,
+              request && priceWindowTooLong(request) && copy.flags.tooFar].filter(Boolean) as string[];
             return <tr key={row.id} className="border-t border-[color:var(--border)] align-top" data-testid={`price-row-${row.id}`}>
               <td className="px-4 py-3"><Link href={`${PRICE_LIST_PATH}/${encodeURIComponent(row.id)}`}
                 className="font-semibold text-[color:var(--accent)] underline-offset-4 hover:underline">{request?.productCode ?? l.open}</Link></td>

@@ -14,7 +14,7 @@ vi.mock("@/components/shared/public-locale-switcher", () => ({ PublicLocaleSwitc
 vi.mock("@/components/shared/theme-toggle", () => ({ ThemeToggle: () => null }));
 vi.mock("@/lib/billing/platform/price-page-runtime", () => ({
   pricePageViewer: async () => state.viewer, pricePageEnglish: async () => state.english, pricePageIsChecker: async () => state.checker,
-  pricePageNow: async () => Date.now(),
+  pricePageNow: async () => Date.now(), pricePageMetadata: async () => ({}),
 }));
 vi.mock("@/lib/billing/platform/price-page", () => ({
   listPriceOperations: async () => { if (state.error) throw state.error; return state.list; },
@@ -33,7 +33,7 @@ const request = (extra: object = {}) => ({ kind: "price_publish", productCode: "
   effectiveFrom: iso(10), effectiveUntil: iso(40), approvalRef: "pricing-basis:synthetic", priceLabel: "approved_billing_price", ...extra });
 const operation = (extra: object = {}) => ({ id: "op-1", state: "drafted", channel: "page", mine: false, draftedByUserId: "u-maker",
   reviewedByUserId: null, reviewEvidenceRef: null, rejectReason: null, reviewedAt: null, createdAt: iso(-1), contentHash: "a".repeat(64),
-  intact: true, request: request(), examples: [{ quantity: "1", chargeFen: "13" }, { quantity: "60", chargeFen: "750" }], ...extra });
+  intact: true, request: request(), examples: [{ quantity: "1", chargeFen: "13" }, { quantity: "60", chargeFen: "750" }], firstPrice: false, ...extra });
 const listOf = (operations: object[], roles = { maker: true, checker: true }) => ({ roles, operations, products: [
   { productCode: "synthetic.call", billingEventRef: "event:synthetic-call", meterUnit: "minute", supported: true, nextVersion: 3,
     latest: { version: 2, unitPriceFenNumerator: "9", unitPriceDenominator: "1", effectiveFrom: iso(1), effectiveUntil: iso(20) },
@@ -146,6 +146,24 @@ describe("approved-price detail page", () => {
     expect(page).toContain("页面内容和系统记录对不上");
     for (const hidden of ["25/2", "12.5", "pricing-basis:synthetic", "synthetic.call 第 2 版", "最晚批准时间"]) expect(page).not.toContain(hidden);
     expect(page).not.toContain('data-testid="price-decision-panel"');
+  });
+
+  it("points out a product's first price while it is pending, and refuses to offer approval beyond three years", async () => {
+    state.read = operation();
+    expect(await detail()).not.toContain('data-testid="price-first"');
+    state.read = operation({ firstPrice: true });
+    expect(await detail()).toContain("这是该产品的首个正式价");
+    state.read = operation({ firstPrice: true, state: "applied", reviewedByUserId: "u-checker" });
+    expect(await detail()).not.toContain('data-testid="price-first"');
+    state.read = operation({ request: request({ effectiveUntil: iso(10 + 3 * 366) }) });
+    expect(await detail()).toContain('data-testid="price-approve"');
+    state.read = operation({ request: request({ effectiveUntil: iso(11 + 3 * 366) }) });
+    const page = await detail();
+    expect(page).toContain("有效期超过 3 年，不能批准");
+    expect(page).not.toContain('data-testid="price-approve"');
+    expect(page).toMatch(/<option value="wrong_dates" selected/);
+    state.list = listOf([operation({ request: request({ effectiveUntil: iso(11 + 3 * 366) }) })]);
+    expect(await html(ListPage())).toContain("有效期超过 3 年，只能驳回");
   });
 
   it("says when someone else decided it, with the reject reason", async () => {

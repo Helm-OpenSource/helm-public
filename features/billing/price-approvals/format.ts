@@ -30,6 +30,9 @@ export function beijingText(iso: string | null | undefined) {
 
 /** Same bound as the service (3 x 366 days): an approved window can be neither shortened nor withdrawn. */
 export const MAX_PRICE_WINDOW_MS = 3 * 366 * DAY_MS;
+export function priceWindowTooLong(price: { effectiveFrom: string; effectiveUntil: string | null }) {
+  return price.effectiveUntil !== null && Date.parse(price.effectiveUntil) - Date.parse(price.effectiveFrom) > MAX_PRICE_WINDOW_MS;
+}
 
 /** Whole fen as yuan with two decimals. */
 export function yuanTextOfFen(fen: string) {

@@ -63,6 +63,12 @@ export async function pricePageViewer(): Promise<PricePageSession | null> {
   return session?.reserved ? session : null;
 }
 
+/** Page metadata. The title names the feature, so it is set only for a viewer who gets the page and not on the 404. */
+export async function pricePageMetadata(title: (english: boolean) => string) {
+  const hidden = { robots: { index: false, follow: false }, referrer: "no-referrer" as const };
+  return (await pricePageViewer()) ? { title: `${title(await pricePageEnglish())} | Helm`, ...hidden } : hidden;
+}
+
 /** Whether the viewer holds an active checker grant (only to decide which controls to show; the service decides again). */
 export function pricePageIsChecker(userId: string) {
   return db.$transaction(async tx => !!(await findPlatformFinanceActorInTransaction(tx, userId, ["checker"])));

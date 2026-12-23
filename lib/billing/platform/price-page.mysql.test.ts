@@ -232,7 +232,7 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     const code = await approvedProduct();
     const { operation } = await submit(maker, submission(code));
     const detail = await readPriceOperation(a, { actorUserId: checker, operationId: operation.id });
-    expect(detail).toMatchObject({ intact: true, mine: false, contentHash: operation.contentHash,
+    expect(detail).toMatchObject({ intact: true, mine: false, contentHash: operation.contentHash, firstPrice: false,
       examples: [{ quantity: "1", chargeFen: "13" }, { quantity: "60", chargeFen: "750" }, { quantity: "3600", chargeFen: "45000" }] });
     const reauthenticate = verified();
     const approved = await decide(checker, operation.id, detail.contentHash, { reauthenticate });
@@ -353,11 +353,14 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     // A product's first price is only drafted by the operator path, but a checker may approve it here, with a reauthentication.
     const firstCode = product();
     const first = await operatorDraft(operatorPrice(firstCode, 1, midnight(1), midnight(4)));
+    const firstPrice = async () => (await readPriceOperation(a, { actorUserId: checker, operationId: first.operation.id })).firstPrice;
+    expect(await firstPrice()).toBe(true);
     const reauthenticated = verified();
     await expect(decide(checker, first.operation.id, first.operation.contentHash, { reauthenticate: reauthenticated }))
       .resolves.toMatchObject({ operation: { state: "applied" } });
     expect(reauthenticated).toHaveBeenCalledTimes(1);
     expect(await versions(firstCode)).toBe(1);
+    expect(await firstPrice()).toBe(true); // its own approved version is not an earlier one
 
     const other = await approvedProduct();
     const page = (await submit(maker, submission(other))).operation;

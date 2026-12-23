@@ -10,7 +10,6 @@ const zh = {
   eyebrow: "内部 · 正式价",
   back: "返回列表",
   newPrice: "提交新价格",
-  loading: "正在加载…",
   loadError: "页面没有加载出来，请稍后刷新。",
   noAccess: "你的账号没有提交或审批正式价的权限。需要权限请联系负责人。",
   you: "你",
@@ -37,6 +36,7 @@ const zh = {
   flags: {
     noEnd: "没有结束时间，只能驳回",
     passed: "已过生效时间，只能驳回",
+    tooFar: "有效期超过 3 年，只能驳回",
     mine: "你提交的",
     broken: "内容校验不一致，不能批准",
   },
@@ -54,7 +54,6 @@ const zh = {
     productHint: "按产品编码选，后面是当前在用的单价。",
     current: "当前在用",
     noCurrent: "当前没有生效中的价格",
-    unsupported: "暂不支持在页面发价",
     hasPending: "已有待审批",
     version: "版本号",
     versionValue: "系统自动编为第 {n} 版",
@@ -112,6 +111,8 @@ const zh = {
     broken: "页面内容和系统记录对不上，不能批准。请联系运维。",
     noEnd: "这条价格没有结束时间，本页只能驳回。",
     passed: "已过生效时间，不能批准，请驳回后重新提交。",
+    tooFar: "有效期超过 3 年，不能批准，请驳回后重新提交。",
+    first: "这是该产品的首个正式价。之前没有可以对照的正式价，请逐项核对产品、计费单位、计费事件和单价。",
   },
   approve: {
     title: "批准",
@@ -139,7 +140,7 @@ const zh = {
     missing_end_date: "没有结束时间",
     other: "其他原因",
   },
-  unconfirmed: "网络中断，结果未确认，正在核对…",
+  unconfirmed: "结果未确认，正在核对…",
   stillPending: "核对完成：这条价格仍待审批，可以重试。",
   checkFailed: "核对没有完成，请刷新页面查看最新状态。",
 };
@@ -150,7 +151,6 @@ const en: typeof zh = {
   eyebrow: "Internal · approved prices",
   back: "Back to list",
   newPrice: "Submit a new price",
-  loading: "Loading…",
   loadError: "The page did not load. Refresh in a moment.",
   noAccess: "Your account cannot submit or review approved prices. Ask the owner for access.",
   you: "You",
@@ -177,6 +177,7 @@ const en: typeof zh = {
   flags: {
     noEnd: "No end time: reject only",
     passed: "Start time passed: reject only",
+    tooFar: "Longer than 3 years: reject only",
     mine: "Submitted by you",
     broken: "Content check failed: cannot approve",
   },
@@ -194,7 +195,6 @@ const en: typeof zh = {
     productHint: "Pick by product code; the current unit price follows it.",
     current: "Current",
     noCurrent: "No price in effect now",
-    unsupported: "Not supported on this page",
     hasPending: "Already pending",
     version: "Version",
     versionValue: "Numbered version {n} by the system",
@@ -252,6 +252,8 @@ const en: typeof zh = {
     broken: "What this page shows does not match the stored record, so it cannot be approved. Contact operations.",
     noEnd: "This price has no end time. On this page it can only be rejected.",
     passed: "The start time has passed, so it cannot be approved. Reject it and submit again.",
+    tooFar: "The validity is longer than 3 years, so it cannot be approved. Reject it and submit again.",
+    first: "This is the product's first approved price. There is no earlier one to compare with: check the product, meter unit, billing event and unit price one by one.",
   },
   approve: {
     title: "Approve",
@@ -280,7 +282,7 @@ const en: typeof zh = {
     missing_end_date: "No end time",
     other: "Other reason",
   },
-  unconfirmed: "The network dropped and the result is unconfirmed. Checking…",
+  unconfirmed: "The result is unconfirmed. Checking…",
   stillPending: "Checked: this price is still pending review. You can try again.",
   checkFailed: "The check did not finish. Refresh the page for the latest status.",
 };
@@ -299,6 +301,7 @@ export const PRICE_BOUNDARY: BoundaryBarCopyInput = {
 const INPUT = { zh: "填写内容有误，请检查单价、日期和定价依据编号。", en: "Something in the form is wrong. Check the price, the dates and the pricing basis reference." };
 const NEWER = { zh: "这个产品已有更新的价格版本。请刷新；待审批的请驳回后重新提交。",
   en: "This product already has a newer price version. Refresh; reject a pending one and submit again." };
+const BUSY = { zh: "系统繁忙，请重试。", en: "The system is busy. Try again." };
 const FALLBACK = { zh: "操作没有完成，请稍后再试。", en: "The action did not finish. Try again in a moment." };
 const ERRORS: Record<string, { zh: string; en: string }> = {
   price_page_input_invalid: INPUT, platform_operation_input_invalid: INPUT, price_input_invalid: INPUT,
@@ -314,7 +317,7 @@ const ERRORS: Record<string, { zh: string; en: string }> = {
     en: "This product has no approved price yet. Operations enter a product's first price." },
   platform_operation_not_pending: { zh: "这条记录已由其他同事处理，请刷新查看。", en: "Another colleague has already decided this record. Refresh to see it." },
   platform_operation_conflict: { zh: "内容和第一次提交的不一致，请刷新后查看。", en: "This differs from the first submission. Refresh and check." },
-  platform_write_conflict: { zh: "系统繁忙，请重试。", en: "The system is busy. Try again." },
+  platform_write_conflict: BUSY, billing_write_conflict: BUSY,
   price_page_pending_exists: { zh: "这个产品的这个版本已有一条待审批的草稿，请等审批结果。如果列表里看不到，可能是运维用命令行录入的试算价，请联系运维处理。",
     en: "This product version already has a draft pending review. If the list does not show it, it may be a planning estimate entered by operations on the command line; ask operations." },
   price_page_version_stale: NEWER, price_version_conflict: NEWER, price_version_sequence_invalid: NEWER,

@@ -171,7 +171,8 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 ## Approved-price page / 正式价提交与审批页
 
 商务在页面上给已有正式价的产品提交新版本，另一位有审批权限的人核对后批准或驳回。批准后不能撤销；「已批准」只表示价格版本已入库，
-不等于已经开始按新价扣费。首个正式价仍由运维用上面的命令录入；运维录入的草稿也可以在页面上批准或驳回。
+不等于已经开始按新价扣费。首个正式价仍由运维用上面的命令录入；运维录入的草稿也可以在页面上批准或驳回。如果草稿是产品的首个正式价，详情页会
+单独提示审批人：没有以前的正式价可以对照，要逐项核对。
 
 - **Gate**: `HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED` (capability `billing_platform_price_page`, off by default) and
   `HELM_FINANCIAL_ACTIONS_ENABLED`. Closed, signed out, or a session on any workspace other than the reserved one: every page and
@@ -207,7 +208,7 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 | 401 | `reauthentication_required` (not a password session) |
 | 403 | `platform_operation_forbidden`, `platform_operation_self_review_forbidden` |
 | 404 | bare (gate, origin, session, workspace); `platform_operation_unavailable` (no such approved-price record) |
-| 409 | `price_page_product_unavailable`, `price_page_pending_exists`, `price_page_version_stale`, `price_page_until_required`, `price_page_content_mismatch`, `platform_operation_not_pending`, `platform_operation_conflict`, `platform_write_conflict`, `price_version_conflict`, `price_version_sequence_invalid`, `price_window_overlap`, `price_meter_mismatch`, `price_version_not_effective`, `price_effective_time_passed` |
+| 409 | `price_page_product_unavailable`, `price_page_pending_exists`, `price_page_version_stale`, `price_page_until_required`, `price_page_content_mismatch`, `billing_write_conflict`, `platform_operation_not_pending`, `platform_operation_conflict`, `platform_write_conflict`, `price_version_conflict`, `price_version_sequence_invalid`, `price_window_overlap`, `price_meter_mismatch`, `price_version_not_effective`, `price_effective_time_passed` |
 | 422 | `price_page_meter_unsupported`, `price_page_effective_until_too_far` |
 | 429 | `rate_limited` (with `Retry-After`) |
 | 503 | `price_page_unavailable` (anything else; one fixed log line) |

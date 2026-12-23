@@ -2,15 +2,13 @@ import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { listPriceOperations } from "@/lib/billing/platform/price-page";
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
-import { pricePageEnglish, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
+import { pricePageEnglish, pricePageMetadata, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
 import { priceCopy } from "@/features/billing/price-approvals/copy";
 import { PriceNotice, PriceShell, priceText } from "@/features/billing/price-approvals/price-approval-views";
 import { PriceSubmitPanel, type PriceSubmitProduct } from "@/features/billing/price-approvals/price-submit-panel";
 
 export const dynamic = "force-dynamic";
-export async function generateMetadata() {
-  return { title: `${priceCopy(await pricePageEnglish()).submit.title} | Helm`, robots: { index: false, follow: false }, referrer: "no-referrer" as const };
-}
+export const generateMetadata = () => pricePageMetadata(english => priceCopy(english).submit.title);
 
 // Submission form for a maker. Only products with an approved price whose meter unit the page converts are offered; a product
 // with a pending price is shown but cannot be chosen. The server re-derives and re-checks everything on submit.

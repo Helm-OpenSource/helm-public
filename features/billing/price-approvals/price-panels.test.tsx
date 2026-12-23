@@ -107,6 +107,16 @@ describe("price submit panel", () => {
     expect(button(view, "提交审批")?.hasAttribute("disabled")).toBe(true);
   });
 
+  it("spells the English preview with its unit, and keeps the end date's picker at or after a chosen start", async () => {
+    const view = await render(<PriceSubmitPanel english products={PRODUCTS} nowMs={NOW} />);
+    await type(view.querySelector("#price-fen"), "12.5");
+    expect(view.querySelector('[data-testid="price-preview"]')!.textContent).toContain("5/24 fen per second");
+    expect(view.querySelector("#price-until")!.getAttribute("min")).toBe("2030-03-11");
+    await click(view.querySelector('input[value="date"]'));
+    await type(view.querySelector("#price-from-date"), "2030-05-01");
+    expect(view.querySelector("#price-until")!.getAttribute("min")).toBe("2030-05-01");
+  });
+
   it("says when no product can take a new price", async () => {
     const view = await render(<PriceSubmitPanel english products={[]} nowMs={NOW} />);
     expect(view.textContent).toContain("Operations enter a product's first price.");
@@ -170,6 +180,37 @@ describe("price decision panel", () => {
     decided = true;
     await approveWith();
     expect(router.refresh).toHaveBeenCalled();
+  });
+
+  it("re-reads the record when the server fails after an approval, since the price may already be stored", async () => {
+    const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
+    let answer = () => json({ id: "op-1", state: "applied" });
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => init?.method === "POST"
+      ? json({ error: { code: "price_page_unavailable" } }, 503) : answer()));
+    await type(view.querySelector("#price-password"), "synthetic-pass");
+    await click(view.querySelector('input[type="checkbox"]'));
+    await click(button(view, "批准"));
+    expect(router.refresh).toHaveBeenCalledTimes(1);
+    expect(view.textContent).not.toContain("操作没有完成");
+    answer = () => json({ error: { code: "price_page_unavailable" } }, 503);
+    await type(view.querySelector("#price-password"), "synthetic-pass");
+    await click(button(view, "批准"));
+    expect(view.textContent).toContain("核对没有完成，请刷新页面查看最新状态。");
+    expect(router.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads an outdated page, which then offers rejection with that reason", async () => {
+    const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
+    for (const code of ["price_effective_time_passed", "price_page_until_required", "price_page_effective_until_too_far", "price_page_content_mismatch"]) {
+      router.refresh.mockReset();
+      vi.stubGlobal("fetch", vi.fn(async () => json({ error: { code } }, 409)));
+      await type(view.querySelector("#price-password"), "synthetic-pass");
+      if (!(view.querySelector('input[type="checkbox"]') as HTMLInputElement).checked) await click(view.querySelector('input[type="checkbox"]'));
+      await click(button(view, "批准"));
+      expect(router.refresh, code).toHaveBeenCalledTimes(1);
+    }
+    await act(async () => root!.render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly="effective_time_passed" />));
+    expect((view.querySelector("#price-reason") as HTMLSelectElement).value).toBe("effective_time_passed");
   });
 
   it("rejects with a fixed reason and no password, and offers only rejection when approval is impossible", async () => {

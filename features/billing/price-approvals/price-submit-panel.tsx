@@ -55,9 +55,9 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
   async function submit() {
     if (!ready || !body || inFlight.current) return;
     inFlight.current = true; setBusy(true); setMessage("");
-    const key = JSON.stringify(body);
-    if (!attempt.current || attempt.current.key !== key) attempt.current = { key, id: crypto.randomUUID() };
     try {
+      const key = JSON.stringify(body);
+      if (!attempt.current || attempt.current.key !== key) attempt.current = { key, id: crypto.randomUUID() };
       const response = await fetch(ENDPOINT, { method: "POST", cache: "no-store", headers: { "content-type": "application/json" },
         body: JSON.stringify({ ...body, clientRequestId: attempt.current.id }) });
       const answer = await response.json().catch(() => null);
@@ -110,7 +110,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
     </fieldset>
     <div className="space-y-1">
       <label className="block text-sm font-medium" htmlFor="price-until">{t.until}</label>
-      <Input id="price-until" type="date" className="w-auto" min={tomorrow} value={form.untilDate} onChange={set("untilDate")} />
+      <Input id="price-until" type="date" className="w-auto" min={!following && form.fromDate > tomorrow ? form.fromDate : tomorrow} value={form.untilDate} onChange={set("untilDate")} />
       <p className="text-xs text-[color:var(--muted-foreground)]">{problems.until ? t.untilInvalid : problems.tooFar ? t.untilTooFar : t.untilHint}</p>
     </div>
     <div className="space-y-1">
@@ -121,7 +121,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
     <section className="space-y-1 rounded-lg border border-[color:var(--border)] bg-[color:var(--surface-subtle)] p-4 text-sm"
       data-testid="price-preview">
       <p className="font-medium">{t.preview}</p>
-      <p>{t.recorded}{colon}{fraction ? `${fraction.unitPriceFenNumerator}/${fraction.unitPriceDenominator} ${english ? "fen per" : "分/"}${unit}` : "—"}</p>
+      <p>{t.recorded}{colon}{fraction ? `${fraction.unitPriceFenNumerator}/${fraction.unitPriceDenominator} ${english ? "fen per " : "分/"}${unit}` : "—"}</p>
       <p>{t.perMinute}{colon}{price && yuan ? `${form.fenPerMinute} ${english ? "fen" : "分"} = ${yuan} ${english ? "yuan" : "元"}` : "—"}</p>
       <p>{t.from}{colon}{from ? `${t.beijing} ${beijingText(from)} · UTC ${from}` : "—"}</p>
       <p>{copy.detail.until}{colon}{until ? `${t.beijing} ${beijingText(until)} · UTC ${until}` : "—"}</p>

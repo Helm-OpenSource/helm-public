@@ -13,6 +13,7 @@ vi.mock("@/lib/auth/session", () => ({
   getCurrentWorkspaceSessionOrNull: async () => state.workspaceSession,
   getCurrentBusinessActionConfirmationSessionOrNull: async () => state.passwordSession,
 }));
+vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined }) }));
 vi.mock("@/lib/db", () => ({ db: { user: { findUnique: async () => (state.passwordSetAt === undefined ? null : { passwordSetAt: state.passwordSetAt }) } } }));
 vi.mock("@/lib/workspace-reserved", () => ({
   isOperationalHelmReservedWorkspace: (ws: { systemKey?: string; status?: string }) => ws.systemKey === "helm_reserved_primary" && ws.status !== "CANCELED",
@@ -24,7 +25,7 @@ vi.mock("@/lib/seat-device/store-authorize", async () => {
   return { SeatDeviceAuthError, verifyDeviceConfirmationPassword: state.verify, devicePasswordProofMatches: state.matches };
 });
 import { SeatDeviceAuthError } from "@/lib/seat-device/store-authorize";
-import { pricePageReauthenticator, resolvePricePageSession } from "./price-page-runtime";
+import { pricePageMetadata, pricePageReauthenticator, pricePageViewer, resolvePricePageSession } from "./price-page-runtime";
 
 const session = { authSessionId: "as-1", userId: "u-checker", workspaceId: "ws-reserved", reserved: true };
 afterEach(() => {
@@ -40,6 +41,24 @@ describe("approved-price page session", () => {
       state.workspaceSession = { authSessionId: "as-1", user: { id: "u-1" }, workspace };
       expect(await resolvePricePageSession()).toEqual({ authSessionId: "as-1", userId: "u-1", workspaceId: "w", reserved });
     }
+  });
+});
+
+describe("approved-price page viewer", () => {
+  it("needs both gates and the reserved workspace, and names the feature in the title only for such a viewer", async () => {
+    const reserved = { authSessionId: "as-1", user: { id: "u-1" }, workspace: { id: "w", systemKey: "helm_reserved_primary", status: "ACTIVE" } };
+    const customer = { ...reserved, workspace: { id: "c", systemKey: null, status: "ACTIVE" } };
+    const cases = [["true", "true", reserved, true], ["false", "true", reserved, false], ["true", "false", reserved, false],
+      ["true", "true", customer, false], ["true", "true", null, false]] as const;
+    for (const [page, financial, workspaceSession, allowed] of cases) {
+      vi.stubEnv("HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED", page); vi.stubEnv("HELM_FINANCIAL_ACTIONS_ENABLED", financial);
+      state.workspaceSession = workspaceSession;
+      expect(!!(await pricePageViewer())).toBe(allowed);
+      const metadata = await pricePageMetadata(() => "Synthetic title");
+      expect(metadata).toMatchObject({ robots: { index: false, follow: false } });
+      expect("title" in metadata).toBe(allowed);
+    }
+    vi.unstubAllEnvs();
   });
 });
 

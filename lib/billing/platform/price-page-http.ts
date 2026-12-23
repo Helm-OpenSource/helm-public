@@ -37,7 +37,7 @@ export const PRICE_PAGE_STATUS: Record<string, number> = {
   price_page_effective_from_invalid: 400, password_invalid: 400, reauthentication_required: 401,
   platform_operation_forbidden: 403, platform_operation_self_review_forbidden: 403, platform_operation_unavailable: 404,
   price_page_product_unavailable: 409, platform_operation_not_pending: 409, platform_operation_conflict: 409,
-  platform_write_conflict: 409, price_page_pending_exists: 409, price_page_version_stale: 409, price_version_conflict: 409,
+  platform_write_conflict: 409, billing_write_conflict: 409, price_page_pending_exists: 409, price_page_version_stale: 409, price_version_conflict: 409,
   price_version_sequence_invalid: 409, price_window_overlap: 409, price_meter_mismatch: 409, price_version_not_effective: 409,
   price_effective_time_passed: 409, price_page_until_required: 409, price_page_content_mismatch: 409,
   price_page_meter_unsupported: 422, price_page_effective_until_too_far: 422, rate_limited: 429 };

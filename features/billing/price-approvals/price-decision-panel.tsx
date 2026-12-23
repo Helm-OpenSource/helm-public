@@ -6,18 +6,23 @@ import { Input } from "@/components/ui/input";
 import { PRICE_REJECT_REASONS, type PriceRejectReason } from "@/lib/billing/platform/price-page-format";
 import { priceCopy, priceErrorText } from "./copy";
 
+/** Refusals that mean the page shows an outdated record: the server page is rendered again. */
+const OUTDATED = new Set(["platform_operation_not_pending", "price_effective_time_passed", "price_page_until_required",
+  "price_page_effective_until_too_far", "price_page_content_mismatch"]);
+
 /**
  * Approve or reject one pending price. Approval needs the acknowledgement and the password typed again; the password is sent once
- * and cleared whatever the answer. A dropped connection re-reads the record: decided means reload, still pending means retry.
- * `rejectOnly` is the page's reason when approval is impossible (no end time, or the start has passed); it preselects that reason.
+ * and cleared whatever the answer. A dropped connection or a server failure may hide a stored decision, so both re-read the record:
+ * decided means reload, still pending means retry. `rejectOnly` is the reject reason the page preselects when approval is impossible.
  */
 export function PriceDecisionPanel({ english, operationId, contentHash, rejectOnly }: { english: boolean; operationId: string;
-  contentHash: string; rejectOnly: "missing_end_date" | "effective_time_passed" | null }) {
+  contentHash: string; rejectOnly: PriceRejectReason | null }) {
   const copy = priceCopy(english);
   const router = useRouter();
   const [ack, setAck] = useState(false);
   const [password, setPassword] = useState("");
-  const [reason, setReason] = useState<PriceRejectReason>(rejectOnly ?? "wrong_price");
+  const [picked, setPicked] = useState<PriceRejectReason | null>(null);
+  const reason = picked ?? rejectOnly ?? "wrong_price"; // a refresh can turn the panel into reject-only
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [message, setMessage] = useState("");
   const inFlight = useRef(false);
@@ -28,7 +33,7 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
     try {
       const response = await fetch(url, { cache: "no-store" });
       const answer = await response.json().catch(() => null);
-      if (!response.ok) { setMessage(priceErrorText(answer?.error, english)); return; }
+      if (!response.ok) { setMessage(response.status >= 500 ? copy.checkFailed : priceErrorText(answer?.error, english)); return; }
       if (answer?.state === "drafted") { setMessage(copy.stillPending); return; }
       router.refresh();
     } catch { setMessage(copy.checkFailed); }
@@ -48,8 +53,9 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
         router.refresh();
         return;
       }
+      if (response.status >= 500) { await recheck(); return; }
       setMessage(priceErrorText(answer?.error, english));
-      if (answer?.error?.code === "platform_operation_not_pending") router.refresh();
+      if (OUTDATED.has(answer?.error?.code)) router.refresh();
     } catch {
       await recheck();
     } finally {
@@ -79,7 +85,7 @@ export function PriceDecisionPanel({ english, operationId, contentHash, rejectOn
       <div className="space-y-1">
         <label className="block text-sm font-medium" htmlFor="price-reason">{copy.reject.reason}</label>
         <select id="price-reason" className="w-full rounded-md border border-[color:var(--border)] bg-[color:var(--surface)] px-3 py-2 text-sm"
-          value={reason} onChange={event => setReason(event.target.value as PriceRejectReason)}>
+          value={reason} onChange={event => setPicked(event.target.value as PriceRejectReason)}>
           {PRICE_REJECT_REASONS.map(code => <option key={code} value={code}>{copy.reasons[code]}</option>)}
         </select>
       </div>

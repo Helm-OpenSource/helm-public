@@ -3,16 +3,14 @@ import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { readPriceOperation } from "@/lib/billing/platform/price-page";
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
-import { pricePageEnglish, pricePageIsChecker, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
+import { pricePageEnglish, pricePageIsChecker, pricePageMetadata, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
 import { priceCopy } from "@/features/billing/price-approvals/copy";
-import { beijingText, perMinuteFen, yuanTextOfFen } from "@/features/billing/price-approvals/format";
+import { beijingText, perMinuteFen, priceWindowTooLong, yuanTextOfFen } from "@/features/billing/price-approvals/format";
 import { PriceNotice, PriceShell, PriceStatePill } from "@/features/billing/price-approvals/price-approval-views";
 import { PriceDecisionPanel } from "@/features/billing/price-approvals/price-decision-panel";
 
 export const dynamic = "force-dynamic";
-export async function generateMetadata() {
-  return { title: `${priceCopy(await pricePageEnglish()).title} | Helm`, robots: { index: false, follow: false }, referrer: "no-referrer" as const };
-}
+export const generateMetadata = () => pricePageMetadata(english => priceCopy(english).title);
 
 // One approved-price operation, shown from the stored row (re-normalized by the service). Approval and rejection controls appear
 // only for a pending, intact record that another person submitted and the viewer holds the checker grant for.
@@ -40,7 +38,9 @@ export default async function PriceOperationPage({ params }: { params: Promise<{
   const request = operation.intact ? operation.request : null;
   const pending = operation.state === "drafted";
   const passed = !!request && Date.parse(request.effectiveFrom) <= now;
-  const rejectOnly = request?.effectiveUntil === null ? "missing_end_date" as const : passed ? "effective_time_passed" as const : null;
+  const tooFar = !!request && priceWindowTooLong(request);
+  const rejectOnly = request?.effectiveUntil === null ? "missing_end_date" as const : passed ? "effective_time_passed" as const
+    : tooFar ? "wrong_dates" as const : null;
   const canDecide = pending && operation.intact && !operation.mine && checker;
   const person = (userId: string | null) => (userId === null ? "—" : userId === viewer.userId ? copy.you : copy.colleague);
   const unit = request ? copy.units[request.meterUnit as keyof typeof copy.units] ?? request.meterUnit : "";
@@ -63,6 +63,8 @@ export default async function PriceOperationPage({ params }: { params: Promise<{
       {passed ? d.passed : d.deadline.replace("{t}", beijingText(request.effectiveFrom) ?? "—")}</PriceNotice>}
     {!operation.intact && <PriceNotice tone="danger" testId="price-broken">{d.broken}</PriceNotice>}
     {pending && request?.effectiveUntil === null && <PriceNotice tone="warning" testId="price-no-end">{d.noEnd}</PriceNotice>}
+    {pending && tooFar && <PriceNotice tone="warning" testId="price-too-far">{d.tooFar}</PriceNotice>}
+    {pending && operation.firstPrice && <PriceNotice tone="warning" testId="price-first">{d.first}</PriceNotice>}
     {!pending && operation.reviewedByUserId !== viewer.userId && <PriceNotice testId="price-handled">{d.handledByOther}</PriceNotice>}
     <dl className="grid gap-x-6 gap-y-3 rounded-2xl border border-[color:var(--border)] bg-[color:var(--surface)] p-5 text-sm sm:grid-cols-[12rem_1fr]">
       {rows.map(([label, value]) => <div key={label} className="contents"><dt className="text-[color:var(--muted-foreground)]">{label}</dt>
