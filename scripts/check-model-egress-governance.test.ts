@@ -47,6 +47,16 @@ describe("model egress governance boundary guard", () => {
     });
   });
 
+  it("rejects a cost currency migration that drops a terminal shape clause", () => {
+    const relative = "prisma/migrations/20261222090000_model_egress_cost_currency/migration.sql";
+    const source = readFileSync(path.join(process.cwd(), relative), "utf8");
+    expect(source).toContain("AND `pricingVersion` IS NOT NULL");
+    withFixture({ [relative]: source.replace("AND `pricingVersion` IS NOT NULL", "") }, (root) => {
+      expect(checkModelEgressGovernance(root)).toContainEqual(expect.objectContaining({
+        rule: "MEG-MIGRATION", file: relative, detail: expect.stringContaining("`pricingVersion` IS NOT NULL") }));
+    });
+  });
+
   it("rejects holding or invoking a governed provider adapter outside the gateway", () => {
     // the reviewer bypass: import a concrete adapter and call invoke()
     // directly with fabricated claim hashes -- no decision, no claim, no

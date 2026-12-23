@@ -128,6 +128,22 @@ const REQUIRED_MIGRATION_TOKENS = [
   "`resolutionSource` IN ('NONE', 'INVOKE', 'RECONCILE')",
 ] as const;
 
+// The later migration that admits CNY receipt costs re-creates two receipt constraints; every other clause of the
+// terminal shape must survive the re-creation.
+const COST_CURRENCY_MIGRATION =
+  "prisma/migrations/20261222090000_model_egress_cost_currency/migration.sql";
+const REQUIRED_COST_CURRENCY_MIGRATION_TOKENS = [
+  "ADD CONSTRAINT `ModelEgressReceipt_state_chk`",
+  "ADD CONSTRAINT `ModelEgressReceipt_phase_shape_chk`",
+  "AND (`costCurrency` IS NULL OR `costCurrency` IN ('USD', 'CNY'))",
+  "AND `outcome` IN ('SUCCESS', 'FAILURE', 'PARTIAL')",
+  "AND `actualCostUsdMicros` IS NOT NULL",
+  "AND `costCurrency` IN ('USD', 'CNY')",
+  "AND `costCurrency` IS NULL",
+  "AND `pricingVersion` IS NOT NULL",
+  "AND `requestDisposition` IN ('ACCEPTED', 'NOT_ACCEPTED')",
+] as const;
+
 const REQUIRED_GATEWAY_TOKENS = [
   "dispatch_lease_active_terminal_missing",
   "dispatch_reconciliation_not_supported",
@@ -572,6 +588,28 @@ export function checkModelEgressGovernance(
         violations.push({
           rule: "MEG-MIGRATION",
           file: migrationRelative,
+          line: 1,
+          detail: `database constraint is missing: ${token}`,
+        });
+      }
+    }
+  }
+
+  const costCurrencyMigrationPath = path.join(repoRoot, COST_CURRENCY_MIGRATION);
+  if (!existsSync(costCurrencyMigrationPath)) {
+    violations.push({
+      rule: "MEG-MIGRATION",
+      file: COST_CURRENCY_MIGRATION,
+      line: 1,
+      detail: "model-egress cost currency migration is missing",
+    });
+  } else {
+    const migration = readFileSync(costCurrencyMigrationPath, "utf8");
+    for (const token of REQUIRED_COST_CURRENCY_MIGRATION_TOKENS) {
+      if (!migration.includes(token)) {
+        violations.push({
+          rule: "MEG-MIGRATION",
+          file: COST_CURRENCY_MIGRATION,
           line: 1,
           detail: `database constraint is missing: ${token}`,
         });

@@ -1,0 +1,41 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261222090000_model_egress_cost_currency",
+  "summary": {
+    "zh": "放宽模型出域回执表的两条 CHECK 约束，使终态回执的 costCurrency 可以是 USD 或 CNY；两条约束的其余条件原样保留。不写任何数据行。",
+    "en": "Widens two CHECK constraints of the model egress receipt table so a terminal receipt's costCurrency may be USD or CNY; every other clause of both constraints is kept unchanged. No data row is written."
+  },
+  "ddl": [
+    {
+      "table": "ModelEgressReceipt",
+      "existingTable": true,
+      "algorithm": "COPY",
+      "lock": "SHARED",
+      "rebuild": true
+    }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261222_rollback_model_egress_cost_currency.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "发布顺序：20261218100000_llm_spend_currency_triggers 先执行；本迁移在其后执行；迁移窗口内先暂停受治理出站（例如 CAIO 推理队列），确认没有在途派发后再执行，复制完成并核对后恢复；允许受治理出站按 CNY 记账的应用代码在本迁移执行之后才上线。本迁移本身只放宽约束，在代码上线前执行不改变任何行为：旧代码仍只写 USD 回执。",
+      "en": "Release order: 20261218100000_llm_spend_currency_triggers runs first; this migration runs after it; inside the migration window, pause governed egress first (for example the CAIO inference queue), confirm no dispatch is in flight, run the migration, and resume after the copy is done and checked; the application code that lets governed egress record CNY costs ships only after this migration. On its own the migration only widens the constraints and changes no behaviour before that code ships: the previous code still writes USD receipts only."
+    },
+    {
+      "zh": "锁影响：加 CHECK 让 MySQL 8 用 ALGORITHM=COPY 复制整张表并逐行校验，复制期间可读、写入等待（LOCK=SHARED）；复制时长与表的行数和大小成正比。等待写入的是受治理出站的派发开始回执和终态回执，等待期间这些请求的事务一直持有工作区行锁。窗前读出并记录：SELECT COUNT(*) FROM ModelEgressReceipt；SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ModelEgressReceipt'；SELECT costCurrency, COUNT(*) FROM ModelEgressReceipt GROUP BY costCurrency；SELECT trx_id, trx_started, trx_mysql_thread_id FROM information_schema.INNODB_TRX WHERE trx_started < NOW() - INTERVAL 60 SECOND；SELECT @@lock_wait_timeout, @@innodb_lock_wait_timeout。复制需要约一份表大小的空闲磁盘。先在同版本 MySQL 的隔离库上按窗前读出的相近行数演练，记录耗时，再定窗口长度；执行会话设较小的 lock_wait_timeout，避免排队等元数据锁时挡住后续读写。",
+      "en": "Lock impact: adding a CHECK makes MySQL 8 copy the whole table with ALGORITHM=COPY and validate every row; reads continue and writes wait during the copy (LOCK=SHARED), for a time that grows with the table's rows and size. The waiting writes are governed egress dispatch-started and terminal receipts, whose transactions hold their workspace row lock while they wait. Before the window, read and record: SELECT COUNT(*) FROM ModelEgressReceipt; SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ModelEgressReceipt'; SELECT costCurrency, COUNT(*) FROM ModelEgressReceipt GROUP BY costCurrency; SELECT trx_id, trx_started, trx_mysql_thread_id FROM information_schema.INNODB_TRX WHERE trx_started < NOW() - INTERVAL 60 SECOND; SELECT @@lock_wait_timeout, @@innodb_lock_wait_timeout. The copy needs free disk of about one table size. Rehearse on an isolated database of the same MySQL version with a row count close to the pre-window reading, record the duration and size the window from it; run the session with a small lock_wait_timeout so a queued metadata lock does not hold back later reads and writes."
+    },
+    {
+      "zh": "执行后在 information_schema.CHECK_CONSTRAINTS 中核对两条约束：costCurrency 子句允许 USD 和 CNY，其余子句与原迁移一致；两个只追加触发器仍在。确认迁移前的回执全部保留，CNY 终态回执可写入，其他币种被拒绝（3819）。",
+      "en": "After it runs, check both constraints in information_schema.CHECK_CONSTRAINTS: the costCurrency clause admits USD and CNY and every other clause matches the original migration; both append-only triggers remain. Confirm every pre-existing receipt is still there, a CNY terminal receipt can be written, and any other currency is refused (3819)."
+    },
+    {
+      "zh": "回滚：先回退允许 CNY 回执的应用，再执行回滚脚本。脚本可重复执行；库里有任何非 USD 回执时它拒绝执行，只能向前修；回滚复制表时出现的 CNY 回执由复制本身拒绝（3819），约束保持放宽后的定义。执行回滚的身份需要 SELECT、ALTER、CREATE ROUTINE、ALTER ROUTINE 和 _prisma_migrations 的 DELETE 权限。",
+      "en": "Rollback: roll back the application that writes CNY receipts first, then run the rollback script. It can be rerun; while any non-USD receipt exists it refuses and the only path is forward; a CNY receipt written while it copies the table is refused by the copy itself (3819) and the widened constraints stay. The identity running it needs SELECT, ALTER, CREATE ROUTINE, ALTER ROUTINE and DELETE on _prisma_migrations."
+    }
+  ]
+}

@@ -640,6 +640,10 @@ jobs:
             for case_db in baseline triggers_first ok nocheck_counter cut_ledger cut_record race_ledger race_counter ref_workspace ref_ledger ref_counter; do
               printf "GRANT ALL PRIVILEGES ON \`helm_ccy_%s\`.* TO '%s'@'%%';\n" "${case_db}" "${HELM_CI_MYSQL_USER}"
             done
+            # The model egress cost currency rollback verification migrates one empty database per case as well.
+            for case_db in baseline ok refused late; do
+              printf "GRANT ALL PRIVILEGES ON \`helm_egc_%s\`.* TO '%s'@'%%';\n" "${case_db}" "${HELM_CI_MYSQL_USER}"
+            done
             # Migrations create append-only triggers, which the server refuses
             # under binary logging from a user without SUPER (error 1419).
             # Measured on the pinned mysql:8.4 image: SET_USER_ID no longer
@@ -850,6 +854,17 @@ jobs:
           CCY_DATABASE_URL="${DATABASE_URL}" CCY_DB_PREFIX=helm_ccy_ \
             CCY_USER="${HELM_CI_MYSQL_USER}" CCY_CONTAINER="${HELM_CI_MYSQL_CONTAINER}" \
             bash scripts/ci/verify-llm-budget-currency-rollback.sh
+
+      - name: The model egress cost currency rollback completes, refuses on any CNY receipt and the copy refuses a late one
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -uo pipefail
+          MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
+          export MYSQL_PWD
+          EGC_DATABASE_URL="${DATABASE_URL}" EGC_DB_PREFIX=helm_egc_ \
+            EGC_USER="${HELM_CI_MYSQL_USER}" EGC_CONTAINER="${HELM_CI_MYSQL_CONTAINER}" \
+            bash scripts/ci/verify-model-egress-cost-currency-rollback.sh
 
       - name: Remove isolated bootstrap credential on all outcomes
         if: always()
