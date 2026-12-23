@@ -40,13 +40,15 @@ const SUMMARY_FIELDS = [
   "status", "state", "inventoryStatus", "version", "outcome", "replayed",
   // Goal ledger writes: seq and digests only.
   "seq", "entryHash", "documentHash", "appended",
-  // Observation program reads: each program's expiry.
+  // Observation program reads and renewal: the expiry the caller must echo back on renewal.
   "expiresAt",
 ] as const;
 // Service results wrap their records one level deep; only these wrappers are expanded.
 const SUMMARY_WRAPPERS = ["mandate", "stop", "receipt", "assessment", "entry", "program", "source"] as const;
 
 // A read-only listing returns its rows under `items`; each row is summarized with the same whitelist.
+// Next to the rows a listing summary always carries `itemCount` (rows summarized), `totalCount` (rows
+// that exist, from the service when it reports them) and `truncated` (some rows are not in the summary).
 const SUMMARY_ITEMS_LIMIT = 50;
 
 type Scalar = string | number | boolean | null;
@@ -77,7 +79,13 @@ export function summarizeOperationResult(result: unknown): CaioOperationSummary 
   }
   if (Array.isArray(record.items)) {
     const items = record.items.slice(0, SUMMARY_ITEMS_LIMIT);
+    const reported = record.totalCount;
+    const totalCount = typeof reported === "number" && Number.isSafeInteger(reported) && reported >= record.items.length
+      ? reported
+      : record.items.length;
     summary.itemCount = items.length;
+    summary.totalCount = totalCount;
+    summary.truncated = record.truncated === true || totalCount > items.length;
     items.forEach((item, index) => {
       if (item !== null && typeof item === "object" && !Array.isArray(item)) {
         pickScalars(item as Record<string, unknown>, `items.${index}.`, summary);

@@ -1,7 +1,7 @@
 import "server-only";
 
 import { ActorType, MembershipStatus, type Membership, type Prisma, type User, type Workspace } from "@prisma/client";
-import { writeAuditLog } from "@/lib/audit";
+import { insertAuditLog, writeAuditLog } from "@/lib/audit";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
 import { db } from "@/lib/db";
 import { readBusinessActionConfig } from "./business-action-contract";
@@ -95,6 +95,8 @@ export const BUSINESS_ACTION_ROUTES: Readonly<Record<string, string>> = Object.f
   "settings/org-admin/support-pack/guide:GET": "platform.support-pack.export-guide",
   "settings/org-admin/support-pack/receipt:GET": "platform.support-pack.export-receipt",
   "recommendations/[id]/explanation:GET": "platform.recommendation.explanation",
+  "billing/v1/wallet:GET": "money.wallet.query",
+  "billing/v1/topup-orders/[id]:GET": "money.topup-order.query",
 });
 
 // Outward codes, a closed set. A precise reason never leaves the server: it goes
@@ -169,12 +171,17 @@ async function refuseIdentified(
   return answer(REFUSALS[reason]);
 }
 
-/** Return a terminal read only after recording its identified access. */
-export async function auditedBusinessActionRead(
+/**
+ * Return a terminal read only after recording its identified access. A route
+ * whose terminal answer has its own established shape passes `respond`; the
+ * default is the `{ success, data }` envelope.
+ */
+export async function auditedBusinessActionRead<Data>(
   caller: Extract<BusinessActionRouteCaller, { kind: "business_action" }>,
-  read: () => Promise<unknown>,
+  read: () => Promise<Data>,
   notFound?: () => Response,
   client?: Prisma.TransactionClient,
+  respond: (data: Data) => Response = (data) => Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } }),
 ): Promise<Response> {
   let event = "read_failed";
   try {
@@ -186,9 +193,11 @@ export async function auditedBusinessActionRead(
       actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetType: "MemberAgentConnection", targetId: caller.connectionId,
       summary: client ? "Operator terminal read" : "业务操作终端读取", payload: { route: caller.route, capability: caller.capability },
     };
-    if (client) await writeAuditLog(input, { client });
+    // Inside the read's transaction the row is inserted without reading it back, so a
+    // narrowly scoped database identity needs INSERT on AuditLog and nothing more.
+    if (client) await insertAuditLog(input, { client });
     else await writeAuditLog(input);
-    return Response.json({ success: true, data }, { headers: { "Cache-Control": "no-store" } });
+    return respond(data);
   } catch (error) {
     log(event, { route: caller.route, error: errorForm(error) });
     return answer("temporarily_unavailable");

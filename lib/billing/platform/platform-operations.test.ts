@@ -31,6 +31,25 @@ describe("platform operation normalization", () => {
 });
 
 describe("price and grant normalization (E1b)", () => {
+  it("preserves the planning operation key and digest and binds the exact label and evidence to review", () => {
+    const entry = { kind: "price_publish", productCode: "synthetic.parse", version: 1, billingEventRef: "event:parsed",
+      meterUnit: "document", acceptanceRef: "acceptance:readable", unitPriceFenNumerator: "17", unitPriceDenominator: "2",
+      effectiveFrom: "2030-01-01T00:00:00.000Z", effectiveUntil: "2030-02-01T00:00:00.000Z",
+      approvalRef: "approval:example", priceLabel: "planning_estimate_not_a_quote" } as const;
+    const planning = normalizePlatformOperation(RULING, entry);
+    expect(planning).toMatchObject({ operationKey: "pbo:price_publish:9c367f48cfe1c72e66d9078622937af1723dbad3",
+      contentHash: "7f5dec6059a461d9a8f53680b0d0c29681fe599287fc1b7df18f32417eedcd1c" });
+    const approved = { ...entry, priceLabel: "approved_billing_price" } as const;
+    const normalized = normalizePlatformOperation(RULING, approved);
+    expect(normalized.operationKey).toBe(planning.operationKey);
+    expect(normalized.contentHash).not.toBe(planning.contentHash);
+    const parse = (fields: object) => parseOperationList(list({ evidenceRef: RULING, entries: [{ ...approved, ...fields }] }));
+    expect(parse({}).entries).toEqual([approved]);
+    for (const bad of [{ approvalRef: "" }, { approvalRef: undefined }, { priceLabel: [approved.priceLabel] },
+      { priceLabel: null }, { priceLabel: undefined }, { priceLabel: "__proto__" }, { reviewedByUserId: "checker" }]) {
+      expect(() => parse(bad)).toThrow("platform_operation_input_invalid");
+    }
+  });
   const price = (extra: Record<string, unknown> = {}) => ({ kind: "price_publish", productCode: "robot-call", version: 1,
     billingEventRef: "service-billing-event-v1:robot_call_minute", meterUnit: "minute", acceptanceRef: "acceptance:connected-call",
     unitPriceFenNumerator: "35", unitPriceDenominator: "1", effectiveFrom: "2026-11-01T00:00:00.000Z", effectiveUntil: null,
@@ -56,6 +75,18 @@ describe("price and grant normalization (E1b)", () => {
 });
 
 describe("operation list and arguments", () => {
+  it("accepts only a read-only price-check with a UTC instant and whole quantity", () => {
+    const base = ["--command=price-check", "--list-file=price.json", "--actor-user-id=operator"];
+    const at = "--at=2030-01-02T00:00:00.000Z";
+    const valid = [...base, at, "--quantity=3"];
+    expect(parsePlatformBatchArgs(valid)).toMatchObject({ command: "price-check", quantity: "3" });
+    for (const args of [base, [...base, at], [...base, "--at=2030-02-30T00:00:00.000Z", "--quantity=3"],
+      [...valid, "--apply"], [...valid, "--confirm-enforce"], [...valid, "--decision=approve"],
+      [...base, at, "--quantity=1.5"], [...base, at, "--quantity=0"], [...base, at, "--quantity=9007199254740992"],
+      ["--command=draft", ...valid.slice(1)]]) {
+      expect(parsePlatformBatchArgs(args)).toHaveProperty("invalid");
+    }
+  });
   it("hashes the exact bytes and refuses extra fields, duplicates and empty lists", () => {
     const value = { evidenceRef: RULING, entries: [mode("off", "enforce"), mode("off", "enforce", "ws-2")] };
     const parsed = parseOperationList(list(value));

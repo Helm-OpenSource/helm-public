@@ -1,4 +1,4 @@
-import { resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
+import { auditedBusinessActionRead, resolveBusinessActionCaller } from "@/lib/ai-device/business-action-caller";
 import { findSupportPackReceipt, authorizeSupportPackReader } from "@/lib/ai-device/support-pack-reads";
 
 const headers = { "Cache-Control": "no-store" };
@@ -19,5 +19,5 @@ export async function GET(request: Request) {
   if (!receipt) {
     return Response.json({ error: { code: "receipt_not_found" } }, { status: 404, headers });
   }
-  return Response.json(receipt, { headers });
+  return auditedBusinessActionRead(caller, async () => receipt, undefined, undefined, (data) => Response.json(data, { headers }));
 }

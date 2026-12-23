@@ -16,8 +16,15 @@ import {
   suspendCaioMandate,
 } from "@/lib/caio-governance/mandate-store.service";
 import { db } from "@/lib/db";
-import { readDataAssetInventoryConfirmation } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
-import { listEnterpriseObservationPrograms } from "@/lib/stage1-owner-loop/observation.service";
+import {
+  confirmDataAssetInventory,
+  readDataAssetInventoryConfirmation,
+  withdrawDataAssetInventoryConfirmation,
+} from "@/lib/stage1-owner-loop/data-asset-catalog.service";
+import {
+  listEnterpriseObservationPrograms,
+  renewEnterpriseObservationProgram,
+} from "@/lib/stage1-owner-loop/observation.service";
 
 import {
   executeCaioOperation,
@@ -29,9 +36,10 @@ import {
 import {
   mapCaioOperatorError,
   mapInventoryConfirmationError,
+  mapObservationRenewalError,
   type CaioOperatorErrorCode,
 } from "./operator-error-codes";
-import { instant, principalRef, ref, refs, text } from "./schema-primitives";
+import { instant, instantDate, positiveInt, principalRef, ref, refs, text } from "./schema-primitives";
 
 /**
  * Controlled CLI entry for CAIO governance records: principal bindings, mandate lifecycle, guardian
@@ -43,10 +51,11 @@ import { instant, principalRef, ref, refs, text } from "./schema-primitives";
  *
  * It also carries read-only queries of state the OWNER sees in the operator console, with the same
  * authority (ACTIVE workspace OWNER, re-checked by the service). They run without --apply and refuse
- * it. There is no inventory confirmation or withdrawal entry and no observation program renewal
- * entry, here or in the console: the first two would change what model egress may bind and the
- * renewal would extend an authorization, so the write entries are deferred until their own security
- * review and an explicit owner release.
+ * it. It carries the console's inventory confirmation and withdrawal as OWNER writes with the same
+ * authority and the same service: one asset per call, validate-only unless --apply, ACTIVE OWNER
+ * pre-checked here and re-checked by the service inside its transaction. It carries the console's
+ * observation program renewal the same way: one program per call, compare-and-swap on the version
+ * and expiry the caller read, at most RENEWAL_MAX_HORIZON_DAYS ahead.
  *
  * Nothing under app/, features/*\/actions or any "use server" module may import this file.
  */
@@ -96,6 +105,31 @@ export const guardianStopSchema = z.object({
 export const resumeGuardianStopSchema = z.object({
   actorCeoRef: principalRef,
   stopRecordId: ref,
+}).strict();
+
+/**
+ * One asset's inventory confirmation or withdrawal. Same fields and bounds as the console's
+ * catalogInventoryConfirmationSchema (features/caio-operator/schemas.ts); it is declared here so this
+ * library module does not depend on the web layer, and a unit test holds the two to the same
+ * verdicts. There is no batch form.
+ */
+export const inventoryConfirmationSchema = z.object({
+  assetId: ref,
+  expectedVersion: positiveInt(2_147_483_647),
+  reason: text(1000),
+  evidenceRefs: refs.min(1),
+}).strict();
+
+/**
+ * One observation program's renewal. Same fields and bounds as the console's
+ * renewObservationProgramSchema; a unit test holds the two to the same verdicts.
+ */
+export const observationRenewalSchema = z.object({
+  programId: ref,
+  expectedAuthorizationVersion: positiveInt(2_147_483_647),
+  expectedExpiresAt: instantDate,
+  expiresAt: instantDate,
+  reason: text(1000),
 }).strict();
 
 export const readAssetInventoryConfirmationSchema = z.object({ assetId: ref }).strict();
@@ -178,6 +212,24 @@ export const CAIO_GOVERNANCE_OPERATIONS = {
     access: "principal_bound", actor: "ceo", schema: resumeGuardianStopSchema,
     invoke: (ctx, input) => resumeCaioGuardianStop({ ...input, ...identity(ctx) }),
     template: { actorCeoRef: "ceo-primary", stopRecordId: "stop-record-id" },
+  }),
+  confirmCatalogInventory: operation({
+    access: "owner", actor: "owner", mapError: mapInventoryConfirmationError, schema: inventoryConfirmationSchema,
+    invoke: (ctx, input) => confirmDataAssetInventory({ ...input, ...identity(ctx), actorName: ctx.actorName }),
+    template: { assetId: "asset-id", expectedVersion: 1, reason: "Replace with the review outcome; no personal information",
+      evidenceRefs: ["evidence:replace-me"] },
+  }),
+  withdrawCatalogInventoryConfirmation: operation({
+    access: "owner", actor: "owner", mapError: mapInventoryConfirmationError, schema: inventoryConfirmationSchema,
+    invoke: (ctx, input) => withdrawDataAssetInventoryConfirmation({ ...input, ...identity(ctx), actorName: ctx.actorName }),
+    template: { assetId: "asset-id", expectedVersion: 1, reason: "Replace with the withdrawal reason; no personal information",
+      evidenceRefs: ["evidence:replace-me"] },
+  }),
+  renewObservationProgram: operation({
+    access: "owner", actor: "owner", mapError: mapObservationRenewalError, schema: observationRenewalSchema,
+    invoke: (ctx, input) => renewEnterpriseObservationProgram({ ...input, ...identity(ctx), actorName: ctx.actorName }),
+    template: { programId: "program-id", expectedAuthorizationVersion: 1, expectedExpiresAt: LATER,
+      expiresAt: "2026-02-01T00:00:00.000Z", reason: "Replace with the renewal reason; no personal information" },
   }),
   readAssetInventoryConfirmation: operation({
     access: "owner", actor: "owner", readOnly: true, mapError: mapInventoryConfirmationError,
@@ -263,12 +315,14 @@ export type CaioGovernanceCliArgs =
 
 /** Offline usage text: printed for --help without touching the database. */
 export function caioGovernanceCliUsage(): string {
+  const width = Math.max(...Object.keys(CAIO_GOVERNANCE_OPERATIONS).map((key) => key.length)) + 1;
   const lines = Object.entries(CAIO_GOVERNANCE_OPERATIONS).map(([key, definition]) => {
     const kind = (definition as GovernanceOperation).readOnly ? "read-only" : "write, needs --apply";
-    return `  ${key.padEnd(34)} actor=${definition.actor} access=${definition.access} (${kind})`;
+    return `  ${key.padEnd(width)} actor=${definition.actor} access=${definition.access} (${kind})`;
   });
   return [
-    "Controlled CLI for CAIO governance records and OWNER read-only queries.",
+    "Controlled CLI for CAIO governance records, OWNER inventory confirmation, OWNER observation program",
+    "renewal and OWNER read-only queries.",
     "",
     "Usage:",
     "  npm run caio:governance-operator -- --help",
@@ -280,6 +334,8 @@ export function caioGovernanceCliUsage(): string {
     "--apply and refuse it. Results are a closed code or a whitelisted summary on stdout. The default",
     "output is indented multi-line JSON; for machine reading pass --json, which prints one stable JSON",
     "line (also for --template).",
+    "To keep free text such as a reason out of the command line and shell history, pass the input on",
+    "stdin with --input-file=/dev/stdin.",
     "Exit codes: 0 ok, 1 refused or failed, 2 usage error.",
     "",
     "Operations:",

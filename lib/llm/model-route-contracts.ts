@@ -9,6 +9,19 @@ import type {
 export const MODEL_GOVERNANCE_PERSISTED_INT_MAX =
   2_147_483_647;
 
+/**
+ * Upper bound on one provider adapter readiness receipt's validity window
+ * (`expiresAt - checkedAt`), enforced wherever a receipt is validated: when it
+ * is recorded, when a policy pinning it is activated, when a route decision is
+ * made and when a dispatch is claimed. An adapter may choose a shorter window;
+ * none can mint evidence that outlives this. Per-dispatch freshness of the
+ * credential, endpoint and adapter registration is proven separately by the
+ * runtime descriptor, so this window only bounds how long the probe's
+ * "model listed" observation stands before an owner must re-activate.
+ */
+export const MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS =
+  31 * 24 * 60 * 60_000;
+
 export const MODEL_ROUTE_TASK_CLASSES = [
   "embedding_index",
   "extraction_classification",
@@ -1055,6 +1068,11 @@ export function validateProviderAdapterReadinessReceipt(
     errors.push("readiness_validity_window_invalid");
   } else if (Date.parse(receipt.expiresAt) <= Date.parse(receipt.checkedAt)) {
     errors.push("readiness_expiry_must_follow_check");
+  } else if (
+    Date.parse(receipt.expiresAt) - Date.parse(receipt.checkedAt) >
+    MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS
+  ) {
+    errors.push("readiness_validity_exceeds_maximum");
   }
   if (receipt.evidenceRefs.length === 0) {
     errors.push("readiness_evidence_required");
