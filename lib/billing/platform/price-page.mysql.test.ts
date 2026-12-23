@@ -340,6 +340,25 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     await expect(decide(checker, drafted.operation.id, drafted.operation.contentHash)).resolves.toMatchObject({ operation: { state: "applied" } });
     expect(await versions(code)).toBe(2);
 
+    // An operator draft meets the page's window limit too, before any reauthentication; it stays pending and can still be rejected.
+    const longCode = await approvedProduct();
+    const long = await operatorDraft(operatorPrice(longCode, 2, midnight(4), midnight(5 + 3 * 366)));
+    const unused = verified();
+    await expect(decide(checker, long.operation.id, long.operation.contentHash, { reauthenticate: unused }))
+      .rejects.toThrow("price_page_effective_until_too_far");
+    expect(unused).not.toHaveBeenCalled();
+    expect([await stateOf(long.operation.id), await auditCount(long.operation.id), await versions(longCode)]).toEqual(["drafted", 1, 1]);
+    await expect(reject(checker, long.operation.id, long.operation.contentHash, "wrong_dates")).resolves.toMatchObject({ operation: { state: "rejected" } });
+
+    // A product's first price is only drafted by the operator path, but a checker may approve it here, with a reauthentication.
+    const firstCode = product();
+    const first = await operatorDraft(operatorPrice(firstCode, 1, midnight(1), midnight(4)));
+    const reauthenticated = verified();
+    await expect(decide(checker, first.operation.id, first.operation.contentHash, { reauthenticate: reauthenticated }))
+      .resolves.toMatchObject({ operation: { state: "applied" } });
+    expect(reauthenticated).toHaveBeenCalledTimes(1);
+    expect(await versions(firstCode)).toBe(1);
+
     const other = await approvedProduct();
     const page = (await submit(maker, submission(other))).operation;
     const stored = await b.platformBillingOperation.findUniqueOrThrow({ where: { id: page.id } });

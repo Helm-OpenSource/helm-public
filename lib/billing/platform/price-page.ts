@@ -33,6 +33,9 @@ const HISTORY_LIMIT = 100;
 /** Three years. An approved window can be neither shortened nor withdrawn, so a mistyped end must not block a product's next price. */
 const MAX_WINDOW_MS = 3 * 366 * 86_400_000;
 function refuse(code: PricePageRefusalCode): never { throw new PricePageRefusal(code); }
+function requireBoundedWindow(from: string, until: string) {
+  if (Date.parse(until) - Date.parse(from) > MAX_WINDOW_MS) refuse("price_page_effective_until_too_far");
+}
 const forbidden = (): never => { throw new PlatformOperationRefusal("platform_operation_forbidden"); };
 const unavailable = (): never => { throw new PlatformOperationRefusal("platform_operation_unavailable"); };
 function read<T>(client: PrismaClient, body: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -124,7 +127,7 @@ function pageRequest(submission: PriceSubmission, basis: { billingEventRef: stri
   const fraction = toUnitPriceFraction(submission.fenPerMinute, basis.meterUnit);
   const effectiveUntil = beijingDayEndToUtcIso(submission.effectiveUntilDate);
   if (!fraction || !effectiveUntil) refuse("price_page_input_invalid");
-  if (Date.parse(effectiveUntil!) - Date.parse(effectiveFrom) > MAX_WINDOW_MS) refuse("price_page_effective_until_too_far");
+  requireBoundedWindow(effectiveFrom, effectiveUntil!);
   return { kind: "price_publish", productCode: submission.productCode, version: submission.version, billingEventRef: basis.billingEventRef,
     meterUnit: basis.meterUnit, acceptanceRef: basis.acceptanceRef, ...fraction, effectiveFrom, effectiveUntil,
     approvalRef: submission.approvalRef, priceLabel: APPROVED };
@@ -179,8 +182,8 @@ export type DecidePriceOperationInput = { actorUserId: string; operationId: stri
 
 /**
  * Checker step from the page. Read-only checks first, in this order: the row, the reviewer's own earlier identical decision (its
- * receipt, no reauthentication, even after the start passed), pending, digest, own draft, checker grant, and for an approval an end
- * time and a start still ahead. Then one reauthentication, then the core, which repeats its checks and refuses a start at or before
+ * receipt, no reauthentication, even after the start passed), pending, digest, own draft, checker grant, and for an approval a bounded
+ * end time and a start still ahead. Then one reauthentication, then the core, which repeats its checks and refuses a start at or before
  * the approval inside its transaction.
  */
 export async function decidePriceOperation(client: PrismaClient, input: DecidePriceOperationInput) {
@@ -200,8 +203,10 @@ export async function decidePriceOperation(client: PrismaClient, input: DecidePr
     if (row.draftedByUserId === input.actorUserId) throw new PlatformOperationRefusal("platform_operation_self_review_forbidden");
     await financeActor(tx, input.actorUserId, ["checker"]);
     if (approve) {
-      if (content!.request.effectiveUntil === null) refuse("price_page_until_required");
-      if (new Date(content!.request.effectiveFrom) <= await dbNow(tx)) throw new SpendGrantRefusal("price_effective_time_passed");
+      const { effectiveFrom, effectiveUntil } = content!.request;
+      if (effectiveUntil === null) refuse("price_page_until_required");
+      requireBoundedWindow(effectiveFrom, effectiveUntil!); // an operator draft has not met the page's submit rules
+      if (new Date(effectiveFrom) <= await dbNow(tx)) throw new SpendGrantRefusal("price_effective_time_passed");
     }
     return { replay: false as const, row, request: content!.request, ref };
   });
