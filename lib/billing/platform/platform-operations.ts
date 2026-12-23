@@ -204,7 +204,9 @@ export async function draftPlatformOperation(client: PrismaClient, input: DraftP
 }
 
 export type ReviewPlatformOperationInput = { actorUserId: string; evidenceRef: string; request: PlatformOperationRequest;
-  decision: "approve" | "reject"; reviewEvidenceRef: string; confirmEnforce?: boolean; batchRef?: string | null };
+  decision: "approve" | "reject"; reviewEvidenceRef: string; confirmEnforce?: boolean; batchRef?: string | null;
+  /** Approved price only: refuse unless the start is after the approval (DB time, in this transaction). Omitted: unchanged. */
+  requireFutureEffectiveFrom?: boolean };
 
 /**
  * Checker step. The checker restates the request (from the same list); it must hash to the drafted content. Approve applies it in
@@ -246,7 +248,7 @@ export async function reviewPlatformOperation(client: PrismaClient, input: Revie
     if (approvedPrice) {
       const { priceVersion } = await publishPriceVersionInTransaction(tx, priceInput(approvedPrice, `platform-op:${row.id}`), row);
       // The product lock is still held. A competing review sees this interval only after commit.
-      await assertApprovedPriceWindow(tx, priceVersion);
+      await assertApprovedPriceWindow(tx, priceVersion, { requireFutureEffectiveFrom: input.requireFutureEffectiveFrom === true });
     }
     await audit(tx, [reservedWorkspaceId, row.workspaceId], input.actorUserId,
       approve ? "BILLING_PLATFORM_OPERATION_APPLIED" : "BILLING_PLATFORM_OPERATION_REJECTED",
