@@ -6,10 +6,12 @@ import {
   catalogClassificationSchema,
   catalogConnectionSchema,
   catalogInitializationSchema,
+  catalogInventoryConfirmationSchema,
   createCatalogEntrySchema,
   createObservationProgramSchema,
   recordInitializationAssessmentSchema,
   registerObservationSourceSchema,
+  renewObservationProgramSchema,
   revokeInitializationGateSchema,
   bindQuestionSelectionSchema,
   selectOperatingQuestionsSchema,
@@ -55,9 +57,16 @@ const validInputs = {
     ...stageBase, initializationStatus: "initialized", connectionReceiptRef: "receipt:conn-1", observationRunRefs: ["run:1"],
     schemaMappingRefs: [], companyMemoryRefs: [], temporalContextSnapshotRef: null, reasonCodes: [],
   }],
+  catalogInventoryConfirmation: [catalogInventoryConfirmationSchema, {
+    assetId: "asset_1", expectedVersion: 3, reason: "Owner reviewed the inventory", evidenceRefs: ["evidence:inventory-review-1"],
+  }],
   createObservationProgram: [createObservationProgramSchema, {
     purpose: "Observe operations", scopeRefs: ["scope:workspace"], dataCategories: ["operations_aggregate"],
     startsAt: ISO, expiresAt: LATER, retentionDays: 90, authorizationRef: "authorization:1",
+  }],
+  renewObservationProgram: [renewObservationProgramSchema, {
+    programId: "program_1", expectedAuthorizationVersion: 1, expectedExpiresAt: LATER,
+    expiresAt: "2036-09-22T08:00:00.000Z", reason: "Owner renewed the observation authorization",
   }],
   registerObservationSource: [registerObservationSourceSchema, {
     programId: "program_1", catalogEntryId: "asset_1", sourceKey: "collection-activity", sourceKind: "relational_database",
@@ -120,6 +129,17 @@ describe("CAIO operator schemas", () => {
     expect(createObservationProgramSchema.safeParse({ ...validInputs.createObservationProgram[1], startsAt: "yesterday" }).success).toBe(false);
     expect(createObservationProgramSchema.safeParse({ ...validInputs.createObservationProgram[1], retentionDays: 0 }).success).toBe(false);
     expect(catalogClassificationSchema.safeParse({ ...validInputs.catalogClassification[1], expectedVersion: -1 }).success).toBe(false);
+    const confirmation = validInputs.catalogInventoryConfirmation[1];
+    for (const overrides of [{ expectedVersion: 0 }, { expectedVersion: 1.5 }, { evidenceRefs: [] }, { reason: " " }, { assetId: ["a", "b"] }]) {
+      expect(catalogInventoryConfirmationSchema.safeParse({ ...confirmation, ...overrides }).success).toBe(false);
+    }
+    for (const expectedAuthorizationVersion of [0, 1.5]) {
+      expect(renewObservationProgramSchema.safeParse({ ...validInputs.renewObservationProgram[1], expectedAuthorizationVersion }).success)
+        .toBe(false);
+    }
+    expect(renewObservationProgramSchema.safeParse({ ...validInputs.renewObservationProgram[1], expiresAt: "next decade" }).success)
+      .toBe(false);
+    expect(renewObservationProgramSchema.safeParse({ ...validInputs.renewObservationProgram[1], reason: " " }).success).toBe(false);
   });
 
   it("converts service Date fields", () => {

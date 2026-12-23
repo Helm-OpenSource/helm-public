@@ -10,7 +10,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  */
 
 import { db } from "@/lib/db";
-import { createDataAssetCatalogEntry } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
+import {
+  confirmDataAssetInventory,
+  createDataAssetCatalogEntry,
+} from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 import { createEnterpriseObservationProgram } from "@/lib/stage1-owner-loop/observation.service";
 
 import { runCaioGovernanceOperation, type CaioGovernanceOperationKey } from "./governance-operator";
@@ -128,8 +131,10 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     await expect(read(ownerId, { assetId })).resolves.toEqual({
       ok: true, value: { assetId, inventoryStatus: "INVENTORIED", version: 1 },
     });
-    // Core has no governed confirmation write yet (deferred), so the fixture sets the stored state directly.
-    await db.dataAssetCatalogEntry.update({ where: { id: assetId }, data: { inventoryStatus: "CONFIRMED" } });
+    await confirmDataAssetInventory({
+      workspaceId, assetId, expectedVersion: 1, reason: "Owner reviewed", evidenceRefs: [`evidence:cli-${suffix}`],
+      actorName: "CAIO owner", actorUserId: ownerId,
+    });
     await expect(read(ownerId, { assetId })).resolves.toEqual({
       ok: true, value: { assetId, inventoryStatus: "CONFIRMED", version: 1 },
     });
@@ -149,8 +154,84 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     expect(JSON.stringify(crossed)).not.toContain(foreignId);
     await expect(read(ownerId, { assetId: `missing-${suffix}` })).resolves.toMatchObject({ ok: false, code: "not_found" });
 
-    // The reads wrote no audit row.
-    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore);
+    // Only the explicit confirmation above wrote an audit row; the reads wrote none.
+    expect(await db.auditLog.count({ where: { workspaceId } })).toBe(auditsBefore + 1);
+  });
+
+  it("confirms and withdraws one asset through the CLI with the console's authority, one closed code per refusal", async () => {
+    const catalog = async (key: string, targetWorkspaceId: string, actorUserId: string) => (await createDataAssetCatalogEntry({
+      workspaceId: targetWorkspaceId, actorUserId, actorName: "CAIO owner", assetKey: `${key}-${suffix}`,
+      sourceSystemRef: "system:operator-it", displayName: "Operator IT asset", sourceKind: "relational_database",
+      businessDomain: "operations", businessOwnerRef: "owner:operations", purpose: "Observe aggregate activity",
+      scopeRefs: ["scope:workspace"], recommendedAccessMode: "read_only_replica" as const, retentionDays: 90,
+      freshnessSlaMinutes: 10, residencyRequirements: ["domestic"], blindSpots: [], blockerCodes: [],
+      riskOwnerRef: null, nextReviewAt: null, evidenceRefs: [`evidence:${key}-${suffix}`],
+    })) as { id: string; version: number };
+    const stored = (id: string) => db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id }, select: { inventoryStatus: true, version: true } });
+    const confirms = () => auditCount("DATA_ASSET_INVENTORY_CONFIRMED");
+    const withdrawals = () => auditCount("DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN");
+    // The workspace is shared with the cases above, so audit counts are taken relative to here.
+    const confirmsBefore = await confirms();
+    const withdrawalsBefore = await withdrawals();
+    const asset = await catalog("cli-confirm", workspaceId, ownerId);
+    const request = { assetId: asset.id, expectedVersion: asset.version, reason: "Owner reviewed via the CLI",
+      evidenceRefs: [`evidence:cli-confirm-${suffix}`] };
+
+    // Validate only, a non-owner, an ADMIN, an OWNER whose membership is not ACTIVE and an unregistered field:
+    // nothing is written.
+    await expect(run("confirmCatalogInventory", ownerId, request, false)).resolves.toEqual({ ok: true, value: { validated: true } });
+    await expect(run("confirmCatalogInventory", reviewerId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    await expect(run("confirmCatalogInventory", guardianId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    const invited = await db.user.create({ data: { email: `caio-governance-invited-${suffix}@example.com`, name: "Invited owner" } });
+    await db.membership.create({ data: { workspaceId, userId: invited.id, role: WorkspaceRole.OWNER, status: MembershipStatus.INVITED } });
+    await expect(run("confirmCatalogInventory", invited.id, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    const smuggled = await run("confirmCatalogInventory", ownerId, { ...request, workspaceId: "smuggled-workspace" });
+    expect(smuggled).toMatchObject({ ok: false, code: "input_invalid" });
+    expect(JSON.stringify(smuggled)).not.toMatch(/smuggled-workspace|Owner reviewed/u);
+    expect(await confirms()).toBe(confirmsBefore);
+    expect(await stored(asset.id)).toEqual({ inventoryStatus: "INVENTORIED", version: asset.version });
+
+    // The owner confirms; a repeat and a stale version are refused; the version never moves.
+    await expect(run("confirmCatalogInventory", ownerId, request)).resolves.toEqual({
+      ok: true, value: { id: asset.id, inventoryStatus: "CONFIRMED", version: asset.version },
+    });
+    await expect(run("confirmCatalogInventory", ownerId, request)).resolves.toMatchObject({ ok: false, code: "already_confirmed" });
+    await expect(run("confirmCatalogInventory", ownerId, { ...request, expectedVersion: asset.version + 1 }))
+      .resolves.toMatchObject({ ok: false, code: "version_conflict" });
+    expect(await confirms()).toBe(confirmsBefore + 1);
+    const [audit] = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "DATA_ASSET_INVENTORY_CONFIRMED", targetId: asset.id }, select: { payload: true, actor: true },
+    });
+    expect(audit.actor).toBe("CAIO owner");
+    expect(audit.payload).not.toContain("Owner reviewed");
+    expect(audit.payload).not.toContain("evidence:cli-confirm");
+    expect(await stored(asset.id)).toEqual({ inventoryStatus: "CONFIRMED", version: asset.version });
+
+    // The owner withdraws; a second withdrawal finds no confirmation.
+    await expect(run("withdrawCatalogInventoryConfirmation", ownerId, { ...request, reason: "Owner withdrew via the CLI" }))
+      .resolves.toEqual({ ok: true, value: { id: asset.id, inventoryStatus: "INVENTORIED", version: asset.version } });
+    await expect(run("withdrawCatalogInventoryConfirmation", ownerId, request)).resolves.toMatchObject({ ok: false, code: "not_confirmed" });
+    expect(await withdrawals()).toBe(withdrawalsBefore + 1);
+    expect(await stored(asset.id)).toEqual({ inventoryStatus: "INVENTORIED", version: asset.version });
+
+    // An excluded asset cannot be confirmed (the fixture sets the stored state directly).
+    const excluded = await catalog("cli-excluded", workspaceId, ownerId);
+    await db.dataAssetCatalogEntry.update({ where: { id: excluded.id }, data: { inventoryStatus: "EXCLUDED" } });
+    await expect(run("confirmCatalogInventory", ownerId, { ...request, assetId: excluded.id, expectedVersion: excluded.version }))
+      .resolves.toMatchObject({ ok: false, code: "not_inventoried" });
+    expect(await stored(excluded.id)).toEqual({ inventoryStatus: "EXCLUDED", version: excluded.version });
+
+    // Another workspace's asset is refused exactly like a missing one and stays untouched.
+    const other = await db.workspace.create({ data: { name: `CAIO governance confirm other ${suffix}`, slug: `caio-governance-confirm-other-${suffix}` } });
+    const otherOwner = await db.user.create({ data: { email: `caio-governance-confirm-other-${suffix}@example.com`, name: "Other owner" } });
+    await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+    const foreign = await catalog("cli-confirm-foreign", other.id, otherOwner.id);
+    const crossed = await run("confirmCatalogInventory", ownerId, { ...request, assetId: foreign.id, expectedVersion: foreign.version });
+    expect(crossed).toMatchObject({ ok: false, code: "not_found" });
+    expect(JSON.stringify(crossed)).not.toContain(foreign.id);
+    expect(await stored(foreign.id)).toEqual({ inventoryStatus: "INVENTORIED", version: foreign.version });
+    expect(await db.auditLog.count({ where: { workspaceId: other.id, actionType: { startsWith: "DATA_ASSET_INVENTORY_" } } })).toBe(0);
+    expect(await confirms()).toBe(confirmsBefore + 1);
   });
 
   it("lists observation programs read-only, expired ones included, with the console's authority and no write", async () => {
@@ -235,5 +316,74 @@ describeMysql("CAIO governance CLI runner with an isolated MySQL database", () =
     }));
     expect(listed).toEqual(byExpiryThenId.slice(0, 50).map((program) => ({ id: program.id, expiresAt: program.expiresAt.toISOString() })));
     expect(value["items.50.programId"]).toBeUndefined();
+  });
+
+  // Last in the suite: the programs it creates would otherwise show up in the shared workspace's listing above.
+  it("renews one program through the CLI with the console's authority and CAS, one closed code per refusal", async () => {
+    const day = 86_400_000;
+    const now = Date.now();
+    const program = (label: string, targetWorkspaceId: string, actorUserId: string, startsAt: number, expiresAt: number) =>
+      createEnterpriseObservationProgram({
+        workspaceId: targetWorkspaceId, purpose: `Observe operations (${label})`, scopeRefs: ["scope:workspace"],
+        dataCategories: ["operations_aggregate"], startsAt: new Date(startsAt), expiresAt: new Date(expiresAt), retentionDays: 90,
+        authorizationRef: `authorization:cli-renew-${label}-${suffix}`, actorName: "CAIO owner", actorUserId,
+      });
+    const renewals = () => auditCount("ENTERPRISE_OBSERVATION_RENEWED");
+    const before = await renewals();
+    const own = await program("own", workspaceId, ownerId, now - day, now + 30 * day);
+    const request = {
+      programId: own.id, expectedAuthorizationVersion: own.authorizationVersion, expectedExpiresAt: own.expiresAt.toISOString(),
+      expiresAt: new Date(now + 365 * day).toISOString(), reason: "Owner renewed via the CLI",
+    };
+    const stored = (id: string) => db.enterpriseObservationProgram.findUniqueOrThrow({
+      where: { id }, select: { expiresAt: true, authorizationVersion: true, status: true },
+    });
+
+    // Validate only, a non-owner, an ADMIN and an unregistered field: nothing is written.
+    await expect(run("renewObservationProgram", ownerId, request, false)).resolves.toEqual({ ok: true, value: { validated: true } });
+    await expect(run("renewObservationProgram", reviewerId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    await expect(run("renewObservationProgram", guardianId, request)).resolves.toMatchObject({ ok: false, code: "not_owner" });
+    const smuggled = await run("renewObservationProgram", ownerId, { ...request, workspaceId: "smuggled-workspace" });
+    expect(smuggled).toMatchObject({ ok: false, code: "input_invalid" });
+    expect(JSON.stringify(smuggled)).not.toMatch(/smuggled-workspace|Owner renewed/u);
+    // Past the horizon cap: refused under the lock, nothing written.
+    await expect(run("renewObservationProgram", ownerId, { ...request, expiresAt: new Date(now + 3_661 * day).toISOString() }))
+      .resolves.toMatchObject({ ok: false, code: "observation_rejected" });
+    expect(await renewals()).toBe(before);
+    expect(await stored(own.id)).toEqual({ expiresAt: own.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+
+    // The owner renews in place; the same request again holds a stale expiry.
+    await expect(run("renewObservationProgram", ownerId, request)).resolves.toEqual({
+      ok: true, value: { id: own.id, status: "ACTIVE", expiresAt: request.expiresAt },
+    });
+    await expect(run("renewObservationProgram", ownerId, request)).resolves.toMatchObject({ ok: false, code: "observation_conflict" });
+    expect(await renewals()).toBe(before + 1);
+    expect(await stored(own.id)).toEqual({ expiresAt: new Date(request.expiresAt), authorizationVersion: 1, status: "ACTIVE" });
+    const [audit] = await db.auditLog.findMany({
+      where: { workspaceId, actionType: "ENTERPRISE_OBSERVATION_RENEWED", targetId: own.id }, select: { payload: true, actor: true },
+    });
+    expect(audit.actor).toBe("CAIO owner");
+    expect(JSON.parse(audit.payload)).toMatchObject({ reasonLength: "Owner renewed via the CLI".length, authorizationVersion: 1 });
+    expect(audit.payload).not.toContain("Owner renewed");
+
+    // An expired program needs a new program, not a renewal.
+    const lapsed = await program("lapsed", workspaceId, ownerId, now - 10 * day, now - day);
+    await expect(run("renewObservationProgram", ownerId, {
+      ...request, programId: lapsed.id, expectedExpiresAt: lapsed.expiresAt.toISOString(),
+    })).resolves.toMatchObject({ ok: false, code: "observation_denied" });
+    expect(await stored(lapsed.id)).toEqual({ expiresAt: lapsed.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+
+    // Another workspace's program is refused like a missing one, without naming it.
+    const other = await db.workspace.create({ data: { name: `CAIO governance renew other ${suffix}`, slug: `caio-governance-renew-other-${suffix}` } });
+    const otherOwner = await db.user.create({ data: { email: `caio-governance-renew-other-${suffix}@example.com`, name: "Other owner" } });
+    await db.membership.create({ data: { workspaceId: other.id, userId: otherOwner.id, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE } });
+    const foreign = await program("foreign", other.id, otherOwner.id, now - day, now + 30 * day);
+    const crossed = await run("renewObservationProgram", ownerId, {
+      ...request, programId: foreign.id, expectedExpiresAt: foreign.expiresAt.toISOString(),
+    });
+    expect(crossed).toMatchObject({ ok: false, code: "observation_denied" });
+    expect(JSON.stringify(crossed)).not.toContain(foreign.id);
+    expect(await stored(foreign.id)).toEqual({ expiresAt: foreign.expiresAt, authorizationVersion: 1, status: "ACTIVE" });
+    expect(await renewals()).toBe(before + 1);
   });
 });

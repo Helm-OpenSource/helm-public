@@ -68,6 +68,11 @@ export const SHARED_CAPABILITY_LABELS = {
   "ops.call-qc.readout": "查看通话质检统计",
   "imports.template.read": "下载导入模板",
   "management.funnel.read": "查看经营漏斗汇总",
+  "ops.dispatch-coverage.read": "查看外呼覆盖率账",
+  "ops.dispatch-why.read": "查询案件派单原因",
+  "ops.dispatch-plans.read": "查看派单计划",
+  "ops.dispatch-queue.read": "查看派单队列",
+  "ops.dispatch-health.read": "查看派单健康状态",
 } as const;
 
 export type CapabilityCatalogEntry = {

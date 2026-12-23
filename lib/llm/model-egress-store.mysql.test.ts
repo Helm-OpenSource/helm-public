@@ -71,9 +71,11 @@ import {
   revokeTenantModelRoutePolicy,
 } from "@/lib/llm/model-route-policy-store.service";
 import {
+  confirmDataAssetInventory,
   createDataAssetCatalogEntry,
   recordDataAssetAuthorizationReceipt,
   recordDataAssetClassificationReceipt,
+  withdrawDataAssetInventoryConfirmation,
 } from "@/lib/stage1-owner-loop/data-asset-catalog.service";
 
 const integrationDatabaseUrl =
@@ -669,6 +671,8 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     label: string;
     now: Date;
     validUntil: Date;
+    /** Confirm through the owner interface after authorization (version 3 -> 4) instead of the fixture shortcut. */
+    confirmThroughOwner?: boolean;
   }) {
     const entry = await createDataAssetCatalogEntry({
       workspaceId,
@@ -693,10 +697,12 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       actorUserId: ownerUserId,
       now: input.now,
     });
-    await db.dataAssetCatalogEntry.update({
-      where: { id: entry.id },
-      data: { inventoryStatus: "CONFIRMED" },
-    });
+    if (!input.confirmThroughOwner) {
+      await db.dataAssetCatalogEntry.update({
+        where: { id: entry.id },
+        data: { inventoryStatus: "CONFIRMED" },
+      });
+    }
     await recordDataAssetClassificationReceipt({
       workspaceId,
       assetId: entry.id,
@@ -730,6 +736,17 @@ describeMysql("model egress store with an isolated MySQL database", () => {
       actorUserId: ownerUserId,
       now: input.now,
     });
+    if (input.confirmThroughOwner) {
+      await confirmDataAssetInventory({
+        workspaceId,
+        assetId: entry.id,
+        expectedVersion: 3,
+        reason: "Synthetic owner inventory review",
+        evidenceRefs: [`evidence:${input.label}:inventory-review`],
+        actorName: "Model egress owner",
+        actorUserId: ownerUserId,
+      });
+    }
     return entry.id;
   }
 
@@ -889,6 +906,126 @@ describeMysql("model egress store with an isolated MySQL database", () => {
     expect(prepared.decision.validUntil).toBe(
       authorizationExpiry.toISOString(),
     );
+  });
+
+  it("binds egress only to an owner-confirmed asset and fails closed when the confirmation is withdrawn", async () => {
+    const now = new Date();
+    const sourceAssetId = await createAuthorizedSourceAsset({
+      label: "owner-confirmed",
+      now,
+      validUntil: new Date(now.getTime() + 86_400_000),
+      confirmThroughOwner: true,
+    });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "CONFIRMED",
+      version: 3,
+    });
+    const evidenceRef = `evidence:owner-confirmed-${suffix}`;
+    const prepare = async (label: string, projectionReceiptRef: string) => prepareModelRouteDecision({
+      authority: GOVERNED_GATEWAY_AUTHORITY,
+      workspaceId,
+      policyKey: "caio-pro-default",
+      requestKey: `request:owner-confirmed-${label}-${suffix}`,
+      taskClass: "summary_briefing",
+      taskRef: `briefing:owner-confirmed-${label}-${suffix}`,
+      sourceAssetRefs: [sourceAssetId],
+      candidateEvidenceRefs: [evidenceRef],
+      selectedEvidenceRefs: [evidenceRef],
+      droppedEvidenceRefs: [],
+      projectionReceiptRef,
+      projectedPayloadHash: HASH_C,
+      promptInjectionScanStatus: "passed",
+      requestedMaxOutputTokens: REQUESTED_MAX_OUTPUT_TOKENS,
+      allowFallback: false,
+      now,
+    });
+    const prepared = await prepare(
+      "first",
+      await projection(evidenceRef, `projection:owner-confirmed-first-${suffix}`, undefined, sourceAssetId, now),
+    );
+    expect(prepared.decision.decision).toBe("allowed");
+    expect(prepared.decision.sourceAssetBindings).toEqual([
+      expect.objectContaining({ assetRef: sourceAssetId, assetVersion: 3, inventoryStatus: "confirmed" }),
+    ]);
+
+    // Two owners withdrawing from the same read: one lands, the other finds the asset no longer confirmed.
+    const withdrawal = {
+      workspaceId,
+      assetId: sourceAssetId,
+      expectedVersion: 3,
+      reason: "Synthetic owner withdrew the confirmation",
+      evidenceRefs: [`evidence:owner-confirmed:withdrawal:${suffix}`],
+      actorName: "Model egress owner",
+      actorUserId: ownerUserId,
+    };
+    const racing = await Promise.allSettled([
+      withdrawDataAssetInventoryConfirmation(withdrawal),
+      withdrawDataAssetInventoryConfirmation(withdrawal),
+    ]);
+    expect(racing.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(1);
+    expect((racing.find((outcome) => outcome.status === "rejected") as PromiseRejectedResult).reason)
+      .toMatchObject({ reasons: ["asset_not_confirmed"] });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "INVENTORIED",
+      version: 3,
+    });
+    expect(await db.auditLog.count({ where: { workspaceId, targetId: sourceAssetId,
+      actionType: { in: ["DATA_ASSET_INVENTORY_CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"] } } })).toBe(2);
+    // An owner whose membership is not ACTIVE cannot confirm, even with the current version.
+    await expect(confirmDataAssetInventory({ ...withdrawal, actorUserId: invitedUserId }))
+      .rejects.toThrow();
+    // A caller holding a version older than the stored one is refused as a conflict.
+    await expect(confirmDataAssetInventory({ ...withdrawal, expectedVersion: 2 }))
+      .rejects.toMatchObject({ reasons: ["asset_version_conflict"] });
+    expect(await db.dataAssetCatalogEntry.findUniqueOrThrow({ where: { id: sourceAssetId } })).toMatchObject({
+      inventoryStatus: "INVENTORIED",
+      version: 3,
+    });
+
+    // The version did not change, yet the claim recomputes the binding and refuses the decision,
+    // and a new projection is refused.
+    await expect(
+      claimModelRouteDispatch({
+        authority: GOVERNED_GATEWAY_AUTHORITY,
+        workspaceId,
+        decisionId: prepared.decision.decisionId,
+        gatewayRef: "gateway:caio-withdrawn-confirmation",
+        runtime: runtimeDescriptor(new Date(now.getTime() + 2_000)),
+        now: new Date(now.getTime() + 2_000),
+      }),
+    ).rejects.toThrow("source_asset_authority_changed");
+    await expect(
+      projection(evidenceRef, `projection:owner-confirmed-withdrawn-${suffix}`, undefined, sourceAssetId, now),
+    ).rejects.toMatchObject({ reasons: expect.arrayContaining(["source_asset_not_confirmed"]) });
+
+    // Re-confirming binds again at the same version. The recomputed binding then equals the one the
+    // earlier decision pinned (the ABA the version-preserving design accepts).
+    await confirmDataAssetInventory({ ...withdrawal, reason: "Synthetic owner re-confirmed" });
+    const again = await prepare(
+      "again",
+      await projection(evidenceRef, `projection:owner-confirmed-again-${suffix}`, undefined, sourceAssetId, now),
+    );
+    expect(again.decision.decision).toBe("allowed");
+    expect(again.decision.sourceAssetBindings).toEqual([
+      expect.objectContaining({ assetRef: sourceAssetId, assetVersion: 3, inventoryStatus: "confirmed" }),
+    ]);
+    expect(again.decision.sourceAssetBindings).toEqual(prepared.decision.sourceAssetBindings);
+
+    // Every transition is audited with actor, both states, version and time, so the
+    // confirm -> withdraw -> confirm sequence can be rebuilt from the audit log.
+    const audits = await db.auditLog.findMany({
+      where: { workspaceId, targetId: sourceAssetId,
+        actionType: { in: ["DATA_ASSET_INVENTORY_CONFIRMED", "DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN"] } },
+    });
+    const transitions = audits
+      .map((audit) => ({ actionType: audit.actionType, userId: audit.userId, ...JSON.parse(String(audit.payload)) }))
+      .sort((left, right) => Date.parse(left.transitionedAt) - Date.parse(right.transitionedAt));
+    expect(transitions.map((row) => [row.actionType, row.userId, row.previousInventoryStatus, row.inventoryStatus, row.version]))
+      .toEqual([
+        ["DATA_ASSET_INVENTORY_CONFIRMED", ownerUserId, "INVENTORIED", "CONFIRMED", 3],
+        ["DATA_ASSET_INVENTORY_CONFIRMATION_WITHDRAWN", ownerUserId, "CONFIRMED", "INVENTORIED", 3],
+        ["DATA_ASSET_INVENTORY_CONFIRMED", ownerUserId, "INVENTORIED", "CONFIRMED", 3],
+      ]);
   });
 
   it("fails closed when source authorization is revoked after decision preparation", async () => {

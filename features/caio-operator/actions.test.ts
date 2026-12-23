@@ -18,10 +18,13 @@ const { cacheMock, sessionMock, catalogMock, observationMock, gateMock, question
     recordDataAssetAuthorizationReceipt: vi.fn(),
     recordDataAssetConnectionReceipt: vi.fn(),
     recordDataAssetInitializationReceipt: vi.fn(),
+    confirmDataAssetInventory: vi.fn(),
+    withdrawDataAssetInventoryConfirmation: vi.fn(),
   },
   observationMock: {
     createEnterpriseObservationProgram: vi.fn(),
     registerObservationSource: vi.fn(),
+    renewEnterpriseObservationProgram: vi.fn(),
   },
   cacheMock: { revalidatePath: vi.fn() },
   sessionMock: { getCurrentWorkspaceSession: vi.fn() },
@@ -70,6 +73,9 @@ import {
   recordCatalogConnectionAction,
   recordCatalogInitializationAction,
   registerObservationSourceAction,
+  confirmCatalogInventoryAction,
+  withdrawCatalogInventoryConfirmationAction,
+  renewObservationProgramAction,
 } from "./actions";
 import { summarizeOperationResult } from "./run-owner-operation";
 
@@ -134,6 +140,17 @@ const catalogCases: readonly Case[] = [
     input: { programId: "program_1", catalogEntryId: "asset_1", sourceKey: "activity", sourceKind: "relational_database",
       accessMode: "read_only_replica", ownerRef: "owner:operations", freshnessSlaMinutes: 10, sensitivity: "confidential",
       authorizationRef: "authorization:1", secretRef: "managed-ref:activity", retentionDays: 90 } },
+  { name: "confirmCatalogInventory", access: "owner", action: confirmCatalogInventoryAction,
+    service: catalogMock.confirmDataAssetInventory, rejection: catalogConflict,
+    input: { assetId: "asset_1", expectedVersion: 3, reason: "Owner reviewed the inventory", evidenceRefs: ["evidence:1"] } },
+  { name: "withdrawCatalogInventoryConfirmation", access: "owner", action: withdrawCatalogInventoryConfirmationAction,
+    service: catalogMock.withdrawDataAssetInventoryConfirmation, rejection: catalogConflict,
+    input: { assetId: "asset_1", expectedVersion: 3, reason: "Owner withdrew the confirmation", evidenceRefs: ["evidence:1"] } },
+  { name: "renewObservationProgram", access: "owner", action: renewObservationProgramAction,
+    service: observationMock.renewEnterpriseObservationProgram, dateFields: ["expectedExpiresAt", "expiresAt"],
+    rejection: [new ObservationAuthorizationDeniedError(["private_denied"]), "observation_denied"],
+    input: { programId: "program_1", expectedAuthorizationVersion: 1, expectedExpiresAt: LATER,
+      expiresAt: "2036-09-22T08:00:00.000Z", reason: "Owner renewed the observation authorization" } },
 ];
 
 const gateRejection = [new CaioInitializationGateStoreError("private gate detail"), "initialization_rejected"] as const;
@@ -204,7 +221,7 @@ describe("summarizeOperationResult", () => {
       .toEqual({ programId: "p1", sourceId: "src1", status: "active" });
   });
 
-  it("returns a program's expiry as an ISO string, and summarizes each listed row with the same whitelist", () => {
+  it("returns a renewed program's expiry as an ISO string, and summarizes each listed row with the same whitelist", () => {
     expect(summarizeOperationResult({ id: "p1", status: "ACTIVE", expiresAt: new Date("2027-01-01T00:00:00.000Z"), purpose: "private" }))
       .toEqual({ id: "p1", status: "ACTIVE", expiresAt: "2027-01-01T00:00:00.000Z" });
     expect(summarizeOperationResult({ expiresAt: new Date(Number.NaN) })).toEqual({});
@@ -317,11 +334,17 @@ describe.each(allCases)("$name action", ({ action, service, input, access, rejec
 
 describe("session-derived actor name", () => {
   it.each([
-    [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, 5],
-    [registerObservationSourceAction, observationMock.registerObservationSource, 6],
-    [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, 0],
-  ] as const)("passes actorName from the session (%#)", async (action, service, index) => {
-    await action(catalogCases[index].input);
+    [createObservationProgramAction, observationMock.createEnterpriseObservationProgram, "createObservationProgram"],
+    [registerObservationSourceAction, observationMock.registerObservationSource, "registerObservationSource"],
+    [confirmCatalogInventoryAction, catalogMock.confirmDataAssetInventory, "confirmCatalogInventory"],
+    [withdrawCatalogInventoryConfirmationAction, catalogMock.withdrawDataAssetInventoryConfirmation, "withdrawCatalogInventoryConfirmation"],
+    [renewObservationProgramAction, observationMock.renewEnterpriseObservationProgram, "renewObservationProgram"],
+    [createCatalogEntryAction, catalogMock.createDataAssetCatalogEntry, "createCatalogEntry"],
+  ] as const)("passes actorName from the session (%#)", async (action, service, name) => {
+    // Looked up by name, not position, so adding cases elsewhere in the list cannot shift them.
+    const entry = catalogCases.find((candidate) => candidate.name === name);
+    if (!entry) throw new Error(`missing case ${name}`);
+    await action(entry.input);
     expect(service.mock.calls[0][0]).toMatchObject({ actorName: "Owner Name" });
   });
 });
