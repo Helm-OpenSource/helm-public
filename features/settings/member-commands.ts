@@ -14,7 +14,7 @@ import {
   cancelBusinessActionConfirmation, consumeBusinessActionConfirmation, prepareBusinessActionConfirmation,
   readBusinessActionConfirmation, type ConfirmationActor, type ConfirmationIntent,
 } from "@/lib/ai-device/business-action-confirmation";
-import { resolveUiLocale } from "@/lib/i18n/config";
+import { resolveWorkspaceUiLocale } from "@/lib/i18n/config";
 import { buildMemberDefinitionDraft } from "@/lib/definitions/member-definition";
 import { getWorkspaceRolePresetDefinition, localizeWorkspaceRolePreset, resolveWorkspaceRolePresetKey } from "@/lib/definitions/workspace-role-preset-catalog";
 import { buildPhonePlaceholderEmail, editMemberInTx, editSchema } from "./member-editor";
@@ -55,7 +55,7 @@ async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor
     title: data.title, persona:workspace.description,workspaceProfileType:workspace.profileType});
   const preset = getWorkspaceRolePresetDefinition(key, workspace.configuration);
   ensure(preset);
-  const locale = resolveUiLocale(workspace.defaultLocale);
+  const locale = resolveWorkspaceUiLocale({ workspaceDefaultLocale: workspace.defaultLocale });
   const persona = data.title || localizeWorkspaceRolePreset(preset, locale).label;
   const draft = buildMemberDefinitionDraft({ locale, workspaceName: workspace.name, workspaceProfileType: workspace.profileType,
     focusAreasJson:workspace.focusAreas, workspaceConfigurationJson:workspace.configuration, rolePresetKey:preset.key, title:data.title, persona });
