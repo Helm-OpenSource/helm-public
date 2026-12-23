@@ -16,7 +16,8 @@ import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-rec
  */
 export type SpendGrantRefusalCode = "price_input_invalid" | "price_version_conflict" | "price_version_sequence_invalid" |
   "price_approval_required" | "price_window_overlap" | "price_meter_mismatch" | "price_version_mismatch" |
-  "price_version_unavailable" | "price_version_not_effective" | "price_amount_out_of_range" | "grant_input_invalid" |
+  "price_version_unavailable" | "price_version_not_effective" | "price_effective_time_passed" | "price_amount_out_of_range" |
+  "grant_input_invalid" |
   "grant_limits_invalid" | "grant_limits_zero" | "grant_forbidden" | "grant_trigger_not_enabled" | "grant_scope_not_enabled" |
   "grant_operation_conflict" | "grant_unavailable" | "grant_version_conflict" | "grant_transition_invalid" | "grant_not_active" |
   "grant_outside_validity" | "grant_price_version_mismatch" | "grant_per_charge_exceeded" | "grant_daily_limit_exceeded" |
