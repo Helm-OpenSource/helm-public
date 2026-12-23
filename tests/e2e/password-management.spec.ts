@@ -64,27 +64,53 @@ test("member changes own password at narrow width and must sign in again", async
   await page.goto("/account/security");
   await page.getByRole("button", { name: "修改密码", exact: true }).click();
 });
-test("admin sees only permitted members and resets selected member", async ({ page, context, baseURL }) => {
+test("admin sees refusal on click and resets selected member", async ({ page, context, baseURL }) => {
   const admin = await identity("ADMIN"), target = await identity("MEMBER"), owner = await identity("OWNER");
   await context.addCookies([{ name: "helm-auth-session", value: admin.key, url: baseURL! }, { name: "helm-active-workspace", value: ws, url: baseURL! }]);
   await page.goto("/settings?tab=permissions");
   await expect(page.getByRole("tab", { name: "团队管理" })).toHaveAttribute("aria-selected", "true");
-  await expect(page.getByRole("row", { name: new RegExp(owner.user.email) }).getByRole("button", { name: "重置密码" })).toHaveCount(0);
-  await page.getByRole("row", { name: new RegExp(target.user.email) }).getByRole("button", { name: "重置密码" }).click();
+  const ownerRow = page.getByRole("row", { name: new RegExp(owner.user.email) });
+  await expect(ownerRow.getByRole("button", { name: "编辑成员" })).toBeVisible();
+  await expect(ownerRow.locator(".ant-table-row-expand-icon")).toHaveCount(0);
+  await expect(page.getByRole("columnheader", { name: "加入时间" })).toBeVisible();
+  await ownerRow.getByRole("button", { name: "编辑成员" }).click();
+  const editor = page.getByRole("dialog");
+  await editor.getByRole("button", { name: "重置密码", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("管理员无法重置所有者");
+  await page.keyboard.press("Escape");
+  await expect(editor).toHaveCount(0);
+  const targetRow = page.getByRole("row", { name: new RegExp(target.user.email) });
+  await targetRow.getByRole("button", { name: "编辑成员" }).click();
+  await editor.getByLabel("姓名", { exact: true }).fill("Synthetic updated");
+  await editor.getByLabel("职位", { exact: true }).fill("Agent");
+  await editor.getByRole("button", { name: "保存修改" }).click();
+  await expect(editor).toHaveCount(0);
+  await expect(targetRow).toContainText("Synthetic updated");
+  expect((await db.membership.findUniqueOrThrow({ where: { id: target.membership.id } })).title).toBe("Agent");
+  await targetRow.getByRole("button", { name: "编辑成员" }).click();
+  await editor.getByRole("button", { name: "重置密码", exact: true }).click();
+  await expect(editor.getByText(target.user.email, { exact: true })).toHaveCount(0);
   await page.getByLabel("我的当前密码", { exact: true }).fill(old);
   await page.getByLabel("新密码（8–256 位，包含字母和数字）", { exact: true }).fill(next);
   await page.getByLabel("确认新密码", { exact: true }).fill(next);
-  await page.getByRole("button", { name: "重置所选成员密码" }).click();
+  await page.getByRole("button", { name: "确认重置" }).click();
   await expect(page.getByRole("dialog").getByRole("status")).toContainText("成员密码已重置");
   expect(verifyPassword(next, (await db.user.findUniqueOrThrow({ where: { id: target.user.id } })).passwordHash)).toBe(true);
   await context.addCookies([{ name: "helm-ui-locale", value: "en-US", url: baseURL! }]);
   await page.reload();
-  const resetPassword = page.getByRole("row", { name: new RegExp(target.user.email) })
+  await targetRow.getByRole("button", { name: "Edit member", exact: true }).click();
+  const resetPassword = page.getByRole("dialog")
     .getByRole("button", { name: "Reset password", exact: true });
   await expect(resetPassword).toBeEnabled();
   await resetPassword.click();
-  const resetDialog = page.getByRole("dialog").filter({ hasText: "Reset member password" });
+  const resetDialog = page.getByRole("dialog").filter({ hasText: "Edit member" });
   await expect(resetDialog.getByLabel("My current password", { exact: true })).toBeVisible();
+  await resetDialog.getByRole("button", { name: "Transfer owner", exact: true }).click();
+  await page.getByRole("button", { name: "Transfer ownership", exact: true }).click();
+  await expect(resetDialog).toHaveCount(0);
+  for (const [person, role] of [[admin, "ADMIN"], [owner, "ADMIN"], [target, "OWNER"]] as const) {
+    expect((await db.membership.findUniqueOrThrow({ where: { id: person.membership.id } })).role).toBe(role);
+  }
 });
 
 test("settings preserves tenant feature differences and tab placement", async ({ page, context, baseURL }) => {

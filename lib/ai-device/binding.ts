@@ -58,6 +58,10 @@ export type BindingInput = {
   now?: Date;
 };
 
+// Server-side extension checks run after Core verifies the connection, inside
+// the transaction that reads or decides the pairing.
+export type PairingAccessCheck = (tx: Prisma.TransactionClient) => Promise<boolean>;
+
 async function loadPasswordSession(tx: Prisma.TransactionClient, input: BindingInput, now: Date) {
   const session = await tx.authSession.findUnique({
     where: { id: input.authSessionId },
@@ -95,7 +99,7 @@ export function lookupAiDevicePairing(input: BindingInput) {
 }
 
 // One code-entry budget for every family: all pairing codes live in one table.
-export async function lookupDevicePairing(family: PairingFamily, input: BindingInput) {
+export async function lookupDevicePairing(family: PairingFamily, input: BindingInput, checkAccess?: PairingAccessCheck) {
   const config = family.config();
   if (!config) throw new AiDeviceError("disabled");
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
@@ -104,6 +108,7 @@ export async function lookupDevicePairing(family: PairingFamily, input: BindingI
     const now = await aiDeviceNow(tx, input.now);
     await loadPasswordSession(tx, input, now);
     const { row, identity } = await loadApprovedConnection(tx, family, input, config.audience, now);
+    if (checkAccess && !(await checkAccess(tx))) throw new AiDeviceError("forbidden");
     const counters = await openCodeEntryInTx(tx, keys, now);
     const pair = digest && await tx.aiDevicePairing.findUnique({ where: { codeDigest: digest } });
     if (!pair || pair.status !== "pending" || pair.expiresAt <= now || pair.audience !== config.audience || pair.clientType !== row.clientType) {
@@ -132,6 +137,7 @@ export function rejectAiDevicePairing(input: DecisionInput) {
 
 export async function decideDevicePairing(
   family: PairingFamily, input: DecisionInput, decision: { kind: "bind"; password: string } | { kind: "reject" },
+  checkAccess?: PairingAccessCheck,
 ) {
   const config = family.config();
   if (!config) throw new AiDeviceError("disabled");
@@ -147,6 +153,7 @@ export async function decideDevicePairing(
     const now = await aiDeviceNow(tx, input.now);
     const session = await loadPasswordSession(tx, input, now);
     const { row, identity, generations, notAfter, approvalDeadline } = await loadApprovedConnection(tx, family, input, config.audience, now);
+    if (checkAccess && !(await checkAccess(tx))) throw new AiDeviceError("forbidden");
     const counters = await openCodeEntryInTx(tx, keys, now);
     const pair = digest && await tx.aiDevicePairing.findUnique({ where: { codeDigest: digest } });
     if (!pair || pair.id !== input.pairingId || pair.status !== "pending" ||

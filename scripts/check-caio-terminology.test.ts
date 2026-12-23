@@ -36,8 +36,9 @@ const FIXTURE_FILES = [
   "package.json",
 ] as const;
 
-function createFixture(): string {
-  const sandbox = mkdtempSync(path.join(tmpdir(), "caio-terminology-"));
+function createFixture(
+  sandbox = mkdtempSync(path.join(tmpdir(), "caio-terminology-")),
+): string {
   for (const file of FIXTURE_FILES) {
     const target = path.join(sandbox, file);
     mkdirSync(path.dirname(target), { recursive: true });
@@ -425,6 +426,15 @@ describe("checkCaioTerminology fail-closed behavior", () => {
     });
   });
 
+  it("accepts a Word document's binary payload", () => {
+    sandbox = createFixture();
+    writeFileSync(
+      path.join(sandbox, "docs", "template.docx"),
+      Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]),
+    );
+    expect(checkCaioTerminology(sandbox)).toEqual([]);
+  });
+
   function mutatePackageScripts(
     root: string,
     mutate: (scripts: Record<string, string>) => void,
@@ -568,6 +578,28 @@ describe("checkCaioTerminology fail-closed behavior", () => {
           violation.reason.includes("forbidden legacy term"),
       ),
     ).toBe(true);
+  });
+
+  it("scans an assembly below an ignored directory in a parent checkout", () => {
+    sandbox = mkdtempSync(path.join(tmpdir(), "caio-terminology-parent-"));
+    execFileSync("git", ["init", "--quiet", sandbox], {
+      env: { HOME: process.env.HOME, PATH: process.env.PATH },
+    });
+    writeFileSync(path.join(sandbox, ".gitignore"), "dist/\n", "utf8");
+    const assembled = createFixture(path.join(sandbox, "dist", "assembled"));
+    const extensions = path.join(assembled, "extensions");
+    mkdirSync(extensions);
+    writeFileSync(
+      path.join(extensions, "guidance.md"),
+      ["AI ", "CO", "O"].join(""),
+      "utf8",
+    );
+    expect(checkCaioTerminology(assembled)).toEqual([
+      expect.objectContaining({
+        file: "extensions/guidance.md",
+        reason: expect.stringContaining("forbidden legacy term"),
+      }),
+    ]);
   });
 
   it("fails when restricted code imports the caio-governance contract", () => {

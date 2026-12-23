@@ -64,7 +64,7 @@ mysql("own terminal approval list in MySQL", () => {
       ["Workspace", "SELECT"], ["Membership", "SELECT"],
       ["User", "SELECT (id, name, passwordSetAt)"],
       ["MemberAgentConnection", "SELECT (id, userId, membershipId, workspaceId, clientType, resourceType, scopesJson, status, claimDeadlineAt, decidedAt, version, requestedAt)"],
-      ["AiDeviceGrant", "SELECT (id, audience, revokedAt, expiresAt, accessExpiresAt, connectionId, connectionVersion, passwordSetAt, membershipJoinedAt, accessDigest)"],
+      ["AiDeviceGrant", "SELECT (id, audience, revokedAt, issuedAt, lastRefreshAt, expiresAt, accessExpiresAt, connectionId, connectionVersion, passwordSetAt, membershipJoinedAt, accessDigest)"],
       ["AuditLog", "SELECT, INSERT"],
     ];
     for (const [table, grant] of privileges) await db.$executeRawUnsafe(`GRANT ${grant} ON \`${schema}\`.\`${table}\` TO ${account}`);

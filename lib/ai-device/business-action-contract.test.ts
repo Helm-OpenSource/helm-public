@@ -11,6 +11,9 @@ import {
   isCapabilityId,
   mintBusinessActionSecret,
   readBusinessActionConfig,
+  readBusinessActionSessionLimits,
+  businessSessionAbsoluteEnd,
+  businessSessionEnd,
   readBusinessActionPolicy,
   readStoredBusinessActionScopes,
   readStoredBusinessActionApproval,
@@ -130,12 +133,62 @@ describe("business action deployment switch", () => {
     HELM_BUSINESS_ACTION_RESOURCE: "https://site.example.test/business-actions",
   };
 
+  it("reads the session limits: 7 days absolute and 24 hours idle unless a deployment shortens them", () => {
+    expect(readBusinessActionSessionLimits({})).toEqual({ sessionSeconds: 604800, idleSeconds: 86400 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "43200", HELM_BUSINESS_ACTION_IDLE_SECONDS: "3600" }))
+      .toEqual({ sessionSeconds: 43200, idleSeconds: 3600 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_IDLE_SECONDS: "900" })).toEqual({ sessionSeconds: 604800, idleSeconds: 900 });
+    // Shortening only the session below the default idle limit shortens the idle limit with it.
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "43200" })).toEqual({ sessionSeconds: 43200, idleSeconds: 43200 });
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "172800" })).toEqual({ sessionSeconds: 172800, idleSeconds: 86400 });
+    // Empty, as copied from the example file, is unset.
+    expect(readBusinessActionSessionLimits({ HELM_BUSINESS_ACTION_SESSION_SECONDS: "", HELM_BUSINESS_ACTION_IDLE_SECONDS: "" }))
+      .toEqual({ sessionSeconds: 604800, idleSeconds: 86400 });
+    // Set but malformed or out of range: refused, never a longer fallback.
+    for (const bad of [
+      { HELM_BUSINESS_ACTION_SESSION_SECONDS: "604801" }, { HELM_BUSINESS_ACTION_SESSION_SECONDS: "899" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "899" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: "1e5" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "86400.5" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: "0x3c" },
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "-1" }, { HELM_BUSINESS_ACTION_IDLE_SECONDS: " 3600" },
+      { HELM_BUSINESS_ACTION_SESSION_SECONDS: "3600", HELM_BUSINESS_ACTION_IDLE_SECONDS: "7200" },
+      // The idle limit can only be shortened from 24 hours, even under the 7-day absolute limit.
+      { HELM_BUSINESS_ACTION_IDLE_SECONDS: "86401" },
+    ]) {
+      expect(readBusinessActionSessionLimits(bad)).toBeNull();
+      expect(readBusinessActionConfig({ ...env, ...bad })).toBeNull();
+    }
+  });
+
+  it("ends a session at the earlier of today's absolute limit from its issue and its idle cut-off", () => {
+    const t = (seconds: number) => new Date(Date.UTC(2026, 0, 1) + seconds * 1000);
+    const limits = { sessionSeconds: 7 * 86400, idleSeconds: 86400 };
+    // Never refreshed: idle counts from the issue.
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: null, expiresAt: t(7 * 86400) }, limits)).toEqual(t(86400));
+    // Refreshed: idle counts from the refresh, capped by the expiry written at the claim.
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: t(7 * 86400 - 60), expiresAt: t(7 * 86400) }, limits)).toEqual(t(7 * 86400));
+    // A shortened absolute limit cuts an expiry written under the longer one.
+    const shortened = { sessionSeconds: 3600, idleSeconds: 900 };
+    expect(businessSessionAbsoluteEnd({ issuedAt: t(0), expiresAt: t(7 * 86400) }, shortened)).toEqual(t(3600));
+    expect(businessSessionEnd({ issuedAt: t(0), lastRefreshAt: t(3000), expiresAt: t(7 * 86400) }, shortened)).toEqual(t(3600));
+  });
+
+  it("ends a session idle for the whole idle limit, counted from its last refresh or else its issue", () => {
+    const limits = { sessionSeconds: 604800, idleSeconds: 86400 };
+    const issuedAt = new Date("2026-01-01T00:00:00.000Z");
+    const at = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    const expiresAt = at(604800);
+    expect(businessSessionEnd({ issuedAt, lastRefreshAt: null, expiresAt }, limits)).toEqual(at(86400));
+    expect(businessSessionEnd({ issuedAt, lastRefreshAt: at(80000), expiresAt }, limits)).toEqual(at(80000 + 86400));
+  });
+
   it("is off by default and needs both switches and one canonical HTTPS audience", () => {
     expect(readBusinessActionConfig({})).toBeNull();
     expect(readBusinessActionConfig(env)).toEqual({
       issuer: "https://issuer.example.test",
       audience: "https://site.example.test/business-actions",
       verificationUri: "https://issuer.example.test/operator-device",
+      sessionSeconds: 7 * 86400,
+      idleSeconds: 86400,
     });
     expect(readBusinessActionConfig({ ...env, HELM_BUSINESS_ACTION_ENABLED: undefined })).toBeNull();
     expect(readBusinessActionConfig({ ...env, HELM_MEMBER_MCP_ENABLED: "false" })).toBeNull();

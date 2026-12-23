@@ -8,17 +8,18 @@ import { memberMcpClientLabel } from "@/lib/member-mcp/client-types";
 type Candidate = { connectionId: string; scopes: string[]; destinationPolicyRef?: string; oneClick: boolean };
 type Pairing = {
   pairingId: string;
-  matchCode: string;
   clientType: string;
   deviceLabel: string;
   requestedAt: string;
+  callbackRegistered: boolean;
+  sameNetwork: boolean;
   shared: Candidate[];
   business: Candidate[];
 };
 
 const messages: Record<string, string> = {
   forbidden: "当前工作区、成员身份或所选接入不匹配。",
-  pairing_code_invalid: "配对码无效、已使用或过期。请回到终端重新登录。",
+  pairing_code_invalid: "配对码或核对数字不正确，或这次登录已使用、已过期。请对照终端重新输入，或回到终端重新登录。",
   password_invalid: "登录密码不正确。",
   password_required: "这次确认需要重新输入登录密码。",
   reauthentication_required: "需要用密码登录后完成设备确认。",
@@ -27,9 +28,9 @@ const messages: Record<string, string> = {
 };
 
 const ENDPOINT = "/api/settings/ai-device/unified";
-// The server builds the address from the loopback callback the terminal
-// registered; the page follows nothing else.
-const LOOPBACK_RECEIPT = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}$/;
+// The server builds the address from the loopback callback and the code
+// challenge the terminal registered; the page follows nothing else.
+const LOOPBACK_RECEIPT = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}&state=[A-Za-z0-9_-]{43}$/;
 // The same port range the server accepts for the callback (unified-contract.ts).
 function loopbackReceipt(value: unknown): value is string {
   const port = typeof value === "string" ? LOOPBACK_RECEIPT.exec(value)?.[1] : undefined;
@@ -37,13 +38,18 @@ function loopbackReceipt(value: unknown): value is string {
 }
 
 // One confirmation for the member's approved read-only and business access.
-// Scopes are shown in two groups; the page never shows any credential.
-export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode = "" }: {
+// Scopes are shown in two groups; the page never shows any credential, nor the
+// two digits the member must read off the terminal. A code carried in the
+// address is never put in the field: the server first checks that its terminal
+// registered a loopback address, and otherwise the member types the code.
+export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: initialLinkCode = "" }: {
   workspaceId: string;
   workspaceName: string;
-  initialCode?: string;
+  linkCode?: string;
 }) {
-  const [userCode, setUserCode] = useState(initialCode);
+  const [userCode, setUserCode] = useState("");
+  const [linkCode, setLinkCode] = useState(initialLinkCode);
+  const [matchCode, setMatchCode] = useState("");
   const [pair, setPair] = useState<Pairing | null>(null);
   const [sharedId, setSharedId] = useState("");
   const [businessId, setBusinessId] = useState("");
@@ -60,10 +66,10 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
   // The server decides; this only predicts whether to show the password field.
   const passwordShown = needsPassword || chosen.length === 0 || chosen.some(row => !row.oneClick);
 
-  async function post(body: Record<string, unknown>) {
+  async function post(body: Record<string, unknown>, code = userCode) {
     const response = await fetch(ENDPOINT, {
       method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store",
-      body: JSON.stringify({ workspaceId, userCode, ...body }),
+      body: JSON.stringify({ workspaceId, userCode: code, ...body }),
     });
     return { ok: response.ok, result: await response.json().catch(() => null) };
   }
@@ -74,9 +80,18 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
     setMessage("");
     try {
       if (action === "lookup") {
-        const { ok, result } = await post({ action });
-        if (!ok) { setMessage(messages[result?.error?.code] ?? "暂时无法核对设备，请稍后重试。"); return; }
+        const viaLink = linkCode !== "" && userCode === "";
+        const { ok, result } = viaLink ? await post({ action, viaLink }, linkCode) : await post({ action });
+        if (!ok) {
+          if (viaLink) {
+            setLinkCode("");
+            if (result?.error?.code === "pairing_code_invalid") { setMessage("链接中的配对码不能直接使用。请手动输入终端显示的配对码。"); return; }
+          }
+          setMessage(messages[result?.error?.code] ?? "暂时无法核对设备，请稍后重试。");
+          return;
+        }
         const found = result as Pairing;
+        if (viaLink) setUserCode(linkCode);
         setPair(found);
         setSharedId(found.shared[0]?.connectionId ?? "");
         // Business access may write: binding it is always an explicit choice.
@@ -89,21 +104,26 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
         if (!ok) { setMessage(messages[result?.error?.code] ?? "暂时无法拒绝，请稍后重试。"); return; }
         setPair(null);
         setUserCode("");
+        setLinkCode("");
+        setMatchCode("");
         setMessage("已拒绝这次登录。原接入批准没有被撤销。");
         return;
       }
       const { ok, result } = await post({
-        action, pairingId: pair.pairingId,
+        action, pairingId: pair.pairingId, matchCode,
         ...(sharedId && { sharedConnectionId: sharedId }), ...(businessId && { businessConnectionId: businessId }),
         ...(passwordShown && password && { password }),
       });
       if (!ok) {
         if (result?.error?.code === "password_required") setNeedsPassword(true);
+        if (result?.error?.code === "pairing_code_invalid") setMatchCode("");
         setMessage(messages[result?.error?.code] ?? "暂时无法确认设备，请稍后重试。");
         return;
       }
       setPair(null);
       setUserCode("");
+      setLinkCode("");
+      setMatchCode("");
       if (result?.oneClick && loopbackReceipt(result.redirectUri)) {
         setDone("redirecting");
         // Only the loopback address the terminal registered; the server built it.
@@ -144,10 +164,15 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
       : done === "unreachable" ? <p role="status">无法交回终端。请在终端重新登录，改用配对码加密码。</p>
       : done === "bound" ? <p role="status">已确认。请回到终端完成登录；每次操作仍按获批范围和工作区当前设置核验。</p>
       : <form className="space-y-4" onSubmit={event => { event.preventDefault(); void run(pair ? "bind" : "lookup"); }}>
-        <label className="block">终端显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>
+        {linkCode && !pair
+          ? <p className="text-sm">已从终端打开的链接带入配对码，请核对设备。</p>
+          : <label className="block">终端显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>}
         {pair && <>
+          {!pair.sameNetwork && <p role="alert" className="rounded-md border border-destructive p-3 font-medium text-destructive">
+            注意：这个浏览器与发起登录的终端不在同一网络。只确认你本人刚在自己终端上发起的登录；如果不是，请点“不授权”。
+          </p>}
+          <label className="block">终端显示的两位核对数字<Input required autoComplete="off" inputMode="numeric" pattern="[0-9]{2}" maxLength={2} disabled={pending} value={matchCode} onChange={event => setMatchCode(event.target.value.trim())} /></label>
           <dl className="space-y-1 rounded-md border p-3 text-sm">
-            <dt className="font-medium">核对数字（应与终端显示的一致）</dt><dd className="font-mono text-lg">{pair.matchCode}</dd>
             <dt className="font-medium">发起设备（终端自报）</dt><dd>{pair.deviceLabel} · {memberMcpClientLabel(pair.clientType)}</dd>
             <dt className="font-medium">发起时间</dt><dd><time dateTime={pair.requestedAt}>{new Date(pair.requestedAt).toLocaleString("zh-CN")}</time></dd>
           </dl>
@@ -162,7 +187,7 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, initialCode =
         <p role="status" className="text-sm">{message}</p>
         <div className="flex gap-2">
           {pair && <Button type="button" variant="outline" disabled={pending} onClick={() => { void run("reject"); }}>不授权</Button>}
-          <Button type="submit" disabled={pending || !userCode || (!!pair && (chosen.length === 0 || (passwordShown && !password)))}>
+          <Button type="submit" disabled={pending || (!userCode && !linkCode) || (!!pair && (chosen.length === 0 || matchCode.length !== 2 || (passwordShown && !password)))}>
             {pair ? (passwordShown ? "确认登录" : "确认登录（无需密码）") : "核对设备"}
           </Button>
         </div>

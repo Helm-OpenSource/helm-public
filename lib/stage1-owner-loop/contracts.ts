@@ -564,3 +564,15 @@ export function projectDecisionFollowThroughState(
   if (input.decisionStatus === "evidence_ready") return "EVIDENCE_READY";
   return "DRAFT";
 }
+
+/** active | not_started | expired | revoked | inactive (any other stored status), at `now`. */
+export function observationProgramState(
+  program: { status: string; startsAt: Date; expiresAt: Date },
+  now: Date,
+): "active" | "not_started" | "expired" | "revoked" | "inactive" {
+  if (program.status === "REVOKED") return "revoked";
+  if (program.status !== "ACTIVE") return "inactive";
+  if (program.expiresAt.getTime() <= now.getTime()) return "expired";
+  if (program.startsAt.getTime() > now.getTime()) return "not_started";
+  return "active";
+}

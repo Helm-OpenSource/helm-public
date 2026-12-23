@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
 import {
-  BUSINESS_ACTION_RESOURCE, MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES,
+  BUSINESS_ACTION_RESOURCE, MEMBER_COLLABORATION_RESOURCE, SHARED_BUSINESS_READ_RESOURCE,
 } from "@/lib/ai-device/access-contract";
 import { SHARED_CAPABILITY_LABELS, type CapabilityCatalogEntry } from "@/lib/member-mcp/capability-catalog";
 import {
@@ -333,7 +333,8 @@ export function AiAccessClient() {
           </label>)}
         </fieldset> : shared ? <fieldset className="space-y-1 text-sm" disabled={!overview.runtimeEnabled || pending || !sharedClients.length}>
           <legend>申请只读能力（不改变已有业务权限）</legend>
-          {SHARED_BUSINESS_SCOPES.map(scope => <label className="flex items-center gap-2" key={scope}>
+          {/* Only what this workspace offers now; a workspace-gated scope disappears when its policy entry is removed. */}
+          {(overview.capabilityCatalog?.shared ?? []).map(({ id: scope }) => <label className="flex items-center gap-2" key={scope}>
             <input type="checkbox" checked={sharedScopes.includes(scope)} onChange={event => {
               const checked = event.target.checked;
               setSharedScopes(previous => checked ? [...previous, scope] : previous.filter(value => value !== scope));
