@@ -168,6 +168,19 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
       await expect(submit(maker, { ...body, ...change }), JSON.stringify(change)).rejects.toThrow("platform_operation_conflict");
     }
     await expect(submit(dual, body)).rejects.toThrow("platform_operation_conflict"); // another maker's request id
+    // The same id from another maker, recorded between this maker's preflight and the core write: never returned as its own replay.
+    const shared = submission(await approvedProduct());
+    let raced = false;
+    const racing = new Proxy(a, { get(target, key) {
+      if (key !== "$transaction") return Reflect.get(target, key);
+      return async (...args: Parameters<PrismaClient["$transaction"]>) => {
+        const result = await target.$transaction(...args);
+        if (!raced) { raced = true; await submit(maker2, shared, b); }
+        return result;
+      };
+    } });
+    await expect(submit(maker, shared, racing)).rejects.toThrow("platform_operation_conflict");
+    expect(raced).toBe(true);
     // A chosen start then retried as "follow the previous end" is different content, not a replay.
     const chosen = submission(await approvedProduct(), { effectiveFromDate: day(5) });
     await submit(maker, chosen);
@@ -176,6 +189,12 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     // The end must be after the start.
     await expect(submit(maker, submission(await approvedProduct(), { effectiveUntilDate: day(3) })))
       .rejects.toThrow("platform_operation_input_invalid");
+    // An approved window cannot be withdrawn, so a mistyped far end must not occupy the product for good.
+    const far = await approvedProduct();
+    for (const effectiveUntilDate of ["9999-12-31", day(4 + 3 * 366)]) {
+      await expect(submit(maker, submission(far, { effectiveUntilDate }))).rejects.toThrow("price_page_effective_until_too_far");
+    }
+    await expect(submit(maker, submission(far, { effectiveUntilDate: day(3 + 3 * 366) }))).resolves.toMatchObject({ replayed: false });
     expect(await b.platformBillingOperation.count({ where: { evidenceRef: row.evidenceRef } })).toBe(1);
     expect(await auditCount(row.id)).toBe(1);
   });
@@ -268,6 +287,7 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     expect(rejected.operation).toMatchObject({ state: "rejected", rejectReason: "duplicate_submission",
       reviewEvidenceRef: `web-review:${own.id}:reject:duplicate_submission` });
     await expect(reject(checker, own.id, own.contentHash, "duplicate_submission")).resolves.toMatchObject({ replayed: true });
+    await expect(reject(checker, own.id, "0".repeat(64), "duplicate_submission")).rejects.toThrow("price_page_content_mismatch");
     await expect(reject(checker, own.id, own.contentHash, "other")).rejects.toThrow("platform_operation_not_pending");
     await expect(decide(checker, own.id, own.contentHash)).rejects.toThrow("platform_operation_not_pending");
   });

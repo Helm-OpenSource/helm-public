@@ -1,3 +1,4 @@
+import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import type { AccessState, WorkspaceRole } from "@prisma/client";
 import { canAdministerWorkspaceSettings } from "@/lib/auth/settings-governance";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
@@ -66,7 +67,7 @@ export default async function SettingsPage({
     where: {
       workspaceId: session.workspace.id,
       id: { in: props.data.memberships.map(member => member.id) },
-      status: "INVITED",
+      status: "INVITED", role: { in: activationTargetRoles(session.membership.role) },
       user: { passwordHash: null, memberships: { none: { workspaceId: { not: session.workspace.id }, status: { not: "INACTIVE" } } } },
     },
     select: { id: true, status: true, role: true },
