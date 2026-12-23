@@ -14,6 +14,7 @@ import {
   AI_DEVICE_ACCESS_TTL,
   AI_DEVICE_MAX_ACTIVE_PER_MEMBER,
   AI_DEVICE_POLL_INTERVAL,
+  aiDeviceSchemas,
   digestAiDeviceSecret,
   mintAiDeviceSecret,
   readAiDeviceConfig,
@@ -96,8 +97,8 @@ export async function claimBoundAiDevicePairInTx(
     const claimDeadline = Math.min(connection.claimDeadlineAt.getTime(), pair.expiresAt.getTime(), notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    // One atomic statement carrying the pre-state: the caller's transaction is
-    // not visible here, so the write itself must prove the row was unchanged.
+    // The conditional-update guard cannot see the caller's transaction, so this
+    // is one statement whose own WHERE carries the pre-state.
     const paired = await tx.$executeRaw`UPDATE AiDevicePairing
       SET status = 'claimed', lastPollAt = ${now}, version = version + 1
       WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
@@ -118,7 +119,11 @@ export async function claimBoundAiDevicePairInTx(
     await writeAuditLog({
       workspaceId: identity.workspaceId, userId: identity.subjectId, actor: "Shared AI device", actorType: "USER",
       actionType: "SHARED_AI_DEVICE_CLAIMED", targetType: "MemberAgentConnection", targetId: identity.connectionId,
-      summary: "领取共享 AI 设备凭据", payload: { scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef },
+      summary: "领取共享 AI 设备凭据",
+      payload: {
+        scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef,
+        ...(pair.storageClass && { storageClass: pair.storageClass }),
+      },
     }, { client: tx });
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
@@ -131,20 +136,27 @@ export async function claimBoundAiDevicePairInTx(
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
+  if (!readAiDeviceConfig()) return null;
+  return db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, token, fixtureTime), TX);
+}
+
+// Run once per request in the same Serializable transaction as dependent reads
+// and their audit write so a concurrent revocation is ordered with that work.
+export async function readAiDeviceIdentityInTransaction(
+  tx: Prisma.TransactionClient, token: string, fixtureTime?: Date,
+): Promise<(AiDeviceIdentity & { exp: number }) | null> {
   const config = readAiDeviceConfig();
-  if (!config) return null;
-  return db.$transaction(async (tx) => {
-    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
-    const now = await aiDeviceNow(tx, fixtureTime);
-    if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
-    const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
-    if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
-    const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
-    if (!standing || !sameGenerations(grant, standing.generations)) return null;
-    const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
-    if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
-    return { ...standing.identity, exp };
-  }, TX);
+  if (!config || !aiDeviceSchemas.introspect.shape.token.safeParse(token).success) return null;
+  const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
+  const now = await aiDeviceNow(tx, fixtureTime);
+  if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
+  const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
+  if (!standing || !sameGenerations(grant, standing.generations)) return null;
+  const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
+  if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+  return { ...standing.identity, exp };
 }
 
 export async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {
@@ -186,6 +198,12 @@ export type RotatingFamily<Identity> = {
   ready: () => boolean;
   mint: (kind: "access" | "refresh") => { value: string; digest: string };
   accessTtl: number;
+  // When set, a grant not refreshed (or, if never refreshed, not issued) within
+  // this many seconds has ended: it refreshes no more and the member pairs again.
+  idleSeconds?: number;
+  // When set, the grant also ends this many seconds after its issue, read from
+  // today's configuration, so a shortened limit applies to issued grants too.
+  sessionSeconds?: number;
   revoke: (tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "refresh_reuse") => Promise<void>;
 };
 
@@ -204,6 +222,11 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
       return null;
     }
     const grant = hit.grant;
+    if (family.idleSeconds !== undefined &&
+      now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= family.idleSeconds * 1000) return null;
+    const absoluteEnd = Math.min(grant.expiresAt.getTime(),
+      family.sessionSeconds === undefined ? Infinity : grant.issuedAt.getTime() + family.sessionSeconds * 1000);
+    if (absoluteEnd <= now.getTime()) return null;
     if (grant.lastRefreshAt && now.getTime() - grant.lastRefreshAt.getTime() < 10_000) {
       throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
     }
@@ -213,7 +236,7 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
     if (!standing || !sameGenerations(grant, standing.generations)) return null;
     const { identity, notAfter } = standing;
     if (!family.ready()) throw new AiDeviceError("unavailable", 1);
-    const deadline = Math.min(grant.expiresAt.getTime(), notAfter);
+    const deadline = Math.min(absoluteEnd, notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     const expiresIn = Math.min(family.accessTtl, Math.floor((deadline - writeTime.getTime()) / 1000));
     if (expiresIn < 1) return null;

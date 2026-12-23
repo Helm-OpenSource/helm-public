@@ -11,7 +11,8 @@ export type DeploymentCapability =
   | "financial_action"
   | "billing_internal_route"
   | "billing_topup_alipay"
-  | "billing_topup_wechatpay";
+  | "billing_topup_wechatpay"
+  | "billing_platform_price_page";
 
 type DeploymentEnvironment = Readonly<Record<string, string | undefined>>;
 
@@ -82,6 +83,12 @@ const CAPABILITY_CONTROLS: Record<
     envKey: "HELM_BILLING_TOPUP_WECHATPAY_ENABLED",
     // Owner 2026-11-12: on by default; the entry fails closed (503, alert, no credit) until every merchant key is configured.
     defaultAllowed: true,
+  },
+  // Approved-price submit and review page with its routes: off by default; also requires financial_action
+  // (lib/billing/platform/price-page-http.ts).
+  billing_platform_price_page: {
+    envKey: "HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED",
+    defaultAllowed: false,
   },
 };
 

@@ -133,3 +133,18 @@ describe("workspace choices", () => {
     }
   });
 });
+
+it("keeps separate organizations with identical names and never fabricates primary access", async () => {
+  const choices = getWorkspaceChoices([member("a", "A"), member("b", "B"), member("c", "C")], "en-US");
+  const labeled = await labelLoginWorkspaceChoices(choices, "user", "en-US", async () => [
+    { workspaceId: "hidden", title: "Shared", organizationKey: "one", organizationEntry: "primary" },
+    ...choices.map(({ workspaceId }) => ({
+      workspaceId, title: "Shared", organizationEntry: "unit" as const,
+      organizationKey: workspaceId === "c" ? "two" : "one", detail: workspaceId,
+      organizationDetail: workspaceId === "c" ? "Second" : "First",
+    })),
+  ]);
+  expect(groupLoginWorkspaceChoices(labeled).map(group => [group.detail, group.workspaces.map(w => w.workspaceId)]))
+    .toEqual([["First", ["a"]], ["Second", ["c"]]]);
+  expect(labeled.map(w => w.workspaceId)).toEqual(["a", "b", "c"]);
+});

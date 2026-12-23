@@ -18,7 +18,9 @@ import {
   codeEntryKeys, countCodeEntryFailureInTx, devicePasswordProofMatches, isCodeEntryConflict,
   openCodeEntryInTx, retried, verifyDeviceConfirmationPassword,
 } from "@/lib/seat-device/store-authorize";
+import { SHARED_APPROVED } from "./access-contract";
 import { SHARED_READ, fromSeatSecurity, type PairingFamily } from "./binding";
+import { ACTION_APPROVED } from "./business-action-contract";
 import { BUSINESS_ACTION, claimBoundBusinessActionPairInTx } from "./business-action-device";
 import {
   AI_DEVICE_PAIR_TTL, AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret, type AiDeviceStorageAnswer,
@@ -30,6 +32,7 @@ import { AiDeviceError, UNIFIED_CHILD_SOURCE, enforcePairingBudgetInTx } from ".
 import {
   UNIFIED_RECEIPT_TTL, digestUnifiedSecret, mintUnifiedSecret, oneClickAllowed, parseLoopbackCallback,
   pkceMatches, readOneClickBaseline, readOneClickConfirmScopes, readUnifiedLoginConfig, unifiedMatchCode,
+  unifiedReceiptRedirect,
 } from "./unified-contract";
 
 const TX = { isolationLevel: Prisma.TransactionIsolationLevel.Serializable } as const;
@@ -45,6 +48,13 @@ function requireConfig(): UnifiedConfig {
 
 // ---------------------------------------------------------------- terminal
 
+// The request budget bucket of a network source, stored on the pairing; the
+// website compares it with the confirming browser's own bucket.
+function sourceDigestOf(source: string | null) {
+  const bucket = (source && seatDeviceSourceBucket(source)) || "unknown";
+  return digestAiDeviceSecret(`ai-device-source:${bucket}`);
+}
+
 export async function requestUnifiedPairing(input: {
   clientType: MemberMcpClientType; deviceLabel: string; callbackUri?: string; codeChallenge?: string;
   storageClass?: AiDeviceStorageClass; source: string | null; now?: Date;
@@ -58,8 +68,7 @@ export async function requestUnifiedPairing(input: {
   if ((callbackUri === null) !== (input.codeChallenge === undefined)) throw new AiDeviceError("invalid_input");
   const now = input.now ?? new Date();
   const expiresAt = new Date(now.getTime() + AI_DEVICE_PAIR_TTL * 1000);
-  const bucket = (input.source && seatDeviceSourceBucket(input.source)) || "unknown";
-  const sourceDigest = digestAiDeviceSecret(`ai-device-source:${bucket}`);
+  const sourceDigest = sourceDigestOf(input.source);
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = generateSeatDevicePairingCode();
     const polling = mintUnifiedSecret("poll");
@@ -134,17 +143,17 @@ function watchWrites(tx: Prisma.TransactionClient) {
 // A family refused before it wrote anything (device limit, a live session
 // elsewhere, introspection unavailable) is answered on its own and the other
 // family still claims. A refusal after a write rolls the whole claim back.
-async function claimChild(
-  tx: Prisma.TransactionClient, childId: string | null, audience: string | null, now: Date, fixtureTime: Date | undefined,
-  claim: (tx: Prisma.TransactionClient, pair: Prisma.AiDevicePairingGetPayload<object>, config: { audience: string }, now: Date, fixtureTime?: Date)
+async function claimChild<C extends { audience: string }>(
+  tx: Prisma.TransactionClient, childId: string | null, config: C | null, now: Date, fixtureTime: Date | undefined,
+  claim: (tx: Prisma.TransactionClient, pair: Prisma.AiDevicePairingGetPayload<object>, config: C, now: Date, fixtureTime?: Date)
     => Promise<{ status: string } & Partial<Omit<Extract<FamilyAnswer, { status: "claimed" }>, "status">>>,
 ): Promise<FamilyAnswer | undefined> {
   if (childId === null) return undefined;
   const pair = await tx.aiDevicePairing.findUnique({ where: { id: childId } });
-  if (!pair || audience === null || pair.audience !== audience || pair.expiresAt <= now) return { status: "expired" };
+  if (!pair || config === null || pair.audience !== config.audience || pair.expiresAt <= now) return { status: "expired" };
   const watched = watchWrites(tx);
   try {
-    const answer = await claim(watched.client, pair, { audience }, now, fixtureTime);
+    const answer = await claim(watched.client, pair, config, now, fixtureTime);
     return answer.status === "claimed" && answer.accessToken && answer.refreshToken && answer.expiresIn !== undefined
       ? {
         status: "claimed", accessToken: answer.accessToken, refreshToken: answer.refreshToken, expiresIn: answer.expiresIn,
@@ -201,6 +210,19 @@ export async function claimUnifiedPairing(
       : !offered;
     if (!verified) {
       await voidUnified(tx, row);
+      // A bound pairing knows its member: record why the terminal's claim was
+      // refused. The terminal is told only that the pairing ended.
+      if (row.workspaceId && row.userId) {
+        const reason = !row.oneClick ? "receipt_on_password_confirmation"
+          : !receiptLive ? "receipt_expired"
+          : input.receipt === undefined || row.receiptDigest === null || digestUnifiedSecret(input.receipt) !== row.receiptDigest ? "receipt_mismatch"
+          : "verifier_mismatch";
+        await writeAuditLog({
+          workspaceId: row.workspaceId, userId: row.userId, actor: "Unified terminal sign-in", actorType: "USER",
+          actionType: "AI_DEVICE_UNIFIED_VOIDED", targetType: "AiDeviceUnifiedPairing", targetId: row.id,
+          summary: "终端统一登录配对因回执校验失败作废", payload: { reason, clientType: row.sharedClientType },
+        }, { client: tx });
+      }
       return { status: "cancelled" };
     }
     const spent = await tx.aiDeviceUnifiedPairing.updateMany({
@@ -208,10 +230,9 @@ export async function claimUnifiedPairing(
       data: { status: "claimed", receiptDigest: null, lastPollAt: now, version: { increment: 1 } },
     });
     if (spent.count !== 1) throw new AiDeviceError("state_conflict");
-    const shared = await claimChild(tx, row.sharedPairingId, config.shared.audience, now, fixtureTime, claimBoundAiDevicePairInTx);
-    const business = await claimChild(
-      tx, row.businessPairingId, config.business?.audience ?? null, now, fixtureTime, claimBoundBusinessActionPairInTx,
-    );
+    const shared = await claimChild(tx, row.sharedPairingId, config.shared, now, fixtureTime, claimBoundAiDevicePairInTx);
+    // The business child carries the deployment's session limits along with its audience.
+    const business = await claimChild(tx, row.businessPairingId, config.business, now, fixtureTime, claimBoundBusinessActionPairInTx);
     return { status: "claimed", ...(shared && { shared }), ...(business && { business }) };
   }, TX), retries);
 }
@@ -233,6 +254,12 @@ export type UnifiedWebsiteInput = {
   authSessionId: string; userId: string; workspaceId: string; userCode: string; source: string | null; now?: Date;
 };
 
+// What else a code entry must satisfy. A link-opened lookup only finds a
+// pairing whose terminal registered a loopback address; a bind must carry the
+// two digits shown on the terminal. Failing either answers and counts exactly
+// like an unknown code.
+type EntryCheck = { viaLink?: boolean; matchCode?: string };
+
 async function loadSession(tx: Prisma.TransactionClient, input: UnifiedWebsiteInput, now: Date) {
   const session = await tx.authSession.findUnique({
     where: { id: input.authSessionId },
@@ -247,21 +274,29 @@ async function loadSession(tx: Prisma.TransactionClient, input: UnifiedWebsiteIn
   return session;
 }
 
-type Slot = { kind: "shared" | "business"; family: PairingFamily; audience: string; clientType: string };
+type Slot = { kind: "shared" | "business"; family: PairingFamily; audience: string; clientType: string; status: string };
 
 function slots(config: UnifiedConfig, row: Unified): Slot[] {
   return [
-    { kind: "shared", family: SHARED_READ, audience: config.shared.audience, clientType: row.sharedClientType },
-    ...(config.business ? [{ kind: "business" as const, family: BUSINESS_ACTION, audience: config.business.audience, clientType: OPERATOR_CLI_CLIENT_TYPE }] : []),
+    { kind: "shared", family: SHARED_READ, audience: config.shared.audience, clientType: row.sharedClientType, status: SHARED_APPROVED },
+    ...(config.business ? [{
+      kind: "business" as const, family: BUSINESS_ACTION, audience: config.business.audience, clientType: OPERATOR_CLI_CLIENT_TYPE,
+      status: ACTION_APPROVED,
+    }] : []),
   ];
 }
 
 // The member's own approved connections in the active workspace, per family.
-// Same user and same workspace come from the query, not from the form.
+// Same user and same workspace come from the query, not from the form. Only
+// connections in the family's approved state are read, newest request first,
+// so a long history of ended connections cannot crowd out a new approval.
 async function approvedCandidates(tx: Prisma.TransactionClient, slot: Slot, input: UnifiedWebsiteInput, now: Date, ids?: string[]) {
   const rows = await tx.memberAgentConnection.findMany({
-    where: { userId: input.userId, workspaceId: input.workspaceId, clientType: slot.clientType, ...(ids && { id: { in: ids } }) },
-    orderBy: { requestedAt: "asc" },
+    where: {
+      userId: input.userId, workspaceId: input.workspaceId, clientType: slot.clientType, status: slot.status,
+      ...(ids && { id: { in: ids } }),
+    },
+    orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
     take: 50,
   });
   const out = [];
@@ -274,11 +309,14 @@ async function approvedCandidates(tx: Prisma.TransactionClient, slot: Slot, inpu
 
 async function findPending(
   tx: Prisma.TransactionClient, input: UnifiedWebsiteInput, now: Date, keys: ReturnType<typeof codeEntryKeys>, pairingId?: string,
+  check: EntryCheck = {},
 ) {
   const counters = await openCodeEntryInTx(tx, keys, now);
   const digest = hashSeatDevicePairingCode(input.userCode);
   const row = digest && await tx.aiDeviceUnifiedPairing.findUnique({ where: { codeDigest: digest } });
-  if (!row || row.status !== "pending" || row.expiresAt <= now || (pairingId !== undefined && row.id !== pairingId)) {
+  if (!row || row.status !== "pending" || row.expiresAt <= now || (pairingId !== undefined && row.id !== pairingId)
+    || (check.viaLink && row.callbackUri === null)
+    || (check.matchCode !== undefined && check.matchCode !== unifiedMatchCode(row.pollDigest))) {
     await countCodeEntryFailureInTx(tx, keys, counters, now);
     return null;
   }
@@ -294,13 +332,13 @@ async function oneClickFacts(tx: Prisma.TransactionClient, workspaceId: string, 
   };
 }
 
-export async function lookupUnifiedPairing(input: UnifiedWebsiteInput) {
+export async function lookupUnifiedPairing(input: UnifiedWebsiteInput & { viaLink?: boolean }) {
   const config = requireConfig();
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
   const result = await retried(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     const session = await loadSession(tx, input, now);
-    const found = await findPending(tx, input, now, keys);
+    const found = await findPending(tx, input, now, keys, undefined, { viaLink: input.viaLink === true });
     if (!found) return null;
     const { row } = found;
     const families = await Promise.all(slots(config, row).map(async (slot) => ({
@@ -315,9 +353,14 @@ export async function lookupUnifiedPairing(input: UnifiedWebsiteInput) {
         connections: [{ scopes: identity.scopes, baseline: facts.baseline(c.id) }],
       }),
     })) ?? [];
+    // The two digits stay on the terminal; the member types them to bind.
+    // The network check only warns: a member may confirm from another network.
     return {
-      pairingId: row.id, matchCode: unifiedMatchCode(row.pollDigest), clientType: row.sharedClientType, deviceLabel: row.deviceLabel,
+      pairingId: row.id, clientType: row.sharedClientType, deviceLabel: row.deviceLabel,
       requestedAt: row.createdAt.toISOString(), workspaceId: input.workspaceId,
+      // An unresolved network on either side never counts as the same.
+      callbackRegistered: row.callbackUri !== null,
+      sameNetwork: row.sourceDigest !== sourceDigestOf(null) && row.sourceDigest === sourceDigestOf(input.source),
       shared: view("shared"), business: view("business"),
     };
   }, TX), "rate_limited", isCodeEntryConflict).catch(fromSeatSecurity);
@@ -326,7 +369,7 @@ export async function lookupUnifiedPairing(input: UnifiedWebsiteInput) {
 }
 
 export type UnifiedBindInput = UnifiedWebsiteInput & {
-  pairingId: string; sharedConnectionId?: string; businessConnectionId?: string; password?: string;
+  pairingId: string; matchCode: string; sharedConnectionId?: string; businessConnectionId?: string; password?: string;
 };
 
 export async function bindUnifiedPairing(input: UnifiedBindInput) {
@@ -344,7 +387,7 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
   const bound = await retried(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);
     const session = await loadSession(tx, input, now);
-    const found = await findPending(tx, input, now, keys, input.pairingId);
+    const found = await findPending(tx, input, now, keys, input.pairingId, { matchCode: input.matchCode });
     if (!found) return null;
     const { row, digest } = found;
     const picked = [];
@@ -416,8 +459,10 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
     if ((await aiDeviceNow(tx, input.now)).getTime() >= deadline) throw new AiDeviceError("state_conflict");
     return {
       status: "bound" as const, oneClick,
-      // Built from the stored loopback address only; carries no credential.
-      ...(receipt && row.callbackUri && { redirectUri: `${row.callbackUri}?receipt=${receipt.value}` }),
+      // Built from the stored loopback address and challenge only; carries no credential.
+      ...(receipt && row.callbackUri && row.codeChallenge && {
+        redirectUri: unifiedReceiptRedirect(row.callbackUri, receipt.value, row.codeChallenge),
+      }),
     };
   }, TX), "rate_limited", isCodeEntryConflict).catch(fromSeatSecurity);
   if (!bound) throw new AiDeviceError("pairing_code_invalid");

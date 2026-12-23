@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { MEMBER_MCP_CLIENT_TYPES } from "@/lib/member-mcp/client-types";
+import { sharedScopesRequirePassword } from "./access-contract";
 import { readBusinessActionConfig } from "./business-action-contract";
 import { AI_DEVICE_STORAGE_CLASSES, readAiDeviceConfig } from "./device-contract";
 
@@ -11,9 +12,6 @@ export const UNIFIED_VERIFICATION_PATH = "/ai-device/unified";
 export const UNIFIED_CALLBACK_PATH = "/callback";
 // The receipt the browser carries to the terminal: one use, 30 seconds.
 export const UNIFIED_RECEIPT_TTL = 30;
-// Diagnostic scopes (database probes, production channels) are never confirmed
-// without the password, whatever the workspace allowlist says.
-export const ALWAYS_PASSWORD_SCOPE_PREFIX = "diag.";
 
 const prefix = { poll: "hup_", receipt: "hur_" } as const;
 const secret = (kind: keyof typeof prefix) => z.string().regex(new RegExp(`^${prefix[kind]}[A-Za-z0-9_-]{43}$`));
@@ -62,10 +60,21 @@ export function mintUnifiedSecret(kind: keyof typeof prefix) {
   return { value, digest: digestUnifiedSecret(value) };
 }
 
-// Two digits shown both by the terminal and on the confirmation page, so the
-// member can see they confirm the sign-in they started. Not a secret.
+// Two digits shown only by the terminal. The member types them on the
+// confirmation page and the server checks them when binding, so a code or link
+// passed on by someone else cannot be confirmed without the terminal in view.
 export function unifiedMatchCode(pollDigest: string) {
   return String(10 + (parseInt(createHash("sha256").update(`unified-match:${pollDigest}`, "utf8").digest("hex").slice(0, 8), 16) % 90));
+}
+
+// Where the browser hands the receipt back: the stored loopback address with the
+// receipt and, as state, the code challenge the terminal registered when it
+// paired. The terminal compares state with its own challenge before claiming.
+export function unifiedReceiptRedirect(callbackUri: string, receipt: string, codeChallenge: string) {
+  const url = new URL(callbackUri);
+  url.searchParams.set("receipt", receipt);
+  url.searchParams.set("state", codeChallenge);
+  return url.href;
 }
 
 export function pkceMatches(codeVerifier: string, codeChallenge: string) {
@@ -124,12 +133,22 @@ export type OneClickInput = {
   connections: readonly { scopes: readonly string[]; baseline: readonly string[] | null }[];
 };
 
+// A floor under the allowlist: only a capability named as a read can skip the
+// password, whatever the allowlist holds. Until the capability registry records
+// a read or write mark per capability, the naming convention is the mark; this
+// then checks the registry instead.
+export function isReadOnlyCapability(scope: string) {
+  return scope.endsWith(".read");
+}
+
 // All must hold, otherwise the member types the password. Escalation is any
 // scope beyond the last password-confirmed binding, so a connection's first
-// unified binding always asks for the password.
+// unified binding always asks for the password. A scope on the shared list of
+// scopes that always need the password never skips it.
 export function oneClickAllowed(input: OneClickInput) {
   if (!input.switchOn || !input.callbackRegistered || !input.passwordFresh || input.connections.length === 0) return false;
   return input.connections.every(({ scopes, baseline }) =>
     scopes.length > 0 && baseline !== null && scopes.every((scope) =>
-      input.allowlist.includes(scope) && !scope.startsWith(ALWAYS_PASSWORD_SCOPE_PREFIX) && baseline.includes(scope)));
+      isReadOnlyCapability(scope) && input.allowlist.includes(scope) && !sharedScopesRequirePassword([scope])
+      && baseline.includes(scope)));
 }

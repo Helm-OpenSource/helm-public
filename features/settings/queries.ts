@@ -812,6 +812,8 @@ export async function getSettingsData(
   // Only what the team list and member card render; never the full User row.
   const memberships = membershipRows.map(({ user, ...membership }) => ({
     ...membership,
+    ...(viewer && canManageWorkspaceMembers(viewer.role) && user.phone && user.email.endsWith("@placeholder.helm.local")
+      ? { loginIdentifier: user.phone } : {}),
     user: { id: user.id, name: user.name, email: user.email },
   }));
   const duplicateEmailCount = Array.from(

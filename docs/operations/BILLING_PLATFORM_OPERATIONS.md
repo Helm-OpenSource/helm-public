@@ -9,7 +9,8 @@ public_safety: Public source contract and synthetic test verification only. No d
 # Billing platform operations / 平台计费运营操作
 
 Billing V1 E1a/E1b (Core): migration `20261112120000_billing_platform_operations`, `lib/billing/platform/platform-operations.ts`.
-CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); no HTTP route or UI.
+CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`). Approved prices of a product that already has one also
+have a page and routes behind a default-off gate ([below](#approved-price-page--正式价提交与审批页)); every other operation is CLI only.
 平台代客户建付款主体与绑定、切换计费模式；制单与复核必须是两个不同的平台财务人员，证据为 owner 裁定编号，不要求客户 OWNER 操作。
 
 ## Authority / 权限
@@ -19,6 +20,7 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
   Helm reserved workspace with an active grant. Customer OWNER / BILLING_ADMIN and service identities are refused
   (`platform_operation_forbidden`). This path is separate from the customer-side `createPayerAccount` / `bindScope`, which are unchanged.
 - `actorUserId` is supplied by the operator on the server (the CLI does not authenticate a person): one person per role, by procedure.
+  The page takes the actor only from the signed-in session and refuses any actor field in a request body.
 
 ## Operations / 操作
 
@@ -52,7 +54,8 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
 - Audit in the same transaction: `BILLING_PLATFORM_OPERATION_DRAFTED | APPLIED | REJECTED` in the reserved and the target workspace,
   plus `BILLING_PAYER_SCOPE_BOUND` or `BILLING_PAYER_MODE_CHANGED` in the target workspace.
 - Idempotency: `operationKey` derives from (ruling, kind, workspace, mode step). The same request replays; the same key with other
-  content refuses `platform_operation_conflict`; the same checker repeating a decision replays. Repeating a mode step already taken
+  content refuses `platform_operation_conflict`. The same checker can replay a decision. For `price_publish`, the review evidence
+  reference must also match the original approval or rejection. Repeating a mode step already taken
   under one ruling replays it; if the mode has moved since, the draft and the checker's replay refuse `platform_operation_stale_replay` (E1b), so a second identical
   step (e.g. a second rollback) needs a new ruling reference. A rejected operation likewise needs a new reference to be drafted again.
 
@@ -62,12 +65,26 @@ CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`); n
   effectiveFrom, effectiveUntil, approvalRef, priceLabel }`: approval appends that version through the S3-a
   `publishPriceVersionInTransaction` (actor `SYSTEM:platform-op:<operation id>`, filed under the reserved workspace). Amounts are decimal
   strings, times ISO-8601 UTC. A zero numerator refuses `price_zero_refused` (reserve would refuse it as `grant_charge_zero`). Versions stay
-  append-only; same content replays, other content `price_version_conflict`.
-- `priceLabel` is a closed set that is part of the reviewed content; today only `planning_estimate_not_a_quote`, printed as
-  **「规划试算价，不作为报价」**; the owner ruling behind the price is carried by the list's ASCII `approvalRef`, not by code. The owner-chosen price is 财模规划价 0.35 元/分钟 = `unitPriceFenNumerator "35"`,
-  `unitPriceDenominator "1"`, `meterUnit "minute"`, `billingEventRef "service-billing-event-v1:robot_call_minute"`. These literals are the
-  observer's provisional names and **must equal the Pack E4 event list** (`service-billing-event-v1`) before use; a mismatch makes quote
-  find no grant (`grant_not_active`). `approvalRef` is ASCII, e.g. `<ruling ref>:planning-estimate-not-a-quote`.
+  append-only. Replay the original operation for the same version. A different issuing operation cannot replace an approved
+  version (`price_version_conflict`). Reusing a draft key with changed price terms or a different label fails even in preview
+  (`platform_operation_conflict`).
+- `priceLabel` has two reviewed values. `planning_estimate_not_a_quote` stays **「规划试算价，不作为报价」** even after review.
+  `approved_billing_price` requests a **正式计费价**. A draft, a label, an amount or an ASCII approval reference alone cannot establish it.
+  Use a new version. Operators must verify that a fresh ruling authorizes formal billing. Record the price approval in
+  `approvalRef`, the list decision in `evidenceRef` and the independent check in `--review-evidence-ref`.
+  Core records these references and requires a separate review for each version. It cannot verify the documents or tell
+  whether a repeated reference covers a new version. On the page, `approvalRef` is still the pricing basis typed by the submitter,
+  but `evidenceRef` is `web-draft:<clientRequestId>` (a page submission) and the review reference is
+  `web-review:<operation id>:approve` or `web-review:<operation id>:reject:<reason>` (the signed-in reviewer's decision).
+- 从试算价改为正式价时，运营须核实新的正式计费裁定，分别记录发价、清单和复核依据。系统允许不同版本引用相同编号，
+  不核验材料真伪或授权范围，复用编号也不会继承原审批。缺少明确的正式定价授权时不要制单或批准。
+- 同一笔发价复核重试时，须使用原复核人、原决定和原 `--review-evidence-ref`。仅更换复核依据会返回
+  `platform_operation_conflict`，原记录保持不变。批准或拒绝的执行回执和重放回执均返回已保存的 `reviewEvidenceRef`。
+- 正式价须由平台财务制单、另一位复核通过。按产品追加版本，沿用首个正式版本的计费事件和单位。
+  生效期按 UTC 左闭右开，同一产品的正式价不得重叠。相邻区间可以衔接，试算价不占正式价区间。
+  复核时已到期的正式价拒绝发布，复核前发生的用量不能追溯套用新价。到期时间为 `null` 表示无截止时间，会挡住后续重叠版本，调价前请明确截止时间。
+  审批拒绝或校验失败不会发价。校验失败的草稿仍待处理，复核人拒绝后，按新的裁定编号重新制单。
+  价格回查见[价格版本契约](BILLING_PRICE_GRANTS.md)。发价本身不授予消费权限，也不改变任何账户模式。
 - `spend_grant { workspaceId, productCode, priceVersion, validFrom, validUntil, perChargeLimitFen, dailyLimitFen, monthlyLimitFen }`:
   approval runs the S3-a service steps create (disabled) -> `set_limits` -> `activate` under the `platform_checker` authority (the active
   checker grant is re-checked inside `price-grants.ts`; customer OWNER/BILLING_ADMIN paths are unchanged), each audited in the workspace.
@@ -105,13 +122,15 @@ The roster is supplied by operations from the owner ruling; nothing in code name
               { "kind": "billing_mode", "workspaceId": "<workspace id>", "fromMode": "off", "toMode": "enforce" }] }
 ```
 
-A price list entry (one per product version; approve it before the grants that use it, e.g. earlier in the same list):
+A synthetic price-only list for the existing draft and review commands. Match the event, unit and acceptance rule to the meter before approval.
 
 ```json
-{ "kind": "price_publish", "productCode": "robot-call-minute", "version": 1,
-  "billingEventRef": "service-billing-event-v1:robot_call_minute", "meterUnit": "minute", "acceptanceRef": "<acceptance ref>",
-  "unitPriceFenNumerator": "35", "unitPriceDenominator": "1", "effectiveFrom": "<ISO UTC>", "effectiveUntil": null,
-  "approvalRef": "<ruling ref>:planning-estimate-not-a-quote", "priceLabel": "planning_estimate_not_a_quote" }
+{ "evidenceRef": "decision:synthetic", "entries": [
+  { "kind": "price_publish", "productCode": "synthetic.parse", "version": 1,
+    "billingEventRef": "event:parsed", "meterUnit": "document", "acceptanceRef": "acceptance:readable",
+    "unitPriceFenNumerator": "17", "unitPriceDenominator": "2", "effectiveFrom": "2030-01-01T00:00:00.000Z",
+    "effectiveUntil": "2030-02-01T00:00:00.000Z", "approvalRef": "approval:example", "priceLabel": "approved_billing_price" }
+] }
 ```
 
 1. Dry run (default, read-only): `npm run billing:platform-ops -- --command=draft --list-file=list.json --actor-user-id=<maker>`
@@ -124,6 +143,81 @@ A price list entry (one per product version; approve it before the grants that u
 - One transaction per entry in file order; stops at the first refusal (`stoppedAt`); re-running the same list resumes (committed entries
   replay; take the new `planSha`). Put at most **one mode step per workspace** in a list: a second step for the same workspace only
   drafts after the first is approved, and replays of earlier steps refuse once the mode has moved on. A changed list has a new sha and is dry-run again. Fields are closed, refs ASCII; output carries ids, states and codes only.
+
+## Recalculate one line / 单条用量回查
+
+An active platform finance maker or checker can use the same CLI with the original evidence reference and **one** approved
+`price_publish` entry. Supply the metering instant and positive whole units. The example uses synthetic data.
+
+```bash
+npm run billing:platform-ops -- --command=price-check --list-file=list.json --actor-user-id="$PLATFORM_ACTOR_ID" \
+  --at=2030-01-02T00:00:00.000Z --quantity=3
+```
+
+此命令只读，拒绝 `--apply`。上例按每份 17/2 分、3 份整行四舍五入得 26 分。核对回执里的 `priceVersionId`、
+`priceContentHash`、`operationId`、`approvalRef`、`reviewEvidenceRef` 和 `chargeFen`。已到期版本可按原有效期回查。
+回查先核对原版本 ID 和价格摘要，再计算金额。错用另一版本的计量时间时，即使按该版本计算会越界，也会先返回
+`price_version_mismatch`。价格、版本或审批清单不匹配时，先查原记录，不能改用最新价。回查结果仅说明给定时间和数量的计价，不证明用量已发生或已结算。
+
+| Refusal | What to check |
+| --- | --- |
+| `price_approval_required` | Locate the applied decision and both evidence references. An estimate needs a separate approval and version. |
+| `price_version_not_effective` | Check the metering instant against the effective window and the approval time. |
+| `price_window_overlap` | Check existing approved windows for this product. A new interval can start exactly at the prior end. |
+| `price_meter_mismatch` | Verify the event identifier and meter unit against the product. No unit conversion is inferred. |
+| `price_version_mismatch` | Check the original version and digest for this line before recalculating. |
+| `price_effective_time_passed` | Page approval only: the start was not after the approval time (database time). The draft stays pending; reject it and submit again with a later start. |
+
+## Approved-price page / 正式价提交与审批页
+
+商务在页面上给已有正式价的产品提交新版本，另一位有审批权限的人核对后批准或驳回。批准后不能撤销；「已批准」只表示价格版本已入库，
+不等于已经开始按新价扣费。首个正式价仍由运维用上面的命令录入；运维录入的草稿也可以在页面上批准或驳回。如果草稿是产品的首个正式价，详情页会
+单独提示审批人：没有以前的正式价可以对照，要逐项核对。
+
+- **Gate**: `HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED` (capability `billing_platform_price_page`, off by default) and
+  `HELM_FINANCIAL_ACTIONS_ENABLED`. Closed, or a session on any workspace other than the reserved one: every API route
+  answers the same bare 404 and every page shows the app's not-found view, with no price data and no feature name in the title. The
+  page's HTTP status can still be 200, because the app streams its loading state first. Without a session
+  cookie a page redirects to sign-in; an expired or revoked session gets the not-found view. Routes answer the bare 404 to both. There is no navigation entry; use the links below. Rollback: set the gate to `false`; drafts stay
+  in the table and the CLI can still review them.
+- **Pages**: `/admin/billing/price-approvals` (pending and the latest 100 decided), `/admin/billing/price-approvals/new` (makers),
+  `/admin/billing/price-approvals/<operation id>` (the stored record, example charges computed by the server, approve or reject).
+- **Routes** (`no-store`; writes need `Origin` equal to `APP_URL`'s origin, `Sec-Fetch-Site: same-origin` and `application/json`):
+  `GET` and `POST /api/billing/v1/platform/price-operations` (list, submit), `GET .../<id>` (detail),
+  `POST .../<id>/decision` (`{ decision: "approve", contentHash, password }` or `{ decision: "reject", contentHash, reasonCode }`).
+  Bodies are closed: any other field, such as an actor or an evidence reference, refuses the whole body with
+  `price_page_input_invalid` and is not echoed. Bodies are at most 4 KB.
+- **Submit**: product, version (the latest plus one), fen per minute (above 0, at most 4 decimals; stored per the product's meter
+  unit, `minute` or `second` only), start (right after the previous version's end, or 00:00 Beijing time of a chosen day, tomorrow at
+  the earliest), end day (required; 24:00 Beijing time; at most 3 x 366 days after the start, `price_page_effective_until_too_far`,
+  because an approved window can be neither shortened nor withdrawn), pricing basis (`approvalRef`, ASCII) and a `clientRequestId`. Event, unit
+  and acceptance rule are carried from the approved version below it. The same `clientRequestId` replays its row; changed content
+  refuses `platform_operation_conflict`. A second pending price for the same product and version refuses `price_page_pending_exists`. That check also counts drafts the page does not list, such as a planning
+  estimate drafted on the CLI for the same product and version.
+- **Approve**: checks the record, the digest, self-review, the checker grant, an end time, the 3 x 366-day limit (operator drafts
+  too) and a start still ahead before asking for the password, so a refused approval never spends a login attempt. Only a password session can approve; the password is checked
+  for the session user with the shared login counter (8 wrong in 15 minutes locks sign-in for 15 minutes). The core then refuses a
+  start at or before the approval time inside its transaction (`price_effective_time_passed`). The same reviewer repeating the same
+  decision with the same digest gets the stored receipt without a password; another digest refuses `price_page_content_mismatch`.
+  Reject needs no password and takes a fixed reason. A record whose stored request no longer re-derives its digest shows none of
+  its content and cannot be approved.
+- **Page channel only**: the password step, the 3 x 366-day limit and "approve before the start" bind the page. The CLI `review`
+  command is unchanged: it asks for no password, sets no such limit and does not refuse a start at or before the approval time (see
+  the rules above).
+
+| Status | Codes |
+| --- | --- |
+| 400 | `price_page_input_invalid`, `platform_operation_input_invalid`, `price_input_invalid`, `price_zero_refused`, `price_page_effective_from_invalid`, `password_invalid` |
+| 401 | `reauthentication_required` (not a password session) |
+| 403 | `platform_operation_forbidden`, `platform_operation_self_review_forbidden` |
+| 404 | bare (gate, origin, session, workspace); `platform_operation_unavailable` (no such approved-price record) |
+| 409 | `price_page_product_unavailable`, `price_page_pending_exists`, `price_page_version_stale`, `price_page_until_required`, `price_page_content_mismatch`, `billing_write_conflict`, `platform_operation_not_pending`, `platform_operation_conflict`, `platform_write_conflict`, `price_version_conflict`, `price_version_sequence_invalid`, `price_window_overlap`, `price_meter_mismatch`, `price_version_not_effective`, `price_effective_time_passed` |
+| 422 | `price_page_meter_unsupported`, `price_page_effective_until_too_far` |
+| 429 | `rate_limited` (with `Retry-After`) |
+| 503 | `price_page_unavailable` (anything else; one fixed log line) |
+
+Tests: `price-page-http.test.ts`, `price-page-runtime.test.ts`, `features/billing/price-approvals/*.test.tsx`, and
+`price-page-http.mysql.test.ts` in `npm run test:billing:mysql`.
 
 ## Verification and rollback / 验证与回滚
 

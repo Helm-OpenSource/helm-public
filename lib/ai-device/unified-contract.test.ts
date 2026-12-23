@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
+import { PASSWORD_REQUIRED_SHARED_SCOPES } from "./access-contract";
 import {
-  mintUnifiedSecret, oneClickAllowed, parseLoopbackCallback, pkceMatches, readOneClickBaseline,
-  readOneClickConfirmScopes, readUnifiedLoginConfig, unifiedSchemas,
+  isReadOnlyCapability, mintUnifiedSecret, oneClickAllowed, parseLoopbackCallback, pkceMatches, readOneClickBaseline,
+  readOneClickConfirmScopes, readUnifiedLoginConfig, unifiedReceiptRedirect, unifiedSchemas,
 } from "./unified-contract";
 
 const shared = {
@@ -18,6 +19,18 @@ describe("unified sign-in contract", () => {
     expect(on).toMatchObject({ verificationUri: "https://issuer.example.test/ai-device/unified", business: null, oneClick: false });
     expect(readUnifiedLoginConfig({ ...shared, HELM_AI_UNIFIED_LOGIN_ENABLED: "true", HELM_AI_ONE_CLICK_CONFIRM_ENABLED: "true" })?.oneClick).toBe(true);
     expect(readUnifiedLoginConfig({ ...shared, HELM_AI_UNIFIED_LOGIN_ENABLED: "1" })).toBeNull();
+  });
+
+  it("takes each switch as on only for the literal value true", () => {
+    const business = { HELM_BUSINESS_ACTION_ENABLED: "true", HELM_BUSINESS_ACTION_RESOURCE: "https://site.example.test/business-actions" };
+    const on = { ...shared, ...business, HELM_AI_UNIFIED_LOGIN_ENABLED: "true", HELM_AI_ONE_CLICK_CONFIRM_ENABLED: "true" };
+    expect(readUnifiedLoginConfig(on)).toMatchObject({ oneClick: true, business: { audience: business.HELM_BUSINESS_ACTION_RESOURCE } });
+    for (const almost of ["TRUE", "1", " true"]) {
+      expect(readUnifiedLoginConfig({ ...on, HELM_AI_UNIFIED_LOGIN_ENABLED: almost })).toBeNull();
+      expect(readUnifiedLoginConfig({ ...on, HELM_AI_ONE_CLICK_CONFIRM_ENABLED: almost })?.oneClick).toBe(false);
+      expect(readUnifiedLoginConfig({ ...on, HELM_BUSINESS_ACTION_ENABLED: almost })?.business).toBeNull();
+      expect(readUnifiedLoginConfig({ ...on, HELM_SHARED_AI_DEVICE_ENABLED: almost })).toBeNull();
+    }
   });
 
   it("accepts only the exact loopback callback forms", () => {
@@ -71,7 +84,7 @@ describe("unified sign-in contract", () => {
 
   it("allows one click only when every condition holds", () => {
     const yes = {
-      switchOn: true, callbackRegistered: true, passwordFresh: true, allowlist: ["a.read", "b.read", "diag.db.read"],
+      switchOn: true, callbackRegistered: true, passwordFresh: true, allowlist: ["a.read", "b.read"],
       connections: [{ scopes: ["a.read"], baseline: ["a.read", "b.read"] }],
     };
     expect(oneClickAllowed(yes)).toBe(true);
@@ -86,10 +99,49 @@ describe("unified sign-in contract", () => {
     expect(oneClickAllowed({ ...yes, connections: [{ scopes: ["a.read", "c.read"], baseline: ["a.read"] }] })).toBe(false);
     // Outside the allowlist, even though the baseline holds it.
     expect(oneClickAllowed({ ...yes, connections: [{ scopes: ["c.read"], baseline: ["c.read"] }] })).toBe(false);
-    // Diagnostic scopes always need the password, whatever the allowlist says.
-    expect(oneClickAllowed({ ...yes, connections: [{ scopes: ["diag.db.read"], baseline: ["diag.db.read"] }] })).toBe(false);
+    // Scopes on the shared always-password list need it, whatever the allowlist says.
+    for (const scope of PASSWORD_REQUIRED_SHARED_SCOPES) {
+      expect(oneClickAllowed({ ...yes, allowlist: [scope], connections: [{ scopes: [scope], baseline: [scope] }] })).toBe(false);
+    }
+    // A connection holding a diagnostic scope next to ordinary reads still needs the password.
+    const diagnostic = "diag.production.read";
+    expect(oneClickAllowed({ ...yes, allowlist: [...yes.allowlist, diagnostic],
+      connections: [{ scopes: ["a.read", diagnostic], baseline: ["a.read", "b.read", diagnostic] }] })).toBe(false);
     // Every connection must pass.
     expect(oneClickAllowed({ ...yes, connections: [...yes.connections, { scopes: ["b.read"], baseline: [] }] })).toBe(false);
     expect(oneClickAllowed({ ...yes, connections: [{ scopes: [], baseline: [] }] })).toBe(false);
+    // Only a capability named as a read may skip the password, even when the allowlist and baseline name a write.
+    const write = "fixture.record-change.submit";
+    expect(oneClickAllowed({ ...yes, allowlist: [...yes.allowlist, write], connections: [{ scopes: [write], baseline: [write] }] })).toBe(false);
+    expect(oneClickAllowed({ ...yes, allowlist: [...yes.allowlist, "a.reader"], connections: [{ scopes: ["a.reader"], baseline: ["a.reader"] }] })).toBe(false);
+    expect(isReadOnlyCapability("identity.read")).toBe(true);
+    expect(isReadOnlyCapability(write)).toBe(false);
+  });
+
+  it("follows the shared always-password list, so a scope added to it later stops skipping the password", () => {
+    const scope = "fixture.later-sensitive.read";
+    const input = {
+      switchOn: true, callbackRegistered: true, passwordFresh: true, allowlist: [scope],
+      connections: [{ scopes: [scope], baseline: [scope] }],
+    };
+    expect(oneClickAllowed(input)).toBe(true);
+    const list = PASSWORD_REQUIRED_SHARED_SCOPES as string[];
+    list.push(scope);
+    try {
+      expect(oneClickAllowed(input)).toBe(false);
+    } finally {
+      list.splice(list.indexOf(scope), 1);
+    }
+    expect(oneClickAllowed(input)).toBe(true);
+  });
+
+  it("hands the receipt back with the registered challenge as state", () => {
+    const challenge = "C".repeat(43);
+    const receipt = `hur_${"R".repeat(43)}`;
+    for (const callback of ["http://127.0.0.1:53682/callback", "http://[::1]:53682/callback"]) {
+      const url = new URL(unifiedReceiptRedirect(callback, receipt, challenge));
+      expect(`${url.origin}${url.pathname}`).toBe(callback);
+      expect([...url.searchParams.entries()]).toEqual([["receipt", receipt], ["state", challenge]]);
+    }
   });
 });

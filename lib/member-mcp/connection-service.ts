@@ -19,11 +19,12 @@ import {
   SHARED_ACTIVE,
   SHARED_APPROVED,
   SHARED_BUSINESS_READ_RESOURCE,
-  SHARED_BUSINESS_SCOPES,
   SHARED_REQUESTED,
+  readOfferedSharedScopes,
   readSharedBusinessDestinationPolicies,
   readStoredSharedBusinessScopes,
   sharedApprovalInMembership,
+  sharedScopeAllowedForRole,
   sharedScopesSchema,
 } from "@/lib/ai-device/access-contract";
 import {
@@ -33,6 +34,7 @@ import {
   BUSINESS_ACTION_EXTERNAL_APPROVAL_SCHEMA,
   BUSINESS_ACTION_RESOURCE,
   readBusinessActionAudience,
+  readBusinessActionSessionLimits,
   readBusinessActionConfig,
   readBusinessActionPolicy,
   readStoredBusinessActionApproval,
@@ -177,8 +179,17 @@ async function loadWorkspaceFlags(workspaceId: string, reader: Prisma.Transactio
     workspace,
     ...readMemberMcpWorkspaceFlags(workspace?.featureFlagsJson),
     sharedDestinationPolicies: readSharedBusinessDestinationPolicies(workspace?.featureFlagsJson),
+    sharedOfferedScopes: readOfferedSharedScopes(workspace?.featureFlagsJson),
     businessActionPolicy: readBusinessActionPolicy(workspace?.featureFlagsJson),
   };
+}
+
+// A workspace-gated read scope must be on the workspace policy when it is asked for and when it is approved.
+function requireOfferedSharedScopes(flags: Awaited<ReturnType<typeof loadWorkspaceFlags>>, scopes: readonly string[], role: WorkspaceRole | null) {
+  if (scopes.some((scope) => !flags.sharedOfferedScopes.includes(scope as (typeof flags.sharedOfferedScopes)[number])
+    || !sharedScopeAllowedForRole(scope, role))) {
+    throw new MemberAgentConnectionError("FORBIDDEN", "The workspace does not offer every requested read-only capability");
+  }
 }
 
 function requireOfferedBusinessCapabilities(
@@ -317,7 +328,7 @@ export async function requestMemberAgentConnection(input: {
   // Trusted server input from a surface that has already authenticated the member.
   externalMemberSurface?: string;
   now?: Date;
-}) {
+}, checkExternalAccess?: (tx: Prisma.TransactionClient) => Promise<boolean>) {
   const now = input.now ?? new Date();
   const resourceType = input.resourceType ?? MEMBER_COLLABORATION_RESOURCE;
   const business = resourceType === BUSINESS_ACTION_RESOURCE;
@@ -348,6 +359,11 @@ export async function requestMemberAgentConnection(input: {
       const parsed = requestedCapabilitiesSchema.safeParse(input.scopeIds);
       if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid business capabilities");
       requireOfferedBusinessCapabilities(flags, parsed.data, externalScope);
+      // A registered surface can require additional live standing in this same
+      // transaction. Core capability approval and membership checks still apply.
+      if (checkExternalAccess && (!externalScope || !(await checkExternalAccess(tx)))) {
+        throw new MemberAgentConnectionError("FORBIDDEN", "The member is no longer eligible on the registered surface");
+      }
       scopes = parsed.data;
     } else {
       if (!flags.enabled) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Member MCP is disabled");
@@ -360,6 +376,7 @@ export async function requestMemberAgentConnection(input: {
         if (!parsed.success) throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid read-only capabilities");
         destinationPolicyRef = flags.sharedDestinationPolicies[client] ?? null;
         if (!destinationPolicyRef) throw new MemberAgentConnectionError("RUNTIME_DISABLED", "Shared access is not enabled for this client");
+        requireOfferedSharedScopes(flags, parsed.data, applicant.role);
         scopes = parsed.data;
       } else {
         if (resourceType !== MEMBER_COLLABORATION_RESOURCE || input.scopeIds !== undefined) {
@@ -464,6 +481,7 @@ export async function decideMemberAgentConnection(input: {
         if (shared && (!row.destinationPolicyRef || flags.sharedDestinationPolicies[client] !== row.destinationPolicyRef || !connectionScopes(row).length)) {
           throw new MemberAgentConnectionError("FORBIDDEN", "The shared access policy no longer matches the request");
         }
+        if (shared) requireOfferedSharedScopes(flags, connectionScopes(row), target.role);
       }
     }
     const result = await tx.memberAgentConnection.updateMany({
@@ -674,6 +692,13 @@ export async function listOwnBusinessSessionRefs(
 ) {
   const config = ownSessionEndConfig();
   if (!config) return {};
+  // A session past today's idle or absolute limit has ended and is not offered
+  // as a live session to end. With the limits misconfigured (the channel is
+  // then off) every unrevoked, unexpired session is listed so it can be ended.
+  const limits = readBusinessActionSessionLimits();
+  const ended = limits ? Prisma.sql`
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt)>${new Date(now.getTime() - limits.idleSeconds * 1000)}
+      AND deviceGrant.issuedAt>${new Date(now.getTime() - limits.sessionSeconds * 1000)}` : Prisma.empty;
   const candidates = await db.$queryRaw<OwnSessionCandidate[]>`
     SELECT connection.id, connection.userId, connection.membershipId, connection.workspaceId, connection.clientType,
       connection.resourceType, connection.scopesJson, connection.status, connection.claimDeadlineAt,
@@ -685,7 +710,7 @@ export async function listOwnBusinessSessionRefs(
       AND connection.clientType=${OPERATOR_CLI_CLIENT_TYPE}
       AND connection.resourceType=${BUSINESS_ACTION_RESOURCE} AND connection.status=${ACTION_APPROVED}
       AND connection.version=deviceGrant.connectionVersion AND connection.claimDeadlineAt>${now}
-      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}
+      AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt>${now}${ended}
     ORDER BY connection.requestedAt DESC, connection.id
     LIMIT 50
   `;
@@ -800,6 +825,7 @@ export async function listMyCapabilityCatalog(
   offeredBusiness: readonly string[],
   sharedDestinations: ReturnType<typeof readSharedBusinessDestinationPolicies>,
   now: Date,
+  sharedOffered: readonly string[] = [],
 ) {
   const business = (await Promise.all(offeredBusiness.map(async (id): Promise<CapabilityCatalogEntry | null> => {
     const label = Object.hasOwn(BUSINESS_CAPABILITY_LABELS, id)
@@ -807,8 +833,11 @@ export async function listMyCapabilityCatalog(
       : await readRegisteredBusinessCapabilityLabel(member, member.workspace, id);
     return label === undefined ? null : { id, label, state: "unapproved" };
   }))).filter((entry) => entry !== null);
+  const sharedRole = member.status === MembershipStatus.ACTIVE && member.workspace.status === "ACTIVE"
+    && member.workspace.id === member.workspaceId && externalScopeOf(member) === null ? member.role : null;
   const shared = Object.keys(sharedDestinations).length
-    ? SHARED_BUSINESS_SCOPES.map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id], state: "unapproved" as CapabilityCatalogEntry["state"] }))
+    ? sharedOffered.filter((id) => Object.hasOwn(SHARED_CAPABILITY_LABELS, id) && sharedScopeAllowedForRole(id, sharedRole))
+      .map((id) => ({ id, label: SHARED_CAPABILITY_LABELS[id as keyof typeof SHARED_CAPABILITY_LABELS], state: "unapproved" as CapabilityCatalogEntry["state"] }))
     : [];
   if (business.length === 0 && shared.length === 0) return { business, shared };
 

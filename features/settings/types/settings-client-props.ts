@@ -58,7 +58,7 @@ export type SettingsClientProps = {
   showSeatDevices?: boolean;
   showMailboxEntry?: boolean;
   showAiAccess?: boolean;
-  passwordResetMemberIds?: string[];
+  managedReset?: boolean;
   activationMemberIds?: string[];
   data: {
     workspace: {
@@ -120,6 +120,7 @@ export type SettingsClientProps = {
       status: MembershipStatus;
       joinedAt: Date;
       title: string | null;
+      loginIdentifier?: string;
       groupTag: string | null;
       goalTitle: string | null;
       goalDescription: string | null;

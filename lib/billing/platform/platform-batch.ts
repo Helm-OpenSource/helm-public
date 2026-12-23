@@ -1,7 +1,10 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@prisma/client";
+import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-receipts";
+import { MAX_FEN } from "../funds/money";
 import { SpendGrantRefusal } from "../grants/price-grants";
+import { readApprovedBillingPrice } from "./approved-price";
 import { draftPlatformOperation, normalizePlatformOperation, PlatformOperationRefusal, PRICE_LABEL_TEXT, reviewPlatformOperation,
   type PlatformOperationRequest } from "./platform-operations";
 
@@ -14,6 +17,7 @@ import { draftPlatformOperation, normalizePlatformOperation, PlatformOperationRe
 export type PlatformOperationList = { sha256: string; evidenceRef: string; entries: PlatformOperationRequest[] };
 export type PlatformBatchArgs = { command: "draft" | "review"; listFile: string; actorUserId: string; apply: boolean;
   listSha: string | null; planSha: string | null; decision: "approve" | "reject" | null; reviewEvidenceRef: string | null; confirmEnforce: boolean };
+type PriceCheckArgs = { command: "price-check"; listFile: string; actorUserId: string; at: string; quantity: string };
 
 const FIELDS: Record<string, string[]> = { payer_onboard: ["contractSubjectRef", "kind", "workspaceId"],
   billing_mode: ["fromMode", "kind", "toMode", "workspaceId"],
@@ -49,9 +53,9 @@ export function parseOperationList(bytes: Buffer): PlatformOperationList {
   return { sha256: createHash("sha256").update(bytes).digest("hex"), evidenceRef: evidenceRef as string, entries: normalized };
 }
 
-export function parsePlatformBatchArgs(argv: readonly string[]): PlatformBatchArgs | { invalid: string } {
+export function parsePlatformBatchArgs(argv: readonly string[]): PlatformBatchArgs | PriceCheckArgs | { invalid: string } {
   const flags = new Set(["--apply", "--confirm-enforce"]);
-  const known = new Set(["command", "list-file", "actor-user-id", "list-sha", "plan-sha", "decision", "review-evidence-ref"]);
+  const known = new Set(["command", "list-file", "actor-user-id", "list-sha", "plan-sha", "decision", "review-evidence-ref", "at", "quantity"]);
   const values = new Map<string, string>();
   for (const arg of argv) {
     if (flags.has(arg)) { if (values.has(arg)) return { invalid: "duplicate_argument" }; values.set(arg, ""); continue; }
@@ -61,6 +65,13 @@ export function parsePlatformBatchArgs(argv: readonly string[]): PlatformBatchAr
     values.set(match[1], match[2]);
   }
   const command = values.get("command"), listFile = values.get("list-file"), actorUserId = values.get("actor-user-id");
+  if (command === "price-check") {
+    const at = values.get("at"), quantity = values.get("quantity");
+    if (values.size !== 5 || !listFile || !actorUserId || !at || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at ||
+        !quantity || !/^[1-9][0-9]{0,15}$/.test(quantity) || BigInt(quantity) > MAX_FEN) return { invalid: "price_check_arguments_invalid" };
+    return { command, listFile, actorUserId, at, quantity };
+  }
+  if (values.has("at") || values.has("quantity")) return { invalid: "unknown_argument" };
   if ((command !== "draft" && command !== "review") || !listFile || !actorUserId) return { invalid: "missing_argument" };
   const decision = values.get("decision") ?? null, reviewEvidenceRef = values.get("review-evidence-ref") ?? null;
   if (command === "review" ? (decision !== "approve" && decision !== "reject") || !reviewEvidenceRef
@@ -82,7 +93,41 @@ async function limitUnits(client: PrismaClient, request: Extract<PlatformOperati
     monthly: units(request.monthlyLimitFen) }, priceContentHash: price.contentHash };
 }
 
-export async function runPlatformBatch(client: PrismaClient, args: PlatformBatchArgs, list: PlatformOperationList) {
+/** One reviewed entry and one metered line. The operator's list identifies the decision, never the rate to use. */
+async function checkPrice(client: PrismaClient, args: PriceCheckArgs, list: PlatformOperationList) {
+  const base = { command: args.command, applied: false, listSha: list.sha256 };
+  try {
+    const price = await client.$transaction(async tx => {
+      const workspaceId = await findPlatformFinanceActorInTransaction(tx, args.actorUserId, ["maker", "checker"]);
+      if (!workspaceId) throw new PlatformOperationRefusal("platform_operation_forbidden");
+      const [request] = list.entries;
+      if (list.entries.length !== 1 || request.kind !== "price_publish") throw new PlatformOperationRefusal("platform_operation_input_invalid");
+      if (request.priceLabel !== "approved_billing_price") throw new SpendGrantRefusal("price_approval_required");
+      const { operationKey, contentHash } = normalizePlatformOperation(list.evidenceRef, request);
+      const operation = await tx.platformBillingOperation.findUnique({ where: { operationKey } });
+      if (!operation || operation.workspaceId !== workspaceId || operation.state !== "applied" || !operation.resultRef) {
+        throw new SpendGrantRefusal("price_approval_required");
+      }
+      if (operation.contentHash !== contentHash) throw new PlatformOperationRefusal("platform_operation_conflict");
+      // The operation hash covers the list entry. The immutable result has its own price digest.
+      const original = await tx.billingPriceVersion.findUnique({ where: { id: operation.resultRef }, select: { contentHash: true } });
+      if (!original) throw new SpendGrantRefusal("price_version_mismatch");
+      const line = await readApprovedBillingPrice(tx, { productCode: request.productCode, billingEventRef: request.billingEventRef,
+        meterUnit: request.meterUnit, at: new Date(args.at), quantity: BigInt(args.quantity),
+        priceVersionId: operation.resultRef, priceContentHash: original.contentHash });
+      if (line.operationId !== operation.id || line.priceVersionId !== operation.resultRef) throw new SpendGrantRefusal("price_version_mismatch");
+      return { ...line, at: args.at, quantity: args.quantity, unitPriceFenNumerator: line.unitPriceFenNumerator.toString(),
+        unitPriceDenominator: line.unitPriceDenominator.toString(), chargeFen: line.chargeFen.toString() };
+    });
+    return { ok: true, ...base, price };
+  } catch (error) {
+    const code = error instanceof PlatformOperationRefusal || error instanceof SpendGrantRefusal ? error.code : "unavailable";
+    return { ok: false, ...base, code };
+  }
+}
+
+export async function runPlatformBatch(client: PrismaClient, args: PlatformBatchArgs | PriceCheckArgs, list: PlatformOperationList) {
+  if (args.command === "price-check") return checkPrice(client, args, list);
   const enforce = list.entries.some(entry => entry.kind === "billing_mode" && entry.toMode === "enforce");
   const base = { command: args.command, listSha: list.sha256, evidenceRef: list.evidenceRef, entries: list.entries.length,
     // Switching to enforce is not enablement: real charging has separate prerequisites (BILLING_PLATFORM_OPERATIONS.md).
@@ -91,8 +136,12 @@ export async function runPlatformBatch(client: PrismaClient, args: PlatformBatch
   // --apply re-reads it and must match `planSha`, so a rebinding or another run between the dry run and the apply stops before any write.
   const plan = [];
   for (const [index, request] of list.entries.entries()) {
-    const { operationKey } = normalizePlatformOperation(list.evidenceRef, request);
-    const operation = await client.platformBillingOperation.findUnique({ where: { operationKey }, select: { state: true } });
+    const { operationKey, contentHash } = normalizePlatformOperation(list.evidenceRef, request);
+    const operation = await client.platformBillingOperation.findUnique({ where: { operationKey }, select: { state: true, contentHash: true } });
+    // An applied estimate under the same key must not appear as an approved price on the dry run.
+    if (request.kind === "price_publish" && operation && operation.contentHash !== contentHash) {
+      return { ok: false, applied: false, ...base, code: "platform_operation_conflict", index };
+    }
     const binding = request.kind === "price_publish" ? null : await client.payerScopeBinding.findFirst({
       where: { scopeKind: "workspace", activeScopeRef: request.workspaceId }, select: { id: true, payerAccountId: true } });
     const payer = binding && await client.payerAccount.findUnique({ where: { id: binding.payerAccountId }, select: { billingMode: true, overdraftLimitFen: true } });
@@ -112,7 +161,8 @@ export async function runPlatformBatch(client: PrismaClient, args: PlatformBatch
     try {
       const { operation, replayed } = args.command === "draft" ? await draftPlatformOperation(client, common)
         : await reviewPlatformOperation(client, { ...common, decision: args.decision!, reviewEvidenceRef: args.reviewEvidenceRef! });
-      results.push({ index, ...subject(request), operationId: operation.id, state: operation.state, replayed });
+      results.push({ index, ...subject(request), operationId: operation.id, state: operation.state, replayed,
+        ...(args.command === "review" && request.kind === "price_publish" ? { reviewEvidenceRef: operation.reviewEvidenceRef } : {}) });
     } catch (error) {
       const code = error instanceof PlatformOperationRefusal || error instanceof SpendGrantRefusal ? error.code : "unavailable";
       return { ok: false, applied: true, ...base, results, stoppedAt: { index, ...subject(request), code } };

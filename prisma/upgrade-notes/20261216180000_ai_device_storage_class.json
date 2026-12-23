@@ -38,6 +38,10 @@
     {
       "zh": "用声明 linux-file 的终端配对并领取，确认凭据在配对后 24 小时到期、到期前刷新不能延长；不声明的配对仍按原 30 天。",
       "en": "Pair and claim with a terminal declaring linux-file and check the credential ends 24 hours after pairing and a refresh before then cannot extend it; a pairing without the declaration keeps the existing 30 days."
+    },
+    {
+      "zh": "业务操作终端的单独配对入口同样接受存放类别并执行同一 24 小时上限；两类领取审计记录声明的类别，未声明时审计不变。",
+      "en": "The business terminal's own pairing entry accepts the same storage class and applies the same 24-hour cap; the claim audit of both families records a declared class and is unchanged without one."
     }
   ]
 }

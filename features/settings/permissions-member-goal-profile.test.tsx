@@ -8,7 +8,11 @@ import { createElement, type PropsWithChildren, type ReactElement } from "react"
 import { render as testRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { formatPermissionDateLabel } from "./components/permissions-date-labels";
 import { TeamPermissionsCard } from "@/features/settings/components/permissions-settings";
+
+const check = vi.hoisted(() => vi.fn());
+vi.mock("@/features/auth/password-actions", () => ({ checkResetAction: check, changePasswordAction: vi.fn() }));
 
 function render(element: ReactElement) {
   return testRender(element, {
@@ -46,6 +50,7 @@ const baseProps = {
       role: "OWNER" as const,
       status: "ACTIVE" as const,
       joinedAt: new Date("2026-05-14T08:00:00.000Z"),
+      groupTag: null,
       title: "负责人",
       goalTitle: "本月销售推进",
       goalDescription: "确保重点客户推进到下一里程碑",
@@ -80,9 +85,9 @@ const baseProps = {
   ],
   setMemberDraft: () => undefined,
   transferOwnership: () => undefined,
-  updateMemberGoalProfile: () => undefined,
+  updateMemberBasics: () => undefined,
   updateMemberLifecycle: () => undefined,
-  updateMemberRole: () => undefined,
+
 };
 
 const dingtalkDryRunWithInviteDetail = {
@@ -126,6 +131,7 @@ beforeEach(() => {
 });
 
 beforeEach(() => {
+  check.mockResolvedValue({ ok: true, membershipId: "m-1", email: "target@example.test" });
   vi.stubGlobal("ResizeObserver", class {
     observe() {}
     unobserve() {}
@@ -154,16 +160,42 @@ describe("team permissions member goal profile", () => {
         {...baseProps}
         canManageMembers
         english
-        passwordResetMemberIds={["m-1"]}
       />,
     );
 
+    await user.click(screen.getByRole("button", { name: "Edit member" }));
     await user.click(screen.getByRole("button", { name: "Reset password" }));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Reset member password", { exact: true })).toBeInTheDocument();
+
     await waitFor(() =>
       expect(within(dialog).getByLabelText("My current password", { exact: true })).toBeVisible(),
     );
+    expect(within(dialog).queryByText("target@example.test")).toBeNull();
+    const submit = within(dialog).getByRole("button", { name: "Reset" });
+    expect(submit.closest("fieldset")).toHaveClass("grid", "grid-cols-2");
+    expect(submit.closest("form")?.querySelectorAll('input[type="password"]')).toHaveLength(3);
+  });
+
+  it("only explains refusal inside the dialog", async () => {
+    check.mockResolvedValue({ ok: false, reason: "shared" });
+    render(<TeamPermissionsCard {...baseProps} canManageMembers />);
+    expect(screen.queryByText(/账号关联多个工作区/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "编辑成员" }));
+    await userEvent.click(screen.getByRole("button", { name: "重置密码" }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByText(/账号关联多个工作区/)).toBeVisible());
+    expect(dialog.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it("uses exact email lookup from the managed workspace", async () => {
+    render(<TeamPermissionsCard {...baseProps} canManageMembers managedReset />);
+    await userEvent.click(screen.getByRole("button", { name: "跨工作区重置密码" }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText("登录邮箱"), "target@example.test");
+    await userEvent.click(within(dialog).getByRole("button", { name: /查\s*找/ }));
+    expect(check).toHaveBeenCalledWith({ email: "target@example.test" });
+    expect(await within(dialog).findByLabelText("我的当前密码")).toBeInTheDocument();
+    expect(within(dialog).getByText("target@example.test")).toBeVisible();
   });
 
   it("opens the selected member from a read-only table", async () => {
@@ -175,17 +207,54 @@ describe("team permissions member goal profile", () => {
     );
 
     const table = screen.getByRole("table", { name: "成员列表" });
+    expect(table.querySelector(".ant-table-row-expand-icon")).toBeNull();
+    expect(within(table).getByText(formatPermissionDateLabel(baseProps.memberships[0].joinedAt, false))).toBeVisible();
     expect(within(table).queryByRole("textbox")).not.toBeInTheDocument();
     expect(within(table).getAllByRole("columnheader").map(header => header.textContent?.trim()).filter(Boolean)).toEqual(
-      ["成员", "职位", "角色", "分组", "状态", "操作"],
+      ["成员", "职位", "角色", "加入时间", "状态", "操作"],
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await userEvent.click(within(table).getByRole("button", { name: "更多操作" }));
-    await userEvent.click(await screen.findByRole("menuitem", { name: "编辑成员" }));
+    expect(within(table).queryByRole("button", { name: "更多操作" })).toBeNull();
+    await userEvent.click(within(table).getByRole("button", { name: "编辑成员" }));
     await waitFor(() => expect(within(screen.getByRole("dialog")).getByText("编辑成员 · 管理员")).toBeVisible());
-    expect(screen.getByText("目标与职责")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "保存目标与职责" })).toBeInTheDocument();
-    expect(screen.getByDisplayValue("本月销售推进")).toBeInTheDocument();
+    expect(screen.queryByText("目标与职责")).toBeNull();
+    expect(screen.getByText("基础信息")).toBeVisible();
+    expect(screen.getByDisplayValue("owner@example.com")).toBeVisible();
+    expect(screen.queryByText("转移负责人")).toBeNull();
+  });
+
+  it("keeps the original comparison values after a refresh of the same member", async () => {
+    const save = vi.fn();
+    const props = { ...baseProps, canManageMembers: true, updateMemberBasics: save };
+    const { rerender } = render(<TeamPermissionsCard {...props} />);
+    await userEvent.click(screen.getByText("编辑成员"));
+    const member = props.memberships[0];
+    await userEvent.type(screen.getByLabelText("职位"), "A");
+    rerender(<TeamPermissionsCard {...props} memberships={[{ ...member, title:"New title" }]} />);
+    await userEvent.click(screen.getByText("保存修改"));
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+    expect(save.mock.calls[0][0]).toMatchObject({title: member.title + "A", expected:{title: member.title}});
+  });
+
+  it("sorts inactive members last and confirms both actions before dispatch", async () => {
+    const owner = baseProps.memberships[0];
+    const member = { ...owner, id: "target", role: "MEMBER" as const, user: { ...owner.user, id: "target-user", name: "张三" } };
+    const transfer = vi.fn(), lifecycle = vi.fn(), save = vi.fn();
+    render(<TeamPermissionsCard {...baseProps} canManageMembers activeMembershipRole="ADMIN" currentUserId="admin"
+      memberships={[{...member, id:"inactive", status:"INACTIVE", user:{...member.user,id:"old",name:"已停用"}}, member, owner]}
+      transferOwnership={transfer} updateMemberLifecycle={lifecycle} updateMemberBasics={save} />);
+    const rows = screen.getAllByRole("row");
+    expect(rows.at(-1)).toHaveTextContent("已停用");
+    await userEvent.click(within(rows[1]).getByText("编辑成员"));
+    await userEvent.click(screen.getByText("设为非活跃"));
+    expect(lifecycle).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByText("确认设为非活跃"));
+    expect(lifecycle).toHaveBeenCalledWith("target","INACTIVE",expect.any(Function));
+    await userEvent.click(screen.getByText("转移负责人"));
+    expect(transfer).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByText("确认转移"));
+    expect(transfer).toHaveBeenCalledWith("target","m-1",expect.any(Function));
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("opens and dismisses the add form from above an empty table", async () => {
