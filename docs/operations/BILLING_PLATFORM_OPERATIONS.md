@@ -175,8 +175,10 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 单独提示审批人：没有以前的正式价可以对照，要逐项核对。
 
 - **Gate**: `HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED` (capability `billing_platform_price_page`, off by default) and
-  `HELM_FINANCIAL_ACTIONS_ENABLED`. Closed, signed out, or a session on any workspace other than the reserved one: every page and
-  route answers the same bare 404. There is no navigation entry; use the links below. Rollback: set the gate to `false`; drafts stay
+  `HELM_FINANCIAL_ACTIONS_ENABLED`. Closed, or a session on any workspace other than the reserved one: every API route
+  answers the same bare 404 and every page shows the app's not-found view, with no price data and no feature name in the title. The
+  page's HTTP status can still be 200, because the app streams its loading state first. Signed out, a page redirects to sign-in and
+  a route answers the bare 404. There is no navigation entry; use the links below. Rollback: set the gate to `false`; drafts stay
   in the table and the CLI can still review them.
 - **Pages**: `/admin/billing/price-approvals` (pending and the latest 100 decided), `/admin/billing/price-approvals/new` (makers),
   `/admin/billing/price-approvals/<operation id>` (the stored record, example charges computed by the server, approve or reject).
