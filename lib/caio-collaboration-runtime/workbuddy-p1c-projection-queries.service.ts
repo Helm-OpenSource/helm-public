@@ -16,6 +16,7 @@ import {
   validateCaioQuestionSelectionReceiptAgainstPortfolio,
   type CaioQuestionSelectionReceipt,
 } from "@/lib/stage1-owner-loop/caio-question-selection";
+import { isInScopeStoredInventoryStatus } from "@/lib/stage1-owner-loop/data-asset-catalog.types";
 
 type ProcessingDisposition =
   | "prohibited"
@@ -248,7 +249,7 @@ function isCurrentAuthorization(
   evaluatedAt: Date,
 ): boolean {
   return (
-    catalog.inventoryStatus === "INVENTORIED" &&
+    isInScopeStoredInventoryStatus(catalog.inventoryStatus) &&
     catalog.classificationStatus === "CLASSIFIED" &&
     catalog.authorizationStatus === "AUTHORIZED" &&
     catalog.connectionStatus === "CONNECTED" &&

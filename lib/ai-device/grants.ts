@@ -14,6 +14,7 @@ import {
   AI_DEVICE_ACCESS_TTL,
   AI_DEVICE_MAX_ACTIVE_PER_MEMBER,
   AI_DEVICE_POLL_INTERVAL,
+  aiDeviceSchemas,
   digestAiDeviceSecret,
   mintAiDeviceSecret,
   readAiDeviceConfig,
@@ -115,20 +116,27 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
+  if (!readAiDeviceConfig()) return null;
+  return db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, token, fixtureTime), TX);
+}
+
+// Run once per request in the same Serializable transaction as dependent reads
+// and their audit write so a concurrent revocation is ordered with that work.
+export async function readAiDeviceIdentityInTransaction(
+  tx: Prisma.TransactionClient, token: string, fixtureTime?: Date,
+): Promise<(AiDeviceIdentity & { exp: number }) | null> {
   const config = readAiDeviceConfig();
-  if (!config) return null;
-  return db.$transaction(async (tx) => {
-    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
-    const now = await aiDeviceNow(tx, fixtureTime);
-    if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
-    const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
-    if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
-    const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
-    if (!standing || !sameGenerations(grant, standing.generations)) return null;
-    const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
-    if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
-    return { ...standing.identity, exp };
-  }, TX);
+  if (!config || !aiDeviceSchemas.introspect.shape.token.safeParse(token).success) return null;
+  const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest: digestAiDeviceSecret(token) } });
+  const now = await aiDeviceNow(tx, fixtureTime);
+  if (!grant || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
+  const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
+  if (!standing || !sameGenerations(grant, standing.generations)) return null;
+  const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
+  if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+  return { ...standing.identity, exp };
 }
 
 export async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {

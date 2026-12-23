@@ -1,4 +1,4 @@
-import { MembershipStatus, WorkspaceRole } from "@prisma/client";
+import { MembershipStatus, type Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // The settings route reads the signed-in member; the tests sign in fixture members.
@@ -161,14 +161,27 @@ mysql("business action device pairing and claim", () => {
       authSessionId: session.id, userId: member.userId, workspaceId, connectionId: connection.id,
       userCode: pair.userCode, source: "203.0.113.30", now,
     };
-    const lookup = await lookupBusinessActionPairing(input);
+    let accessStillAllowed = true;
+    const checkAccess = vi.fn(async (tx: Prisma.TransactionClient) => {
+      expect(tx).not.toBe(db);
+      await tx.workspace.findUniqueOrThrow({ where: { id: workspaceId }, select: { id: true } });
+      return accessStillAllowed;
+    });
+    const lookup = await lookupBusinessActionPairing(input, checkAccess);
     expect(lookup).toMatchObject({ connectionId: connection.id, clientType: "operator_cli", scopes: offered.slice(0, 2) });
     expect(lookup.destinationPolicyRef).toBeUndefined();
     const bind = { ...input, pairingId: lookup.pairingId, password: fixturePassword };
     expect(await outcome(bindBusinessActionPairing({ ...bind, workspaceId: "other-workspace" }))).toBe("forbidden");
     expect(await outcome(bindBusinessActionPairing({ ...bind, password: "FIXTURE_WRONG_PASSWORD_PLACEHOLDER" }))).toBe("password_invalid");
+    accessStillAllowed = false;
+    expect(await outcome(lookupBusinessActionPairing(input, checkAccess))).toBe("forbidden");
+    expect(await outcome(bindBusinessActionPairing(bind, checkAccess))).toBe("forbidden");
+    expect(await outcome(rejectBusinessActionPairing({ ...input, pairingId: lookup.pairingId }, checkAccess))).toBe("forbidden");
+    expect(checkAccess).toHaveBeenCalledTimes(4);
     expect(await claimBusinessActionDevice(pair.pollSecret, at(1))).toEqual({ status: "pending" });
-    expect(await bindBusinessActionPairing(bind)).toEqual({ status: "bound" });
+    accessStillAllowed = true;
+    expect(await bindBusinessActionPairing(bind, checkAccess)).toEqual({ status: "bound" });
+    expect(checkAccess).toHaveBeenCalledTimes(5);
     const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
     if (claimed.status !== "claimed") throw new Error(`Missing fixture credential: ${claimed.status}`);
     expect(claimed).toMatchObject({ expiresIn: 900, identity: {
@@ -200,8 +213,12 @@ mysql("business action device pairing and claim", () => {
     expect(await outcome(lookupBusinessActionPairing({ ...base, connectionId: shared.id, userCode: businessPair.userCode }))).toBe("forbidden");
     expect(await outcome(lookupAiDevicePairing({ ...base, connectionId: business.id, userCode: sharedPair.userCode }))).toBe("forbidden");
     const lookup = await lookupBusinessActionPairing({ ...base, connectionId: business.id, userCode: businessPair.userCode });
-    expect(await rejectBusinessActionPairing({ ...base, connectionId: business.id, userCode: businessPair.userCode, pairingId: lookup.pairingId }))
+    const checkAccess = vi.fn(async () => true);
+    expect(await rejectBusinessActionPairing(
+      { ...base, connectionId: business.id, userCode: businessPair.userCode, pairingId: lookup.pairingId }, checkAccess,
+    ))
       .toEqual({ status: "cancelled" });
+    expect(checkAccess).toHaveBeenCalledOnce();
     expect(await claimBusinessActionDevice(businessPair.pollSecret, now)).toEqual({ status: "cancelled" });
     for (const id of [business.id, shared.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });

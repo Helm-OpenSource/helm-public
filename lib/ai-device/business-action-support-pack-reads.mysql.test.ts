@@ -1,6 +1,10 @@
 import { ActorType, MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+vi.mock("@/lib/audit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/audit")>();
+  return { ...actual, writeAuditLog: vi.fn(actual.writeAuditLog) };
+});
 vi.mock("@/lib/auth/session", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth/session")>();
   return { ...actual, getCurrentWorkspaceSession: vi.fn() };
@@ -63,6 +67,7 @@ async function webExport(member: FixtureMember) {
   let admin: FixtureMember;
   let member: FixtureMember;
   const tokens: Record<string, string> = {};
+  const connections: Record<string, string> = {};
   let ownRef: string;
   let peerRef: string;
   let otherRef: string;
@@ -81,12 +86,12 @@ async function webExport(member: FixtureMember) {
     other = await addBusinessMember(second, email("first"), WorkspaceRole.OWNER, now);
     member = await addBusinessMember(home, email("member"), WorkspaceRole.MEMBER, now);
     tokens.first = (await claimBusinessAccessToken(first, admin, scopes, now)).accessToken;
-    tokens.admin = (await claimBusinessAccessToken(admin, first, scopes, now)).accessToken;
+    ({ accessToken: tokens.admin, connectionId: connections.admin } = await claimBusinessAccessToken(admin, first, scopes, now));
     tokens.peer = (await claimBusinessAccessToken(peer, admin, scopes, now)).accessToken;
     tokens.member = (await claimBusinessAccessToken(member, admin, scopes, now)).accessToken;
     const guideMember = await addBusinessMember(home, email("guide"), WorkspaceRole.ADMIN, now);
     const receiptMember = await addBusinessMember(home, email("receipt"), WorkspaceRole.ADMIN, now);
-    tokens.guide = (await claimBusinessAccessToken(guideMember, admin, [guideScope], now)).accessToken;
+    ({ accessToken: tokens.guide, connectionId: connections.guide } = await claimBusinessAccessToken(guideMember, admin, [guideScope], now));
     tokens.receipt = (await claimBusinessAccessToken(receiptMember, admin, [receiptScope], now)).accessToken;
     [ownRef, peerRef, otherRef, adminRef] = await Promise.all([
       webExport(first), webExport(peer), webExport(other), webExport(admin),
@@ -140,6 +145,57 @@ async function webExport(member: FixtureMember) {
       expect(response.status).toBe(404);
       await expect(response.json()).resolves.toEqual({ error: { code: "receipt_not_found" } });
     }
+  });
+
+  it("audits each successful read before answering, with fixed fields no receipt lookup can return", async () => {
+    const readAudits = async (connectionId: string) => (await db.auditLog.findMany({
+      where: { workspaceId: first.workspaceId, actionType: "BUSINESS_ACTION_READ_SUCCEEDED", targetId: connectionId },
+      select: { id: true, userId: true, actorType: true, targetType: true, summary: true, payload: true,
+        sourcePage: true, relatedObjectType: true, relatedObjectId: true },
+    })).map(({ payload, ...row }) => ({ ...row, payload: JSON.parse(payload ?? "null") as unknown }));
+    const row = (userId: string, route: string, capability: string) => ({
+      userId, actorType: "USER", targetType: "MemberAgentConnection", summary: "业务操作终端读取",
+      payload: { route, capability }, sourcePage: null, relatedObjectType: null, relatedObjectId: null,
+    });
+    const added = async (connectionId: string, before: { id: string }[]) => (await readAudits(connectionId))
+      .filter(({ id }) => !before.some(seen => seen.id === id));
+    const guideMember = (await db.memberAgentConnection.findUniqueOrThrow({
+      where: { id: connections.guide }, select: { userId: true },
+    })).userId;
+
+    const guideBefore = await readAudits(connections.guide);
+    const read = await guide(tokens.guide);
+    expect([read.status, read.headers.get("cache-control"), await read.json()])
+      .toEqual([200, "no-store", { settingsPath: "/settings?tab=permissions" }]);
+    expect((await added(connections.guide, guideBefore)).map(({ id: _id, ...rest }) => rest))
+      .toEqual([row(guideMember, routeKeys[0]!, guideScope)]);
+
+    const adminBefore = await readAudits(connections.admin);
+    const exportsBefore = await db.auditLog.count({ where: { workspaceId: first.workspaceId, actionType: exportAction } });
+    const found = await receipt(tokens.admin, `receiptRef=${adminRef}`);
+    expect(found.status).toBe(200);
+    expect((await found.json()).receiptRef).toBe(adminRef);
+    const [readRow] = await added(connections.admin, adminBefore);
+    expect(readRow && { ...readRow, id: undefined }).toEqual({ ...row(admin.actor.userId, routeKeys[1]!, receiptScope), id: undefined });
+    expect(JSON.stringify(readRow)).not.toContain(adminRef);
+    // A read audit row is no export receipt, and a missing or malformed reference records no read.
+    for (const query of [`receiptRef=${readRow!.id}`, "receiptRef=made-up-reference"]) {
+      const missing = await receipt(tokens.admin, query);
+      expect([missing.status, await missing.json()]).toEqual([404, { error: { code: "receipt_not_found" } }]);
+    }
+    expect((await receipt(tokens.admin, "receiptRef=")).status).toBe(400);
+    expect(await added(connections.admin, adminBefore)).toEqual([readRow]);
+    expect(await db.auditLog.count({ where: { workspaceId: first.workspaceId, actionType: exportAction } })).toBe(exportsBefore);
+
+    // Without its audit row a read answers the closed 503 and carries no data.
+    for (const call of [() => guide(tokens.guide), () => receipt(tokens.admin, `receiptRef=${adminRef}`)]) {
+      vi.mocked(writeAuditLog).mockRejectedValueOnce(new Error("Fixture audit failure"));
+      const unaudited = await call();
+      expect([unaudited.status, unaudited.headers.get("cache-control"), await unaudited.text()])
+        .toEqual([503, "no-store", JSON.stringify({ error: { code: "temporarily_unavailable" } })]);
+    }
+    expect(await added(connections.guide, guideBefore)).toHaveLength(1);
+    expect(await added(connections.admin, adminBefore)).toEqual([readRow]);
   });
 
   it("requires the exact route scope, a current role and a terminal context", async () => {

@@ -79,6 +79,7 @@ import {
   setActiveWorkspace,
 } from "@/lib/auth/session";
 import { db } from "@/lib/db";
+import { buildPhonePlaceholderEmail, editSchema, editMemberInTx } from "./member-editor";
 import { resolveMemberIdentifier } from "./member-identifier";
 import { recordPolicyChangedDelta } from "@/lib/evolution/delta-event.service";
 import { refreshEvolutionState } from "@/lib/evolution/pattern-detection.service";
@@ -108,15 +109,10 @@ import {
 import {
   validateMembershipStatusTransition,
   validateMembershipRoleTransition,
-  validateOwnershipTransfer,
 } from "@/lib/auth/membership-lifecycle";
 import { findFirstMembershipWithExistingUser } from "@/lib/auth/membership-with-user";
-import { isSeatDeviceAuthDeploymentEnabled } from "@/lib/seat-device/contract";
-import { isSeatDeviceRevocationObserved, notifySeatDevicesRevoked, type SeatDeviceRevocationNotice } from "@/lib/seat-device/revocation-observer";
-import { revokeSeatDevicesInTx } from "@/lib/seat-device/store-tokens";
-import { isMemberMailEnabled } from "@/lib/feature-flags";
-import { revokeBusinessActionsOfDepartedMemberInTx } from "@/lib/ai-device/business-action-device";
-import { disconnectMailboxesForDepartedMember } from "@/lib/mail/connect";
+import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
+import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
 import { buildMemberDefinitionDraft, type MemberDefinitionDraft } from "@/lib/definitions/member-definition";
 import {
   getWorkspaceRolePresetDefinition,
@@ -376,6 +372,7 @@ const memberGroupTagSchema = z.object({
 });
 
 const ownershipTransferSchema = z.object({
+  ownerId: z.string().min(1),
   membershipId: z.string().min(1),
 });
 
@@ -576,11 +573,7 @@ function buildDingTalkMemberInviteUrl(input: {
   return url.toString();
 }
 
-function buildPhonePlaceholderEmail(normalizedPhone: string, suffix = 0) {
-  const digits = normalizedPhone.replace(/[^\d]/g, "") || "member";
-  const serial = suffix > 0 ? `.${suffix}` : "";
-  return `member.${digits}${serial}@placeholder.helm.local`;
-}
+
 
 async function resolveUniquePhonePlaceholderEmail(normalizedPhone: string) {
   let suffix = 0;
@@ -903,26 +896,6 @@ function getMembershipLifecycleGuardMessage(
       return english
         ? "Invited memberships become active only after the user enters the organization."
         : "已邀请成员只有在用户真正进入组织后才会转为活跃。";
-  }
-}
-
-function getOwnershipTransferGuardMessage(
-  code: "OWNER_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED",
-  english: boolean,
-) {
-  switch (code) {
-    case "OWNER_REQUIRED":
-      return english
-        ? "Only the current owner can transfer organization ownership."
-        : "只有当前负责人可以转移组织所有权。";
-    case "SELF_TRANSFER_NOT_ALLOWED":
-      return english ? "Choose another active member as the next owner." : "请选择另一位活跃成员作为新负责人。";
-    case "TARGET_ALREADY_OWNER":
-      return english ? "This member is already an owner." : "该成员已经是负责人。";
-    case "TARGET_MUST_BE_ACTIVE":
-      return english
-        ? "Ownership can only be transferred to an active member."
-        : "组织所有权只能转移给活跃成员。";
   }
 }
 
@@ -1380,61 +1353,8 @@ export async function updateOrganizationMembershipLifecycleAction(
     return { ok: true, status: targetMembership.status };
   }
 
-  const nextJoinedAt =
-    parsed.data.nextStatus === MembershipStatus.ACTIVE && targetMembership.status !== MembershipStatus.ACTIVE
-      ? new Date()
-      : targetMembership.joinedAt;
-
-  // A member leaving ACTIVE loses every seat desktop device in the same
-  // transaction (design D1 §4.6): otherwise a device not used while the
-  // member was inactive would work again once they are re-activated. Only
-  // while the deployment switch is on: until then the device table may not
-  // be readable by this process, and no device can be used anyway.
-  const { updated: updatedMembership, revokedDevices } = await db.$transaction(async (tx) => {
-    const revoked: SeatDeviceRevocationNotice[] = [];
-    const updated = await tx.membership.update({
-      where: { id: targetMembership.id },
-      data: {
-        status: parsed.data.nextStatus,
-        joinedAt: nextJoinedAt,
-      },
-    });
-    if (updated.status !== MembershipStatus.ACTIVE && isSeatDeviceAuthDeploymentEnabled()) {
-      await revokeSeatDevicesInTx(tx, {
-        workspaceId: workspace.id,
-        membershipId: targetMembership.id,
-        reason: "membership_inactive",
-        actor: { userId: user.id, name: user.name },
-        // Collected only for a registered observer: the pin read it may take
-        // is then skipped for every deployment without one.
-        onRevoked: isSeatDeviceRevocationObserved() ? (notice) => revoked.push(notice) : undefined,
-      });
-    }
-    // Leaving the workspace disconnects the member's personal mailbox in the
-    // same transaction, exactly as if they had disconnected it. Only while member mail is
-    // on, for the same reason as the seat devices: until then this process
-    // may hold no grant on the mail tables.
-    if (updated.status !== MembershipStatus.ACTIVE && isMemberMailEnabled()) {
-      await disconnectMailboxesForDepartedMember(tx, {
-        workspaceId: workspace.id,
-        userId: targetMembership.userId,
-        now: new Date(),
-      });
-    }
-    // Leaving also ends the member's business-action approvals, which pairing
-    // does not consume: a re-activated member must request again and be
-    // approved by someone else. Only while member connections are on, for the
-    // same reason as above.
-    if (updated.status !== MembershipStatus.ACTIVE && process.env.HELM_MEMBER_MCP_ENABLED === "true") {
-      await revokeBusinessActionsOfDepartedMemberInTx(tx, {
-        workspaceId: workspace.id,
-        userId: targetMembership.userId,
-        by: { userId: user.id, name: user.name },
-        now: new Date(),
-      });
-    }
-    return { updated, revokedDevices: revoked };
-  });
+  const { updated: updatedMembership, revokedDevices } = await db.$transaction(tx =>
+    changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus));
   notifySeatDevicesRevoked(revokedDevices);
 
   await writeAuditLog({
@@ -1699,82 +1619,47 @@ export async function updateMemberGroupTagAction(
   };
 }
 
-export async function transferOrganizationOwnershipAction(
-  input: z.infer<typeof ownershipTransferSchema>,
-) {
+export async function updateMemberBasicsAction(input: z.input<typeof editSchema>) {
   const user = await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
-  const membership = await getCurrentMembership();
+  const english = workspace.defaultLocale === "en-US";
+  const fail = (zh: string, en: string) => ({ ok: false as const, error: english ? en : zh });
+  const parsed = editSchema.safeParse(input);
+  if (!parsed.success) return fail("请检查成员资料。", "Check member details.");
+  const data = parsed.data;
+  const stale = fail("成员资料已变化，请刷新后重试。", "Member details changed. Refresh and retry.");
+  const result = await db.$transaction(async tx => {
+    return editMemberInTx(tx, workspace, user, data, english);
+  }, { isolationLevel: "Serializable" }).catch((error: unknown) => {
+    if (error && typeof error === "object" && "code" in error) {
+      if (error.code === "P2002") return fail("该邮箱或手机号已被占用。","Email or phone already in use.");
+      if (error.code === "P2034") return stale;
+    }
+    return fail("更新结果未确认，请刷新核对。","Update unconfirmed. Refresh to check.");
+  });
+  if (result.ok) revalidatePath("/settings");
+  return result;
+}
+
+export async function transferOrganizationOwnershipAction(input: z.infer<typeof ownershipTransferSchema>) {
+  const user = await requireCurrentUser();
+  const workspace = await getCurrentWorkspace();
   const english = workspace.defaultLocale === "en-US";
   const parsed = ownershipTransferSchema.safeParse(input);
-
-  if (!parsed.success) {
-    return { ok: false, error: english ? "Invalid ownership transfer target" : "所有权转移参数错误" };
+  const invalid = { ok:false as const, error:english ? "Check the current owner and target." : "请刷新核对当前负责人和接任人。" };
+  if (!parsed.success) return invalid;
+  const workspaceId = workspace.id;
+  const result = await db.$transaction(async tx => {
+    return transferOwnerInTx(tx,workspaceId,user,parsed.data,english);
+  }, { isolationLevel:"Serializable" }).catch(() => ({
+    ok:false as const, error:english ? "Transfer unconfirmed. Refresh to check." : "转移结果未确认，请刷新核对。",
+  }));
+  if (result.ok) {
+    revalidatePath("/settings");
+    revalidatePath("/dashboard");
+    revalidatePath("/setup");
   }
-
-  const targetMembership = await findFirstMembershipWithExistingUser({
-    where: {
-      id: parsed.data.membershipId,
-      workspaceId: workspace.id,
-    },
-  });
-
-  if (!targetMembership) {
-    return { ok: false, error: english ? "Team member not found" : "没有找到该团队成员" };
-  }
-
-  const guard = validateOwnershipTransfer({
-    actorRole: membership.role,
-    actorUserId: membership.userId,
-    targetUserId: targetMembership.userId,
-    targetRole: targetMembership.role,
-    targetStatus: targetMembership.status,
-  });
-
-  if (!guard.ok) {
-    return { ok: false, error: getOwnershipTransferGuardMessage(guard.code, english) };
-  }
-
-  await db.$transaction([
-    db.membership.update({
-      where: { id: targetMembership.id },
-      data: {
-        role: WorkspaceRole.OWNER,
-        status: MembershipStatus.ACTIVE,
-      },
-    }),
-    db.membership.update({
-      where: { id: membership.id },
-      data: {
-        role: WorkspaceRole.ADMIN,
-      },
-    }),
-  ]);
-
-  await writeAuditLog({
-    workspaceId: workspace.id,
-    userId: user.id,
-    actor: user.name,
-    actorType: ActorType.USER,
-    actionType: "ORGANIZATION_OWNERSHIP_TRANSFERRED",
-    targetType: "Membership",
-    targetId: targetMembership.id,
-    summary: english
-      ? `Transferred ownership to ${targetMembership.user.email}`
-      : `已将组织所有权转移给 ${targetMembership.user.email}`,
-    payload: {
-      previousOwnerUserId: membership.userId,
-      nextOwnerUserId: targetMembership.userId,
-      previousOwnerRoleAfterTransfer: WorkspaceRole.ADMIN,
-    },
-    sourcePage: "/settings",
-  });
-
-  revalidatePath("/settings");
-  revalidatePath("/dashboard");
-  revalidatePath("/setup");
-
-  return { ok: true };
+  return result;
 }
 
 export async function switchOrganizationAction(input: z.infer<typeof switchWorkspaceSchema>) {
