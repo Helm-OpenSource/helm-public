@@ -8,18 +8,27 @@ import { canonicalJson, sha256 } from "@/lib/expert-capability/hashing";
 import {
   GOVERNED_DASHSCOPE_ADAPTER_KEY,
   GOVERNED_DASHSCOPE_DEFAULT_ENDPOINT,
+  GOVERNED_DASHSCOPE_DEFAULT_READINESS_TTL_MS,
+  GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS,
+  GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS,
   buildGovernedDashScopeAdapterRegistration,
   computeGovernedDashScopeEndpointFingerprint,
+  computeGovernedDashScopeImplementationHash,
   createGovernedDashScopeAdapter,
   governedDashScopeRequestModel,
 } from "./governed-dashscope-adapter.service";
-import { isSafeModelGovernanceRef, type TenantModelRoute } from "./model-route-contracts";
+import { MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS, isSafeModelGovernanceRef, type TenantModelRoute } from "./model-route-contracts";
 import { authorityHash } from "./trusted-spend-authority";
 
 const HASH_A = sha256("a");
 /** Owner-signed price record version: letter-led authorityRef shape, independent of the adapter's internal table. */
 const ROUTE_PRICING_VERSION = "price-qwen3.8-max-0902-cn-beijing-20261031";
 const SECRET = "<synthetic-loopback-credential>";
+/**
+ * Implementation hash of main without the configurable readiness window (price table version 2026-12-17); changing
+ * the window must leave it as is. A price table version bump re-keys it on main as well, so update it from main.
+ */
+const PINNED_IMPLEMENTATION_HASH = "sha256:971cdc9d69188e8c8b32e1bfc822f6a02742233bcf07ef1b5e090a23a299ceae";
 const REGISTRATION = buildGovernedDashScopeAdapterRegistration({ registrationRef: "adapter-registration:dashscope-test" });
 
 const PAYLOAD: CaioInferenceInput = {
@@ -122,6 +131,49 @@ describe("governed DashScope adapter registration and endpoint binding", () => {
     expect(() => adapter(withUserinfo.href)).toThrow("dashscope_endpoint_invalid");
     expect(() => adapter(endpoint, { timeoutMs: 0 })).toThrow("dashscope_transport_bounds_invalid");
     expect(() => adapter(endpoint, { maximumResponseBytes: 2_000_000 })).toThrow("dashscope_transport_bounds_invalid");
+  });
+});
+
+describe("governed DashScope adapter readiness validity window", () => {
+  const listed = (_req: IncomingMessage, res: ServerResponse) => json(res, 200, { data: [{ id: "qwen3.7-plus-2026-08-15" }] });
+  const CHECKED_AT = new Date("2026-07-23T00:00:00.000Z");
+
+  it("keeps the 15-minute default when no window is configured", async () => {
+    const { endpoint } = await loopback(listed);
+    expect(GOVERNED_DASHSCOPE_DEFAULT_READINESS_TTL_MS).toBe(15 * 60_000);
+    const observation = await adapter(endpoint, { now: () => CHECKED_AT }).probeReadiness({ workspaceId: "workspace-1", route: route() });
+    expect(observation).toMatchObject({ modelProbeStatus: "ready", checkedAt: "2026-07-23T00:00:00.000Z", expiresAt: "2026-07-23T00:15:00.000Z" });
+  });
+
+  it("writes a configured window into every readiness observation, ready or not", async () => {
+    const { endpoint } = await loopback(listed);
+    const week = 7 * 24 * 60 * 60_000;
+    const ready = await adapter(endpoint, { now: () => CHECKED_AT, readinessTtlMs: week }).probeReadiness({ workspaceId: "workspace-1", route: route() });
+    expect(ready).toMatchObject({ modelProbeStatus: "ready", expiresAt: "2026-07-30T00:00:00.000Z" });
+    const refused = await adapter(endpoint, { now: () => CHECKED_AT, readinessTtlMs: week, resolveCredential: async () => { throw new Error("no"); } })
+      .probeReadiness({ workspaceId: "workspace-1", route: route() });
+    expect(refused).toMatchObject({ modelProbeStatus: "not_ready", expiresAt: "2026-07-30T00:00:00.000Z" });
+  });
+
+  it("accepts the bounds and refuses any window outside them or not a whole millisecond count", () => {
+    const endpoint = "http://127.0.0.1:9/compatible-mode/v1";
+    expect(GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS).toBe(MAX_PROVIDER_ADAPTER_READINESS_VALIDITY_MS);
+    for (const accepted of [GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS, GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS]) {
+      expect(() => adapter(endpoint, { readinessTtlMs: accepted })).not.toThrow();
+    }
+    for (const refused of [0, -1, GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS - 1, GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS + 1, 90_000.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => adapter(endpoint, { readinessTtlMs: refused })).toThrow("dashscope_readiness_ttl_invalid");
+    }
+  });
+
+  it("does not fold the window into the implementation or registration hash", () => {
+    // Pinned value: a deployment-chosen window must not re-key registrations or the readiness receipts that cite them.
+    expect(computeGovernedDashScopeImplementationHash()).toBe(PINNED_IMPLEMENTATION_HASH);
+    const endpoint = "http://127.0.0.1:9/compatible-mode/v1";
+    const short = adapter(endpoint, { readinessTtlMs: GOVERNED_DASHSCOPE_MIN_READINESS_TTL_MS });
+    const long = adapter(endpoint, { readinessTtlMs: GOVERNED_DASHSCOPE_MAX_READINESS_TTL_MS });
+    expect(short.registration.contentHash).toBe(REGISTRATION.contentHash);
+    expect(long.registration.contentHash).toBe(REGISTRATION.contentHash);
   });
 });
 

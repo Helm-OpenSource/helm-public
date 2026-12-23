@@ -113,7 +113,7 @@ export async function createGovernedOrdinaryHttpAdapter(provided: {
       });
       const decoded = decodeControlledResponse(responseBytes, call.providerIdempotencyKey, call.route.modelVersion);
       const amount = computeMaximumCharge(snapshot.price.envelope.payload, snapshot.fx?.envelope.payload ?? null,
-        BigInt(decoded.promptTokens), BigInt(decoded.completionTokens));
+        BigInt(decoded.promptTokens), BigInt(decoded.completionTokens), snapshot.ledger.budgetCurrency);
       if (amount > BigInt(Number.MAX_SAFE_INTEGER)) refuse("usage_cost_out_of_range");
       const e = await input.collectorClient.$transaction(async (tx) => {
         const current = await readUsageClaimInTransaction(tx, call.workspaceId, call.providerIdempotencyKey);

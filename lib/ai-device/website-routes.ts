@@ -6,7 +6,7 @@ import { InvalidBody, readJson } from "@/lib/seat-device/device-routes";
 import { readSeatDeviceTrustedProxyHops, resolveSeatDeviceTrustedSource } from "@/lib/seat-device/contract";
 import { bindAiDevicePairing, lookupAiDevicePairing, rejectAiDevicePairing, type BindingInput } from "./binding";
 import { readBusinessActionConfig } from "./business-action-contract";
-import { BusinessActionConfirmationError, decideBusinessActionConfirmation, type ConfirmationSurface } from "./business-action-confirmation";
+import { BusinessActionConfirmationError, decideBusinessActionConfirmation, decideQcDrawConfirmationForWebsite, type ConfirmationSurface, type QcDrawConfirmationQualification } from "./business-action-confirmation";
 import { isBusinessActionConfirmationRef } from "./business-action-confirmation-paths";
 import { bindBusinessActionPairing, lookupBusinessActionPairing, rejectBusinessActionPairing } from "./business-action-device";
 import { readAiDeviceConfig } from "./device-contract";
@@ -91,22 +91,47 @@ const confirmationStatuses: Partial<Record<BusinessActionConfirmationError["code
 
 // All identity, workspace and capability facts come from the cookie and
 // the locked ticket. The form can send a decision and, when required, a password.
-export async function handleBusinessActionConfirmationWebsiteRequest(
-  request: Request, ref: string, session: () => Promise<Parameters<typeof decideBusinessActionConfirmation>[0] | null>,
-  surface?: ConfirmationSurface,
+type WebsiteConfirmationSession = () => Promise<Parameters<typeof decideBusinessActionConfirmation>[0] | null>;
+type WebsiteDecision = Parameters<typeof decideBusinessActionConfirmation>[2];
+
+export function handleBusinessActionConfirmationWebsiteRequest(
+  request: Request, ref: string, session: WebsiteConfirmationSession, surface?: ConfirmationSurface,
+) {
+  const path = new URL(request.url).pathname;
+  if (surface && !isPathInExternalScope(surface.externalMemberSurface, path)) return aiDeviceNotFound();
+  return confirmationWebsiteRequest(request, ref, session, !!surface, (actor, decision) =>
+    decideBusinessActionConfirmation(actor, ref, decision, surface));
+}
+
+/** Mount on the authorized host. The URL and qualifier are server-selected. */
+export function handleQcDrawConfirmationWebsiteRequest(
+  request: Request, ref: string, session: WebsiteConfirmationSession, qualify: QcDrawConfirmationQualification,
+) {
+  const url = new URL(request.url);
+  if (process.env.HELM_QC_DRAW_CONFIRMATION_ENABLED !== "true" || request.method !== "POST"
+    || url.search || url.pathname !== `/api/settings/operator-device/confirmations/call-quality-draw/${ref}`) return aiDeviceNotFound();
+  return confirmationWebsiteRequest(request, ref, session, true, (actor, decision) =>
+    decideQcDrawConfirmationForWebsite(actor, ref, decision, qualify), true);
+}
+
+async function confirmationWebsiteRequest(
+  request: Request, ref: string, session: WebsiteConfirmationSession, rejectAuthorization: boolean,
+  decide: (actor: Parameters<typeof decideBusinessActionConfirmation>[0], decision: WebsiteDecision) => Promise<{ state: string }>,
+  requireRequestOrigin = false,
 ) {
   const config = readBusinessActionConfig();
-  if (!config || !isBusinessActionConfirmationRef(ref)
-    || (surface && !isPathInExternalScope(surface.externalMemberSurface, new URL(request.url).pathname))) return aiDeviceNotFound();
+  if (!config || !isBusinessActionConfirmationRef(ref)) return aiDeviceNotFound();
   const headers = new Headers({ "Cache-Control": "no-store" });
   const failure = (code: string, status: number) => Response.json({ error: { code } }, { status, headers });
-  if (!isSameOrigin(request, config.issuer) || (surface && request.headers.has("authorization"))) return failure("forbidden", 403);
+  const url = new URL(request.url);
+  if (!isSameOrigin(request, config.issuer) || (rejectAuthorization && request.headers.has("authorization"))
+    || (requireRequestOrigin && (url.protocol !== "https:" || url.origin !== config.issuer))) return failure("forbidden", 403);
   try {
     const actor = await session();
     if (!actor) return failure("reauthentication_required", 401);
     const decision = confirmationDecision.safeParse(await readJson(request));
     if (!decision.success) return failure("invalid_input", 400);
-    const { state } = await decideBusinessActionConfirmation(actor, ref, decision.data, surface);
+    const { state } = await decide(actor, decision.data);
     return Response.json({ state }, { headers });
   } catch (error) {
     if (error instanceof InvalidBody) return failure("invalid_input", 400);

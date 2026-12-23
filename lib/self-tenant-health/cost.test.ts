@@ -50,6 +50,18 @@ describe("self-tenant LLM cost estimates", () => {
     expect(estimate("qwen3.8-max")).toBe(estimate("qwen3.7-max"));
   });
 
+  it("prices qwen4-max at its CNY list price instead of the unknown bucket", () => {
+    // 10/30 CNY per 1M tokens (cn-beijing 2026-12-17): 1000 + 3000 fen.
+    const estimate = (promptTokens: number, completionTokens: number) =>
+      estimateLLMCallCostMinorUnit({ provider: "qwen", model: "qwen4-max", promptTokens, completionTokens });
+    expect(estimate(1_000_000, 1_000_000)).toBe(4000);
+    expect(estimate(1_000_000, 0)).toBe(1000);
+    expect(estimate(0, 1_000_000)).toBe(3000);
+    expect(
+      sumEstimatedLLMCostMinorUnit([{ provider: "qwen", model: "qwen4-max", tokenUsagePrompt: 100_000, tokenUsageCompletion: 100_000 }] as never),
+    ).toEqual({ estimatedCostMinorUnit: 400, unknownCount: 0 });
+  });
+
   it("does not understate list price at bucket and budget thresholds", () => {
     const perCall = estimateLLMCallCostMinorUnit({
       provider: "qwen",

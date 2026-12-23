@@ -33,6 +33,7 @@ import type {
   DataAssetInitializationReceipt,
   DataAssetTechnicalFeasibility,
 } from "./data-asset-catalog.types";
+import { isInScopeStoredInventoryStatus } from "./data-asset-catalog.types";
 import type {
   EvidenceFreshnessState,
   ObservationAccessMode,
@@ -560,8 +561,12 @@ export function projectCaioInitializationAssessmentInput(
         asset.authorizationStatus.toLowerCase() !== "authorized";
       return {
         assetRef: asset.id,
-        inventoryStatus:
-          asset.inventoryStatus.toLowerCase() as CaioInitializationAssessmentInput["assets"][number]["inventoryStatus"],
+        // Owner confirmation is projected as `inventoried`: the gate reaches the same verdict for both, and an
+        // accepted G0 must stay current when the owner confirms or withdraws an asset. The cost is that the gate
+        // input does not show confirmation; read the asset row or its audit for that.
+        inventoryStatus: (isInScopeStoredInventoryStatus(asset.inventoryStatus)
+          ? "inventoried"
+          : asset.inventoryStatus.toLowerCase()) as CaioInitializationAssessmentInput["assets"][number]["inventoryStatus"],
         classificationStatus:
           asset.classificationStatus.toLowerCase() as CaioInitializationAssessmentInput["assets"][number]["classificationStatus"],
         sensitivity:

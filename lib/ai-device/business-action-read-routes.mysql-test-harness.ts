@@ -38,10 +38,13 @@ export type OperatorReadRoute<Seeded> = {
   withheld?: (marker: Marker) => string[];
   // For a route that reads one record: rows that name a record that is not there.
   missing?: Seeded;
+  // false: the terminal writes none of the website's analytics events.
+  terminalEvents?: false;
 };
 type Marker = "alpha" | "beta";
 // The session functions a route's website path calls, wrapped call-counters on the real ones.
-export type WebsiteSession = Partial<Record<"requireCurrentUser" | "getCurrentWorkspace" | "getCurrentWorkspaceSession", Mock>>;
+export type WebsiteSession = Partial<Record<
+  "requireCurrentUser" | "getCurrentWorkspace" | "getCurrentWorkspaceSession" | "getCurrentWorkspaceSessionOrNull", Mock>>;
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
 const write = "fixture.record-change.submit";
@@ -143,9 +146,11 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
       });
       website.requireCurrentUser?.mockResolvedValue(membership.user);
       website.getCurrentWorkspace?.mockResolvedValue(membership.workspace);
-      website.getCurrentWorkspaceSession?.mockResolvedValue({
+      const session = {
         authSessionId: `fixture-${suffix}`, user: membership.user, membership, workspace: membership.workspace, accessState: "ACTIVE",
-      });
+      };
+      website.getCurrentWorkspaceSession?.mockResolvedValue(session);
+      website.getCurrentWorkspaceSessionOrNull?.mockResolvedValue(session);
       try {
         return await call();
       } finally {
@@ -182,7 +187,7 @@ export function describeOperatorReadRoutes<Seeded>(title: string, options: {
         }
         expect(JSON.stringify(body)).toContain(shows(route, "alpha"));
         expect(JSON.stringify(body)).not.toContain(shows(route, "beta"));
-        expect(terminalEvents).toEqual(websiteEvents);
+        expect(terminalEvents).toEqual(route.terminalEvents === false ? [] : websiteEvents);
       });
 
       const { missing: absent } = route;

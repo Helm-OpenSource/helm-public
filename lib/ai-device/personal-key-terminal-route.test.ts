@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mintAiDeviceSecret } from "./device-contract";
 import { mintPersonalKey } from "./personal-key-contract";
+import { PersonalKeyError } from "./personal-key";
 import { handlePersonalKeyTerminalRequest } from "./personal-key-routes";
 import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 
@@ -49,8 +50,23 @@ it("lists and revokes with closed input and never generates", async () => {
   const listed = await handlePersonalKeyTerminalRequest(terminal({ action: "list" }, `Bearer ${access}`));
   expect(listed.headers.get("Cache-Control")).toBe("no-store");
   expect(await listed.json()).toEqual({ keys: [] });
-  expect(listPersonalKeysForTerminal).toHaveBeenCalledWith({ accessToken: access });
+  expect(listPersonalKeysForTerminal).toHaveBeenCalledWith({ accessToken: access, source: null });
   vi.mocked(revokePersonalKeyForTerminal).mockResolvedValue({} as Awaited<ReturnType<typeof revokePersonalKeyForTerminal>>);
   await handlePersonalKeyTerminalRequest(terminal({ action: "revoke", keyId: "key-fixture" }, `Bearer ${access}`));
-  expect(revokePersonalKeyForTerminal).toHaveBeenCalledWith({ accessToken: access, keyId: "key-fixture" });
+  expect(revokePersonalKeyForTerminal).toHaveBeenCalledWith({ accessToken: access, keyId: "key-fixture", source: null });
+});
+
+it("passes the trusted source, never a client-supplied hop, and answers a locked bucket like the exchange", async () => {
+  vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
+  const access = mintAiDeviceSecret("access").value;
+  vi.mocked(listPersonalKeysForTerminal).mockResolvedValue({ keys: [] });
+  const request = terminal({ action: "list" }, `Bearer ${access}`);
+  request.headers.set("x-forwarded-for", "198.51.100.9, 203.0.113.5");
+  await handlePersonalKeyTerminalRequest(request);
+  expect(listPersonalKeysForTerminal).toHaveBeenCalledWith({ accessToken: access, source: "203.0.113.5" });
+  vi.mocked(revokePersonalKeyForTerminal).mockRejectedValue(new PersonalKeyError("rate_limited", 900));
+  const locked = await handlePersonalKeyTerminalRequest(terminal({ action: "revoke", keyId: "key-fixture" }, `Bearer ${access}`));
+  expect(locked.status).toBe(429);
+  expect(locked.headers.get("Retry-After")).toBe("900");
+  expect(await locked.json()).toEqual({ error: { code: "rate_limited" } });
 });

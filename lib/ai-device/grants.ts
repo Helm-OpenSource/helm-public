@@ -14,6 +14,7 @@ import {
   AI_DEVICE_ACCESS_TTL,
   AI_DEVICE_MAX_ACTIVE_PER_MEMBER,
   AI_DEVICE_POLL_INTERVAL,
+  aiDeviceSchemas,
   digestAiDeviceSecret,
   mintAiDeviceSecret,
   readAiDeviceConfig,
@@ -22,7 +23,7 @@ import {
   type AiDeviceIdentity,
 } from "./device-contract";
 import { AiDeviceError } from "./pairing";
-import { readPersonalKeyAccessIdentity } from "./personal-key";
+import { jittered, readPersonalKeyAccessIdentity } from "./personal-key";
 import { aiDeviceNow } from "./device-clock";
 import { readSharedDeviceStanding } from "./shared-device-standing";
 
@@ -116,28 +117,41 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
+  if (!readAiDeviceConfig()) return null;
+  // A credential exchanged from a personal key is read before its key row, while exchange and revocation lock the
+  // key row first: the two orders can deadlock, so a conflicting verification is retried, at most 8 attempts each
+  // starting at a random offset like the other key paths (at most about 0.7 s of waiting in all).
+  return runWithWriteConflictRetry(jittered(() => db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, token, fixtureTime), TX)), retries);
+}
+
+// Run once per request in the caller's transaction. A caller whose work writes
+// (an audit row, a revocation) must run it Serializable so a concurrent
+// revocation is ordered with that work. A caller that only reads may use one
+// Repeatable Read snapshot: the identity and its dependent reads then come
+// from the same snapshot.
+export async function readAiDeviceIdentityInTransaction(
+  tx: Prisma.TransactionClient, token: string, fixtureTime?: Date,
+): Promise<(AiDeviceIdentity & { exp: number }) | null> {
   const config = readAiDeviceConfig();
-  if (!config) return null;
-  return db.$transaction(async (tx) => {
-    const accessDigest = digestAiDeviceSecret(token);
-    const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest } });
-    const now = await aiDeviceNow(tx, fixtureTime);
-    // An access credential exchanged from a personal key lives in its own table
-    // and answers the same identity; it is off with the key switch.
-    if (!grant) {
-      const keyed = await readPersonalKeyAccessIdentity(tx, accessDigest, config.audience, now);
-      if (!keyed || keyed.exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
-      return { ...keyed.identity, exp: keyed.exp };
-    }
-    if (grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
-    const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
-    if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
-    const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
-    if (!standing || !sameGenerations(grant, standing.generations)) return null;
-    const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
-    if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
-    return { ...standing.identity, exp };
-  }, TX);
+  if (!config || !aiDeviceSchemas.introspect.shape.token.safeParse(token).success) return null;
+  const accessDigest = digestAiDeviceSecret(token);
+  const grant = await tx.aiDeviceGrant.findUnique({ where: { accessDigest } });
+  const now = await aiDeviceNow(tx, fixtureTime);
+  // An access credential exchanged from a personal key lives in its own table
+  // and answers the same identity; it is off with the key switch.
+  if (!grant) {
+    const keyed = await readPersonalKeyAccessIdentity(tx, accessDigest, config.audience, now);
+    if (!keyed || keyed.exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+    return { ...keyed.identity, exp: keyed.exp };
+  }
+  if (grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now || grant.accessExpiresAt <= now) return null;
+  const row = await tx.memberAgentConnection.findUnique({ where: { id: grant.connectionId } });
+  if (!row || row.status !== SHARED_ACTIVE || row.version !== grant.connectionVersion) return null;
+  const standing = await readSharedDeviceStanding(tx, row, config.audience, now);
+  if (!standing || !sameGenerations(grant, standing.generations)) return null;
+  const exp = Math.floor(Math.min(grant.accessExpiresAt.getTime(), standing.notAfter) / 1000);
+  if (exp * 1000 <= (await aiDeviceNow(tx, fixtureTime)).getTime()) return null;
+  return { ...standing.identity, exp };
 }
 
 export async function findRefreshGrant(tx: Prisma.TransactionClient, digest: string) {

@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { generateSeatDevicePairingCode } from "@/lib/seat-device/contract";
 import { businessActionDeviceSchemas, mintBusinessActionSecret } from "./business-action-contract";
 import { aiDeviceSchemas, mintAiDeviceSecret } from "./device-contract";
+import { SHARED_BUSINESS_SCOPES } from "./access-contract";
+import { PERSONAL_KEY_SCOPES } from "./personal-key-scopes";
 import {
   PERSONAL_KEY_DEFAULT_TTL_DAYS, PERSONAL_KEY_PREFIX, assertReadOnlyKeyScopes, isPersonalKeyShaped, mintPersonalKey,
   personalKeySchemas, readPersonalKeyConfig,
@@ -56,6 +58,11 @@ describe("personal access key contract", () => {
     expect(personalKeySchemas.website.safeParse({ ...base, keyDigest: "a".repeat(64) }).success).toBe(false);
   });
 
+  it("lists exactly the five read scopes a key may carry, each still a shared read scope", () => {
+    expect([...PERSONAL_KEY_SCOPES]).toEqual(["identity.read", "principal.read", "ops.followup.read", "management.report.read", "ops.lines.read"]);
+    for (const scope of PERSONAL_KEY_SCOPES) expect(SHARED_BUSINESS_SCOPES as readonly string[]).toContain(scope);
+  });
+
   it("asserts read-only scopes in code", () => {
     expect(() => assertReadOnlyKeyScopes("shared_business_read", ["identity.read", "principal.read"])).not.toThrow();
     expect(() => assertReadOnlyKeyScopes("business_action", ["identity.read"])).toThrow();
@@ -76,8 +83,8 @@ describe("personal access key contract", () => {
     expect(readPersonalKeyConfig({ ...env, HELM_PERSONAL_KEY_ENABLED: "true" })).not.toBeNull();
   });
 
-  // Cross-repository contract: the gateway refuses bearer credentials by the case-sensitive literal prefix "hpk_"
-  // (gateway #23). Every key Core generates must therefore start with exactly that lowercase prefix.
+  // Cross-repository contract: the gateway refuses bearer credentials by the case-sensitive literal prefix "hpk_".
+  // Every key Core generates must therefore start with exactly that lowercase prefix.
   it("generates keys that start with the literal lowercase hpk_ the gateway refuses", () => {
     expect(PERSONAL_KEY_PREFIX).toBe("hpk_");
     for (let i = 0; i < 64; i += 1) {

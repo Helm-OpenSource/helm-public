@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { SHARED_BUSINESS_READ_RESOURCE, SHARED_BUSINESS_SCOPES } from "./access-contract";
+import { PERSONAL_KEY_SCOPES, isPersonalKeyScope } from "./personal-key-scopes";
 import { digestAiDeviceSecret, readAiDeviceConfig } from "./device-contract";
 
 // A personal access key is the member's own long-lived credential for a
@@ -25,6 +26,18 @@ export const PERSONAL_KEY_MAX_LIVE_TOKENS = 4;
 // and requesting source, and per key overall.
 export const PERSONAL_KEY_EXCHANGES_PER_SOURCE = 60;
 export const PERSONAL_KEY_EXCHANGES_PER_KEY = 120;
+// Unusable presentations (an unknown key, a key from another host, a key whose
+// standing is gone) per trusted source bucket (an IPv4 /24 or IPv6 /48, so one
+// office shares it), counted across all keys: 60 in 15 minutes locks the bucket
+// for 15 minutes, during which every unusable presentation from it is answered
+// rate_limited. A working key is never counted and never refused by the lock,
+// so a shared exit keeps working while one of its hosts retries a dead key.
+// 60 is the success budget one key has per source over one access lifetime,
+// twice the 30 the bucket allows for interactive code entry, because unattended
+// machines retry.
+export const PERSONAL_KEY_FAILURES_PER_SOURCE_BUCKET = 60;
+export const PERSONAL_KEY_FAILURE_WINDOW_SECONDS = 900;
+export const PERSONAL_KEY_FAILURE_LOCK_SECONDS = 900;
 // Characters kept for display: the family prefix and eight random characters.
 export const PERSONAL_KEY_DISPLAY_LENGTH = 12;
 
@@ -39,10 +52,11 @@ export const PERSONAL_KEY_REVOKED = "revoked";
 // lifetime, no file storage, notified audit, no high-risk actions).
 export const PERSONAL_KEY_FAMILIES = [SHARED_BUSINESS_READ_RESOURCE] as const;
 
+// A key scope must be on the key's own list (personal-key-scopes.ts) and still offered as a shared read scope.
 export function assertReadOnlyKeyScopes(family: string, scopes: readonly string[]) {
-  const readOnly = (SHARED_BUSINESS_SCOPES as readonly string[]);
+  const shared = (SHARED_BUSINESS_SCOPES as readonly string[]);
   if (family !== SHARED_BUSINESS_READ_RESOURCE || scopes.length === 0
-    || !scopes.every((scope) => readOnly.includes(scope) && scope.endsWith(".read"))) {
+    || !scopes.every((scope) => isPersonalKeyScope(scope) && shared.includes(scope))) {
     throw new Error("Personal access keys carry read-only scopes only");
   }
 }
@@ -62,7 +76,7 @@ export const personalKeySchemas = {
     z.object({
       action: z.literal("generate"),
       sourceConnectionId: ref,
-      scopeIds: z.array(z.enum(SHARED_BUSINESS_SCOPES)).min(1).max(SHARED_BUSINESS_SCOPES.length)
+      scopeIds: z.array(z.enum(PERSONAL_KEY_SCOPES)).min(1).max(PERSONAL_KEY_SCOPES.length)
         .refine((scopes) => new Set(scopes).size === scopes.length),
       ttlDays: z.number().int().min(1).max(PERSONAL_KEY_MAX_TTL_DAYS).default(PERSONAL_KEY_DEFAULT_TTL_DAYS),
       label: z.string().trim().min(2).max(80),
@@ -97,7 +111,7 @@ export function readPersonalKeyConfig(env: Readonly<Record<string, string | unde
 
 export function readStoredPersonalKeyScopes(raw: string) {
   try {
-    const scopes = z.array(z.enum(SHARED_BUSINESS_SCOPES)).min(1).safeParse(JSON.parse(raw));
+    const scopes = z.array(z.enum(PERSONAL_KEY_SCOPES)).min(1).safeParse(JSON.parse(raw));
     return scopes.success ? scopes.data : [];
   } catch {
     return [];

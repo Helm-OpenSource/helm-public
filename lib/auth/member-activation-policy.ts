@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { MemberActivationError } from "./member-activation-error";
 
+import type { WorkspaceRole } from "@prisma/client";
+
+export function activationTargetRoles(issuer: WorkspaceRole): WorkspaceRole[] {
+  const ordinary: WorkspaceRole[] = ["BILLING_ADMIN","OPERATOR","REVIEWER","MEMBER"];
+  return issuer === "OWNER" ? [...ordinary,"OWNER","ADMIN"] : issuer === "ADMIN" ? ordinary : [];
+}
+
 type MembershipScope = { id: string; userId: string; workspaceId: string; status: string };
 export function assertActivationTarget(target: MembershipScope | null, passwordHash: string | null, memberships: MembershipScope[], workspaceId: string) {
   // Same predicate as before, split only to name the failing clause; every clause is side-effect free.

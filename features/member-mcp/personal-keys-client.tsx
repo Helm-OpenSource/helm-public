@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
 import { SHARED_CAPABILITY_LABELS } from "@/lib/member-mcp/capability-catalog";
 import { memberMcpClientLabel, type MemberMcpClientType } from "@/lib/member-mcp/client-types";
+import { isPersonalKeyScope } from "@/lib/ai-device/personal-key-scopes";
 
 type Key = {
   id: string; label: string; prefix: string; clientType: string; scopes: string[];
@@ -122,13 +123,14 @@ export function PersonalKeysClient() {
             {row.deviceLabel}（{memberMcpClientLabel(row.clientType as MemberMcpClientType)}）</option>)}
         </select>
       </label>
-      {source && <fieldset className="text-sm"><legend>范围（只读）</legend>{source.scopes.map((scope) => <label key={scope} className="mr-3">
+      {source && <fieldset className="text-sm"><legend>范围（只读）</legend>{source.scopes.filter(isPersonalKeyScope).map((scope) => <label key={scope} className="mr-3">
         <input type="checkbox" checked={form.scopeIds.includes(scope)} onChange={(event) => setForm({ ...form,
           scopeIds: event.target.checked ? [...form.scopeIds, scope] : form.scopeIds.filter((id) => id !== scope) })} /> {scopeLabel(scope)}
       </label>)}</fieldset>}
       <label className="block text-sm">名称<Input value={form.label} maxLength={80} onChange={(event) => setForm({ ...form, label: event.target.value })} /></label>
       <label className="block text-sm">有效天数（1–90）<Input type="number" min={1} max={90} value={form.ttlDays}
         onChange={(event) => setForm({ ...form, ttlDays: Number(event.target.value) })} /></label>
+      <p className="text-xs">密钥不会比所选接入活得久：接入剩余时间不足所选天数时，密钥随接入一同到期，生成后显示实际到期时间。</p>
       <label className="block text-sm">本人登录密码<Input type="password" autoComplete="current-password" value={form.password}
         onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>
       <Button type="submit" disabled={pending || !source || form.scopeIds.length === 0 || form.label.trim().length < 2 || !form.password}>生成</Button>
