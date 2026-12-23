@@ -10,7 +10,7 @@ import { changeSpendGrant, createSpendGrant, createSpendGrantInTransaction, publ
 import { revokeBinding } from "../payer/payer-accounts";
 import { readApprovedBillingPrice } from "./approved-price";
 import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch, type PlatformBatchArgs, type PlatformOperationList } from "./platform-batch";
-import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
+import { draftPlatformOperation, normalizePlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 
 // Runs only against a fully migrated, explicitly isolated database; never DATABASE_URL or the app's connection.
 const url = process.env.BILLING_MYSQL_DATABASE_URL;
@@ -161,6 +161,71 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
     return { args, dryRun, apply };
   };
 
+  const priceList = (...entries: PlatformOperationRequest[]) => parseOperationList(Buffer.from(JSON.stringify({ evidenceRef: ruling, entries })));
+  const approvePrice = { command: "review" as const, actorUserId: checker, decision: "approve" as const, reviewEvidenceRef: "review:synthetic" };
+
+  it("refuses a new open-ended approved price before any batch write and at the maker transaction", async () => {
+    const request = publication(id("bounded"), 1, 0, null);
+    const list = priceList(publication(id("earlier"), 1, 0, day), request);
+    const { args } = batch(list);
+    const counts = () => Promise.all([a.platformBillingOperation.count(), a.billingPriceVersion.count(), a.auditLog.count()]);
+    const before = await counts();
+    for (const apply of [false, true]) {
+      await expect(runPlatformBatch(a, args({ apply }), list)).resolves.toMatchObject({
+        ok: false, applied: false, index: 1, code: "platform_operation_input_invalid" });
+    }
+    await expect(draft(request, owner)).rejects.toThrow("platform_operation_forbidden");
+    await expect(draft(request)).rejects.toThrow("platform_operation_input_invalid");
+    expect(await counts()).toEqual(before);
+    await expect(publish({ ...request, effectiveUntil: instant(1).toISOString() })).resolves.toMatchObject({ state: "applied" });
+  });
+
+  it("allows an old open-ended draft to replay or be rejected, never newly approved", async () => {
+    const request = publication(id("pending"), 1, 0, null);
+    const pending = await a.platformBillingOperation.create({ data: { ...normalizePlatformOperation(ruling, request),
+      workspaceId: reserved, kind: request.kind, draftedByUserId: dual } });
+    const list = priceList(request);
+    const { args, apply } = batch(list);
+    await expect(draft(request, dual)).resolves.toMatchObject({ replayed: true, operation: { id: pending.id } });
+    await expect(runPlatformBatch(a, args({ ...approvePrice, apply: false }), list)).resolves.toMatchObject({
+      ok: false, applied: false, code: "platform_operation_input_invalid" });
+    await expect(review(request, dual)).rejects.toThrow("platform_operation_self_review_forbidden");
+    await expect(review(request)).rejects.toThrow("platform_operation_input_invalid");
+    expect(await a.platformBillingOperation.findUniqueOrThrow({ where: { id: pending.id } })).toEqual(pending);
+    expect(await a.billingProduct.findUnique({ where: { code: request.productCode } })).toBeNull();
+    for (const replayed of [false, true]) {
+      await expect(apply({ ...approvePrice, decision: "reject" })).resolves.toMatchObject({
+        ok: true, results: [{ operationId: pending.id, state: "rejected", replayed }] });
+    }
+  });
+
+  it("retains historical open-ended approvals for exact replay, lookup and overlap detection", async () => {
+    const request = publication(id("legacy"), 1, 0, null);
+    // Seed the immutable links as recorded before new approvals required an end.
+    const legacy = await a.platformBillingOperation.create({ data: { ...normalizePlatformOperation(ruling, request),
+      workspaceId: reserved, kind: request.kind, draftedByUserId: maker, reviewedByUserId: checker, reviewedAt: new Date(),
+      state: "applied", resultRef: randomUUID(), reviewEvidenceRef: approvePrice.reviewEvidenceRef, version: 2 } });
+    const { priceVersion } = await a.$transaction(tx => publishPriceVersionInTransaction(tx, { ...request,
+      actor: { type: "SYSTEM", ref: `platform-op:${legacy.id}` }, scopeKind: "workspace",
+      unitPriceFenNumerator: BigInt(request.unitPriceFenNumerator), unitPriceDenominator: BigInt(request.unitPriceDenominator),
+      effectiveFrom: instant(0), effectiveUntil: null }, legacy));
+    const list = priceList(request);
+    const { apply } = batch(list);
+    const receipt = { ok: true, results: [{ operationId: legacy.id, state: "applied", replayed: true }] };
+    await expect(apply()).resolves.toMatchObject(receipt);
+    await expect(apply(approvePrice)).resolves.toMatchObject(receipt);
+    await expect(apply({ ...approvePrice, reviewEvidenceRef: "review:other" })).resolves.toMatchObject({
+      ok: false, stoppedAt: { code: "platform_operation_conflict" } });
+    await expect(runPlatformBatch(a, { command: "price-check", listFile: "-", actorUserId: maker,
+      at: instant(10 * day).toISOString(), quantity: "3" }, list)).resolves.toMatchObject({ ok: true, applied: false,
+      price: { priceVersionId: legacy.resultRef, priceContentHash: priceVersion.contentHash, effectiveUntil: null, chargeFen: "26" } });
+    await expect(draft({ ...request, effectiveUntil: instant(day).toISOString() })).rejects.toThrow("platform_operation_conflict");
+    await expect(publish(publication(request.productCode, 2, day, 2 * day))).rejects.toThrow("price_window_overlap");
+    expect(await a.platformBillingOperation.findUniqueOrThrow({ where: { id: legacy.id } })).toEqual(legacy);
+    expect(await a.billingPriceVersion.findUniqueOrThrow({ where: { id: priceVersion.id } })).toEqual(priceVersion);
+    expect(await a.auditLog.count({ where: { targetId: legacy.id } })).toBe(0);
+  });
+
   it("cannot promote an estimate by changing its label, reusing its reference or matching its amount", async () => {
     const code = id("estimate");
     const requested = publication(code, 1, 0, day);
@@ -271,10 +336,10 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
   it("refuses expired, overlapping or incompatible approvals atomically and recovers with a corrected ruling", async () => {
     const code = id("windows");
     await publish(publication(code, 1, 0, day));
-    const next = publication(code, 2, day, null);
+    const next = publication(code, 2, day, 6 * day);
     const bad = [
       [publication(code, 2, -3 * day, -2 * day), "price_version_not_effective"],
-      [publication(code, 2, day - 1, null), "price_window_overlap"],
+      [publication(code, 2, day - 1, 2 * day), "price_window_overlap"],
       [publication(code, 2, -1, day + 1), "price_window_overlap"],
       [{ ...next, meterUnit: "page" }, "price_meter_mismatch"],
       [{ ...next, billingEventRef: "event:other" }, "price_meter_mismatch"],
