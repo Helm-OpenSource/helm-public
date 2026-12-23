@@ -9,6 +9,7 @@ import {
   type CaioOperatorContext,
   type CaioOperatorResult,
 } from "@/lib/caio-operator/operation-core";
+import type { CaioOperatorErrorCode } from "@/lib/caio-operator/operator-error-codes";
 
 export {
   summarizeOperationResult,
@@ -24,6 +25,8 @@ export async function runOwnerOperation<S extends z.ZodTypeAny>(args: {
   schema: S;
   rawInput: unknown;
   invoke: (ctx: CaioOperatorContext, input: z.infer<S>) => Promise<unknown>;
+  /** Closed-code mapper for operations with their own refusal codes; defaults to the shared one. */
+  mapError?: (error: unknown) => CaioOperatorErrorCode;
   revalidate?: readonly string[];
 }): Promise<CaioOperatorResult<CaioOperationSummary>> {
   const { user, membership, workspace } = await getCurrentCaioOperatorSession();
@@ -39,6 +42,7 @@ export async function runOwnerOperation<S extends z.ZodTypeAny>(args: {
     schema: args.schema,
     rawInput: args.rawInput,
     invoke: args.invoke,
+    mapError: args.mapError,
   });
   if (result.ok) {
     for (const path of args.revalidate ?? ["/caio", "/caio/operator"]) revalidatePath(path);

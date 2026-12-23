@@ -1,5 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { ActorType, Prisma, type PrismaClient } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { MAX_FEN } from "../funds/money";
@@ -14,6 +15,7 @@ import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-rec
  * `changeSpendGrantInTransaction` callers must not lock budget buckets or reservations before calling it.
  */
 export type SpendGrantRefusalCode = "price_input_invalid" | "price_version_conflict" | "price_version_sequence_invalid" |
+  "price_approval_required" | "price_window_overlap" | "price_meter_mismatch" | "price_version_mismatch" |
   "price_version_unavailable" | "price_version_not_effective" | "price_amount_out_of_range" | "grant_input_invalid" |
   "grant_limits_invalid" | "grant_limits_zero" | "grant_forbidden" | "grant_trigger_not_enabled" | "grant_scope_not_enabled" |
   "grant_operation_conflict" | "grant_unavailable" | "grant_version_conflict" | "grant_transition_invalid" | "grant_not_active" |
@@ -43,11 +45,14 @@ function run<T>(client: PrismaClient, body: (tx: Prisma.TransactionClient) => Pr
   });
 }
 
+export type PriceLabel = "planning_estimate_not_a_quote" | "approved_billing_price";
 export type PublishPriceVersionInput = {
   /** Server-derived catalog service identity; callers prove the pricing approval behind `approvalRef`. */
   actor: { type: "SYSTEM"; ref: string }; productCode: string; version: number; billingEventRef: string; meterUnit: string;
   acceptanceRef: string; scopeKind: "workspace" | "consumer_principal"; unitPriceFenNumerator: bigint;
   unitPriceDenominator: bigint; effectiveFrom: Date; effectiveUntil: Date | null; approvalRef: string;
+  /** Omitted on legacy catalog calls. A label alone never proves approval. */
+  priceLabel?: PriceLabel;
 };
 export type BillingPriceRow = { id: string; productId: string; version: number; scopeKind: string; billingEventRef: string;
   meterUnit: string; unitPriceFenNumerator: bigint; unitPriceDenominator: bigint; effectiveFrom: Date; effectiveUntil: Date | null;
@@ -62,6 +67,8 @@ export function normalizePriceVersion(input: PublishPriceVersionInput) {
   for (const value of [input.billingEventRef, input.acceptanceRef, input.approvalRef]) reference(value, "price_input_invalid");
   if (typeof input.meterUnit !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(input.meterUnit)) refuse("price_input_invalid");
   if (input.scopeKind !== "workspace" && input.scopeKind !== "consumer_principal") refuse("price_input_invalid");
+  if (input.priceLabel !== undefined && input.priceLabel !== "planning_estimate_not_a_quote" &&
+      input.priceLabel !== "approved_billing_price") refuse("price_input_invalid");
   fen(input.unitPriceFenNumerator, ZERO, "price_input_invalid");
   fen(input.unitPriceDenominator, ONE, "price_input_invalid");
   date(input.effectiveFrom, "price_input_invalid");
@@ -74,16 +81,41 @@ export function normalizePriceVersion(input: PublishPriceVersionInput) {
     unitPriceFenNumerator: input.unitPriceFenNumerator, unitPriceDenominator: input.unitPriceDenominator,
     rounding: "half_up" as const, effectiveFrom: input.effectiveFrom, effectiveUntil: input.effectiveUntil,
     approvalRef: input.approvalRef };
-  return { ...content, contentHash: hashOf({ v: 1, ...content }), createdBy: `SYSTEM:${input.actor.ref}` };
+  // Existing reservations pin the v1 digest. Never rehash a planning or unlabelled version on replay.
+  const contentHash = input.priceLabel === "approved_billing_price"
+    ? hashOf({ v: 2, priceLabel: input.priceLabel, ...content }) : hashOf({ v: 1, ...content });
+  return { ...content, contentHash, createdBy: `SYSTEM:${input.actor.ref}` };
 }
 
 /** Appends version N of a product (creating the product at version 1). Versions are never edited (DB trigger). */
 export function publishPriceVersion(client: PrismaClient, input: PublishPriceVersionInput) {
   return run(client, tx => publishPriceVersionInTransaction(tx, input));
 }
+
+/** Compare every reviewed field, including the unit and time bounds. JSON object key order is not significant in MySQL. */
+export function matchesApprovedPriceRequest(request: Prisma.JsonValue, price: Omit<PublishPriceVersionInput, "actor" | "scopeKind" | "priceLabel">) {
+  return isDeepStrictEqual(request, { kind: "price_publish", priceLabel: "approved_billing_price", productCode: price.productCode,
+    version: price.version, billingEventRef: price.billingEventRef, meterUnit: price.meterUnit, acceptanceRef: price.acceptanceRef,
+    approvalRef: price.approvalRef, unitPriceFenNumerator: price.unitPriceFenNumerator.toString(),
+    unitPriceDenominator: price.unitPriceDenominator.toString(), effectiveFrom: price.effectiveFrom.toISOString(),
+    effectiveUntil: price.effectiveUntil?.toISOString() ?? null });
+}
+
+/** A caller-supplied draft is not authority. The checker must already have bound one result id in this transaction. */
+async function approvedResultId(tx: Prisma.TransactionClient, input: PublishPriceVersionInput, operation?: { id: string }) {
+  if (!operation?.id || input.actor.ref !== `platform-op:${operation.id}` || input.scopeKind !== "workspace") refuse("price_approval_required");
+  const row = await tx.platformBillingOperation.findUnique({ where: { id: operation.id } });
+  if (!row || row.id !== operation.id || row.kind !== "price_publish" || row.state !== "applied" || !row.resultRef ||
+      !row.reviewedAt || !row.reviewEvidenceRef || !row.reviewedByUserId || row.reviewedByUserId === row.draftedByUserId ||
+      !matchesApprovedPriceRequest(row.request, input)) refuse("price_approval_required");
+  return row.resultRef;
+}
+
 /** Same as publishPriceVersion inside the caller's transaction (E1a/E1b platform maker/checker approval). */
-export async function publishPriceVersionInTransaction(tx: Prisma.TransactionClient, input: PublishPriceVersionInput) {
+export async function publishPriceVersionInTransaction(tx: Prisma.TransactionClient, input: PublishPriceVersionInput,
+  operation?: { id: string }) {
   const { productCode, createdBy, ...price } = normalizePriceVersion(input);
+  const resultId = input.priceLabel === "approved_billing_price" ? await approvedResultId(tx, input, operation) : undefined;
   const [found] = await tx.$queryRaw<Array<{ id: string }>>`
     SELECT id FROM BillingProduct WHERE code = ${productCode} FOR UPDATE`;
   let productId = found?.id;
@@ -94,13 +126,13 @@ export async function publishPriceVersionInTransaction(tx: Prisma.TransactionCli
   const [existing] = await tx.$queryRaw<BillingPriceRow[]>`SELECT id, contentHash FROM BillingPriceVersion
     WHERE productId = ${productId} AND version = ${price.version} FOR SHARE`;
   if (existing) {
-    if (existing.contentHash !== price.contentHash) refuse("price_version_conflict");
+    if (existing.contentHash !== price.contentHash || (resultId && existing.id !== resultId)) refuse("price_version_conflict");
     return { priceVersion: await tx.billingPriceVersion.findUniqueOrThrow({ where: { id: existing.id } }), replayed: true };
   }
   const [{ latest }] = await tx.$queryRaw<Array<{ latest: number | bigint }>>`
     SELECT COALESCE(MAX(version), 0) AS latest FROM BillingPriceVersion WHERE productId = ${productId} FOR SHARE`;
   if (price.version !== Number(latest) + 1) refuse("price_version_sequence_invalid");
-  const priceVersion = await tx.billingPriceVersion.create({ data: { ...price, productId, createdBy } });
+  const priceVersion = await tx.billingPriceVersion.create({ data: { ...price, id: resultId, productId, createdBy } });
   return { priceVersion, replayed: false };
 }
 

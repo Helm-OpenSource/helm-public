@@ -22,6 +22,17 @@ const use = (quantity: number, day = 0, month = 0, extra: Record<string, unknown
 const noDb = {} as PrismaClient; // input refusals must happen before any database call
 
 describe("price versions", () => {
+  it("keeps the original catalog and planning digest byte-for-byte and separates an equal approved rate", () => {
+    const legacy = normalizePriceVersion(price());
+    expect(legacy.contentHash).toBe("902216f3c253a80879e87238de5a96863b995eacdedf78577c8cc79660c93cd6");
+    expect(normalizePriceVersion(price({ priceLabel: "planning_estimate_not_a_quote" }))).toEqual(legacy);
+    const approved = normalizePriceVersion(price({ priceLabel: "approved_billing_price" }));
+    expect(approved.contentHash).not.toBe(legacy.contentHash);
+    expect(normalizePriceVersion(price({ priceLabel: "approved_billing_price", approvalRef: "approval:other" })).contentHash)
+      .not.toBe(approved.contentHash);
+    expect(() => normalizePriceVersion(price({ priceLabel: "unknown" } as unknown as PublishPriceVersionInput)))
+      .toThrow("price_input_invalid");
+  });
   it("hashes the full content and refuses malformed or non-service input", () => {
     const a = normalizePriceVersion(price());
     expect(a).toMatchObject({ rounding: "half_up", createdBy: "SYSTEM:catalog-service" });
