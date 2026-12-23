@@ -19,7 +19,7 @@ import { beijingDateToUtcIso, beijingDayEndToUtcIso, draftEvidenceRef, parsePric
 type PriceRequest = Extract<PlatformOperationRequest, { kind: "price_publish" }>;
 export type PricePageRefusalCode = "price_page_input_invalid" | "price_page_product_unavailable" | "price_page_meter_unsupported" |
   "price_page_version_stale" | "price_page_pending_exists" | "price_page_effective_from_invalid" | "price_page_content_mismatch" |
-  "price_page_until_required" | "reauthentication_required" | "password_invalid" | "rate_limited";
+  "price_page_until_required" | "price_page_effective_until_too_far" | "reauthentication_required" | "password_invalid" | "rate_limited";
 export class PricePageRefusal extends Error {
   constructor(readonly code: PricePageRefusalCode) { super(code); this.name = "PricePageRefusal"; }
 }
@@ -30,6 +30,8 @@ export type PriceReauthentication = () => Promise<"verified" | "reauthentication
 const APPROVED = "approved_billing_price" as const;
 const EXAMPLE_QUANTITIES = [1, 60, 3600].map(BigInt);
 const HISTORY_LIMIT = 100;
+/** Three years. An approved window can be neither shortened nor withdrawn, so a mistyped end must not block a product's next price. */
+const MAX_WINDOW_MS = 3 * 366 * 86_400_000;
 function refuse(code: PricePageRefusalCode): never { throw new PricePageRefusal(code); }
 const forbidden = (): never => { throw new PlatformOperationRefusal("platform_operation_forbidden"); };
 const unavailable = (): never => { throw new PlatformOperationRefusal("platform_operation_unavailable"); };
@@ -122,6 +124,7 @@ function pageRequest(submission: PriceSubmission, basis: { billingEventRef: stri
   const fraction = toUnitPriceFraction(submission.fenPerMinute, basis.meterUnit);
   const effectiveUntil = beijingDayEndToUtcIso(submission.effectiveUntilDate);
   if (!fraction || !effectiveUntil) refuse("price_page_input_invalid");
+  if (Date.parse(effectiveUntil!) - Date.parse(effectiveFrom) > MAX_WINDOW_MS) refuse("price_page_effective_until_too_far");
   return { kind: "price_publish", productCode: submission.productCode, version: submission.version, billingEventRef: basis.billingEventRef,
     meterUnit: basis.meterUnit, acceptanceRef: basis.acceptanceRef, ...fraction, effectiveFrom, effectiveUntil,
     approvalRef: submission.approvalRef, priceLabel: APPROVED };
@@ -166,6 +169,8 @@ export async function submitPriceOperation(client: PrismaClient, input: { actorU
   });
   if (prepared.replay) return { operation: view(prepared.existing, input.actorUserId), replayed: true };
   const { operation, replayed } = await draftPlatformOperation(client, { actorUserId: input.actorUserId, evidenceRef, request: prepared.request });
+  // Another maker's row with the same id and content can appear after the preflight; the core compares content only.
+  if (operation.draftedByUserId !== input.actorUserId) throw new PlatformOperationRefusal("platform_operation_conflict");
   return { operation: view(operation, input.actorUserId), replayed };
 }
 
@@ -186,6 +191,7 @@ export async function decidePriceOperation(client: PrismaClient, input: DecidePr
     const row = await priceRow(tx, await financeActor(tx, input.actorUserId, ["maker", "checker"]), input.operationId);
     const ref = reviewEvidenceRef(row.id, decision.decision, decision.decision === "reject" ? decision.reasonCode : undefined);
     if (row.state === (approve ? "applied" : "rejected") && row.reviewedByUserId === input.actorUserId && row.reviewEvidenceRef === ref) {
+      if (decision.contentHash !== row.contentHash) refuse("price_page_content_mismatch");
       return { replay: true as const, receipt: row };
     }
     if (row.state !== "drafted") throw new PlatformOperationRefusal("platform_operation_not_pending");
