@@ -92,10 +92,10 @@ connector 授权、写回、外发或审批证明。
 - [资金分录与余额投影 / Billing funds journal](operations/BILLING_FUNDS_JOURNAL.md) - append-only balanced fen journal, rebuildable projection and durable outbox; no payment entry, charge or route.
 - [钱包充值订单与支付核验 / Billing wallet top-up orders](operations/BILLING_TOPUP_ORDERS.md) - wallet_topup orders, session create/read/verify/close routes (Alipay only), Alipay and WeChat Pay notify entries, a top-up page, and one verification entry crediting once; entries are on by default and fail closed until merchant configuration is complete; no merchant credential in this repository.
 - [对公到账复核与钱包查询 / Billing bank receipts](operations/BILLING_BANK_RECEIPTS.md) - maker/checker corporate bank receipts posting `bank_topup`, platform finance grants and read-only wallet query; no bank import or UI.
-- [价格版本与消费授权 / Billing price versions and spend grants](operations/BILLING_PRICE_GRANTS.md) - immutable price versions and default-off, version-bound spend grants; no reservation, charge or route.
+- [价格版本与消费授权 / Billing price versions and spend grants](operations/BILLING_PRICE_GRANTS.md) - immutable price versions and default-off, version-bound spend grants; no reservation, charge or spend-grant route.
 - [预算桶与预占 / Billing budget buckets and reservations](operations/BILLING_RESERVATIONS.md) - per grant day/month buckets, protocol-shaped reserve, settle-once charge posting, release and unknown holds (shadow never moves money); no route.
 - [授信额度 / Billing credit facilities](operations/BILLING_CREDIT_FACILITIES.md) - maker/checker credit lines per payer, default 0, balanced shortfall credit draws for S3-b; no batch issuance, repayment or route.
-- [平台计费运营操作 / Billing platform operations](operations/BILLING_PLATFORM_OPERATIONS.md) - maker/checker CLI to onboard a workspace payer, change billingMode (CAS, gated switch to enforce), publish prices and open spend grants; dry run, list and plan sha, resumable; no route.
+- [平台计费运营操作 / Billing platform operations](operations/BILLING_PLATFORM_OPERATIONS.md) - maker/checker CLI to onboard a workspace payer, change billingMode (CAS, gated switch to enforce), publish prices and open spend grants; dry run, list and plan sha, resumable; plus a default-off page to submit and review approved prices.
 - [LLM 智能深化 v1 / LLM intelligence deepening v1](product/HELM_LLM_INTELLIGENCE_DEEPENING_V1.md)
 - [LLM 智能深化 v2 / LLM intelligence deepening v2](product/HELM_LLM_INTELLIGENCE_DEEPENING_V2.md)
 - [LLM 智能深化 v3 / LLM intelligence deepening v3](product/HELM_LLM_INTELLIGENCE_DEEPENING_V3.md)
