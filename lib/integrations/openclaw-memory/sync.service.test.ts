@@ -221,7 +221,7 @@ describe("OpenClaw memory sync intake boundary", () => {
       lastCursor: "{\"file\":\"lancedb:memories\"}",
       lastRunStatus: ExternalSyncStatus.FAILED,
       lastError:
-        "openclaw exited with code 1: spawn /Users/tommyqian/.local/bin/openclaw --db /private/tmp/lancedb-pro",
+        "openclaw exited with code 1: spawn /Users/example/.local/bin/openclaw --db /private/tmp/lancedb-pro",
       isRunning: false,
       runStartedAt: new Date("2026-04-21T07:59:00.000Z"),
       runFinishedAt: new Date("2026-04-21T08:00:00.000Z"),
@@ -240,7 +240,7 @@ describe("OpenClaw memory sync intake boundary", () => {
     expect(status.lastErrorSummary).toBe(
       "OpenClaw sync process failed before import completed. Review server-side audit and runtime logs for details.",
     );
-    expect(JSON.stringify(status)).not.toContain("/Users/tommyqian");
+    expect(JSON.stringify(status)).not.toContain("/Users/example");
     expect(JSON.stringify(status)).not.toContain("/private/tmp");
     expect(JSON.stringify(status)).not.toContain("spawn");
   });
