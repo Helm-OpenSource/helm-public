@@ -22,6 +22,15 @@ export function perMinuteFen(numerator: string, denominator: string, meterUnit: 
   return { fen: fractionDecimal(n, d), yuan: fractionDecimal(n, d * HUNDRED, 8) };
 }
 
+/** `YYYY-MM-DD HH:mm` Beijing time of a server-given instant, or null when it is not one (never throws while rendering). */
+export function beijingText(iso: string | null | undefined) {
+  const ms = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(ms) ? new Date(ms + BEIJING_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ") : null;
+}
+
+/** Same bound as the service (3 x 366 days): an approved window can be neither shortened nor withdrawn. */
+export const MAX_PRICE_WINDOW_MS = 3 * 366 * DAY_MS;
+
 /** Whole fen as yuan with two decimals. */
 export function yuanTextOfFen(fen: string) {
   if (!/^-?[0-9]+$/.test(fen)) return null;

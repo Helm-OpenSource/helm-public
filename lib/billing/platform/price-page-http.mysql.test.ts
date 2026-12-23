@@ -138,14 +138,16 @@ describe.skipIf(!url)("approved price page routes against MySQL", () => {
 
   it("submits as the session user only, refuses forged actor fields with no row, and replays one row per request id", async () => {
     const code = await approvedProduct();
-    const before = await a.platformBillingOperation.count();
+    // Scoped to this product: other test files write operation rows concurrently.
+    const rowsOf = () => a.platformBillingOperation.count({ where: { request: { path: "$.productCode", equals: code } } });
+    const before = await rowsOf();
     for (const forged of [{ actorUserId: dual }, { draftedByUserId: dual }, { evidenceRef: "web-draft:forged" }]) {
       const { response, text } = await submitAs(maker, { ...submission(code), ...forged });
       expect(response.status).toBe(400);
       expect(JSON.parse(text)).toEqual({ error: { code: "price_page_input_invalid" } });
       expect(text).not.toContain(dual);
     }
-    expect(await a.platformBillingOperation.count()).toBe(before);
+    expect(await rowsOf()).toBe(before);
     const body = submission(code);
     const first = await submitAs(maker, body);
     expect(first.response.status).toBe(201);
@@ -160,6 +162,9 @@ describe.skipIf(!url)("approved price page routes against MySQL", () => {
     expect([changed.response.status, JSON.parse(changed.text)]).toEqual([409, { error: { code: "platform_operation_conflict" } }]);
     const again = await submitAs(dual, submission(code)); // another maker, same product and version
     expect([again.response.status, JSON.parse(again.text)]).toEqual([409, { error: { code: "price_page_pending_exists" } }]);
+    // A window longer than 3 x 366 days cannot be shortened once approved: refused as an input problem, no row.
+    const far = await submitAs(maker, submission(await approvedProduct(), { effectiveUntilDate: day(20 + 3 * 366 + 1) }));
+    expect([far.response.status, JSON.parse(far.text)]).toEqual([422, { error: { code: "price_page_effective_until_too_far" } }]);
     for (const userId of [checker, plain]) {
       const refused = await submitAs(userId, submission(code));
       expect([refused.response.status, JSON.parse(refused.text)]).toEqual([403, { error: { code: "platform_operation_forbidden" } }]);
@@ -224,6 +229,9 @@ describe.skipIf(!url)("approved price page routes against MySQL", () => {
     expect(await versions(code)).toBe(2);
     const replay = await decideAs(checker, operation.id, approve, reauth);
     expect([replay.response.status, JSON.parse(replay.text).replayed]).toEqual([200, true]);
+    expect(reauth).toHaveBeenCalledTimes(1);
+    const stale = await decideAs(checker, operation.id, { ...approve, contentHash: "0".repeat(64) }, reauth);
+    expect([stale.response.status, JSON.parse(stale.text)]).toEqual([409, { error: { code: "price_page_content_mismatch" } }]);
     expect(reauth).toHaveBeenCalledTimes(1);
     const other = await decideAs(checker2, operation.id, approve);
     expect([other.response.status, JSON.parse(other.text)]).toEqual([409, { error: { code: "platform_operation_not_pending" } }]);

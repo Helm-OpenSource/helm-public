@@ -5,9 +5,8 @@ import { BoundaryBar } from "@/components/shared/boundary-bar";
 import { PublicLocaleSwitcher } from "@/components/shared/public-locale-switcher";
 import { ThemeToggle } from "@/components/shared/theme-toggle";
 import { Button } from "@/components/ui/button";
-import { formatBeijing } from "@/lib/billing/platform/price-page-format";
 import { PRICE_BOUNDARY, priceCopy } from "./copy";
-import { perMinuteFen } from "./format";
+import { beijingText, perMinuteFen } from "./format";
 
 /** Server-rendered pieces shared by the three approved-price pages (list, submit, detail). */
 export const PRICE_LIST_PATH = "/admin/billing/price-approvals";
@@ -72,5 +71,5 @@ export function priceText(price: StoredPrice, english: boolean) {
 
 /** `YYYY-MM-DD HH:mm – YYYY-MM-DD HH:mm` in Beijing time; an open end is spelled out. */
 export function windowText(from: string, until: string | null, english: boolean) {
-  return `${formatBeijing(from)} – ${until ? formatBeijing(until) : priceCopy(english).detail.none}`;
+  return `${beijingText(from) ?? "—"} – ${until ? beijingText(until) ?? "—" : priceCopy(english).detail.none}`;
 }

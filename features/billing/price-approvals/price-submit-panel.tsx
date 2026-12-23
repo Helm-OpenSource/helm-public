@@ -3,9 +3,9 @@ import { useRouter } from "next/navigation";
 import { useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { beijingDateToUtcIso, beijingDayEndToUtcIso, formatBeijing, parseFenPerMinute, toUnitPriceFraction } from "@/lib/billing/platform/price-page-format";
+import { beijingDateToUtcIso, beijingDayEndToUtcIso, parseFenPerMinute, toUnitPriceFraction } from "@/lib/billing/platform/price-page-format";
 import { priceCopy, priceErrorText } from "./copy";
-import { beijingDayAfter, fractionDecimal } from "./format";
+import { beijingDayAfter, beijingText, fractionDecimal, MAX_PRICE_WINDOW_MS } from "./format";
 
 export type PriceSubmitProduct = { productCode: string; meterUnit: string; nextVersion: number; hasPending: boolean;
   latestUntil: string | null; /** The price in effect now, already worded by the page; null when none. */ currentText: string | null };
@@ -31,7 +31,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
   const attempt = useRef<{ key: string; id: string } | null>(null);
   const product = products.find(row => row.productCode === form.productCode) ?? null;
   const tomorrow = beijingDayAfter(nowMs, 1);
-  const canFollow = !!product?.latestUntil && Date.parse(product.latestUntil) > nowMs;
+  const canFollow = !!product?.latestUntil && beijingText(product.latestUntil) !== null && Date.parse(product.latestUntil) > nowMs;
   const following = form.fromMode === "follow" && canFollow;
   const from = following ? product!.latestUntil : form.fromDate ? beijingDateToUtcIso(form.fromDate) : null;
   const until = form.untilDate ? beijingDayEndToUtcIso(form.untilDate) : null;
@@ -41,9 +41,10 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
     price: form.fenPerMinute !== "" && !price,
     from: !following && form.fromDate !== "" && form.fromDate < tomorrow,
     until: !!from && !!until && Date.parse(until) <= Date.parse(from),
+    tooFar: !!from && !!until && Date.parse(until) - Date.parse(from) > MAX_PRICE_WINDOW_MS,
     basis: form.approvalRef !== "" && !BASIS.test(form.approvalRef),
   };
-  const ready = !!product && !product.hasPending && !!fraction && !!from && !!until && !problems.from && !problems.until &&
+  const ready = !!product && !product.hasPending && !!fraction && !!from && !!until && !problems.from && !problems.until && !problems.tooFar &&
     BASIS.test(form.approvalRef);
   const body = useMemo(() => product ? { productCode: product.productCode, version: product.nextVersion, fenPerMinute: form.fenPerMinute,
     effectiveFromDate: following ? null : form.fromDate, effectiveUntilDate: form.untilDate, approvalRef: form.approvalRef } : null,
@@ -96,7 +97,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
       <legend className="text-sm font-medium">{t.from}</legend>
       <label className="flex items-center gap-2 text-sm">
         <input type="radio" name="price-from" value="follow" checked={following} disabled={!canFollow} onChange={set("fromMode")} />
-        {t.fromFollow}{canFollow ? ` · ${copy.submit.beijing} ${formatBeijing(product!.latestUntil!)}` : ""}
+        {t.fromFollow}{canFollow ? ` · ${copy.submit.beijing} ${beijingText(product!.latestUntil)}` : ""}
       </label>
       {!canFollow && <p className="text-xs text-[color:var(--muted-foreground)]">{t.fromFollowUnavailable}</p>}
       <label className="flex flex-wrap items-center gap-2 text-sm">
@@ -110,7 +111,7 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
     <div className="space-y-1">
       <label className="block text-sm font-medium" htmlFor="price-until">{t.until}</label>
       <Input id="price-until" type="date" className="w-auto" min={tomorrow} value={form.untilDate} onChange={set("untilDate")} />
-      <p className="text-xs text-[color:var(--muted-foreground)]">{problems.until ? t.untilInvalid : t.untilHint}</p>
+      <p className="text-xs text-[color:var(--muted-foreground)]">{problems.until ? t.untilInvalid : problems.tooFar ? t.untilTooFar : t.untilHint}</p>
     </div>
     <div className="space-y-1">
       <label className="block text-sm font-medium" htmlFor="price-basis">{t.basis}</label>
@@ -122,8 +123,8 @@ export function PriceSubmitPanel({ english, products, nowMs }: { english: boolea
       <p className="font-medium">{t.preview}</p>
       <p>{t.recorded}: {fraction ? `${fraction.unitPriceFenNumerator}/${fraction.unitPriceDenominator} ${english ? "fen per" : "分/"}${unit}` : "—"}</p>
       <p>{t.perMinute}: {price && yuan ? `${form.fenPerMinute} ${english ? "fen" : "分"} = ${yuan} ${english ? "yuan" : "元"}` : "—"}</p>
-      <p>{t.from}: {from ? `${t.beijing} ${formatBeijing(from)} · UTC ${from}` : "—"}</p>
-      <p>{copy.detail.until}: {until ? `${t.beijing} ${formatBeijing(until)} · UTC ${until}` : "—"}</p>
+      <p>{t.from}: {from ? `${t.beijing} ${beijingText(from)} · UTC ${from}` : "—"}</p>
+      <p>{copy.detail.until}: {until ? `${t.beijing} ${beijingText(until)} · UTC ${until}` : "—"}</p>
       <p className="text-xs text-[color:var(--muted-foreground)]">{t.amountsNote}</p>
     </section>
     <div className="space-y-2">

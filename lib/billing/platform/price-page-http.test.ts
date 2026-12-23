@@ -146,7 +146,7 @@ describe("approved-price page answers", () => {
       platform_write_conflict: 409, price_page_pending_exists: 409, price_page_version_stale: 409, price_version_conflict: 409,
       price_version_sequence_invalid: 409, price_window_overlap: 409, price_meter_mismatch: 409, price_version_not_effective: 409,
       price_effective_time_passed: 409, price_page_until_required: 409, price_page_content_mismatch: 409,
-      price_page_meter_unsupported: 422, rate_limited: 429 };
+      price_page_meter_unsupported: 422, price_page_effective_until_too_far: 422, rate_limited: 429 };
     expect(PRICE_PAGE_STATUS).toEqual(expected);
   });
 

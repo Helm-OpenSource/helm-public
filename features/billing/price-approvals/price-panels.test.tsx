@@ -91,11 +91,16 @@ describe("price submit panel", () => {
     const view = await filledForm();
     vi.stubGlobal("fetch", vi.fn(async () => json({ error: { code: "price_page_pending_exists" } }, 409)));
     await click(button(view, "提交审批"));
-    expect(view.textContent).toContain("这个产品已有一条待审批的价格");
+    expect(view.textContent).toContain("已有一条待审批的草稿");
     await click(view.querySelector('input[value="date"]'));
     await type(view.querySelector("#price-from-date"), "2030-03-10");
     expect(button(view, "提交审批")?.hasAttribute("disabled")).toBe(true); // today: tomorrow at the earliest
     await type(view.querySelector("#price-from-date"), "2030-05-01");
+    expect(button(view, "提交审批")?.hasAttribute("disabled")).toBe(false);
+    await type(view.querySelector("#price-until"), "2033-05-03"); // start 2030-05-01: 1099 days, more than 3 x 366
+    expect(view.textContent).toContain("结束日期最多为生效后 3 年");
+    expect(button(view, "提交审批")?.hasAttribute("disabled")).toBe(true);
+    await type(view.querySelector("#price-until"), "2033-05-02"); // exactly 3 x 366 days
     expect(button(view, "提交审批")?.hasAttribute("disabled")).toBe(false);
     await type(view.querySelector("#price-fen"), "0");
     expect(view.textContent).toContain("单价要大于 0，最多 4 位小数。");

@@ -67,12 +67,16 @@ describe("approved-price pages", () => {
 
   it("lists pending prices in Beijing time with the latest approval time and the reasons a row can only be rejected", async () => {
     state.list = listOf([operation(), operation({ id: "op-2", mine: true, request: request({ effectiveUntil: null }) }),
+      operation({ id: "op-4", intact: false, request: request({ productCode: "synthetic.tampered", unitPriceFenNumerator: "77777" }) }),
       operation({ id: "op-3", state: "applied", reviewedByUserId: "u-checker" })]);
     const page = await html(ListPage());
     expect(page).toContain("12.5 分/分钟");
     expect(page).toContain("最晚批准时间");
     expect(page).toContain(formatBeijing(iso(10))); // the latest approval time is the start, in Beijing time
     expect(page).toContain("没有结束时间，只能驳回");
+    expect(page).toContain("内容校验不一致，不能批准");
+    expect(page).not.toContain("synthetic.tampered");
+    expect(page).not.toContain("77777");
     expect(page).toContain("你提交的");
     expect(page).toContain("已批准（已入库）");
     expect(page).toContain('data-boundary-bar="ok"');
@@ -135,6 +139,12 @@ describe("approved-price detail page", () => {
     state.read = operation({ intact: false, request: null, examples: [] });
     page = await detail();
     expect(page).toContain("页面内容和系统记录对不上");
+    expect(page).not.toContain('data-testid="price-decision-panel"');
+    // A record that parses but fails its digest shows none of its price content.
+    state.read = operation({ intact: false, examples: [] });
+    page = await detail();
+    expect(page).toContain("页面内容和系统记录对不上");
+    for (const hidden of ["25/2", "12.5", "pricing-basis:synthetic", "synthetic.call 第 2 版", "最晚批准时间"]) expect(page).not.toContain(hidden);
     expect(page).not.toContain('data-testid="price-decision-panel"');
   });
 

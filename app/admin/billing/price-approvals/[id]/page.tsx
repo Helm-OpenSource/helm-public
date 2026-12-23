@@ -2,11 +2,10 @@ import type { ReactNode } from "react";
 import { notFound } from "next/navigation";
 import { db } from "@/lib/db";
 import { readPriceOperation } from "@/lib/billing/platform/price-page";
-import { formatBeijing } from "@/lib/billing/platform/price-page-format";
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
 import { pricePageEnglish, pricePageIsChecker, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
 import { priceCopy } from "@/features/billing/price-approvals/copy";
-import { perMinuteFen, yuanTextOfFen } from "@/features/billing/price-approvals/format";
+import { beijingText, perMinuteFen, yuanTextOfFen } from "@/features/billing/price-approvals/format";
 import { PriceNotice, PriceShell, PriceStatePill } from "@/features/billing/price-approvals/price-approval-views";
 import { PriceDecisionPanel } from "@/features/billing/price-approvals/price-decision-panel";
 
@@ -37,7 +36,8 @@ export default async function PriceOperationPage({ params }: { params: Promise<{
         {forbidden ? copy.noAccess : copy.loadError}</PriceNotice>
     </PriceShell>;
   }
-  const request = operation.request;
+  // A record that fails its digest check shows none of its content and cannot be approved.
+  const request = operation.intact ? operation.request : null;
   const pending = operation.state === "drafted";
   const passed = !!request && Date.parse(request.effectiveFrom) <= now;
   const rejectOnly = request?.effectiveUntil === null ? "missing_end_date" as const : passed ? "effective_time_passed" as const : null;
@@ -45,7 +45,7 @@ export default async function PriceOperationPage({ params }: { params: Promise<{
   const person = (userId: string | null) => (userId === null ? "—" : userId === viewer.userId ? copy.you : copy.colleague);
   const unit = request ? copy.units[request.meterUnit as keyof typeof copy.units] ?? request.meterUnit : "";
   const perMinute = request ? perMinuteFen(request.unitPriceFenNumerator, request.unitPriceDenominator, request.meterUnit) : null;
-  const clock = (iso: string) => `${copy.submit.beijing} ${formatBeijing(iso)} · UTC ${iso}`;
+  const clock = (iso: string) => { const text = beijingText(iso); return text ? `${copy.submit.beijing} ${text} · UTC ${iso}` : "—"; };
   const rows: Array<[string, ReactNode]> = request ? [
     [d.price, `${request.unitPriceFenNumerator}/${request.unitPriceDenominator} ${english ? "fen per " : "分/"}${unit}`],
     [d.perMinute, perMinute?.fen ? `${perMinute.fen} ${english ? "fen" : "分"} = ${perMinute.yuan} ${english ? "yuan" : "元"}` : "—"],
@@ -60,7 +60,7 @@ export default async function PriceOperationPage({ params }: { params: Promise<{
   const title = request ? d.heading.replace("{product}", request.productCode).replace("{v}", String(request.version)) : copy.title;
   return <PriceShell english={english} title={title} back actions={<PriceStatePill english={english} state={operation.state} />}>
     {pending && request && <PriceNotice tone={passed ? "danger" : "warning"} testId="price-deadline">
-      {passed ? d.passed : d.deadline.replace("{t}", formatBeijing(request.effectiveFrom))}</PriceNotice>}
+      {passed ? d.passed : d.deadline.replace("{t}", beijingText(request.effectiveFrom) ?? "—")}</PriceNotice>}
     {!operation.intact && <PriceNotice tone="danger" testId="price-broken">{d.broken}</PriceNotice>}
     {pending && request?.effectiveUntil === null && <PriceNotice tone="warning" testId="price-no-end">{d.noEnd}</PriceNotice>}
     {!pending && operation.reviewedByUserId !== viewer.userId && <PriceNotice testId="price-handled">{d.handledByOther}</PriceNotice>}

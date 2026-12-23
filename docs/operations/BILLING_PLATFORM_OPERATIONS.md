@@ -186,14 +186,20 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
   `price_page_input_invalid` and is not echoed. Bodies are at most 4 KB.
 - **Submit**: product, version (the latest plus one), fen per minute (above 0, at most 4 decimals; stored per the product's meter
   unit, `minute` or `second` only), start (right after the previous version's end, or 00:00 Beijing time of a chosen day, tomorrow at
-  the earliest), end day (required; 24:00 Beijing time), pricing basis (`approvalRef`, ASCII) and a `clientRequestId`. Event, unit
+  the earliest), end day (required; 24:00 Beijing time; at most 3 x 366 days after the start, `price_page_effective_until_too_far`,
+  because an approved window can be neither shortened nor withdrawn), pricing basis (`approvalRef`, ASCII) and a `clientRequestId`. Event, unit
   and acceptance rule are carried from the approved version below it. The same `clientRequestId` replays its row; changed content
-  refuses `platform_operation_conflict`. A second pending price for the same product and version refuses `price_page_pending_exists`.
+  refuses `platform_operation_conflict`. A second pending price for the same product and version refuses `price_page_pending_exists`. That check also counts drafts the page does not list, such as a planning
+  estimate drafted on the CLI for the same product and version.
 - **Approve**: checks the record, the digest, self-review, the checker grant, an end time and a start still ahead before asking for
   the password, so a refused approval never spends a login attempt. Only a password session can approve; the password is checked
   for the session user with the shared login counter (8 wrong in 15 minutes locks sign-in for 15 minutes). The core then refuses a
   start at or before the approval time inside its transaction (`price_effective_time_passed`). The same reviewer repeating the same
-  decision gets the stored receipt without a password. Reject needs no password and takes a fixed reason.
+  decision with the same digest gets the stored receipt without a password; another digest refuses `price_page_content_mismatch`.
+  Reject needs no password and takes a fixed reason. A record whose stored request no longer re-derives its digest shows none of
+  its content and cannot be approved.
+- **Page channel only**: the password step and "approve before the start" bind the page. The CLI `review` command is unchanged:
+  it asks for no password and does not refuse a start at or before the approval time (see the rules above).
 
 | Status | Codes |
 | --- | --- |
@@ -202,7 +208,7 @@ npm run billing:platform-ops -- --command=price-check --list-file=list.json --ac
 | 403 | `platform_operation_forbidden`, `platform_operation_self_review_forbidden` |
 | 404 | bare (gate, origin, session, workspace); `platform_operation_unavailable` (no such approved-price record) |
 | 409 | `price_page_product_unavailable`, `price_page_pending_exists`, `price_page_version_stale`, `price_page_until_required`, `price_page_content_mismatch`, `platform_operation_not_pending`, `platform_operation_conflict`, `platform_write_conflict`, `price_version_conflict`, `price_version_sequence_invalid`, `price_window_overlap`, `price_meter_mismatch`, `price_version_not_effective`, `price_effective_time_passed` |
-| 422 | `price_page_meter_unsupported` |
+| 422 | `price_page_meter_unsupported`, `price_page_effective_until_too_far` |
 | 429 | `rate_limited` (with `Retry-After`) |
 | 503 | `price_page_unavailable` (anything else; one fixed log line) |
 

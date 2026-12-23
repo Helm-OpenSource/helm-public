@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { PRICE_PAGE_STATUS } from "@/lib/billing/platform/price-page-http";
 import { PRICE_REJECT_REASONS } from "@/lib/billing/platform/price-page-format";
 import { PRICE_COPY, priceErrorText } from "./copy";
-import { beijingDayAfter, fractionDecimal, perMinuteFen, yuanTextOfFen } from "./format";
+import { beijingDayAfter, beijingText, fractionDecimal, perMinuteFen, yuanTextOfFen } from "./format";
 
 describe("approved-price page copy", () => {
   it("has the same keys in both languages and no empty text", () => {
@@ -25,6 +25,8 @@ describe("approved-price page copy", () => {
     expect(priceErrorText(undefined, false)).toBe("操作没有完成，请稍后再试。");
     expect(priceErrorText("price_page_unavailable", false)).toBe("操作没有完成，请稍后再试。");
     expect(priceErrorText({ code: "rate_limited" }, true)).toBe(priceErrorText("rate_limited", true));
+    expect(priceErrorText("price_page_effective_until_too_far", false)).toContain("批准后不能缩短");
+    expect(priceErrorText("price_page_pending_exists", false)).toContain("命令行");
   });
 
   it("names every fixed reject reason and states the approval boundaries", () => {
@@ -52,6 +54,11 @@ describe("approved-price page display helpers", () => {
     expect(perMinuteFen("5", "24", "second")).toEqual({ fen: "12.5", yuan: "0.125" });
     expect(perMinuteFen("1", "7", "minute")).toEqual({ fen: null, yuan: null });
     expect(perMinuteFen("1", "1", "document")).toBeNull();
+  });
+
+  it("formats only a valid instant", () => {
+    expect(beijingText("2030-01-01T16:00:00.000Z")).toBe("2030-01-02 00:00");
+    for (const bad of ["", "not a time", null]) expect(beijingText(bad)).toBeNull();
   });
 
   it("shows whole fen as yuan and counts Beijing days", () => {

@@ -3,10 +3,10 @@ import { notFound } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { db } from "@/lib/db";
 import { listPriceOperations, type PriceOperationView } from "@/lib/billing/platform/price-page";
-import { formatBeijing } from "@/lib/billing/platform/price-page-format";
 import { PlatformOperationRefusal } from "@/lib/billing/platform/platform-operations";
 import { pricePageEnglish, pricePageNow, pricePageViewer } from "@/lib/billing/platform/price-page-runtime";
 import { priceCopy } from "@/features/billing/price-approvals/copy";
+import { beijingText } from "@/features/billing/price-approvals/format";
 import { PRICE_LIST_PATH, PriceNotice, PriceShell, PriceStatePill, priceText, windowText } from "@/features/billing/price-approvals/price-approval-views";
 
 export const dynamic = "force-dynamic";
@@ -59,7 +59,8 @@ function OperationTable({ english, viewerId, title, rows, now, empty, pending = 
         <tbody>
           {rows.length === 0 && <tr><td colSpan={heads.length} className="px-4 py-6 text-center text-[color:var(--muted-foreground)]">{empty}</td></tr>}
           {rows.map(row => {
-            const request = row.request;
+            // A record that fails its digest check shows none of its content.
+            const request = row.intact ? row.request : null;
             const flags = [row.mine && copy.flags.mine, !row.intact && copy.flags.broken,
               request && request.effectiveUntil === null && copy.flags.noEnd,
               request && Date.parse(request.effectiveFrom) <= now && copy.flags.passed].filter(Boolean) as string[];
@@ -70,7 +71,7 @@ function OperationTable({ english, viewerId, title, rows, now, empty, pending = 
               <td className="px-4 py-3">{request ? priceText(request, english) : "—"}</td>
               <td className="px-4 py-3 text-xs">{request ? windowText(request.effectiveFrom, request.effectiveUntil, english) : "—"}</td>
               {pending ? <>
-                <td className="px-4 py-3 text-xs">{request ? formatBeijing(request.effectiveFrom) : "—"}</td>
+                <td className="px-4 py-3 text-xs">{(request && beijingText(request.effectiveFrom)) ?? "—"}</td>
                 <td className="px-4 py-3">{person(row.draftedByUserId, row.mine)}</td>
                 <td className="px-4 py-3 text-xs">{flags.join(english ? "; " : "；") || "—"}</td>
               </> : <>
