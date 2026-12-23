@@ -1,0 +1,35 @@
+/**
+ * Display-only helpers for the approved-price page (client-safe). They never compute a charge: example amounts come from the
+ * server, which applies the core's rounding. Everything here is exact (BigInt) or says it cannot be shown exactly.
+ */
+const ZERO = BigInt(0), TEN = BigInt(10), SIXTY = BigInt(60), HUNDRED = BigInt(100);
+const DAY_MS = 86_400_000, BEIJING_OFFSET_MS = 8 * 3_600_000;
+
+/** `n/d` as a decimal when it terminates within `maxPlaces`, otherwise null (the page then shows the fraction itself). */
+export function fractionDecimal(n: bigint, d: bigint, maxPlaces = 6): string | null {
+  if (d <= ZERO || n < ZERO) return null;
+  const whole = n / d;
+  let rest = n % d, digits = "";
+  while (rest !== ZERO && digits.length < maxPlaces) { rest *= TEN; digits += (rest / d).toString(); rest %= d; }
+  if (rest !== ZERO) return null;
+  return digits ? `${whole}.${digits}` : whole.toString();
+}
+
+/** A stored unit price (per minute or per second) as fen and yuan per minute; null for units the page does not convert. */
+export function perMinuteFen(numerator: string, denominator: string, meterUnit: string) {
+  if (meterUnit !== "minute" && meterUnit !== "second") return null;
+  const n = BigInt(numerator) * (meterUnit === "second" ? SIXTY : BigInt(1)), d = BigInt(denominator);
+  return { fen: fractionDecimal(n, d), yuan: fractionDecimal(n, d * HUNDRED, 8) };
+}
+
+/** Whole fen as yuan with two decimals. */
+export function yuanTextOfFen(fen: string) {
+  if (!/^-?[0-9]+$/.test(fen)) return null;
+  const value = BigInt(fen), sign = value < ZERO ? "-" : "", abs = value < ZERO ? -value : value;
+  return `${sign}${abs / HUNDRED}.${(abs % HUNDRED).toString().padStart(2, "0")}`;
+}
+
+/** The Beijing calendar day `days` after the one containing `nowMs`. */
+export function beijingDayAfter(nowMs: number, days: number) {
+  return new Date(nowMs + BEIJING_OFFSET_MS + days * DAY_MS).toISOString().slice(0, 10);
+}

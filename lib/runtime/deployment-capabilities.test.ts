@@ -42,6 +42,13 @@ describe("deployment capability policy", () => {
     expect(getDeploymentCapabilityDecision("billing_internal_route", {})).toMatchObject({ allowed: false });
   });
 
+  it("keeps the approved-price page closed unless explicitly true", () => {
+    expect(getDeploymentCapabilityDecision("billing_platform_price_page", {})).toMatchObject({
+      allowed: false, reason: "safe_default_disabled", envKey: "HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED" });
+    expect(isDeploymentCapabilityEnabled("billing_platform_price_page", { HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED: "yes" })).toBe(false);
+    expect(isDeploymentCapabilityEnabled("billing_platform_price_page", { HELM_BILLING_PLATFORM_PRICE_PAGE_ENABLED: " TRUE " })).toBe(true);
+  });
+
   it.each([
     "outbound_voice_asr",
     "automated_customer_call",

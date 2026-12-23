@@ -48,6 +48,7 @@ const EXPECTED_BINDINGS = {
   billing_internal_route: ["lib/billing/internal/internal-routes.ts"],
   billing_topup_alipay: ["lib/billing/topup/alipay-topup.ts"],
   billing_topup_wechatpay: ["lib/billing/topup/wechatpay-topup.ts"],
+  billing_platform_price_page: ["lib/billing/platform/price-page-http.ts"],
 } as const;
 
 describe("deployment capability source bindings", () => {

@@ -40,7 +40,10 @@ route, UI or real price. 只提供价格版本与授权原语，所有授权默�
 - **Verify / rollback**: unit `price-grants.test.ts`; `npm run test:billing:mysql` (CI `model-egress-mysql`). Rollback: stop calling the
   service; `prisma/rollback/20261110_rollback_billing_price_grants.sql` refuses while any row exists.
 - **Platform path (E1b)**: `publishPriceVersionInTransaction`, `createSpendGrantInTransaction` and `changeSpendGrantInTransaction` with
-  authority `platform_checker` back the maker/checker CLI ([platform operations](BILLING_PLATFORM_OPERATIONS.md)); still no route.
+  authority `platform_checker` back the maker/checker CLI ([platform operations](BILLING_PLATFORM_OPERATIONS.md)). Approved prices
+  can also be submitted and reviewed on a default-off page with session routes (same document); spend grants have no route.
 - **Not here**: charge posting (S3-b2), price retirement, `expired` sweep, consumer grants, Pack event contract, routes.
-  Before any route exposes price publishing, the `SYSTEM` actor must be authenticated by `BillingServiceGrant` (S0 §5). Two concurrent
+  Before any route lets a service publish prices, the `SYSTEM` actor must be authenticated by `BillingServiceGrant` (S0 §5). The
+  approved-price page is not such a route: a signed-in maker drafts, a different signed-in checker approves after typing the
+  password again, and publishing still runs only inside `reviewPlatformOperation`. Two concurrent
   first-version publishes of one product may fail once with `billing_write_conflict`; retrying is safe (replay).
