@@ -78,8 +78,9 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
   afterAll(async () => { await Promise.all([a?.$disconnect(), b?.$disconnect()]); });
 
   const DAY = 86_400_000;
-  /** Beijing calendar day `offset` days from now, and its 00:00 instant. */
-  const day = (offset: number) => new Date(Date.now() + 8 * 3_600_000 + offset * DAY).toISOString().slice(0, 10);
+  const BASE = Date.now(); // one reference instant, so a run that crosses Beijing midnight keeps its days consistent
+  /** Beijing calendar day `offset` days from the reference instant, and its 00:00 instant. */
+  const day = (offset: number) => new Date(BASE + 8 * 3_600_000 + offset * DAY).toISOString().slice(0, 10);
   const midnight = (offset: number) => beijingDateToUtcIso(day(offset))!;
   const product = () => id(`p${(seq += 1)}`);
   /** Version 1 through the operator path (maker and checker), as the first approved price of a product is recorded. */
@@ -167,6 +168,14 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
       await expect(submit(maker, { ...body, ...change }), JSON.stringify(change)).rejects.toThrow("platform_operation_conflict");
     }
     await expect(submit(dual, body)).rejects.toThrow("platform_operation_conflict"); // another maker's request id
+    // A chosen start then retried as "follow the previous end" is different content, not a replay.
+    const chosen = submission(await approvedProduct(), { effectiveFromDate: day(5) });
+    await submit(maker, chosen);
+    await expect(submit(maker, { ...chosen, effectiveFromDate: null })).rejects.toThrow("platform_operation_conflict");
+    await expect(submit(maker, chosen)).resolves.toMatchObject({ replayed: true });
+    // The end must be after the start.
+    await expect(submit(maker, submission(await approvedProduct(), { effectiveUntilDate: day(3) })))
+      .rejects.toThrow("platform_operation_input_invalid");
     expect(await b.platformBillingOperation.count({ where: { evidenceRef: row.evidenceRef } })).toBe(1);
     expect(await auditCount(row.id)).toBe(1);
   });
@@ -332,6 +341,13 @@ describe.skipIf(!url)("approved price page service against MySQL", () => {
     await operatorReview(competing, evidenceRef);
     await expect(decide(checker, page.id, page.contentHash)).rejects.toThrow("price_version_conflict");
     expect([await stateOf(page.id), await auditCount(page.id), await versions(code)]).toEqual(["drafted", 1, 2]);
+
+    // One checker's double submission from two connections: one decision, one replay of it.
+    const twice = await approvedProduct();
+    const clicked = (await submit(maker, submission(twice))).operation;
+    const both = await Promise.all([a, b].map(client => decide(checker, clicked.id, clicked.contentHash, { client })));
+    expect(both.map(result => result.replayed).sort()).toEqual([false, true]);
+    expect([await stateOf(clicked.id), await auditCount(clicked.id), await versions(twice)]).toEqual(["applied", 2, 2]);
 
     const raced = await approvedProduct();
     const pending = (await submit(maker, submission(raced))).operation;

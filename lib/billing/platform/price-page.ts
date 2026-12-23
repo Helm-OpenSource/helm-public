@@ -128,8 +128,8 @@ function pageRequest(submission: PriceSubmission, basis: { billingEventRef: stri
 }
 
 /**
- * Maker step from the page. A retry with the same `clientRequestId` first finds the row it created and reports its actual state;
- * it is rebuilt from that row's own basis (the next approved version may since be its own), so only changed input conflicts.
+ * Maker step from the page. The request is derived first; a retry with the same `clientRequestId` then finds its row by operation
+ * key and reports its actual state, and changed content conflicts. Only a new request meets the version, pending and start rules.
  * The pending-duplicate check is advisory (outside the draft transaction); approval still refuses a second version.
  */
 export async function submitPriceOperation(client: PrismaClient, input: { actorUserId: string; submission: unknown }) {
@@ -137,34 +137,32 @@ export async function submitPriceOperation(client: PrismaClient, input: { actorU
   const evidenceRef = draftEvidenceRef(submission.clientRequestId);
   const prepared = await read(client, async tx => {
     await financeActor(tx, input.actorUserId, ["maker"]);
-    const [found] = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM PlatformBillingOperation
-      WHERE kind = 'price_publish' AND CAST(evidenceRef AS BINARY) = CAST(${evidenceRef} AS BINARY)
-        AND request->>'$.productCode' = ${submission.productCode} AND CAST(request->>'$.version' AS UNSIGNED) = ${submission.version} LIMIT 1`;
-    if (found) {
-      const existing = await tx.platformBillingOperation.findUniqueOrThrow({ where: { id: found.id } });
-      const stored = canonical(existing);
-      if (!stored || existing.draftedByUserId !== input.actorUserId) throw new PlatformOperationRefusal("platform_operation_conflict");
-      const from = submission.effectiveFromDate === null ? stored.request.effectiveFrom : beijingDateToUtcIso(submission.effectiveFromDate)!;
-      if (normalizePlatformOperation(evidenceRef, pageRequest(submission, stored.request, from)).contentHash !== existing.contentHash) {
+    // The basis is the latest approved version below the submitted one, so a retry after approval derives the same request.
+    const [product] = await listApprovedPriceProducts(tx, submission.productCode);
+    if (!product) refuse("price_page_product_unavailable");
+    const basis = product.approved.find(price => price.version < submission.version) ?? refuse("price_page_version_stale");
+    if (!(PRICE_PAGE_METER_UNITS as readonly string[]).includes(basis.meterUnit)) refuse("price_page_meter_unsupported");
+    // Follow the previous end by default; a chosen day starts at its Beijing midnight.
+    const from = submission.effectiveFromDate === null ? basis.effectiveUntil?.toISOString() ?? null
+      : beijingDateToUtcIso(submission.effectiveFromDate);
+    if (!from) refuse("price_page_effective_from_invalid");
+    // Event and unit must match every approved version (window check); the acceptance reference is carried forward, not re-entered.
+    const request = pageRequest(submission, basis, from!);
+    const op = normalizePlatformOperation(evidenceRef, request);
+    const existing = await tx.platformBillingOperation.findUnique({ where: { operationKey: op.operationKey } });
+    if (existing) {
+      if (existing.contentHash !== op.contentHash || existing.draftedByUserId !== input.actorUserId) {
         throw new PlatformOperationRefusal("platform_operation_conflict");
       }
       return { replay: true as const, existing };
     }
-    const [product] = await listApprovedPriceProducts(tx, submission.productCode);
-    if (!product) refuse("price_page_product_unavailable");
     if (submission.version !== product.latestVersion + 1) refuse("price_page_version_stale");
-    const basis = product.approved.find(price => price.version < submission.version)!;
-    if (!(PRICE_PAGE_METER_UNITS as readonly string[]).includes(basis.meterUnit)) refuse("price_page_meter_unsupported");
     const [pending] = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM PlatformBillingOperation
       WHERE kind = 'price_publish' AND state = 'drafted' AND request->>'$.productCode' = ${submission.productCode}
         AND CAST(request->>'$.version' AS UNSIGNED) = ${submission.version} LIMIT 1`;
     if (pending) refuse("price_page_pending_exists");
-    // Follow the previous end by default; a chosen day starts at its Beijing midnight. Either way the start is still ahead.
-    const from = submission.effectiveFromDate === null ? basis.effectiveUntil?.toISOString() ?? null
-      : beijingDateToUtcIso(submission.effectiveFromDate);
-    if (!from || new Date(from) <= await dbNow(tx)) refuse("price_page_effective_from_invalid");
-    // Event and unit must match every approved version (window check); the acceptance reference is carried forward, not re-entered.
-    return { replay: false as const, request: pageRequest(submission, basis, from!) };
+    if (new Date(from!) <= await dbNow(tx)) refuse("price_page_effective_from_invalid");
+    return { replay: false as const, request };
   });
   if (prepared.replay) return { operation: view(prepared.existing, input.actorUserId), replayed: true };
   const { operation, replayed } = await draftPlatformOperation(client, { actorUserId: input.actorUserId, evidenceRef, request: prepared.request });
