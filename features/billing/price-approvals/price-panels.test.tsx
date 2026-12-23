@@ -139,6 +139,19 @@ describe("price decision panel", () => {
     expect(router.refresh).toHaveBeenCalled();
   });
 
+  it("after a wrong password both actions are usable again and nothing reloads", async () => {
+    const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: { code: "password_invalid" } }, 400)));
+    await type(view.querySelector("#price-password"), "synthetic-wrong");
+    await click(view.querySelector('input[type="checkbox"]'));
+    await click(button(view, "批准"));
+    expect(view.textContent).toContain("密码不正确");
+    expect(button(view, "驳回")?.hasAttribute("disabled")).toBe(false);
+    await type(view.querySelector("#price-password"), "synthetic-pass");
+    expect(button(view, "批准")?.hasAttribute("disabled")).toBe(false);
+    expect(router.refresh).not.toHaveBeenCalled();
+  });
+
   it("re-reads the record after a dropped approval: still pending allows a retry, decided reloads", async () => {
     const view = await render(<PriceDecisionPanel english={false} operationId="op-1" contentHash={HASH} rejectOnly={null} />);
     const approveWith = async () => {
