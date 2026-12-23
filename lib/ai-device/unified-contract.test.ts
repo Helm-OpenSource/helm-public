@@ -34,7 +34,7 @@ describe("unified sign-in contract", () => {
   });
 
   it("accepts only the exact loopback callback forms", () => {
-    for (const ok of ["http://127.0.0.1:53682/callback", "http://[::1]:1024/callback", "http://127.0.0.1:65535/callback"]) {
+    for (const ok of ["http://127.0.0.1:53682/callback", "http://127.0.0.1:1024/callback", "http://127.0.0.1:65535/callback"]) {
       expect(parseLoopbackCallback(ok)).toBe(ok);
     }
     for (const bad of [
@@ -42,7 +42,7 @@ describe("unified sign-in contract", () => {
       "http://127.0.0.1:80/callback", "http://127.0.0.1:1023/callback", "http://127.0.0.1:65536/callback",
       "http://127.0.0.1:053682/callback", "http://127.0.0.1:53682/callback/", "http://127.0.0.1:53682/other",
       "http://127.0.0.1:53682/callback?x=1", "http://127.0.0.1:53682/callback#x", "http://user@127.0.0.1:53682/callback",
-      "http://127.0.0.2:53682/callback", "http://[::ffff:127.0.0.1]:53682/callback", "http://example.test:53682/callback",
+      "http://127.0.0.2:53682/callback", "http://[::ffff:127.0.0.1]:53682/callback", "http://[::1]:53682/callback", "http://example.test:53682/callback",
       "http://127.0.0.1:53682/%63allback", " http://127.0.0.1:53682/callback",
     ]) expect(parseLoopbackCallback(bad), bad).toBeNull();
   });
@@ -136,7 +136,7 @@ describe("unified sign-in contract", () => {
   it("hands the receipt back with the registered challenge as state", () => {
     const challenge = "C".repeat(43);
     const receipt = `hur_${"R".repeat(43)}`;
-    for (const callback of ["http://127.0.0.1:53682/callback", "http://[::1]:53682/callback"]) {
+    for (const callback of ["http://127.0.0.1:53682/callback", "http://127.0.0.1:1024/callback"]) {
       const url = new URL(unifiedReceiptRedirect(callback, receipt, challenge));
       expect(`${url.origin}${url.pathname}`).toBe(callback);
       expect([...url.searchParams.entries()]).toEqual([["receipt", receipt], ["state", challenge]]);
