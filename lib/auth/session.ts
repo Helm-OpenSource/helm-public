@@ -357,6 +357,10 @@ async function rotateAuthSessionRecord(input: {
         ipAddress: resolveIpAddress(headerStore) ?? authSession.ipAddress ?? undefined,
         lastSeenAt: rotatedAt,
         lastWorkspaceSwitchAt: authSession.lastWorkspaceSwitchAt ?? undefined,
+        // Rotation asks for no password, so it carries the stamp unchanged. Read from the row inside this
+        // transaction: a password re-check may have stamped it after the caller's read.
+        passwordVerifiedAt: live.passwordVerifiedAt,
+        passwordSetAt: live.passwordSetAt,
         expiresAt,
       },
       include: authSessionUserInclude,
@@ -1193,7 +1197,10 @@ export async function createSession(input: {
   const createdAt = new Date();
   const expiresAt = buildSessionExpiry(createdAt);
   const headerStore = await headers();
-  const create = (client: Prisma.TransactionClient | typeof db) => client.authSession.create({
+  const create = (
+    client: Prisma.TransactionClient | typeof db,
+    password?: { verifiedAt: Date; passwordSetAt: Date | null },
+  ) => client.authSession.create({
     data: {
       userId: input.userId,
       activeWorkspaceId: input.workspaceId ?? undefined,
@@ -1206,16 +1213,21 @@ export async function createSession(input: {
       ipAddress: resolveIpAddress(headerStore) ?? undefined,
       lastSeenAt: createdAt,
       lastWorkspaceSwitchAt: input.workspaceId ? createdAt : undefined,
+      passwordVerifiedAt: password?.verifiedAt,
+      passwordSetAt: password?.passwordSetAt ?? undefined,
       expiresAt,
     },
     select: { id: true },
   });
   // A password reset and an in-flight password login must serialize on User.
   // If reset won, the password that was verified before this transaction is stale.
+  // Only a password login stamps the session, with the generation read beside the hash it was checked against.
   const authSession = input.expectedPasswordHash === undefined ? await create(db) : await db.$transaction(async tx => {
-    const current = await tx.user.findUnique({ where: { id: input.userId }, select: { passwordHash: true } });
+    const current = await tx.user.findUnique({ where: { id: input.userId }, select: { passwordHash: true, passwordSetAt: true } });
     if (!current || current.passwordHash !== input.expectedPasswordHash) throw new Error("Credential changed; sign in again");
-    return create(tx);
+    const stamp = input.providerType === AUTH_SESSION_PROVIDER_TYPES.PASSWORD
+      ? { verifiedAt: createdAt, passwordSetAt: current.passwordSetAt } : undefined;
+    return create(tx, stamp);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 5000, timeout: 15000 });
 
   await setAuthSessionCookies({

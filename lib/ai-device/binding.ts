@@ -145,7 +145,7 @@ export async function decideDevicePairing(
   await loadPasswordSession(db, input, confirmTime);
   if (decision.kind === "bind" && !family.bindReady()) throw new AiDeviceError("unavailable", 1);
   const proof = decision.kind === "bind" ? await verifyDeviceConfirmationPassword({
-    userId: input.userId, password: decision.password, now: confirmTime,
+    userId: input.userId, authSessionId: input.authSessionId, password: decision.password, now: confirmTime,
   }).catch(fromSeatSecurity) : null;
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
   const digest = hashSeatDevicePairingCode(input.userCode);

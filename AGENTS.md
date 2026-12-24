@@ -31,7 +31,7 @@
 - 本仓是 `Helm-OpenSource/helm-public`，只承接开源 Core、基础 SDK、sample pack、公开文档、公开测试和 Docker quickstart。
 - 本仓必须保持 Apache-2.0、可独立构建、public-safe；不得放客户名称、真实邮箱 / 手机号、私有域名、内网 IP、密钥、客户部署信息、商业私有逻辑或任何客户个性化内容。
 - `Core` 永远不能反向依赖 `Pack` 或 `Overlay`；本仓不得 import `helm-packs`、`helm-overlays` 或任何客户 overlay 路径。依赖方向只能是 `Overlay -> Pack SDK -> Core SDK`。
-- 若需求属于行业 Pack、客户 Overlay 或 control-plane 元数据，必须转到对应仓库；如果代码还在 `helm2026`，先做迁移 / 补漏 PR，再在目标仓继续开发。
+- 若需求属于行业 Pack、客户 Overlay 或 control-plane 元数据，必须转到对应仓库，在目标仓开发。
 
 ## 3. Helm 当前定位
 
@@ -188,7 +188,7 @@ Codex 默认不负责：
 四仓统一采用「审计自闭环五段式」：**前一段不绿，不进下一段；收尾是作者的事，不是 owner 的事。**
 本仓按下表和 §10 的验证命令执行，不需要访问其他仓库的规范。
 
-**本仓是 Core，不照搬六段，按实际映射执行：**
+**本仓是 Core，按下表映射执行（① 为契约前置，②–⑥ 为五段收尾）：**
 
 | 段 | 在本仓的对应 | 说明 |
 |---|---|---|

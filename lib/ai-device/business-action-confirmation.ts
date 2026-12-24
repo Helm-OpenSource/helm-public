@@ -1086,7 +1086,7 @@ async function decideWebsiteConfirmation(
     throw new BusinessActionConfirmationError("not_found");
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
-  const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
+  const proof = verifiedAt ? await verifyWebsitePassword(website, decision, verifiedAt) : null;
   const decide = async (tx: Prisma.TransactionClient) => {
     if (surface?.websiteQualification) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
@@ -1145,10 +1145,12 @@ async function decideWebsiteConfirmation(
   return runWithWriteConflictRetry(() => host ? host.transaction(decide) : db.$transaction(decide, TX));
 }
 
-async function verifyWebsitePassword(userId: string, decision: Decision, now: Date) {
+async function verifyWebsitePassword(website: WebsiteSession, decision: Decision, now: Date) {
   if (decision.kind !== "confirm" || !decision.password) throw new BusinessActionConfirmationError("reauthentication_required");
   try {
-    return await verifyDeviceConfirmationPassword({ userId, password: decision.password, now });
+    return await verifyDeviceConfirmationPassword({
+      userId: website.userId, authSessionId: website.authSessionId, password: decision.password, now,
+    });
   } catch (error) {
     if (error instanceof SeatDeviceAuthError
       && (error.code === "password_invalid" || error.code === "rate_limited" || error.code === "reauthentication_required")) {

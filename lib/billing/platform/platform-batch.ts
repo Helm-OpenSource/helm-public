@@ -5,7 +5,7 @@ import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-rec
 import { MAX_FEN } from "../funds/money";
 import { SpendGrantRefusal } from "../grants/price-grants";
 import { readApprovedBillingPrice } from "./approved-price";
-import { draftPlatformOperation, normalizePlatformOperation, PlatformOperationRefusal, PRICE_LABEL_TEXT, reviewPlatformOperation,
+import { draftPlatformOperation, isOpenEndedApprovedPrice, normalizePlatformOperation, PlatformOperationRefusal, PRICE_LABEL_TEXT, reviewPlatformOperation,
   type PlatformOperationRequest } from "./platform-operations";
 
 /**
@@ -141,6 +141,10 @@ export async function runPlatformBatch(client: PrismaClient, args: PlatformBatch
     // An applied estimate under the same key must not appear as an approved price on the dry run.
     if (request.kind === "price_publish" && operation && operation.contentHash !== contentHash) {
       return { ok: false, applied: false, ...base, code: "platform_operation_conflict", index };
+    }
+    if (isOpenEndedApprovedPrice(request) &&
+        (!operation || (operation.state === "drafted" && args.command === "review" && args.decision === "approve"))) {
+      return { ok: false, applied: false, ...base, code: "platform_operation_input_invalid", index };
     }
     const binding = request.kind === "price_publish" ? null : await client.payerScopeBinding.findFirst({
       where: { scopeKind: "workspace", activeScopeRef: request.workspaceId }, select: { id: true, payerAccountId: true } });
