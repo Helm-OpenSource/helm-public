@@ -105,13 +105,14 @@ describeMysql("seat device credentials (classify, pin, revoke) on MySQL", () => 
     const owner = who ?? (await member());
     const source = freshSource();
     const grant = await requestSeatDeviceAuthorization({ deviceLabel: "前台电脑", clientType: "seat_desktop", clientVersion: "1.0.0", source, now });
+    const authSessionId = await session(owner, now);
     await decideSeatDeviceAuthorization({
-      authSessionId: await session(owner, now),
+      authSessionId,
       userId: owner.userId,
       requestId: grant.requestId,
       pairingCode: normalizeSeatDevicePairingCode(grant.pairingCode)!,
       decision: "approve",
-      passwordProof: await verifySeatDeviceApprovalPassword({ userId: owner.userId, password: PASSWORD, now: at(now, -30) }),
+      passwordProof: await verifySeatDeviceApprovalPassword({ userId: owner.userId, authSessionId, password: PASSWORD, now: at(now, -30) }),
       expectedWorkspaceId: owner.workspaceId,
       source: null,
       now,
@@ -310,13 +311,14 @@ describeMysql("seat device credentials (classify, pin, revoke) on MySQL", () => 
     const now = nextClock();
     const who = await member();
     const grant = await requestSeatDeviceAuthorization({ deviceLabel: "前台电脑", clientType: "seat_desktop", clientVersion: "1.0.0", source: null, now });
+    const authSessionId = await session(who, now);
     await decideSeatDeviceAuthorization({
-      authSessionId: await session(who, now),
+      authSessionId,
       userId: who.userId,
       requestId: grant.requestId,
       pairingCode: normalizeSeatDevicePairingCode(grant.pairingCode)!,
       decision: "approve",
-      passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, password: PASSWORD, now: at(now, -30) }),
+      passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, authSessionId, password: PASSWORD, now: at(now, -30) }),
       expectedWorkspaceId: who.workspaceId,
       source: null,
       now,
@@ -402,13 +404,14 @@ describeMysql("seat device credentials (classify, pin, revoke) on MySQL", () => 
     });
     const approved = async (audience: string) => {
       const grant = await requestSeatDeviceAuthorization({ deviceLabel: "前台电脑", clientType: "seat_desktop", clientVersion: "1.0.0", source: freshSource(), now });
+      const authSessionId = await session(who, now);
       await decideSeatDeviceAuthorization({
-        authSessionId: await session(who, now),
+        authSessionId,
         userId: who.userId,
         requestId: grant.requestId,
         pairingCode: normalizeSeatDevicePairingCode(grant.pairingCode)!,
         decision: "approve",
-        passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, password: PASSWORD, now: at(now, -30) }),
+        passwordProof: await verifySeatDeviceApprovalPassword({ userId: who.userId, authSessionId, password: PASSWORD, now: at(now, -30) }),
         expectedWorkspaceId: who.workspaceId,
         audience,
         source: null,

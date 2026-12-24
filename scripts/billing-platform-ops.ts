@@ -17,11 +17,17 @@
 import { readFileSync } from "node:fs";
 
 import { db } from "@/lib/db";
+import { RENEWAL_COMMANDS, runRenewalCommand } from "@/lib/billing/renewals/command";
 import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch } from "@/lib/billing/platform/platform-batch";
 import { EMERGENCY_COMMANDS, parseEmergencyArgs, runEmergencyCommand } from "@/lib/billing/platform/platform-emergency";
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
+  if (RENEWAL_COMMANDS.some(command => argv.includes(`--command=${command}`))) {
+    const result = await runRenewalCommand(db, argv, readFileSync);
+    console.log(JSON.stringify(result, null, 2));
+    return result.ok ? 0 : "code" in result && result.code === "usage" ? 2 : 1;
+  }
   if (EMERGENCY_COMMANDS.some(command => argv.includes(`--command=${command}`))) {
     const emergency = parseEmergencyArgs(argv);
     if ("invalid" in emergency) {

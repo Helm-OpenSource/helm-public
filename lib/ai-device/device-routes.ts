@@ -12,7 +12,7 @@ export function aiDeviceNotFound() {
 
 export const aiDeviceErrorStatus = {
   disabled: 404, invalid_input: 400, rate_limited: 429, state_conflict: 409, unavailable: 503,
-  forbidden: 403, pairing_code_invalid: 400, password_invalid: 400, reauthentication_required: 401,
+  forbidden: 403, pairing_code_invalid: 400, password_invalid: 400, reauthentication_required: 401, password_required: 403,
 } as const;
 
 export async function handleAiDevicePairRequest(operation: "pair" | "cancel" | "claim" | "refresh" | "revoke", request: Request) {

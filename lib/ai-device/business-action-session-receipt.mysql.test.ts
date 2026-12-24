@@ -251,6 +251,34 @@ mysql("confirmed own terminal session receipts", () => {
     expect((await (await readWebsite()).json()).ownBusinessSessionReceipts).toContainEqual(receipt);
   });
 
+  it("offers a session to end only inside today's limits, and every unexpired one while the limits are unreadable", async () => {
+    const now = await databaseNow();
+    const target = await claimBusinessAccessToken(member, owner, [capability], now);
+    await websiteSession(member);
+    const listed = async () => (await (await readWebsite()).json()).ownBusinessSessionRefs as Record<string, string>;
+    const age = (seconds: number) => new Date(now.getTime() - seconds * 1000);
+    try {
+      expect(await listed()).toHaveProperty(target.connectionId);
+      // Unused for longer than the 24-hour idle limit: ended, not offered.
+      await db.aiDeviceGrant.update({ where: { connectionId: target.connectionId }, data: { issuedAt: age(86_460), lastRefreshAt: age(86_430) } });
+      expect(await listed()).not.toHaveProperty(target.connectionId);
+      // Recently used but older than a shortened absolute limit: ended, not offered.
+      await db.aiDeviceGrant.update({ where: { connectionId: target.connectionId }, data: { lastRefreshAt: age(60) } });
+      expect(await listed()).toHaveProperty(target.connectionId);
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "3600");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "900");
+      expect(await listed()).not.toHaveProperty(target.connectionId);
+      // Limits that cannot be read close the channel; the session is still offered so the member can end it.
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "not-a-number");
+      expect(await listed()).toHaveProperty(target.connectionId);
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "");
+      // Frees the member's open-connection allowance for the tests after this one.
+      await db.memberAgentConnection.update({ where: { id: target.connectionId }, data: { status: "revoked" } });
+    }
+  });
+
   it("refuses mismatched ownership, expired or invalidated standing, and preserves separate management", async () => {
     const now = await databaseNow();
     const workspaceId = await createBusinessWorkspace(`session-standing-${suffix}`, [capability]);

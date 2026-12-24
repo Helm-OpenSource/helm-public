@@ -19,6 +19,8 @@ import {
   mintAiDeviceSecret,
   readAiDeviceConfig,
   readAiDeviceIntrospectionCredential,
+  storageAnswer,
+  storageClassNotAfter,
   type AiDeviceGrantAnswer,
   type AiDeviceIdentity,
 } from "./device-contract";
@@ -38,7 +40,7 @@ export function sameGenerations(stored: Generations, live: Generations) {
     (stored.passwordSetAt?.getTime() ?? null) === (live.passwordSetAt?.getTime() ?? null);
 }
 
-type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };
+export type Claim = AiDeviceGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
   const config = readAiDeviceConfig();
@@ -58,6 +60,17 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
       if (changed.count !== 1) throw new AiDeviceError("state_conflict");
       return { status: "pending" };
     }
+    return claimBoundAiDevicePairInTx(tx, pair, config, now, fixtureTime);
+  }, TX), retries);
+}
+
+type Pairing = Prisma.AiDevicePairingGetPayload<object>;
+
+// Issues the credential for a pairing already bound on the website. Callers
+// hold a Serializable transaction and have already checked the poll.
+export async function claimBoundAiDevicePairInTx(
+  tx: Prisma.TransactionClient, pair: Pairing, config: { audience: string }, now: Date, fixtureTime?: Date,
+): Promise<Claim> {
     if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
     if (!connection || connection.status !== SHARED_APPROVED || connection.version !== pair.boundVersion
@@ -65,7 +78,9 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
     const standing = await readSharedDeviceStanding(tx, connection, config.audience, now);
     if (!standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const { identity, notAfter, generations } = standing;
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + AI_DEVICE_ABSOLUTE_TTL * 1000, notAfter));
+    // A declared Linux file store caps the grant at 24 hours from pairing; refreshes never extend expiresAt.
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + AI_DEVICE_ABSOLUTE_TTL * 1000, notAfter,
+      storageClassNotAfter(pair.storageClass, pair.createdAt)));
     const expiresIn = Math.min(AI_DEVICE_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const activeConnections = await tx.memberAgentConnection.findMany({ where: {
@@ -83,19 +98,17 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
     const claimDeadline = Math.min(connection.claimDeadlineAt.getTime(), pair.expiresAt.getTime(), notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    const paired = await tx.aiDevicePairing.updateMany({
-      where: { id: pair.id, status: "bound", version: pair.version, expiresAt: { gt: writeTime } },
-      data: { status: "claimed", lastPollAt: now, version: { increment: 1 } },
-    });
-    if (paired.count !== 1) throw new AiDeviceError("state_conflict");
-    const activated = await tx.memberAgentConnection.updateMany({
-      where: {
-        id: connection.id, status: SHARED_APPROVED, resourceType: SHARED_BUSINESS_READ_RESOURCE,
-        version: connection.version, claimDeadlineAt: { gt: writeTime },
-      },
-      data: { status: SHARED_ACTIVE, expiresAt, issuedAt: now, version: { increment: 1 } },
-    });
-    if (activated.count !== 1) throw new AiDeviceError("state_conflict");
+    // The conditional-update guard cannot see the caller's transaction, so this
+    // is one statement whose own WHERE carries the pre-state.
+    const paired = await tx.$executeRaw`UPDATE AiDevicePairing
+      SET status = 'claimed', lastPollAt = ${now}, version = version + 1
+      WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
+    if (paired !== 1) throw new AiDeviceError("state_conflict");
+    const activated = await tx.$executeRaw`UPDATE MemberAgentConnection
+      SET status = ${SHARED_ACTIVE}, expiresAt = ${expiresAt}, issuedAt = ${now}, version = version + 1, updatedAt = ${now}
+      WHERE id = ${connection.id} AND status = ${SHARED_APPROVED} AND resourceType = ${SHARED_BUSINESS_READ_RESOURCE}
+        AND version = ${connection.version} AND claimDeadlineAt > ${writeTime}`;
+    if (activated !== 1) throw new AiDeviceError("state_conflict");
     const access = mintAiDeviceSecret("access");
     const refresh = mintAiDeviceSecret("refresh");
     await tx.aiDeviceGrant.create({ data: {
@@ -107,13 +120,20 @@ export async function claimAiDevice(pollSecret: string, fixtureTime?: Date): Pro
     await writeAuditLog({
       workspaceId: identity.workspaceId, userId: identity.subjectId, actor: "Shared AI device", actorType: "USER",
       actionType: "SHARED_AI_DEVICE_CLAIMED", targetType: "MemberAgentConnection", targetId: identity.connectionId,
-      summary: "领取共享 AI 设备凭据", payload: { scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef },
+      summary: "领取共享 AI 设备凭据",
+      payload: {
+        scopes: identity.scopes, destinationPolicyRef: identity.destinationPolicyRef,
+        ...(pair.storageClass && { storageClass: pair.storageClass }),
+      },
     }, { client: tx });
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
-    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
-  }, TX), retries);
+    return {
+      status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity,
+      // Only a terminal that declared its storage gets the end back, so it can check the cap; others see no new field.
+      ...storageAnswer(pair.storageClass, expiresAt),
+    };
 }
 
 export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): Promise<(AiDeviceIdentity & { exp: number }) | null> {
@@ -193,6 +213,12 @@ export type RotatingFamily<Identity> = {
   ready: () => boolean;
   mint: (kind: "access" | "refresh") => { value: string; digest: string };
   accessTtl: number;
+  // When set, a grant not refreshed (or, if never refreshed, not issued) within
+  // this many seconds has ended: it refreshes no more and the member pairs again.
+  idleSeconds?: number;
+  // When set, the grant also ends this many seconds after its issue, read from
+  // today's configuration, so a shortened limit applies to issued grants too.
+  sessionSeconds?: number;
   revoke: (tx: Prisma.TransactionClient, grant: Grant, now: Date, reason: "refresh_reuse") => Promise<void>;
 };
 
@@ -211,6 +237,11 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
       return null;
     }
     const grant = hit.grant;
+    if (family.idleSeconds !== undefined &&
+      now.getTime() - (grant.lastRefreshAt ?? grant.issuedAt).getTime() >= family.idleSeconds * 1000) return null;
+    const absoluteEnd = Math.min(grant.expiresAt.getTime(),
+      family.sessionSeconds === undefined ? Infinity : grant.issuedAt.getTime() + family.sessionSeconds * 1000);
+    if (absoluteEnd <= now.getTime()) return null;
     if (grant.lastRefreshAt && now.getTime() - grant.lastRefreshAt.getTime() < 10_000) {
       throw new AiDeviceError("rate_limited", Math.max(1, Math.ceil((grant.lastRefreshAt.getTime() + 10_000 - now.getTime()) / 1000)));
     }
@@ -220,7 +251,7 @@ export async function rotateDeviceGrant<Identity>(family: RotatingFamily<Identit
     if (!standing || !sameGenerations(grant, standing.generations)) return null;
     const { identity, notAfter } = standing;
     if (!family.ready()) throw new AiDeviceError("unavailable", 1);
-    const deadline = Math.min(grant.expiresAt.getTime(), notAfter);
+    const deadline = Math.min(absoluteEnd, notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     const expiresIn = Math.min(family.accessTtl, Math.floor((deadline - writeTime.getTime()) / 1000));
     if (expiresIn < 1) return null;

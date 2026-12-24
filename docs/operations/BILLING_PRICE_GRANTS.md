@@ -21,7 +21,11 @@ route, UI or real price. 只提供价格版本与授权原语，所有授权默�
 - **Historical lookup / 历史回查**. Server-only `readApprovedBillingPrice(client, input)` in `lib/billing/platform/approved-price.ts`
   takes `productCode`, `billingEventRef`, `meterUnit`, UTC `at` (Date) and positive `quantity` (bigint). Supply both
   `priceVersionId` and `priceContentHash` from an existing record to verify an exact replay. A mismatch never falls back to another price.
+  Before lookup, validate the event and unit with the same rules as `normalizePriceVersion` (`price_input_invalid`).
+  计费事件引用为 1–191 个 ASCII 字符，以字母或数字开头，其余可用字母、数字和 `._:/-`。
+  单位为 1–32 个字符，以小写英文字母开头，其余可用小写英文字母、数字和下划线。格式合法但与原价不符时返回 `price_meter_mismatch`。
   Require one workspace price at the given instant in `[effectiveFrom, effectiveUntil)`, reviewed no later than that instant.
+  New platform approvals require a finite end. Historical `null` ends remain open for lookup and conflict checks.
   Return the immutable version, rate, acceptance and approval references, review time and the line amount rounded once to fen.
   按每条记录原计量时点和数量重算，保留版本 ID、摘要和审批依据。缺价、区间重叠、审批不完整、事件或单位不符均拒绝。
   调用方负责取可信计量时间并校验访问权限。此函数只读，不提供扣款授权。回退时停用该查询和正式价发布，保留已有引用。

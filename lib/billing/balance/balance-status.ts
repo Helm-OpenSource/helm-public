@@ -1,6 +1,7 @@
 import "server-only";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { fenToDecimalString, MAX_FEN } from "../funds/money";
+import { currentMeterGrants, meterKey } from "../renewals/windows";
 import type { BillingRejectCode, ServiceActor } from "../reservations/reservations";
 
 /**
@@ -118,22 +119,16 @@ function pendingValid(ids: readonly string[], pending: unknown): pending is Pend
 async function pendingFenByPayer(client: PrismaClient | Prisma.TransactionClient, pending: PendingUsage[],
   summaries: Map<string, PayerBalanceSummary>) {
   const payers = [...new Set(pending.flatMap(item => summaries.get(item.workspaceId)?.payerAccountId ?? []))];
-  const prices = payers.length === 0 ? [] : await client.$queryRaw<Array<{ payerAccountId: string; billingEventRef: string; meterUnit: string;
-    unitPriceFenNumerator: bigint; unitPriceDenominator: bigint }>>`SELECT g.payerAccountId, p.billingEventRef, p.meterUnit,
-      p.unitPriceFenNumerator, p.unitPriceDenominator FROM SpendGrant g JOIN BillingPriceVersion p ON p.id = g.priceVersionId
-    WHERE g.payerAccountId IN (${Prisma.join(payers)}) AND g.state = 'active' AND g.validFrom <= UTC_TIMESTAMP(3)
-      AND g.validUntil > UTC_TIMESTAMP(3) AND p.effectiveFrom <= UTC_TIMESTAMP(3)
-      AND (p.effectiveUntil IS NULL OR p.effectiveUntil > UTC_TIMESTAMP(3))`;
+  const prices = await currentMeterGrants(client, payers, false);
   const totals = new Map<string, bigint | null>();
   for (const item of pending) {
     const payerAccountId = summaries.get(item.workspaceId)?.payerAccountId;
     if (!payerAccountId) continue; // unbound: billing_mode_off, nothing to price
-    const matches = prices.filter(price => price.payerAccountId === payerAccountId && price.billingEventRef === item.billingEventRef &&
-      price.meterUnit === item.meterUnit);
+    const price = prices.get(meterKey(payerAccountId, item));
     const sum = totals.has(payerAccountId) ? totals.get(payerAccountId)! : ZERO;
     let fen: bigint | null = null;
-    if (sum !== null && matches.length === 1) {
-      const numerator = BigInt(matches[0].unitPriceFenNumerator), denominator = BigInt(matches[0].unitPriceDenominator);
+    if (sum !== null && price) {
+      const numerator = BigInt(price.unitPriceFenNumerator), denominator = BigInt(price.unitPriceDenominator);
       const quantity = BigInt(item.pendingQuantity), settles = BigInt(item.pendingSettlements ?? item.pendingQuantity);
       const two = BigInt(2), one = BigInt(1);
       const up = numerator % denominator === ZERO ? quantity * (numerator / denominator) // integral price: exact

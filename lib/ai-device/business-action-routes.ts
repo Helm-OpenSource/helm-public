@@ -21,7 +21,7 @@ export async function handleBusinessActionDeviceRequest(
       const input = businessActionDeviceSchemas.pair.safeParse(raw);
       if (!input.success) throw new AiDeviceError("invalid_input");
       const source = resolveSeatDeviceTrustedSource(request.headers.get("x-forwarded-for"), readSeatDeviceTrustedProxyHops());
-      return Response.json(await requestBusinessActionPairing({ deviceLabel: input.data.deviceLabel, source }), { headers });
+      return Response.json(await requestBusinessActionPairing({ deviceLabel: input.data.deviceLabel, storageClass: input.data.storageClass, source }), { headers });
     }
     if (operation === "claim" || operation === "cancel") {
       const input = businessActionDeviceSchemas[operation].safeParse(raw);

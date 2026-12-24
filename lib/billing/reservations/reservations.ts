@@ -6,6 +6,7 @@ import { FundsRefusal, heldEnforceFenInTransaction, postSettleChargeFundsInTrans
   settleDrawSourceRef } from "../funds/funds-journal";
 import { MAX_FEN } from "../funds/money";
 import { resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { quotedGrant, reservationCeilings } from "../renewals/windows";
 import { type BillingPeriodKeys, chargeFenForQuantity, lockSpendGrantForUseInTransaction, SpendGrantRefusal,
   type SpendGrantRefusalCode, type SpendGrantRow } from "../grants/price-grants";
 
@@ -181,19 +182,35 @@ async function moveBucket(tx: Prisma.TransactionClient, grantId: string, billing
   if (changed !== 1) invariantBreach();
 }
 
+/** Under the payer lock, probe each unique key separately. An OR can scan the payer's entire history.
+ * A key match with the exact operation already proves both keys refer to that one row. */
+export async function findReservationForReplay(tx: Prisma.TransactionClient, payerAccountId: string,
+  { idempotencyKey, operationRef }: Pick<ReserveRequest, "idempotencyKey" | "operationRef">) {
+  const row = await tx.billingReservation.findUnique({ where: {
+    payerAccountId_idempotencyKey: { payerAccountId, idempotencyKey },
+  } });
+  if (row) {
+    if (row.idempotencyKey !== idempotencyKey || row.operationRef !== operationRef) reject("idempotency_conflict");
+    return row;
+  }
+  const conflict = await tx.billingReservation.findUnique({ where: {
+    payerAccountId_operationRef: { payerAccountId, operationRef },
+  }, select: { id: true } });
+  if (conflict) reject("idempotency_conflict");
+  return null;
+}
+
 /** Reserve: idempotent by (payer, key) + content hash, one per (payer, operationRef); any refusal rolls back, key unused. */
-// Not exported: its plain reads rely on PayerAccount being locked before the transaction's first read, which `reserve` guarantees.
+// Plain reads require READ COMMITTED and the payer lock before reading holds or balances.
 async function reserveInTransaction(tx: Prisma.TransactionClient, actor: ServiceActor, req: ReserveRequest) {
   const { createdBy, workspaceId, quantity, postDelivery, contentHash } = normalizeReserve(actor, req);
   const payerAccountId = req.payerRef;
   await lockPayerRow(tx, payerAccountId);
   // Every reservation writer holds this PayerAccount lock, so a plain read now sees any committed row; a stale caller snapshot
   // can only miss one and then hit a unique key (core_unavailable, retry replays), never a second hold.
-  const prior = await tx.billingReservation.findMany({ where: { payerAccountId,
-    OR: [{ idempotencyKey: req.idempotencyKey }, { operationRef: req.operationRef }] } });
-  const replay = prior.find(row => row.idempotencyKey === req.idempotencyKey);
+  const replay = await findReservationForReplay(tx, payerAccountId, req);
   // v3.8: a key is replayed only to the service identity that made the reservation.
-  if (prior.length > 0 && (!replay || replay.contentHash !== contentHash || ownerOf(replay.createdBy) !== ownerOf(createdBy))) {
+  if (replay && (replay.contentHash !== contentHash || ownerOf(replay.createdBy) !== ownerOf(createdBy))) {
     reject("idempotency_conflict");
   }
   if (replay && req.expectedMode !== undefined && replay.billingMode !== req.expectedMode) reject("mode_mismatch");
@@ -214,9 +231,15 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
     return { day: used(buckets[0]), month: used(buckets[1]) };
   });
   const { grant, chargeFen, billingMode } = admitted;
+  const limits = await reservationCeilings(tx, req, admitted);
+  if (chargeFen > limits.perChargeLimitFen) throw new SpendGrantRefusal("grant_per_charge_exceeded");
+  for (const bucket of buckets) {
+    const ceiling = bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen;
+    if (bucket.settledFen + bucket.reservedFen + chargeFen > ceiling) reject("limit_exceeded");
+  }
   if (billingMode === "enforce" && !postDelivery) { // post_delivery: already delivered; settle records any tail as overdraft
     // Non-locking reads: every hold and wallet writer holds this PayerAccount lock, so each read (READ COMMITTED) is
-    // current; FOR SHARE range locks here deadlocked first reserves across payers. Callers must not read before calling.
+    // current. FOR SHARE range locks here deadlocked first reserves across payers.
     const held = await heldEnforceFenInTransaction(tx, payerAccountId);
     const [wallet] = await tx.$queryRaw<Array<{ balanceFen: bigint }>>`SELECT balanceFen FROM FundsAccountProjection
       WHERE payerAccountId = ${payerAccountId} AND account = 'customer_wallet_available'`;
@@ -225,7 +248,7 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
   }
   for (const bucket of buckets) {
     await moveBucket(tx, grant.id, billingMode, bucket, { reservedDelta: chargeFen, settledDelta: ZERO,
-      ceiling: bucket.periodKind === "day" ? grant.dailyLimitFen : grant.monthlyLimitFen });
+      ceiling: bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen });
   }
   const row = await tx.billingReservation.create({ data: { payerAccountId, idempotencyKey: req.idempotencyKey,
     operationRef: req.operationRef, contentHash, grantId: grant.id, grantVersion: grant.version, productId: grant.productId,
@@ -235,6 +258,16 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
     payerBindingVersion: binding.bindingVersion, admission: postDelivery ? "post_delivery" : "standard" } });
   return reserved(billingMode, row.id, row.state, chargeFen, row.priceContentHash, row.dayKey, row.monthKey);
 }
+/** Compose a standard hold in the caller's READ COMMITTED transaction. The caller must lock
+ * the payer before any balance reads and let refusals escape the transaction for rollback. */
+export async function reserveStandardInTransaction(tx: Prisma.TransactionClient, actor: ServiceActor,
+  request: Omit<ReserveRequest, "admission" | "expectedMode">) {
+  if ("$transaction" in tx || "admission" in request || "expectedMode" in request) reject("request_invalid");
+  const result = await reserveInTransaction(tx, actor, { ...request, admission: undefined, expectedMode: "enforce" });
+  if (result.mode !== "enforce" || result.state !== "held") reject("reservation_state_conflict");
+  return result;
+}
+
 function reserved(mode: Mode, reservationId: string, state: string, capFen: bigint, priceContentHash: string, day: string, month: string) {
   const base = { reservationId, state, capFen: capFen.toString(), priceContentHash, periodKeys: { day, month } };
   return mode === "shadow" ? { mode, ...base, wouldChargeFen: base.capFen } : { mode, ...base };
@@ -438,14 +471,8 @@ export async function quoteInTransaction(tx: Prisma.TransactionClient, actor: Se
   // No active binding: the workspace is not billed today (status quo). A suspended payer fails closed.
   const payer = await workspaceBinding(tx, workspaceId, "billing_mode_off");
   if (payer.billingMode === "off") reject("billing_mode_off");
-  const grants = await tx.$queryRaw<Array<{ grantId: string; priceVersionId: string }>>`SELECT g.id AS grantId,
-      g.priceVersionId FROM SpendGrant g JOIN BillingPriceVersion p ON p.id = g.priceVersionId
-    WHERE g.payerAccountId = ${payer.payerAccountId} AND g.state = 'active' AND g.validFrom <= UTC_TIMESTAMP(3)
-      AND g.validUntil > UTC_TIMESTAMP(3) AND p.billingEventRef = ${req.billingEventRef} AND p.meterUnit = ${req.meterUnit}
-      AND p.effectiveFrom <= UTC_TIMESTAMP(3) AND (p.effectiveUntil IS NULL OR p.effectiveUntil > UTC_TIMESTAMP(3))
-    ORDER BY g.id LIMIT 2`;
-  if (grants.length !== 1) reject("grant_not_active");
-  return { payerRef: payer.payerAccountId, grantId: grants[0].grantId, priceVersionId: grants[0].priceVersionId,
+  const grant = await quotedGrant(tx, payer.payerAccountId, req);
+  return { payerRef: payer.payerAccountId, grantId: grant.id, priceVersionId: grant.priceVersionId,
     mode: payer.billingMode };
 }
 

@@ -12,7 +12,9 @@ import {
   ACTION_REQUESTED,
   BUSINESS_ACTION_ACCESS_TTL,
   BUSINESS_ACTION_RESOURCE,
-  BUSINESS_ACTION_SESSION_TTL,
+  businessSessionEnd,
+  readBusinessActionSessionLimits,
+  type BusinessActionSessionLimits,
   businessActionDeviceSchemas,
   grantedBusinessCapabilities,
   mintBusinessActionSecret,
@@ -21,7 +23,10 @@ import {
   readStoredBusinessActionApproval,
   type BusinessActionPolicy,
 } from "./business-action-contract";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
+import {
+  AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, storageAnswer, storageClassNotAfter, type AiDeviceStorageAnswer,
+  type AiDeviceStorageClass,
+} from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import { findRefreshGrant, rotateDeviceGrant, sameGenerations } from "./grants";
 import { AiDeviceError, createDevicePairing } from "./pairing";
@@ -116,13 +121,15 @@ export function readBusinessActionStanding(
   return readBusinessActionCredentialStanding(tx, row, audience, now, externalMemberSurface ?? null);
 }
 
-export async function requestBusinessActionPairing(input: { deviceLabel: string; source: string | null; now?: Date }) {
+export async function requestBusinessActionPairing(input: {
+  deviceLabel: string; source: string | null; storageClass?: AiDeviceStorageClass; now?: Date;
+}) {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
   return createDevicePairing(config, () => mintBusinessActionSecret("poll"), { ...input, clientType: OPERATOR_CLI_CLIENT_TYPE });
 }
 
-const BUSINESS_ACTION: PairingFamily = {
+export const BUSINESS_ACTION: PairingFamily = {
   config: readBusinessActionConfig,
   async approved(tx, row, audience, now) {
     const standing = await readBusinessActionCredentialStanding(tx, row, audience, now);
@@ -159,18 +166,18 @@ export type BusinessActionGrantAnswer = {
   refreshToken: string;
   expiresIn: number;
   identity: BusinessActionIdentity;
-};
+} & AiDeviceStorageAnswer;
 
-type Claim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
+export type BusinessClaim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
 // One live session per approval. The approval is not consumed: once a session
 // has ended (expired, logged out, or invalidated by a password change or
 // membership re-entry) a new password-confirmed pairing replaces its grant row,
 // and the ended session's tokens can never match again.
-export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<Claim> {
+export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?: Date): Promise<BusinessClaim> {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
-  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<Claim> => {
+  return runWithWriteConflictRetry(() => db.$transaction(async (tx): Promise<BusinessClaim> => {
     const pair = await tx.aiDevicePairing.findUnique({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } });
     const now = await aiDeviceNow(tx, fixtureTime);
     if (!pair || pair.expiresAt <= now || pair.audience !== config.audience || pair.status === "claimed") return { status: "expired" };
@@ -185,25 +192,41 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
       if (changed.count !== 1) throw new AiDeviceError("state_conflict");
       return { status: "pending" };
     }
+    return claimBoundBusinessActionPairInTx(tx, pair, config, now, fixtureTime);
+  }, TX), retries);
+}
+
+// Issues the session for a pairing already bound on the website. Callers hold
+// a Serializable transaction and have already checked the poll.
+export async function claimBoundBusinessActionPairInTx(
+  tx: Prisma.TransactionClient, pair: Prisma.AiDevicePairingGetPayload<object>,
+  config: { audience: string } & BusinessActionSessionLimits, now: Date, fixtureTime?: Date,
+): Promise<BusinessClaim> {
     if (pair.status !== "bound" || !pair.boundConnectionId) return { status: "expired" };
     const connection = await tx.memberAgentConnection.findUnique({ where: { id: pair.boundConnectionId } });
     const standing = connection && connection.version === pair.boundVersion && connection.clientType === pair.clientType
       ? await readBusinessActionIssuanceStanding(tx, connection, config.audience, now) : null;
     if (!connection || !standing || !sameGenerations(pair, standing.generations)) return { status: "expired" };
     const previous = await tx.aiDeviceGrant.findUnique({ where: { connectionId: connection.id } });
-    const previousLive = previous && !previous.revokedAt && previous.expiresAt > now && sameGenerations(previous, standing.generations);
+    // An idle session has ended even though its absolute limit is still ahead.
+    const previousLive = previous && !previous.revokedAt && businessSessionEnd(previous, config) > now &&
+      sameGenerations(previous, standing.generations);
     if (previousLive) throw new AiDeviceError("state_conflict");
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + BUSINESS_ACTION_SESSION_TTL * 1000, standing.notAfter));
+    // The earliest of the configured absolute limit, the approval's end and a
+    // declared Linux store's 24 hours; the idle limit applies on use.
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + config.sessionSeconds * 1000, standing.notAfter,
+      storageClassNotAfter(pair.storageClass, pair.createdAt)));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
     const writeTime = await aiDeviceNow(tx, fixtureTime);
     if (writeTime.getTime() >= claimDeadline) return { status: "expired" };
-    const paired = await tx.aiDevicePairing.updateMany({
-      where: { id: pair.id, status: "bound", version: pair.version, expiresAt: { gt: writeTime } },
-      data: { status: "claimed", lastPollAt: now, version: { increment: 1 } },
-    });
-    if (paired.count !== 1) throw new AiDeviceError("state_conflict");
+    // The conditional-update guard cannot see the caller's transaction, so this
+    // is one statement whose own WHERE carries the pre-state.
+    const paired = await tx.$executeRaw`UPDATE AiDevicePairing
+      SET status = 'claimed', lastPollAt = ${now}, version = version + 1
+      WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
+    if (paired !== 1) throw new AiDeviceError("state_conflict");
     // Its retired refresh digests go with it (cascade).
     if (previous) await tx.aiDeviceGrant.delete({ where: { id: previous.id, version: previous.version } });
     const access = mintBusinessActionSecret("access");
@@ -217,13 +240,16 @@ export async function claimBusinessActionDevice(pollSecret: string, fixtureTime?
     await writeAuditLog({
       workspaceId: identity.workspaceId, userId: identity.subjectId, actor: "Operator terminal", actorType: "USER",
       actionType: "BUSINESS_ACTION_DEVICE_CLAIMED", targetType: "MemberAgentConnection", targetId: identity.connectionId,
-      summary: "领取业务操作终端凭据", payload: { scopes: identity.scopes, replacedEndedSession: previous !== null },
+      summary: "领取业务操作终端凭据",
+      payload: { scopes: identity.scopes, replacedEndedSession: previous !== null, ...(pair.storageClass && { storageClass: pair.storageClass }) },
     }, { client: tx });
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
-    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
-  }, TX), retries);
+    return {
+      status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity,
+      ...storageAnswer(pair.storageClass, expiresAt),
+    };
 }
 
 type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";
@@ -287,17 +313,23 @@ export async function revokeBusinessActionsOfDepartedMemberInTx(
 
 // Live device sessions by connection, for the connection list.
 export async function readLiveBusinessSessions(connectionIds: readonly string[], now: Date) {
-  if (connectionIds.length === 0) return {};
+  const limits = readBusinessActionSessionLimits();
+  if (connectionIds.length === 0 || !limits) return {};
+  const activeSince = new Date(now.getTime() - limits.idleSeconds * 1000);
+  const issuedSince = new Date(now.getTime() - limits.sessionSeconds * 1000);
   // The settings list can predate a connection revocation. Read both states together.
-  const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt">[]>`
-    SELECT deviceGrant.connectionId, deviceGrant.expiresAt
+  const grants = await db.$queryRaw<Pick<Grant, "connectionId" | "expiresAt" | "issuedAt" | "lastRefreshAt">[]>`
+    SELECT deviceGrant.connectionId, deviceGrant.expiresAt, deviceGrant.issuedAt, deviceGrant.lastRefreshAt
     FROM AiDeviceGrant AS deviceGrant
     JOIN MemberAgentConnection AS connection ON connection.id = deviceGrant.connectionId
     WHERE deviceGrant.connectionId IN (${Prisma.join(connectionIds)})
       AND deviceGrant.revokedAt IS NULL AND deviceGrant.expiresAt > ${now}
+      AND COALESCE(deviceGrant.lastRefreshAt, deviceGrant.issuedAt) > ${activeSince}
+      AND deviceGrant.issuedAt > ${issuedSince}
       AND connection.resourceType = ${BUSINESS_ACTION_RESOURCE} AND connection.status = ${ACTION_APPROVED}
   `;
-  return Object.fromEntries(grants.map((grant) => [grant.connectionId, grant.expiresAt.toISOString()]));
+  // Shown as when the session ends if left alone: absolute end or idle cut-off, whichever is first.
+  return Object.fromEntries(grants.map((grant) => [grant.connectionId, businessSessionEnd(grant, limits).toISOString()]));
 }
 
 export async function refreshBusinessActionDevice(token: string, fixtureTime?: Date): Promise<BusinessActionGrantAnswer | null> {
@@ -309,6 +341,8 @@ export async function refreshBusinessActionDevice(token: string, fixtureTime?: D
     ready: () => true,
     mint: mintBusinessActionSecret,
     accessTtl: BUSINESS_ACTION_ACCESS_TTL,
+    idleSeconds: config.idleSeconds,
+    sessionSeconds: config.sessionSeconds,
     revoke: revokeBusinessGrantInTx,
   }, token, fixtureTime);
 }
@@ -356,13 +390,14 @@ export async function classifyBusinessActionAccessToken(
   const accessDigest = digestAiDeviceSecret(accessToken);
   const grant = await reader.aiDeviceGrant.findUnique({
     where: { accessDigest },
-    select: { id: true, audience: true, revokedAt: true, expiresAt: true, accessExpiresAt: true,
-      connectionId: true, connectionVersion: true, passwordSetAt: true, membershipJoinedAt: true },
+    select: { id: true, audience: true, revokedAt: true, expiresAt: true, accessExpiresAt: true, issuedAt: true,
+      lastRefreshAt: true, connectionId: true, connectionVersion: true, passwordSetAt: true, membershipJoinedAt: true },
   });
   if (!grant || grant.audience !== config.audience) return { ok: false, code: "token_invalid" };
   if (grant.revokedAt) return { ok: false, code: "credential_revoked" };
   const now = await aiDeviceNow(reader, options.now);
-  if (grant.expiresAt <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
+  // Today's limits apply to a session issued under longer ones.
+  if (businessSessionEnd(grant, config) <= now || grant.accessExpiresAt <= now) return { ok: false, code: "token_expired" };
   const row = await reader.memberAgentConnection.findUnique({
     where: { id: grant.connectionId }, select: { ...businessActionStandingColumns, version: true },
   });

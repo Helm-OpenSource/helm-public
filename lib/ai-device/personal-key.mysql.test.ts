@@ -194,6 +194,20 @@ mysql("personal access keys", () => {
     expect(await db.personalAccessKey.count({ where: { sourceConnectionId: source } })).toBe(0);
   });
 
+  it("never stamps the website session with the password typed to generate a key", async () => {
+    // A stamped session lets a terminal sign-in be confirmed without typing the password again;
+    // a password typed for a key is for that key only, so the session's stamp columns stay as they were.
+    const member = await newMember();
+    const source = await approvedSource(member);
+    const stamp = () => db.authSession.findUniqueOrThrow({
+      where: { id: member.sessionId }, select: { passwordVerifiedAt: true, passwordSetAt: true },
+    });
+    const before = await stamp();
+    await generate(member, source);
+    expect(await stamp()).toEqual(before);
+    await revokeAll(member);
+  });
+
   it("holds at most two active keys per member, also under concurrent generation", async () => {
     const member = await newMember();
     const source = await approvedSource(member);
