@@ -31,6 +31,8 @@ export const subject = z.strictObject({
 });
 export const bound = z.strictObject({
   ...meter, productCode: z.string().regex(/^[a-z][a-z0-9_.-]{0,63}$/),
+  // A funding window alone is not an enforceable cap on the underlying work.
+  quantityScope: z.literal("bounded_operation"),
   triggerKind: z.literal("user_initiated"), coverage: z.enum(["fixed", "up_to"]),
   priceThrough: z.date(), unreservedUsage: z.literal("none"),
 });
@@ -41,13 +43,15 @@ export type PrepaidBound = z.infer<typeof bound>;
 export interface PrepaidAuthority {
   /** Verify the authenticated principal, personal policy, pinned payer and permission for this action/evidence. */
   authorize(tx: Prisma.TransactionClient, command: PrepaidCommand): Promise<PrepaidSubject | null>;
-  /** Under the payer lock, verify the enforceable upper bound and the last possible pricing instant.
+  /** Under the payer lock, verify the independently enforceable upper bound and last pricing instant.
+   * Return null for a funding window on otherwise unbounded work, or a scheduled execution.
    * Only use up_to when the executor can enforce a smaller quantity. Unrepresented usage blocks admission. */
   verifyBound(tx: Prisma.TransactionClient, who: PrepaidSubject, request: PrepaidOrder): Promise<PrepaidBound | null>;
 }
 
 export type FundingReceipt = PrepaidOrder & {
   version: typeof PREPAID_ADMISSION_VERSION;
+  scope: "single_reservation"; authorizesExecution: false;
   workspaceId: string; reservationId: string; coveredQuantity: string; capFen: string;
   grantId: string; grantVersion: number; priceVersionId: string; priceContentHash: string; reservedAt: string; priceThrough: string;
 };

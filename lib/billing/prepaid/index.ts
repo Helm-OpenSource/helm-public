@@ -4,10 +4,11 @@ import { Prisma, type BillingReservation, type PrismaClient } from "@prisma/clie
 import { heldEnforceFenInTransaction } from "../funds/funds-journal";
 import { billingPeriodKeys, chargeFenForQuantity, SpendGrantRefusal } from "../grants/price-grants";
 import { lockBillingAuthority, ownerOnly } from "../payer/payer-accounts";
+import { reservationCeilings } from "../renewals/windows";
 import { readApprovedBillingPrice } from "../platform/approved-price";
 import {
-  asBillingResult, markUnknownInTransaction, normalizeReserve, quoteInTransaction,
-  releaseInTransaction, settleInTransaction, type ServiceActor,
+  asBillingResult, findReservationForReplay, markUnknownInTransaction, normalizeReserve, quoteInTransaction,
+  releaseInTransaction, reserveStandardInTransaction, settleInTransaction, type ServiceActor,
 } from "../reservations/reservations";
 import {
   bound, order, PREPAID_ADMISSION_VERSION, release, settlement, subject, uncertain,
@@ -15,7 +16,6 @@ import {
   type PrepaidResult, type PrepaidSettlement, type PrepaidSubject, type PrepaidUnknown,
 } from "./contract";
 import { coveredQuantity } from "./coverage";
-import { reserveStandard } from "./standard-reserve";
 
 export { PREPAID_ADMISSION_VERSION } from "./contract";
 export type {
@@ -56,14 +56,10 @@ type Context = Awaited<ReturnType<typeof lockSubject>>;
 async function original(tx: Tx, { who, actor }: Context, req: PrepaidOrder) {
   // Both unique keys belong to a payer. An unrelated order under a later binding must not
   // prevent recovery or resolution of an already funded reservation.
-  const rows = await tx.billingReservation.findMany({
-    where: { payerAccountId: who.payerAccountId, OR: [{ idempotencyKey: req.idempotencyKey }, { operationRef: req.operationRef }] },
-    take: 2,
-  });
-  if (!rows.length) return null;
-  const [row] = rows;
-  if (rows.length !== 1 || row.subjectWorkspaceId !== who.workspaceId || row.payerAccountId !== who.payerAccountId ||
-      row.createdBy !== `SYSTEM:${actor.ref}` || row.operationRef !== req.operationRef || row.idempotencyKey !== req.idempotencyKey ||
+  const row = await findReservationForReplay(tx, who.payerAccountId, req);
+  if (!row) return null;
+  if (row.subjectWorkspaceId !== who.workspaceId || row.payerAccountId !== who.payerAccountId ||
+      row.createdBy !== `SYSTEM:${actor.ref}` ||
       row.billingMode !== "enforce" || row.admission !== "standard" || row.meterUnit !== req.meterUnit ||
       row.billingEventRef !== req.billingEventRef || row.quantity > BigInt(req.quantityLimit)) deny("idempotency_conflict");
   const normalized = normalizeReserve(actor, { ...req, subjectScope: { kind: "workspace", workspaceId: who.workspaceId },
@@ -114,9 +110,17 @@ async function admit(tx: Tx, authority: PrepaidAuthority, context: Context, requ
   const { operationRef, idempotencyKey, meterUnit, billingEventRef, quantityLimit } = request;
   // Only a new hold must check earlier payers too. The owner's membership lock serializes
   // retries across a binding change. Do not return an earlier payer's data to a new payer.
-  const prior = await tx.billingReservation.findFirst({ where: { subjectWorkspaceId: who.workspaceId,
-    OR: [{ operationRef }, { idempotencyKey }] }, select: { id: true } });
+  const prior = await tx.billingReservation.findFirst({ where: { subjectWorkspaceId: who.workspaceId, operationRef },
+    select: { id: true } });
   if (prior) deny("idempotency_conflict");
+  // Include revoked bindings. Probe the unique (payer, key) index per binding instead of
+  // scanning all reservations in the workspace for a key that has never been used.
+  const [duplicate] = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT r.id FROM PayerScopeBinding b STRAIGHT_JOIN BillingReservation r
+      ON r.payerAccountId = b.payerAccountId AND r.idempotencyKey = ${idempotencyKey}
+    WHERE b.scopeKind = 'workspace' AND b.scopeRef = ${who.workspaceId}
+      AND r.subjectWorkspaceId = ${who.workspaceId} LIMIT 1`;
+  if (duplicate) deny("idempotency_conflict");
   if (typeof authority.verifyBound !== "function") deny("bound_unverified");
   const verified = bound.safeParse(await authority.verifyBound(tx, who, request));
   if (!verified.success || verified.data.quantityLimit !== quantityLimit || verified.data.billingEventRef !== billingEventRef ||
@@ -147,24 +151,29 @@ async function admit(tx: Tx, authority: PrepaidAuthority, context: Context, requ
   if (price.priceVersionId !== priceVersionId || price.productId !== grant.productId || !price.effectiveUntil ||
       priceThrough < at || priceThrough >= price.effectiveUntil) deny("price_unverified");
 
-  const { day, month } = billingPeriodKeys(at);
+  const periodKeys = billingPeriodKeys(at);
+  const { day, month } = periodKeys;
+  const limits = await reservationCeilings(tx, { payerRef, grantId, billingEventRef, meterUnit },
+    { at, billingMode: "enforce", periodKeys });
   const buckets = await tx.budgetBucket.findMany({ where: { grantId, billingMode: "enforce",
     OR: [{ periodKind: "day", periodKey: day }, { periodKind: "month", periodKey: month }] } });
-  let budget = grant.perChargeLimitFen;
+  // The successor may have no buckets yet, but earlier windows can already consume its limits.
+  let budget = [limits.perChargeLimitFen, limits.dailyLimitFen, limits.monthlyLimitFen].reduce((a, b) => a < b ? a : b);
   for (const bucket of buckets) {
-    const ceiling = bucket.periodKind === "day" ? grant.dailyLimitFen : grant.monthlyLimitFen;
+    const ceiling = bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen;
     const remaining = ceiling - bucket.settledFen - bucket.reservedFen;
     if (remaining < budget) budget = remaining;
   }
   const quantity = coveredQuantity(price, BigInt(quantityLimit), await cashAvailable(tx, context), budget, coverage);
-  const result = await reserveStandard(tx, actor, { subjectScope, billingEventRef, meterUnit, operationRef, idempotencyKey,
+  const result = await reserveStandardInTransaction(tx, actor, { subjectScope, billingEventRef, meterUnit, operationRef, idempotencyKey,
     payerRef, grantId, priceVersionId, quantity: quantity.toString() });
   const row = await original(tx, context, request);
   if (!row || row.id !== result.reservationId || row.state !== "held" || row.quantity !== quantity ||
       row.priceVersionId !== priceVersionId || row.priceContentHash !== price.priceContentHash ||
       row.grantId !== grantId || row.grantVersion !== grant.version || row.chargeFen !== chargeFenForQuantity(price, quantity) ||
       row.reservedAt > priceThrough || row.dayKey !== day || row.monthKey !== month) deny("reservation_state_conflict");
-  return { status: "admitted", receipt: { ...request, version: PREPAID_ADMISSION_VERSION, workspaceId: who.workspaceId,
+  return { status: "admitted", receipt: { ...request, scope: "single_reservation", authorizesExecution: false,
+    version: PREPAID_ADMISSION_VERSION, workspaceId: who.workspaceId,
     reservationId: row.id, coveredQuantity: row.quantity.toString(), capFen: row.chargeFen.toString(), priceVersionId,
     grantId, grantVersion: row.grantVersion, priceContentHash: row.priceContentHash, reservedAt: row.reservedAt.toISOString(), priceThrough: priceThrough.toISOString() } };
 }

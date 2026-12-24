@@ -12,6 +12,8 @@ import { markUnknown, quote, release, reserve, resolveUnknown, settle } from "..
 import { revokeBinding } from "../payer/payer-accounts";
 import { balanceStatus } from "../balance/balance-status";
 import { changeCreditFacility, proposeCreditFacility } from "../credit/credit-facilities";
+import { postFundsTransactionInTransaction } from "../funds/funds-journal";
+import { admitPrepaid, markPrepaidUnknown, settlePrepaid, type PrepaidAuthority } from "../prepaid";
 import { manageRollout } from "./rollout";
 import { runRenewalCommand } from "./command";
 import { digest, renewalList } from "./renewal";
@@ -298,6 +300,46 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
       expect.objectContaining({ grantId: successor.grantId, settledFen: BigInt(0), reservedFen: BigInt(80) }),
     ]));
     expect(await db.fundsTransaction.count({ where: { payerAccountId: request.payerAccountId } })).toBe(0);
+  });
+
+  it("sizes a prepaid hold at cutover using settled and unknown usage from the prior grant", async () => {
+    const { request } = await setup(cut, "1000");
+    const { payerAccountId, workspaceId } = request;
+    await db.$executeRaw`UPDATE PayerAccount SET billingMode = 'enforce' WHERE id = ${payerAccountId}`;
+    await db.$transaction(tx => postFundsTransactionInTransaction(tx, { payerAccountId, kind: "topup",
+      operationKey: "topup:" + randomUUID(), actor: service, evidenceRef,
+      entries: [{ account: "topup_clearing", direction: "debit", amountFen: BigInt(5000) },
+        { account: "customer_wallet_available", direction: "credit", amountFen: BigInt(5000) }] }));
+    const old = await at(previous(cut)), current = await at(cut);
+    const order = (name: string, units: number) => ({ ...meter, operationRef: "work:" + name,
+      idempotencyKey: "reserve:" + name, quantityLimit: String(units) });
+    const authority = (time: string, coverage: "fixed" | "up_to"): PrepaidAuthority => ({
+      authorize: async () => ({ policy: "personal_prepaid", userId: owner, workspaceId, payerAccountId }),
+      verifyBound: async (_, __, input) => ({ ...meter, productCode, quantityLimit: input.quantityLimit,
+        triggerKind: "user_initiated", quantityScope: "bounded_operation", coverage,
+        priceThrough: new Date(time), unreservedUsage: "none" }),
+    });
+    const before = authority(previous(cut), "fixed");
+    for (const [name, units] of [["paid", 600], ["pending", 200]] as const) {
+      const input = order(name, units);
+      const result = await admitPrepaid(old, before, input);
+      if (result.status !== "admitted") throw new Error(JSON.stringify(result));
+      const close = { ...input, reservationId: result.receipt.reservationId, actionKey: "finish:" + name, evidenceRef };
+      if (name === "paid") {
+        expect(await settlePrepaid(old, before, { ...close, quantityUsed: "600" })).toMatchObject({ state: "settled" });
+      } else {
+        expect(await markPrepaidUnknown(old, before, close)).toMatchObject({ state: "unknown" });
+      }
+    }
+    const successor = await renew(request);
+    const nextOrder = order("incoming", 300);
+    expect(await admitPrepaid(current, authority(cut, "fixed"), nextOrder)).toEqual({ status: "rejected", code: "limit_exceeded" });
+    // 1,000 minus 600 settled and 200 pending leaves 200 fen, or 100 units at the new price.
+    const flexible = authority(cut, "up_to");
+    expect(await admitPrepaid(current, flexible, nextOrder)).toMatchObject({ status: "admitted",
+      receipt: { grantId: successor.grantId, coveredQuantity: "100", capFen: "200", priceVersionId: prices[1].priceVersionId } });
+    expect(await admitPrepaid(current, flexible, nextOrder)).toMatchObject({ status: "recorded", state: "held" });
+    expect(await admitPrepaid(current, flexible, order("over", 1))).toEqual({ status: "rejected", code: "limit_exceeded" });
   });
 
   it("keeps day limits under concurrent admission, partial settlement at the old rate and the original day on release", async () => {

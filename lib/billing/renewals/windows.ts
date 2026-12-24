@@ -120,15 +120,14 @@ export function sharedLimits(chain: GrantWindow[]) {
   return { perChargeLimitFen: min("perChargeLimitFen"), dailyLimitFen: min("dailyLimitFen"), monthlyLimitFen: min("monthlyLimitFen") };
 }
 
-/** Called under PayerAccount FOR UPDATE, after ordinary single-grant validation. Deduct only OTHER
+/** Called under PayerAccount FOR UPDATE, for sizing and final reservation. Deduct only OTHER
  * buckets from each ceiling. The current grant's locked buckets are still updated once, by their original CAS. */
 export async function reservationCeilings(tx: Prisma.TransactionClient, request: Meter & { payerRef: string; grantId: string },
-  admitted: { at: Date; billingMode: "shadow" | "enforce"; periodKeys: BillingPeriodKeys; chargeFen: bigint }) {
+  admitted: { at: Date; billingMode: "shadow" | "enforce"; periodKeys: BillingPeriodKeys }) {
   const rows = await meterWindows(tx, request.payerRef, request);
   const chain = activeLineage(rows, admitted.at);
   if (chain[0].id !== request.grantId) throw new SpendGrantRefusal("grant_not_active");
   const limits = sharedLimits(chain);
-  if (admitted.chargeFen > limits.perChargeLimitFen) throw new SpendGrantRefusal("grant_per_charge_exceeded");
   const otherIds = chain.slice(1).map(row => row.id);
   // Normally a future window has no usage. Include it if the database clock moved back across
   // a cutover. Its own state and future limits do not change the current grant's authority.

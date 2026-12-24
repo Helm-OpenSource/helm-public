@@ -10,12 +10,11 @@ import { billingPeriodKeys, changeSpendGrant, createSpendGrant } from "../grants
 import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import { draftPlatformOperation, reviewPlatformOperation } from "../platform/platform-operations";
 import { readBillingReconciliation } from "../reconciliation";
-import { reserve, settle } from "../reservations/reservations";
+import * as standard from "../reservations/reservations";
 import {
   admitPrepaid, lookupPrepaid, markPrepaidUnknown, releasePrepaid, settlePrepaid,
   type PrepaidAuthority, type PrepaidBound, type PrepaidSubject,
 } from "./index";
-import * as standard from "./standard-reserve";
 
 // Never fall back to the application URL. Check the ephemeral server before writing any fixtures.
 const url = process.env.BILLING_MYSQL_DATABASE_URL;
@@ -118,7 +117,7 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
       expectedVersion: 1, evidenceRef: "consent:on" });
     const who: PrepaidSubject = { policy: "personal_prepaid", userId, workspaceId, payerAccountId };
     const terms: PrepaidBound = { ...meter, productCode: estimate ? id("estimate") : productCode, quantityLimit: "3",
-      triggerKind: "user_initiated", coverage: "fixed", priceThrough: instant(1), unreservedUsage: "none" };
+      triggerKind: "user_initiated", quantityScope: "bounded_operation", coverage: "fixed", priceThrough: instant(1), unreservedUsage: "none" };
     const authority: PrepaidAuthority = { authorize: async () => who, verifyBound: async () => terms };
     return { authority, who, terms, userId, payerAccountId, workspaceId, grantId: grant.id, bindingId };
   }
@@ -144,7 +143,8 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
   it("posts only used quantity, frees the remainder and replays the exact charge once", async () => {
     const { authority, payerAccountId, workspaceId, userId } = await setup(30);
     const receipt = await hold(authority, "first");
-    expect(receipt).toMatchObject({ coveredQuantity: "3", capFen: "30", priceVersionId });
+    expect(receipt).toMatchObject({ scope: "single_reservation", authorizesExecution: false,
+      coveredQuantity: "3", capFen: "30", priceVersionId });
     const command = { ...order("first"), ...close(receipt.reservationId), quantityUsed: "2" };
     const paid = await settlePrepaid(db, authority, command);
     expect(paid).toMatchObject({ status: "recorded", state: "settled", charge: { quantityUsed: "2", chargeFen: "20" } });
@@ -171,7 +171,8 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
       expect(await admitPrepaid(db, invalid, req)).toEqual(reject("prepaid_forbidden"));
     }
     for (const bad of [{ quantityLimit: "2" }, { unreservedUsage: "unknown" }, { unreservedUsage: "pending" },
-      { triggerKind: "scheduled" }, { meterUnit: "page" }, { coverage: "estimate" }, { priceThrough: undefined }]) {
+      { quantityScope: undefined }, { quantityScope: "funding_window" }, { triggerKind: "scheduled" },
+      { meterUnit: "page" }, { coverage: "estimate" }, { priceThrough: undefined }]) {
       const invalid = { ...authority, verifyBound: async () => ({ ...terms, ...bad } as PrepaidBound) };
       expect(await admitPrepaid(db, invalid, req)).toEqual(reject("bound_unverified"));
     }
@@ -222,6 +223,18 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
     await topUp(payerAccountId, 1);
     expect(await hold(authority, "more")).toMatchObject({ capFen: "30" });
     await conserved(payerAccountId, 60);
+  });
+
+  it("keeps the unknown hold in both budgets even when cash covers another full order", async () => {
+    const { authority, grantId, payerAccountId } = await setup(100, [30, 59, 100]);
+    const { reservationId } = await hold(authority, "uncertain");
+    expect(await markPrepaidUnknown(db, authority, { ...order("uncertain"), ...close(reservationId) }))
+      .toMatchObject({ status: "recorded", state: "unknown" });
+    expect(await admitPrepaid(db, authority, order("next"))).toEqual(reject("limit_exceeded"));
+    const buckets = await db.budgetBucket.findMany({ where: { grantId } });
+    expect(buckets.map(b => b.periodKind).sort()).toEqual(["day", "month"]);
+    for (const bucket of buckets) expect(bucket).toMatchObject({ reservedFen: BigInt(30), settledFen: BigInt(0) });
+    await conserved(payerAccountId, 100);
   });
 
   it("serializes competing orders and never returns two admission receipts for the same request", async () => {
@@ -297,10 +310,25 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
     await conserved(payerAccountId, 90);
   });
 
+  it("requires a real transaction and rejects mode or post-delivery overrides before writing", async () => {
+    const { workspaceId, payerAccountId, grantId } = await setup(30);
+    const request = { ...meter, operationRef: "work:invalid", idempotencyKey: "reserve:invalid",
+      subjectScope: { kind: "workspace", workspaceId }, payerRef: payerAccountId, grantId, priceVersionId, quantity: "3" } as const;
+    await expect(standard.reserveStandardInTransaction(db, service, request)).rejects.toMatchObject({ code: "request_invalid" });
+    for (const override of [{ admission: "post_delivery" }, { expectedMode: "shadow" }]) {
+      const invalid = { ...request, ...override };
+      await expect(db.$transaction(tx => standard.reserveStandardInTransaction(tx, service, invalid),
+        { isolationLevel: "ReadCommitted" })).rejects.toMatchObject({ code: "request_invalid" });
+    }
+    expect(await db.billingReservation.count({ where: { payerAccountId } })).toBe(0);
+    expect(await db.budgetBucket.count({ where: { payerAccountId } })).toBe(0);
+    await conserved(payerAccountId, 30);
+  });
+
   it("rolls a completed standard hold and both buckets back if verification fails before commit", async () => {
     const { authority, payerAccountId } = await setup(30);
-    const actual = standard.reserveStandard;
-    const original = vi.spyOn(standard, "reserveStandard").mockImplementationOnce(async (...args) => {
+    const actual = standard.reserveStandardInTransaction;
+    const original = vi.spyOn(standard, "reserveStandardInTransaction").mockImplementationOnce(async (...args) => {
       const row = await actual(...args);
       return { ...row, reservationId: "unexpected" };
     });
@@ -369,17 +397,17 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
     await credit(payerAccountId);
     expect(await admitPrepaid(db, authority, req)).toEqual(reject("credit_not_allowed"));
     await conserved(payerAccountId, 0);
-    const enterprise = await reserve(db, service, { ...meter, operationRef: req.operationRef, idempotencyKey: req.idempotencyKey,
+    const enterprise = await standard.reserve(db, service, { ...meter, operationRef: req.operationRef, idempotencyKey: req.idempotencyKey,
       subjectScope: { kind: "workspace", workspaceId }, payerRef: payerAccountId, grantId, priceVersionId,
       expectedMode: "enforce", admission: "post_delivery", quantity: "11" });
     expect(enterprise).toMatchObject({ ok: false, code: "limit_exceeded" });
-    const delivered = await reserve(db, service, { ...meter, operationRef: req.operationRef, idempotencyKey: req.idempotencyKey,
+    const delivered = await standard.reserve(db, service, { ...meter, operationRef: req.operationRef, idempotencyKey: req.idempotencyKey,
       subjectScope: { kind: "workspace", workspaceId }, payerRef: payerAccountId, grantId, priceVersionId,
       expectedMode: "enforce", admission: "post_delivery", quantity: "3" });
     if (!delivered.ok) throw new Error(delivered.code);
     const cmd = { ...req, ...close(delivered.reservationId), quantityUsed: "3" };
     expect(await settlePrepaid(db, authority, cmd)).toEqual(reject("idempotency_conflict"));
-    expect(await settle(db, service, { ...cmd, idempotencyKey: cmd.actionKey })).toMatchObject({ ok: true, chargeFen: "30" });
+    expect(await standard.settle(db, service, { ...cmd, idempotencyKey: cmd.actionKey })).toMatchObject({ ok: true, chargeFen: "30" });
     expect(await db.fundsTransaction.count({ where: { payerAccountId, kind: "credit_draw" } })).toBe(1);
   });
 
@@ -431,7 +459,8 @@ describe.skipIf(!url)("prepaid admission on isolated MySQL", () => {
     const b = await setup(30, undefined, false, a);
     expect(await admitPrepaid(db, b.authority, req)).toEqual(reject("idempotency_conflict"));
     expect(await admitPrepaid(db, b.authority, { ...req, idempotencyKey: "different-key" })).toEqual(reject("idempotency_conflict"));
-    const enterprise = await reserve(db, service, { ...meter, operationRef: "unrelated", idempotencyKey: req.idempotencyKey,
+    expect(await admitPrepaid(db, b.authority, { ...req, operationRef: "other" })).toEqual(reject("idempotency_conflict"));
+    const enterprise = await standard.reserve(db, service, { ...meter, operationRef: "unrelated", idempotencyKey: req.idempotencyKey,
       subjectScope: { kind: "workspace", workspaceId: a.workspaceId }, payerRef: b.payerAccountId, grantId: b.grantId,
       priceVersionId, expectedMode: "enforce", quantity: "1" });
     expect(enterprise.ok).toBe(true);
