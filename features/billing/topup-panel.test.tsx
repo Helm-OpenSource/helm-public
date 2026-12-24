@@ -92,3 +92,18 @@ it("maps refusals to fixed text and never navigates", async () => {
   await click(button(view, "去支付宝付款"));
   expect(view.querySelector('[role="status"]')?.textContent).toBe("充值暂不可用，请稍后再试或联系管理员。");
 });
+
+it("shows the verified destination and forwards only the opaque target, stopping on an identity change", async () => {
+  const request = vi.fn(async (_url: string, _init: RequestInit) => json({ error: "topup_target_invalid" }, 403));
+  vi.stubGlobal("fetch", request);
+  const view = await render({ suggestedFen: 10_000, target: { organizationName: null, token: "synthetic-target" } });
+  expect(view.textContent).toContain("充值到：个人版");
+  expect(view.textContent).not.toContain("本组织");
+  expect(view.textContent).not.toContain("synthetic-target");
+  await click(button(view, "去支付宝付款"));
+  expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+    provider: "alipay", amountFen: "10000", target: "synthetic-target",
+  });
+  expect(view.textContent).toContain("切换");
+  expect(button(view, "去支付宝付款")).toBeNull();
+});

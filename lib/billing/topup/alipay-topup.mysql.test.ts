@@ -1,9 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { renderToStaticMarkup } from "react-dom/server";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { bindScope, createPayerAccount } from "../payer/payer-accounts";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
+import * as targetPolicy from "./topup-target-policy";
+import { issueTopupTargetUrl } from "./topup-target-link";
+import TopupPage from "@/app/(workspace)/billing/topup/page";
 import { alipayDouble } from "./alipay-gateway-fixture";
 import { createAlipayTopupAdapter, getAlipayTopupConfig } from "./alipay-topup";
 import { grantPlatformFinanceRole } from "../bank-receipts/bank-receipts";
@@ -18,8 +22,11 @@ import { POST as notifyRoute } from "@/app/api/billing/v1/topup-notify/alipay/ro
 // The real notify route runs against the isolated database: only the app's client handle is swapped (never DATABASE_URL).
 const holder = vi.hoisted(() => ({ client: undefined as unknown }));
 vi.mock("@/lib/db", () => ({ get db() { return holder.client; } }));
-const sessionHolder = vi.hoisted(() => ({ session: null as null | { user: { id: string }; workspace: { id: string } } }));
-vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspaceSessionOrNull: async () => sessionHolder.session }));
+const sessionHolder = vi.hoisted(() => ({ session: null as null | {
+  user: { id: string }; workspace: { id: string }; authSessionId?: string; membership?: { role: string };
+} }));
+vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspaceSessionOrNull: async () => sessionHolder.session,
+  getCurrentWorkspaceSession: async () => sessionHolder.session }));
 const url = process.env.BILLING_MYSQL_DATABASE_URL;
 if (process.env.BILLING_MYSQL_REQUIRED === "1" && !url) throw new Error("isolated_billing_database_required");
 
@@ -324,17 +331,295 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
     const payer = await createPayerAccount(a, { actorUserId: admin, workspaceId: ws, kind: "enterprise_contract", contractSubjectRef: "subject-alitop" });
     await bindScope(a, { actorUserId: admin, payerAccountId: payer.id, expectedPayerVersion: 1, scopeKind: "workspace", scopeRef: ws, evidenceRef: "contract:synthetic" });
     await a.$executeRaw`UPDATE PayerAccount SET billingMode = ${mode} WHERE id = ${payer.id}`;
-    return { ws, member };
+    return { ws, member, payerId: payer.id };
   }
   type CreateBody = { error?: string; replayed?: boolean; payUrl: string; order: { id: string; state: string; amountFen: string } };
-  const create = async (ws: string, body: object, key: string | null = `key-${randomUUID()}`, user = admin) => {
-    sessionHolder.session = { user: { id: user }, workspace: { id: ws } };
+  const create = async (ws: string, body: object, key: string | null = `key-${randomUUID()}`, user = admin, authSessionId?: string) => {
+    sessionHolder.session = { user: { id: user }, workspace: { id: ws }, authSessionId };
     const response = await createRoute(new Request("https://helm.invalid/api/billing/v1/topup-orders", { method: "POST",
       body: JSON.stringify(body), headers: { "content-type": "application/json", ...(key ? { "idempotency-key": key } : {}) } }));
     const text = await response.text();
     return { status: response.status, body: (response.headers.get("content-type")?.includes("json") ? JSON.parse(text) : text) as CreateBody };
   };
   const orders = (ws: string) => a.paymentOrder.count({ where: { workspaceId: ws } });
+
+  it("never treats a supplied target as an old request when targeted links are disabled", async () => {
+    const { ws } = await payerWorkspace();
+    await expect(issueTopupTargetUrl(a, { actorUserId: admin, workspaceId: ws })).rejects.toThrow("topup_target_invalid");
+    for (const target of ["invalid", null, "", ["duplicate", "duplicate"]]) {
+      expect(await create(ws, { provider: "alipay", amountFen: "10000", target }))
+        .toEqual({ status: 403, body: { error: "topup_target_invalid" } });
+    }
+    expect(await orders(ws)).toBe(0);
+  });
+
+  it("preserves legacy retries only while the order still points to the current binding", async () => {
+    const { ws, payerId } = await payerWorkspace();
+    const retry = () => create(ws, { provider: "alipay", amountFen: "10000" }, "legacy-refresh");
+    expect((await retry()).status).toBe(201);
+    const binding = await a.payerScopeBinding.findFirstOrThrow({ where: { activeScopeRef: ws } });
+    await revokeBinding(b, { actorUserId: admin, bindingId: binding.id, expectedVersion: binding.version, evidenceRef: "test:revoke" });
+    expect(await retry()).toEqual({ status: 404, body: { error: "payer_unresolved" } });
+    expect(await orders(ws)).toBe(1);
+    const payer = await a.payerAccount.findUniqueOrThrow({ where: { id: payerId } });
+    await bindScope(b, { actorUserId: admin, payerAccountId: payerId, expectedPayerVersion: payer.version,
+      scopeKind: "workspace", scopeRef: ws, evidenceRef: "test:rebind" });
+    expect(await retry()).toEqual({ status: 409, body: { error: "topup_idempotency_conflict" } });
+    expect(await orders(ws)).toBe(1);
+  });
+
+  describe("server-issued top-up targets", () => {
+    const amount = { provider: "alipay", amountFen: "10000" };
+    const denied = { status: 403, body: { error: "topup_target_invalid" } };
+    const actor = (ws: string, user = admin) => ({ workspaceId: ws, actorUserId: user });
+    const issue = async (ws: string, user = admin) => {
+      const url = new URL(await issueTopupTargetUrl(a, actor(ws, user), 1234));
+      expect(url.origin + url.pathname).toBe("https://helm.example.invalid/billing/topup");
+      expect(url.searchParams.get("suggestedFen")).toBe("10000");
+      expect(url.searchParams.get("target")).toMatch(/^v1\.[0-9]{13}\.[A-Za-z0-9_-]{43}$/);
+      return url.searchParams.get("target")!;
+    };
+    // Two existing enterprise fixtures stand in for the two destinations. Only this test supplies the
+    // trusted workspace and payer markers. It does not enable consumer accounts or introduce a registration.
+    async function fixtures() {
+      const org = await payerWorkspace("shadow"), personal = await payerWorkspace("shadow");
+      const markers = new Map([[org.ws, false], [personal.ws, true]]);
+      const payerMarkers = new Map([[org.payerId, false], [personal.payerId, true]]);
+      const policy: Exclude<targetPolicy.TopupTargetPolicy, "legacy"> = {
+        key: randomBytes(32),
+        readOwnership: async (_tx, subject) => {
+          const workspacePersonal = markers.get(subject.workspaceId), payerPersonal = payerMarkers.get(subject.payerAccountId);
+          if (workspacePersonal === undefined || payerPersonal === undefined) return null;
+          if ((workspacePersonal || payerPersonal) && subject.actorUserId !== admin) return null;
+          return { workspacePersonal, payerPersonal };
+        },
+      };
+      const selected = vi.spyOn(targetPolicy, "topupTargetPolicy").mockReturnValue(policy);
+      return { org, personal, markers, payerMarkers, policy, selected };
+    }
+    async function browser(ws: string, user = admin) {
+      const session = await a.authSession.create({ data: { userId: user, activeWorkspaceId: ws,
+        sessionKeyHash: randomUUID(), expiresAt: new Date(Date.now() + 3_600_000) } });
+      return {
+        id: session.id,
+        submit: (target?: unknown, key?: string, extra?: object) =>
+          create(ws, { ...amount, target, ...extra }, key, user, session.id),
+        page: async (target?: string | string[], order?: string) => {
+          sessionHolder.session = { user: { id: user }, workspace: { id: ws }, authSessionId: session.id, membership: { role: "OWNER" } };
+          return renderToStaticMarkup(await TopupPage({ searchParams: Promise.resolve({ target, order, suggestedFen: "1234" }) }));
+        },
+      };
+    }
+    afterEach(() => { vi.restoreAllMocks(); sessionHolder.session = null; });
+
+    async function changeBinding(ws: string, payerId: string) {
+      const previous = await a.payerScopeBinding.findFirstOrThrow({ where: { activeScopeRef: ws } });
+      await revokeBinding(b, { actorUserId: admin, bindingId: previous.id, expectedVersion: previous.version, evidenceRef: "test:unlink" });
+      const payer = await a.payerAccount.findUniqueOrThrow({ where: { id: payerId } });
+      await bindScope(b, { actorUserId: admin, payerAccountId: payer.id, expectedPayerVersion: payer.version,
+        scopeKind: "workspace", scopeRef: ws, evidenceRef: "test:new-binding" });
+    }
+
+    it.each(["org", "personal"] as const)("rejects %s links after binding the other identity's payer", async side => {
+      const { org, personal } = await fixtures();
+      const [source, other] = side === "org" ? [org, personal] : [personal, org];
+      const client = await browser(source.ws), token = await issue(source.ws), key = "target-rebind-001";
+      expect((await client.submit(token, key)).status).toBe(201);
+      await changeBinding(source.ws, other.payerId);
+      expect(await client.page(token)).toContain("切换");
+      expect(await client.submit(token, key)).toEqual(denied);
+      expect(await client.submit(token)).toEqual(denied);
+      await expect(issueTopupTargetUrl(a, actor(source.ws))).rejects.toThrow("topup_target_invalid");
+      expect([await orders(source.ws), await orders(other.ws)]).toEqual([1, 0]);
+    });
+
+    it("rechecks the payer marker even without a binding change", async () => {
+      const { org, payerMarkers } = await fixtures();
+      const client = await browser(org.ws), token = await issue(org.ws), key = "target-ownership-001";
+      expect((await client.submit(token, key)).status).toBe(201);
+      payerMarkers.set(org.payerId, true);
+      expect(await client.page(token)).toContain("切换");
+      expect(await client.submit(token, key)).toEqual(denied);
+      expect(await client.submit(token)).toEqual(denied);
+      payerMarkers.delete(org.payerId);
+      await expect(issueTopupTargetUrl(a, actor(org.ws))).rejects.toThrow("topup_target_invalid");
+      expect(await client.submit(token, key)).toEqual(denied);
+      expect(await orders(org.ws)).toBe(1);
+    });
+
+    it("keeps an authorized shared enterprise payer available", async () => {
+      const { org, markers } = await fixtures(), branch = await payerWorkspace("shadow");
+      markers.set(branch.ws, false);
+      await changeBinding(branch.ws, org.payerId);
+      const client = await browser(branch.ws);
+      const result = await client.submit(await issue(branch.ws));
+      expect(result.status).toBe(201);
+      expect(await a.paymentOrder.findUniqueOrThrow({ where: { id: result.body.order.id } }))
+        .toMatchObject({ payerAccountId: org.payerId, workspaceId: branch.ws });
+    });
+
+    it("distinguishes an organization named like the personal label", async () => {
+      const { org, personal } = await fixtures();
+      await a.workspace.update({ where: { id: org.ws }, data: { name: "个人版" } });
+      const enterprisePage = await (await browser(org.ws)).page(await issue(org.ws));
+      const personalPage = await (await browser(personal.ws)).page(await issue(personal.ws));
+      expect(personalPage).toContain("充值到：<bdi>个人版</bdi>");
+      expect(enterprisePage).toContain("充值到：机构「<bdi>个人版</bdi>」");
+    });
+
+    it("rejects both directions for the same owner, and another authorized person in the same workspace", async () => {
+      const { org, personal } = await fixtures();
+      const enterpriseLink = await issue(org.ws), personalLink = await issue(personal.ws);
+      await expect(issue(org.ws, org.member)).rejects.toThrow("payer_binding_forbidden");
+      await a.membership.updateMany({ where: { workspaceId: org.ws, userId: org.member }, data: { role: "BILLING_ADMIN" } });
+      for (const [client, token] of [
+        [await browser(org.ws), personalLink], [await browser(personal.ws), enterpriseLink],
+        [await browser(org.ws, org.member), enterpriseLink],
+      ] as const) {
+        const page = await client.page(token);
+        expect(page).toContain("切换");
+        expect(page).not.toMatch(/topup-amount|去支付宝付款|充值到|Synthetic topup|个人版/);
+        expect(await client.submit(token)).toEqual(denied);
+      }
+      expect([await orders(org.ws), await orders(personal.ws)]).toEqual([0, 0]);
+    });
+
+    it("displays only the verified label, creates for the bound payer and replays only the same request", async () => {
+      const { org, personal } = await fixtures();
+      for (const [account, label] of [[org, "机构「<bdi>Synthetic topup</bdi>」"], [personal, "<bdi>个人版</bdi>"]] as const) {
+        const client = await browser(account.ws), token = await issue(account.ws);
+        const page = await client.page(token);
+        expect(page).toContain(`充值到：${label}`);
+        expect(page).toContain("去支付宝付款");
+        expect(page).not.toContain(account.payerId);
+        const key = "topup-valid-001";
+        const result = await client.submit(token, key, { workspaceId: "ignored", payerAccountId: "ignored", personal: false });
+        expect(result).toMatchObject({ status: 201, body: { replayed: false } });
+        const row = await a.paymentOrder.findUniqueOrThrow({ where: { id: result.body.order.id } });
+        expect(row).toMatchObject({ workspaceId: account.ws, payerAccountId: account.payerId, createdBy: `USER:${admin}` });
+        expect(result.body.payUrl).not.toContain(token);
+        expect(await client.submit(await issue(account.ws), key))
+          .toMatchObject({ status: 200, body: { replayed: true, order: { id: row.id } } });
+        expect(await client.submit(token, key, { amountFen: "20000" }))
+          .toEqual({ status: 409, body: { error: "topup_idempotency_conflict" } });
+        expect(await client.submit(undefined, key)).toEqual(denied);
+        expect(await client.page(undefined, row.id)).not.toContain("topup-amount");
+        expect(await orders(account.ws)).toBe(1);
+        expect(await a.auditLog.count({ where: { targetId: row.id, actionType: "BILLING_TOPUP_ORDER_CREATED" } })).toBe(1);
+        expect(await a.fundsTransaction.count({ where: { payerAccountId: account.payerId } })).toBe(0);
+      }
+    });
+
+    it.each([
+      { ageMs: -5_001, accepted: false },
+      { ageMs: -5_000, accepted: true },
+      { ageMs: 599_999, accepted: true },
+      { ageMs: 600_000, accepted: false },
+    ])("checks a target aged $ageMs ms on the page, creation and replay", async ({ ageMs, accepted }) => {
+      const { org } = await fixtures();
+      const client = await browser(org.ws), token = await issue(org.ws), key = "target-clock-001";
+      const issuedAt = Number(token.split(".")[1]);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(issuedAt + ageMs);
+      if (accepted) {
+        expect(await client.page(token)).toContain("去支付宝付款");
+        expect((await client.submit(token, key)).status).toBe(201);
+        expect(await client.submit(token, key)).toMatchObject({ status: 200, body: { replayed: true } });
+      } else {
+        expect(await client.page(token)).toContain("失效");
+        expect(await client.submit(token, key)).toEqual(denied);
+        expect(await orders(org.ws)).toBe(0);
+        clock.mockReturnValue(issuedAt);
+        expect((await client.submit(token, key)).status).toBe(201);
+        clock.mockReturnValue(issuedAt + ageMs);
+        expect(await client.submit(token, key)).toEqual(denied);
+      }
+      expect(await orders(org.ws)).toBe(1);
+    });
+
+    it("refuses missing, malformed, expired and invalidated credentials without falling back to legacy", async () => {
+      const { org, markers, policy } = await fixtures();
+      const token = await issue(org.ws), client = await browser(org.ws);
+      const tampered = token.slice(0, -1) + (token.endsWith("a") ? "b" : "a");
+      for (const target of [undefined, "", [token, token], tampered, token + "."]) {
+        expect(await client.page(target)).toContain("切换");
+        expect(await client.submit(target)).toEqual(denied);
+      }
+      for (const target of [null, 1, {}, false]) expect(await client.submit(target)).toEqual(denied);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Number(token.split(".")[1]) + 600_000);
+      expect(await client.submit(token)).toEqual(denied);
+      expect(await client.page(token)).toContain("失效");
+      clock.mockRestore();
+      markers.set(org.ws, true);
+      expect(await client.submit(token)).toEqual(denied);
+      markers.delete(org.ws);
+      await expect(issue(org.ws)).rejects.toThrow("topup_target_invalid");
+      markers.set(org.ws, false);
+      policy.key = randomBytes(32);
+      expect(await client.submit(token)).toEqual(denied);
+      policy.key = null;
+      expect(await client.submit()).toEqual(denied);
+      await expect(issue(org.ws)).rejects.toThrow("topup_target_invalid");
+      expect(await orders(org.ws)).toBe(0);
+    });
+
+    it("rechecks a switched or revoked session and lost authority after the page was opened", async () => {
+      const { org, personal } = await fixtures();
+      const client = await browser(org.ws), token = await issue(org.ws);
+      expect(await client.page(token)).toContain("去支付宝付款");
+      // Hold the route's original session snapshot constant, even after the actual browser session moved.
+      await b.authSession.update({ where: { id: client.id }, data: { activeWorkspaceId: personal.ws } });
+      expect(await client.submit(token)).toEqual(denied);
+      await b.authSession.update({ where: { id: client.id }, data: { activeWorkspaceId: org.ws, revokedAt: new Date() } });
+      expect(await client.submit(token)).toEqual(denied);
+      const fresh = await browser(org.ws);
+      await b.membership.updateMany({ where: { workspaceId: org.ws, userId: admin }, data: { role: "MEMBER" } });
+      expect(await fresh.submit(token)).toEqual({ status: 403, body: { error: "topup_forbidden" } });
+      expect([await orders(org.ws), await orders(personal.ws)]).toEqual([0, 0]);
+    });
+
+    it("refuses expired sessions, disabled payers and expired links before returning an existing order", async () => {
+      const { org } = await fixtures();
+      const token = await issue(org.ws), client = await browser(org.ws), key = "target-retry-001";
+      expect((await client.submit(token, key)).status).toBe(201);
+      await b.authSession.update({ where: { id: client.id }, data: { expiresAt: new Date(0) } });
+      expect(await client.submit(token, key)).toEqual(denied);
+      const fresh = await browser(org.ws);
+      await b.payerAccount.update({ where: { id: org.payerId }, data: { billingMode: "off" } });
+      expect(await fresh.submit(token, key)).toEqual(denied);
+      await b.payerAccount.update({ where: { id: org.payerId }, data: { billingMode: "shadow" } });
+      vi.spyOn(Date, "now").mockReturnValue(Number(token.split(".")[1]) + 600_000);
+      expect(await fresh.submit(token, key)).toEqual(denied);
+      expect(await orders(org.ws)).toBe(1);
+    });
+
+    it("refuses stale targets before replay and conflicts on a fresh link after a rebind, even to the same payer", async () => {
+      const { org, selected, payerMarkers } = await fixtures();
+      const client = await browser(org.ws), key = "topup-binding-001";
+      const initial = await issue(org.ws);
+      expect((await client.submit(initial, key)).status).toBe(201);
+      const other = await createPayerAccount(a, { ...actor(org.ws), kind: "enterprise_contract", contractSubjectRef: "another" });
+      payerMarkers.set(other.id, false);
+      await a.payerAccount.update({ where: { id: other.id }, data: { billingMode: "shadow" } });
+      for (const id of [org.payerId, other.id]) {
+        const old = await issue(org.ws);
+        const binding = await a.payerScopeBinding.findFirstOrThrow({ where: { activeScopeRef: org.ws } });
+        await revokeBinding(b, { actorUserId: admin, bindingId: binding.id, expectedVersion: binding.version, evidenceRef: "proof:synthetic" });
+        expect(await client.submit(old, key)).toEqual(denied);
+        const payer = await a.payerAccount.findUniqueOrThrow({ where: { id } });
+        await bindScope(b, { actorUserId: admin, payerAccountId: id, expectedPayerVersion: payer.version,
+          scopeKind: "workspace", scopeRef: org.ws, evidenceRef: "new:synthetic" });
+        expect(await client.page(old)).toContain("切换");
+        expect(await client.submit(old)).toEqual(denied);
+        expect(await client.submit(old, key)).toEqual(denied);
+        expect(await client.submit(await issue(org.ws), key)).toEqual({ status: 409, body: { error: "topup_idempotency_conflict" } });
+        expect(await orders(org.ws)).toBe(1);
+      }
+      expect((await client.submit(await issue(org.ws))).status).toBe(201);
+      selected.mockReturnValue("legacy");
+      expect(await client.submit(undefined, key)).toEqual({ status: 409, body: { error: "topup_idempotency_conflict" } });
+      expect(await orders(org.ws)).toBe(2);
+    });
+  });
 
   it("creates an order from the session workspace and replays the same Idempotency-Key without a second order", async () => {
     const { ws } = await payerWorkspace();

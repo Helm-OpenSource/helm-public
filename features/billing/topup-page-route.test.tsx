@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // The server page only decides gate, role, availability, prefill and which returned order to show; the panel does the rest.
 const state = vi.hoisted(() => ({ role: "OWNER", gate: true, config: true as boolean }));
 vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("NEXT_NOT_FOUND"); } }));
-vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspaceSession: async () => ({ membership: { role: state.role } }) }));
+vi.mock("@/lib/auth/session", () => ({ getCurrentWorkspaceSession: async () => ({
+  membership: { role: state.role }, user: { id: "user" }, workspace: { id: "workspace" }, authSessionId: "session",
+}) }));
 vi.mock("@/lib/billing/topup/alipay-topup", () => ({ alipayTopupGateOpen: () => state.gate,
   getAlipayTopupConfig: () => (state.config ? {} : null), topupAppOrigin: () => "https://helm.example.invalid" }));
 vi.mock("@/features/billing/topup-panel", () => ({ TopupPanel: () => null }));
@@ -29,6 +31,12 @@ describe("top-up page", () => {
     for (const [role, can] of [["OWNER", true], ["BILLING_ADMIN", true], ["ADMIN", false], ["MEMBER", false]] as const) {
       state.role = role;
       expect((await panelProps()).canTopUp).toBe(can);
+    }
+  });
+
+  it("refuses target-bearing links on legacy deployments, including empty and duplicate parameters", async () => {
+    for (const target of ["", "unverified", ["one", "two"]]) {
+      expect(await panelProps({ target, order: "ord_1" })).toMatchObject({ canTopUp: false, target: null, returnedOrderId: null });
     }
   });
 
