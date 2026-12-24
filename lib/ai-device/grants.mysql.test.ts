@@ -322,7 +322,7 @@ mysql("shared AI grant persistence", () => {
       expect(response.status).toBe(200);
       return response.json() as Promise<Record<string, unknown>>;
     };
-    // The routes read the database clock, so the approval is a current one.
+    // The routes run on live clocks, not on fixture time, so the approval is a current one.
     const approvedAt = new Date();
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
