@@ -1,0 +1,31 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261224090000_billing_renewal_rollout",
+  "summary": {
+    "zh": "新增空的部署确认表。读端未全部确认前，平台拒绝批准新一代消费授权。已有预占和预算不变。",
+    "en": "Create an empty rollout table. New spend grant approvals for successors require all reader confirmations. Existing reservations and budgets stay unchanged."
+  },
+  "ddl": [
+    { "table": "BillingRenewalRollout", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261224_rollback_billing_renewal_rollout.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [
+    {
+      "key": "BILLING_RENEWAL_ROLLOUT_DATABASE_URL",
+      "codeDefault": "unset",
+      "enablePrerequisites": [
+        { "zh": "仅部署控制器持有，限制为读写部署确认表。", "en": "Deployment controller only, scoped to the rollout table." }
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "zh": "迁移后用部署角色登记读端，逐一核实升级和旧进程退出。缺一份确认时审批应拒绝，全部确认后再核对原预算与旧单。",
+      "en": "Register the reader inventory with the deployment role after migration. Verify approval refuses a missing confirmation. After draining all old readers and confirming replacements, verify prior usage and holds."
+    }
+  ]
+}

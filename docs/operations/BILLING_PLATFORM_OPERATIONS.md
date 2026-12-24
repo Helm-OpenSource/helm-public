@@ -8,6 +8,12 @@ public_safety: Public source contract and synthetic test verification only. No d
 
 # Billing platform operations / 平台计费运营操作
 
+> [!WARNING]
+> **换期后不要再撤销旧授权，否则新授权一起停用。**
+> 让旧授权自然到期即可。暂停或撤销任何前序授权，都会让后续各期无法询价和新预占，即使新授权仍显示 `active`。撤销不可恢复。已有预占按原单核验、结算或释放。
+>
+> **Do not revoke the old grant after cutover.** Its window closes automatically. Pausing or revoking any predecessor blocks quotes and new holds on every successor. Revocation is final. Existing holds retain their original terms.
+
 Billing V1 E1a/E1b (Core): migration `20261112120000_billing_platform_operations`, `lib/billing/platform/platform-operations.ts`.
 CLI `npm run billing:platform-ops` (`lib/billing/platform/platform-batch.ts`). Approved prices of a product that already has one also
 have a page and routes behind a default-off gate ([below](#approved-price-page--正式价提交与审批页)); every other operation is CLI only.
@@ -97,10 +103,23 @@ have a page and routes behind a default-off gate ([below](#approved-price-page--
   approval runs the S3-a service steps create (disabled) -> `set_limits` -> `activate` under the `platform_checker` authority (the active
   checker grant is re-checked inside `price-grants.ts`; customer OWNER/BILLING_ADMIN paths are unchanged), each audited in the workspace.
   Refuses `price_version_unavailable`, `grant_limits_zero`, and `grant_active_exists` while the payer still has a disabled, active or
-  paused grant for the product: quote needs exactly one. Changing price means a new version plus revoking the old grant (later step).
+  paused grant for the product. It also refuses overlapping usable intervals across products with the same payer, event and unit.
+- For a price change or an extension, use [spend grant renewal](../../lib/billing/renewals/README.md) before the cutoff.
+  Run `npm run db:migrate` and complete the [reader rollout](../../lib/billing/renewals/README.md#reader-rollout) first.
+  缺少任一读端的部署确认时，禁止批准换新。制单、拒绝及回查仍可使用。
+  Keep the predecessor active. Pausing or revoking it also blocks the switch to enforce and pending estimates.
+  换价或续期须在到期前办理。不要用暂停或撤销旧授权的方式切价。
 - Limits apply in shadow and enforce alike and are checked when the after-the-call meter reserves. A use refused by a limit is **not
   charged (under-billed, never over-charged)** and goes to manual review; size limits from real daily volume. The dry run prints
   `limitUnits` (meter units each limit covers at the referenced price) as the basis.
+
+### 消费授权要提额怎么办 / Raising spend limits
+
+**提额要单独申请。** 换新沿用原预算，单笔、日、月上限分别取当前和全部前序授权中的最低值。只调高新授权，仍可能受旧上限约束。
+
+请将付款账户、各期授权 ID、目标限额和审批依据交给管理该账户的工作区所有者或计费管理员。平台 CLI 没有直接提额命令。已有待审草稿时，先由复核人拒绝，调额后重新制单复核。已有后继时，逐份核对各期限额，不能靠撤销旧授权或重新首授来提额。详见[提额步骤与示例](../../lib/billing/renewals/README.md#以后要提额怎么办)。
+
+Renewal inherits the lowest cap of each kind across the current grant and its predecessors. Request a separate limit change through the governing workspace. The platform CLI cannot raise existing limits. Reject pending drafts and re-draft after adjustment. See [raising spend limits](../../lib/billing/renewals/README.md#raising-spend-limits).
 
 ## Emergency rollback / 一人紧急回退
 
