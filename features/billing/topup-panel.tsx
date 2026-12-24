@@ -11,17 +11,21 @@ const ERROR_TEXT: Record<string, string> = { topup_unavailable: "充值暂不可
   topup_rate_limited: "操作过于频繁，请稍后再试。", topup_billing_off: "本组织的计费账户尚未开通，暂不能充值。",
   topup_amount_out_of_range: "金额超出单笔范围。", topup_amount_not_multiple: "充值金额须为 100 元的整数倍。", payer_unresolved: "本组织尚未绑定计费账户，暂不能充值。" };
 const errorText = (code: unknown) => (typeof code === "string" && ERROR_TEXT[code]) || "操作没有完成，请稍后再试。";
+const TARGET_ERROR = "当前身份与充值目标不符，或链接已失效。请切换到发起充值的身份，重新获取链接。";
 
 /**
  * Billing V1 S2-d3 top-up panel. Alipay: create the order (server signs everything), then open the cashier URL it returns. The
  * WeChat Pay slot is reserved on the same page until its slice lands. After Alipay returns here the order is shown read-only;
  * "刷新状态" asks the server to query Alipay (the only way this page can lead to a credit).
  */
-export function TopupPanel({ canTopUp, alipayAvailable, suggestedFen, returnedOrderId }: { canTopUp: boolean; alipayAvailable: boolean;
+export function TopupPanel({ canTopUp, alipayAvailable, suggestedFen, returnedOrderId, target }: { canTopUp: boolean; alipayAvailable: boolean;
+  target?: { token: string; organizationName: string | null } | null;
   suggestedFen: number | null; returnedOrderId: string | null }) {
   const [amount, setAmount] = useState(suggestedFen === null ? "" : fenToYuanText(suggestedFen));
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const targetRejected = target === null || refused;
   const [order, setOrder] = useState<Order | null>(null);
   const attempt = useRef<{ fen: number; key: string } | null>(null); // one Idempotency-Key per amount: a resubmit replays
   const fen = yuanTextToFen(amount);
@@ -35,14 +39,18 @@ export function TopupPanel({ canTopUp, alipayAvailable, suggestedFen, returnedOr
   }, [returnedOrderId]);
 
   async function payWithAlipay() {
-    if (!amountOk || fen === null) return;
+    if (targetRejected || !amountOk || fen === null) return;
     if (!attempt.current || attempt.current.fen !== fen) attempt.current = { fen, key: crypto.randomUUID() };
     setBusy(true); setMessage("");
     try {
       const response = await fetch("/api/billing/v1/topup-orders", { method: "POST", cache: "no-store",
         headers: { "content-type": "application/json", "idempotency-key": attempt.current.key },
-        body: JSON.stringify({ provider: "alipay", amountFen: String(fen) }) });
+        body: JSON.stringify({ provider: "alipay", amountFen: String(fen), target: target?.token }) });
       const body = await response.json();
+      if (body.error === "topup_target_invalid" || (target && [401, 403].includes(response.status))) {
+        setRefused(true);
+        return;
+      }
       if (response.ok && body.payUrl === null) {
         // The key replayed an order that can no longer be paid (paid, closed or expired): the next click starts a new order.
         attempt.current = null; setMessage("上一笔同金额的订单已不能付款，请再点一次以新建订单。"); return;
@@ -67,13 +75,18 @@ export function TopupPanel({ canTopUp, alipayAvailable, suggestedFen, returnedOr
   return <div className="max-w-xl space-y-6">
     <header className="space-y-1">
       <h1 className="text-xl font-semibold">钱包充值</h1>
-      <p className="text-sm text-muted-foreground">充值进入本组织计费账户。到账以支付宝确认为准，支付完成后回到本页点「刷新状态」即可看到。</p>
+      {target && !targetRejected && <p className="break-words text-lg font-medium">充值到：{target.organizationName === null
+        ? <bdi>个人版</bdi> : <>机构「<bdi>{target.organizationName}</bdi>」</>}</p>}
+      {(!targetRejected || returnedOrderId) && <p className="text-sm text-muted-foreground">
+        {target === undefined && "充值进入本组织计费账户。"}到账以支付宝确认为准，支付完成后回到本页点「刷新状态」即可看到。
+      </p>}
     </header>
     {order && <div className="space-y-2 rounded border p-4" data-testid="topup-order">
       <p>订单金额 {fenToYuanText(Number(order.amountFen))} 元 · {STATE_TEXT[order.state] ?? order.state}</p>
       {order.state !== "paid_verified" && <Button type="button" variant="outline" onClick={refresh} disabled={busy}>刷新状态</Button>}
     </div>}
-    {!canTopUp ? <p>只有本组织的所有者或计费管理员可以充值，请联系他们。</p> : <>
+    {targetRejected ? (!returnedOrderId && <p role="alert">{TARGET_ERROR}</p>)
+      : !canTopUp ? <p>只有本组织的所有者或计费管理员可以充值，请联系他们。</p> : <>
       <div className="space-y-2">
         <label className="block text-sm font-medium" htmlFor="topup-amount">充值金额（元）</label>
         <div className="flex flex-wrap gap-2">{TOPUP_PRESET_FEN.map(preset => <Button key={preset} type="button" variant="outline"
