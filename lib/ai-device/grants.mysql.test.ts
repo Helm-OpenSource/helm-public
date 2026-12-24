@@ -119,6 +119,9 @@ mysql("shared AI grant persistence", () => {
       accessDigest: digestAiDeviceSecret(grant.accessToken),
       refreshDigest: digestAiDeviceSecret(grant.refreshToken),
     });
+    // One activation, one time: the row's update stamp is the claim's own, not a second clock.
+    expect(await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id }, select: { issuedAt: true, updatedAt: true } }))
+      .toEqual({ issuedAt: now, updatedAt: now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject(grant.identity);
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();

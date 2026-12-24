@@ -219,6 +219,91 @@ describe("unified terminal sign-in confirmation page", () => {
     await view.done();
   });
 
+  it("sends a password typed in the field, and forgets it as soon as the choice hides the field", async () => {
+    const view = await render([
+      { status: 200, body: lookup(true) },
+      { status: 200, body: { status: "bound", oneClick: false } },
+    ]);
+    const field = () => view.container.querySelector<HTMLInputElement>("input[type=password]");
+    const skipShared = () => [...view.container.querySelectorAll("label")].filter((label) => label.textContent === "这次不绑定")[0]!.querySelector("input")!;
+    await view.click("核对设备");
+    await view.typeDigits("47");
+    await view.choose("fixture.record.read");
+    await act(async () => setValue(field()!, "FIXTURE_HIDDEN_PLACEHOLDER"));
+    // Only the one-click choice is left: the field goes, and what was typed goes with it.
+    await act(async () => skipShared().click());
+    expect(field()).toBeNull();
+    await view.choose("identity.read");
+    expect(field()!.value).toBe("");
+    expect(view.button("确认登录").disabled).toBe(true);
+    await act(async () => setValue(field()!, "FIXTURE_PASSWORD_PLACEHOLDER"));
+    await view.click("确认登录");
+    expect(view.bodies()[1]).toEqual({
+      workspaceId: "work", userCode: "ABCD-EFGH", action: "bind", pairingId: "pairing-1", matchCode: "47",
+      sharedConnectionId: "shared-1", businessConnectionId: "business-1", password: "FIXTURE_PASSWORD_PLACEHOLDER",
+    });
+    await view.done();
+  });
+
+  it("confirms without a password that was typed before the choice hid the field", async () => {
+    const view = await render([
+      { status: 200, body: lookup(true) },
+      { status: 200, body: { status: "bound", oneClick: false } },
+    ]);
+    await view.click("核对设备");
+    await view.typeDigits("47");
+    await view.choose("fixture.record.read");
+    await act(async () => setValue(view.container.querySelector<HTMLInputElement>("input[type=password]")!, "FIXTURE_HIDDEN_PLACEHOLDER"));
+    await act(async () => [...view.container.querySelectorAll("label")].filter((label) => label.textContent === "这次不绑定")[0]!.querySelector("input")!.click());
+    await view.click("确认登录");
+    expect(view.bodies()[1]).toEqual({
+      workspaceId: "work", userCode: "ABCD-EFGH", action: "bind", pairingId: "pairing-1", matchCode: "47", businessConnectionId: "business-1",
+    });
+    await view.done();
+  });
+
+  it("rejects a sign-in with nothing but its reference, and starts over with an empty code", async () => {
+    const view = await render([
+      { status: 200, body: lookup(false) },
+      { status: 200, body: { status: "cancelled" } },
+    ]);
+    await view.click("核对设备");
+    await view.typeDigits("47");
+    await act(async () => setValue(view.container.querySelector<HTMLInputElement>("input[type=password]")!, "FIXTURE_PASSWORD_PLACEHOLDER"));
+    await view.click("不授权");
+    // Neither the digits nor the password: refusing needs no proof beyond the session.
+    expect(view.bodies()[1]).toEqual({ workspaceId: "work", userCode: "ABCD-EFGH", action: "reject", pairingId: "pairing-1" });
+    expect(view.container.textContent).toContain("已拒绝这次登录。原接入批准没有被撤销。");
+    expect(view.container.textContent).not.toContain("Fixture laptop");
+    expect(view.digits()).toBeNull();
+    expect(view.container.querySelector("input[type=password]")).toBeNull();
+    // The code from the address is spent: another sign-in is typed by hand.
+    expect(view.container.querySelector<HTMLInputElement>("input:not([type]), input[type=text]")?.value).toBe("");
+    expect(view.button("不授权")).toBeUndefined();
+    await view.done();
+  });
+
+  it("keeps the pairing on the page when a rejection fails, says so, and can reject again", async () => {
+    const view = await render([
+      { status: 200, body: lookup(false) },
+      { status: 409, body: { error: { code: "state_conflict" } } },
+      { status: 503, body: { error: { code: "unavailable" } } },
+      { status: 200, body: { status: "cancelled" } },
+    ]);
+    await view.click("核对设备");
+    await view.click("不授权");
+    expect(view.container.textContent).toContain("配对状态已变化。请回到终端重新登录。");
+    expect(view.container.textContent).toContain("Fixture laptop");
+    await view.click("不授权");
+    expect(view.container.textContent).toContain("暂时无法拒绝，请稍后重试。");
+    expect(view.container.textContent).toContain("Fixture laptop");
+    expect(view.container.textContent).not.toContain("已拒绝这次登录");
+    await view.click("不授权");
+    expect(view.bodies().map((body) => body.action)).toEqual(["lookup", "reject", "reject", "reject"]);
+    expect(view.container.textContent).toContain("已拒绝这次登录");
+    await view.done();
+  });
+
   it("clears the digits after a wrong entry and keeps the pairing open for another try", async () => {
     const view = await render([
       { status: 200, body: { ...lookup(false), shared: [] } },

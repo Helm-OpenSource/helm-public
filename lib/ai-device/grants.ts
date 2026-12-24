@@ -104,7 +104,7 @@ export async function claimBoundAiDevicePairInTx(
       WHERE id = ${pair.id} AND status = 'bound' AND version = ${pair.version} AND expiresAt > ${writeTime}`;
     if (paired !== 1) throw new AiDeviceError("state_conflict");
     const activated = await tx.$executeRaw`UPDATE MemberAgentConnection
-      SET status = ${SHARED_ACTIVE}, expiresAt = ${expiresAt}, issuedAt = ${now}, version = version + 1, updatedAt = ${new Date()}
+      SET status = ${SHARED_ACTIVE}, expiresAt = ${expiresAt}, issuedAt = ${now}, version = version + 1, updatedAt = ${now}
       WHERE id = ${connection.id} AND status = ${SHARED_APPROVED} AND resourceType = ${SHARED_BUSINESS_READ_RESOURCE}
         AND version = ${connection.version} AND claimDeadlineAt > ${writeTime}`;
     if (activated !== 1) throw new AiDeviceError("state_conflict");
