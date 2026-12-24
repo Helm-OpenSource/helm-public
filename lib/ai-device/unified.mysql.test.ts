@@ -267,17 +267,19 @@ mysql("unified terminal sign-in", () => {
     // One trusted proxy: each request counts against its own address, not the budget shared by requests without one.
     vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
     try {
-      const p = await read(await pairRoute(terminal("pair", { clientType: "codex", deviceLabel: "Fixture laptop", storageClass })));
+      const p = await read(await pairRoute(terminal("pair", {
+        clientType: "codex", deviceLabel: "Fixture laptop", storageClass, callbackUri: callback, codeChallenge: challenge,
+      })));
       const row = await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { pollDigest: digestUnifiedSecret(p.pollSecret) } });
       expect(row.storageClass).toBe(storageClass ?? null);
       const { pairingId } = await website({ action: "lookup", userCode: p.userCode });
-      await website({
+      const bound = await website({
         action: "bind", userCode: p.userCode, matchCode: p.matchCode, pairingId,
         sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
       });
       const children = await db.aiDevicePairing.findMany({ where: { boundConnectionId: { in: [shared.id, business.id] } } });
       expect(children.map((child) => child.storageClass)).toEqual([storageClass ?? null, storageClass ?? null]);
-      const answer = await read(await claimRoute(terminal("claim", { pollSecret: p.pollSecret })));
+      const answer = await read(await claimRoute(terminal("claim", viaReceipt(p, bound))));
       const day = new Date(row.createdAt.getTime() + 24 * 3600_000).toISOString();
       for (const [family, connection] of [[answer.shared, shared], [answer.business, business]] as const) {
         expect(family).toMatchObject({ status: "claimed", identity: { connectionId: connection.id } });
