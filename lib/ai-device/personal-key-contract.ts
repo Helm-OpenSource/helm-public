@@ -84,6 +84,13 @@ export const personalKeySchemas = {
     }).strict(),
     z.object({ action: z.literal("revoke"), keyId: ref }).strict(),
   ]),
+  // The terminal lists and revokes; it never generates (a key is generated on the website only).
+  terminal: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("list") }).strict(),
+    z.object({ action: z.literal("revoke"), keyId: ref }).strict(),
+  ]),
+  // Only a shared read access credential Core issued authenticates the terminal; never a key or a refresh token.
+  terminalBearer: z.string().regex(/^Bearer haa_[A-Za-z0-9_-]{43}$/u),
 } as const;
 
 export function isPersonalKeyShaped(value: string) {

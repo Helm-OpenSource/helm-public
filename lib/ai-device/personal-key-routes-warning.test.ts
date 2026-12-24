@@ -42,3 +42,21 @@ it("stays quiet with a trusted proxy hop, and while the switch is off", async ()
   expect((await handlePersonalKeyExchangeRequest(exchange())).status).toBe(404);
   expect(warn).not.toHaveBeenCalled();
 });
+
+it("warns from the terminal entry too, whose failed credentials share the same per-source limit", async () => {
+  vi.doMock("./personal-key-terminal", () => ({
+    listPersonalKeysForTerminal: vi.fn().mockResolvedValue({ keys: [] }), revokePersonalKeyForTerminal: vi.fn(),
+  }));
+  vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "0");
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const { handlePersonalKeyTerminalRequest } = await import("./personal-key-routes");
+  const { mintAiDeviceSecret } = await import("./device-contract");
+  const answer = await handlePersonalKeyTerminalRequest(new Request(`${issuer}/api/public-auth/personal-key/terminal`, {
+    method: "POST", body: JSON.stringify({ action: "list" }),
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${mintAiDeviceSecret("access").value}` },
+  }));
+  expect(answer.status).toBe(200);
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(warn.mock.calls[0][1]).toContain("personal_key_source_limit_inactive");
+  vi.doUnmock("./personal-key-terminal");
+});

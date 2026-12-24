@@ -144,8 +144,11 @@ export async function readAiDeviceIdentity(token: string, fixtureTime?: Date): P
   return runWithWriteConflictRetry(jittered(() => db.$transaction((tx) => readAiDeviceIdentityInTransaction(tx, token, fixtureTime), TX)), retries);
 }
 
-// Run once per request in the same Serializable transaction as dependent reads
-// and their audit write so a concurrent revocation is ordered with that work.
+// Run once per request in the caller's transaction. A caller whose work writes
+// (an audit row, a revocation) must run it Serializable so a concurrent
+// revocation is ordered with that work. A caller that only reads may use one
+// Repeatable Read snapshot: the identity and its dependent reads then come
+// from the same snapshot.
 export async function readAiDeviceIdentityInTransaction(
   tx: Prisma.TransactionClient, token: string, fixtureTime?: Date,
 ): Promise<(AiDeviceIdentity & { exp: number }) | null> {
