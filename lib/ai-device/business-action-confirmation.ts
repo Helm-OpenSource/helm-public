@@ -1149,7 +1149,7 @@ async function verifyWebsitePassword(website: WebsiteSession, decision: Decision
   if (decision.kind !== "confirm" || !decision.password) throw new BusinessActionConfirmationError("reauthentication_required");
   try {
     return await verifyDeviceConfirmationPassword({
-      userId: website.userId, authSessionId: website.authSessionId, password: decision.password, now,
+      userId: website.userId, authSessionId: website.authSessionId, password: decision.password, stampSession: true, now,
     });
   } catch (error) {
     if (error instanceof SeatDeviceAuthError

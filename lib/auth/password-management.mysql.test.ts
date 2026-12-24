@@ -19,7 +19,7 @@ import { hashLoginIdentifier } from "./login-rate-limit";
 import { mintSeatDeviceToken } from "@/lib/seat-device/contract";
 import { classifySeatDeviceAccessToken } from "@/lib/seat-device/store-tokens";
 import { registerSeatDeviceRevocationObserver, type SeatDeviceRevocationNotice } from "@/lib/seat-device/revocation-observer";
-import { verifyDeviceConfirmationPassword } from "@/lib/seat-device/store-authorize";
+import { devicePasswordProofMatches, verifyDeviceConfirmationPassword } from "@/lib/seat-device/store-authorize";
 import { isAuthSessionPasswordFresh } from "./session-password-freshness";
 
 const enabled = process.env.PASSWORD_MANAGEMENT_MYSQL_REQUIRED === "1";
@@ -304,7 +304,7 @@ run("transactional password management on MySQL", () => {
   // password re-check only, copied unchanged by rotation, null everywhere else.
   const stampOf = async (id: string) => db.authSession.findUniqueOrThrow({ where: { id }, select: { passwordVerifiedAt: true, passwordSetAt: true } });
   const reverify = (userId: string, authSessionId: string, password = old, now = new Date()) =>
-    verifyDeviceConfirmationPassword({ userId, authSessionId, password, now });
+    verifyDeviceConfirmationPassword({ userId, authSessionId, password, stampSession: true, now });
   it("refuses a password re-check without the website session it stamps, before counting an attempt", async () => {
     const counted = () => db.failedLoginAttempt.count();
     const before = await counted();
@@ -346,12 +346,26 @@ run("transactional password management on MySQL", () => {
     try {
       await within(async () => (await loginTarget()).id);
       await within(async () => {
-        await verifyDeviceConfirmationPassword({ userId: actor.user.id, authSessionId: actor.context.sessionId, password: old });
+        await verifyDeviceConfirmationPassword({ userId: actor.user.id, authSessionId: actor.context.sessionId, password: old, stampSession: true });
         return actor.context.sessionId;
       });
     } finally {
       vi.useRealTimers();
     }
+  });
+  it("a re-check made for something else, such as a price approval, proves the password without stamping the session", async () => {
+    const before = await stampOf(target.context.sessionId);
+    const proof = await verifyDeviceConfirmationPassword({
+      userId: target.user.id, authSessionId: target.context.sessionId, password: old, stampSession: false,
+    });
+    expect(devicePasswordProofMatches(proof, target.user.id, target.user.passwordSetAt, new Date())).toBe(true);
+    expect(await stampOf(target.context.sessionId)).toEqual(before);
+    // The choice is explicit: a caller that does not state it is refused before any attempt is counted.
+    const counted = await db.failedLoginAttempt.count();
+    await expect(verifyDeviceConfirmationPassword({
+      userId: target.user.id, authSessionId: target.context.sessionId, password: "wrong-password-placeholder",
+    } as unknown as Parameters<typeof verifyDeviceConfirmationPassword>[0])).rejects.toBeInstanceOf(TypeError);
+    expect(await db.failedLoginAttempt.count()).toBe(counted);
   });
   it("a successful password re-check stamps only the caller's live password session", async () => {
     const at = new Date(Date.now() - 5000);
