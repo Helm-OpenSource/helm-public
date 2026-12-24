@@ -97,4 +97,45 @@ describe("operator terminal verification page", () => {
     await act(async () => root.unmount());
     container.remove();
   });
+
+  it.each([
+    ["business", "/api/settings/operator-device", "business-approved", "operator_cli"],
+    ["shared", "/api/settings/ai-device", "shared-approved", "codex"],
+  ] as const)("%s family: warns before the password only when the typed code binds a business terminal", async (family, endpoint, id, clientType) => {
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      pairingId: "pairing", clientType, deviceLabel: "Terminal", requestedAt: "2026-12-23T00:00:00.000Z", scopes: ["fixture.read"],
+    }), { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    await act(async () => root.render(<AiDeviceConfirmClient family={family} workspaceId="work" workspaceName="Fixture workspace"
+      approved={[{ id, clientType, label: "Terminal" }]} />));
+    const setValue = (element: HTMLInputElement | HTMLSelectElement, value: string) => {
+      const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value);
+      element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+    };
+    await act(async () => {
+      setValue(container.querySelector("select")!, id);
+      setValue(container.querySelector("input")!, "BCDF-GHJK");
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => { container.querySelector("form")!.requestSubmit(); });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(fetch).toHaveBeenCalledWith(endpoint, expect.objectContaining({ method: "POST" }));
+    const password = container.querySelector('input[type="password"]')!;
+    expect(password).not.toBeNull();
+    const alerts = [...container.querySelectorAll('[role="alert"]')];
+    if (family === "business") {
+      expect(alerts.map((alert) => alert.textContent)).toEqual([
+        "配对码是手动输入的，确认后该终端可以执行业务操作。只有你自己刚在自己的终端上发起时才继续；别人发给你的，请点“不授权”。",
+      ]);
+      expect(alerts[0]!.compareDocumentPosition(password) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    } else {
+      expect(alerts).toEqual([]);
+    }
+    await act(async () => root.unmount());
+    container.remove();
+  });
 });

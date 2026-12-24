@@ -197,7 +197,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql, caio-operator-mysql]
+            member-mail-mysql, caio-operator-mysql, billing-renewal-gate]
     steps:
       - name: Require successful upstream checks
         env:
@@ -239,7 +239,7 @@ jobs:
     needs: [type-check, lint, repo-guards, model-egress-mysql,
             caio-access-gateway-mysql, caio-inference-mysql, caio-context-memory-mysql,
             caio-audit-state-mysql, caio-attention-mysql, caio-goal-ledger-mysql,
-            member-mail-mysql, caio-operator-mysql]
+            member-mail-mysql, caio-operator-mysql, billing-renewal-gate]
     steps:
       - name: Require successful upstream checks
         env:
@@ -632,6 +632,9 @@ jobs:
               "${HELM_CI_MYSQL_USER}" "${app_password}"
             printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
               "${HELM_CI_MYSQL_DATABASE}" "${HELM_CI_MYSQL_USER}"
+            # Exercise the older rollback chain without deleting any renewal history.
+            printf "CREATE DATABASE helm_billing_rollback_ci;\n"
+            printf "GRANT ALL PRIVILEGES ON helm_billing_rollback_ci.* TO '%s'@'%%';\n" "${HELM_CI_MYSQL_USER}"
             printf "CREATE USER 'c4_runtime'@'%%' IDENTIFIED BY '%s';\n" "${c4_password}"
             printf "CREATE USER 'c5_writer'@'%%' IDENTIFIED BY '%s';\n" "${c5_writer_password}"
             printf "CREATE USER 'usage_collector'@'%%' IDENTIFIED BY '%s';\n" "${usage_password}"
@@ -817,15 +820,37 @@ jobs:
           LLM_ENABLED: 'false'
         run: npm run test:billing:mysql
 
-      - name: Revert reconciliation indexes before verifying the inflow-repay rollback refuses on recorded repayments
+      - name: Verify renewal rollback refusal and the earlier billing rollback chain on separate databases
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           MYSQL_PWD="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).password))')"
           export MYSQL_PWD
           q() { docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" mysql --host=127.0.0.1 --protocol=tcp \
             --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
+          rollout=prisma/rollback/20261224_rollback_billing_renewal_rollout.sql
+          applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
+          count="$(q -N -e "$applied")"
+          test "$count" -gt 0
+          if output="$(q <"$rollout" 2>&1)"; then
+            echo "rollback removed the rollout table despite applied renewals" >&2; exit 1
+          fi
+          grep -q 'rollback refused: renewal pending or applied' <<<"$output"
+          test "$(q -N -e "$applied")" = "$count"
+          q -e 'SELECT COUNT(*) FROM BillingRenewalRollout'
+
+          # Use a fresh schema with real repayments and no renewal approvals for the successful DDL path.
+          export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci
+          DATABASE_URL="$(node -e 'const u = new URL(process.env.DATABASE_URL); u.pathname = "/helm_billing_rollback_ci"; process.stdout.write(u.href)')"
+          export DATABASE_URL
+          npm run db:migrate
+          BILLING_MYSQL_DATABASE_URL="$DATABASE_URL" BILLING_MYSQL_REQUIRED=1 LLM_ENABLED=false \
+            BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER" \
+            npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts
+          q <"$rollout"
+          q <"$rollout"
+          test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='BillingRenewalRollout'")" = 0
           state="SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'FundsTransaction' AND COLUMN_NAME = 'kind'; SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN ('FundsAccountProjection', 'CreditFacility') ORDER BY TRIGGER_NAME; SELECT COUNT(*) FROM _prisma_migrations WHERE migration_name = '20261115120000_billing_inflow_repay'"
           before="$(q -e "${state}")" || exit 1
           indexes="SELECT COUNT(DISTINCT INDEX_NAME) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'BillingReservation' AND INDEX_NAME IN ('BillingReservation_workspace_day_time_id_idx', 'BillingReservation_workspace_operation_day_idx')"
@@ -966,6 +991,16 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-device.mysql.test.ts
 
+      - name: Verify unified terminal sign-in against MySQL
+        env:
+          HELM_UNIFIED_LOGIN_MYSQL_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/unified.mysql.test.ts
+
       # Shares this job's MySQL 8.4 service and its already-migrated isolated
       # database rather than provisioning a second one. The suite inherits the
       # same helm_caio_gw_ prefix assertion, so it can never point at a default
@@ -1097,6 +1132,18 @@ jobs:
           test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false lib/ai-device/business-action-memory-read-routes.mysql.test.ts lib/ai-device/business-action-memory-references.mysql.test.ts
+
+      # The shared-read pairing and grant suites otherwise run only in the
+      # member gateway job, which pull requests do not reach. Last in this job,
+      # so their pairings cannot spend a request budget a later suite expects.
+      - name: Verify shared AI device pairing and grants against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false \
+            lib/ai-device/pairing.mysql.test.ts lib/ai-device/grants.mysql.test.ts
 
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
@@ -2145,6 +2192,102 @@ jobs:
           name: browser-regression-results
           path: test-results/
           retention-days: 7
+
+  # Always run, including unlabelled PRs. The migration and both releases share only this empty MySQL service.
+  billing-renewal-upgrade:
+    name: Billing Renewal Upgrade MySQL
+    outputs:
+      verified: ${{ steps.upgrade.outputs.verified }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: helm_renewal_upgrade_test
+        ports: ['127.0.0.1:3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    env:
+      HELM_CI_MYSQL_DATABASE: helm_renewal_upgrade_test
+      HELM_CI_MYSQL_USER: helm_renewal_upgrade_test
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Mint an isolated least-privilege MySQL credential
+        env:
+          HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          app_password="$(openssl rand -hex 24)"
+          root_password="$(openssl rand -hex 24)"
+          echo "::add-mask::${app_password}"
+          echo "::add-mask::${root_password}"
+          bootstrap_sql="$(mktemp)"
+          chmod 600 "${bootstrap_sql}"
+          {
+            printf "CREATE USER IF NOT EXISTS '%s'@'%%' IDENTIFIED BY '%s';\n" \
+              "${HELM_CI_MYSQL_USER}" "${app_password}"
+            printf "GRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+              "${HELM_CI_MYSQL_DATABASE}" "${HELM_CI_MYSQL_USER}"
+            # Same ephemeral-container exception as the jobs above: migrations
+            # create triggers, which binary logging refuses without SUPER.
+            printf "SET GLOBAL log_bin_trust_function_creators = 1;\n"
+            printf "ALTER USER IF EXISTS 'root'@'%%' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY '%s';\n" \
+              "${root_password}"
+            printf "FLUSH PRIVILEGES;\n"
+          } >"${bootstrap_sql}"
+          docker exec -i "${HELM_CI_MYSQL_CONTAINER}" \
+            mysql --host=127.0.0.1 --protocol=tcp --user=root --batch \
+            <"${bootstrap_sql}"
+          rm -f "${bootstrap_sql}"
+          credential="${HELM_CI_MYSQL_USER}:${app_password}"
+          url="mysql://${credential}@127.0.0.1:3306/${HELM_CI_MYSQL_DATABASE}"
+          [[ "${url}" != *$'\n'* && "${url}" != *$'\r'* ]] || exit 1
+          {
+            printf 'DATABASE_URL=%s\n' "${url}"
+          } >>"${GITHUB_ENV}"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run db:generate
+      - name: Upgrade an actual pre-renewal database and verify its original usage
+        id: upgrade
+        env:
+          BILLING_MYSQL_CI_CONTAINER: ${{ job.services.mysql.id }}
+          BILLING_RENEWAL_UPGRADE_DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          result="$(mktemp)"
+          trap 'rm -f "$result"' EXIT
+          npm run test:billing:upgrade | tee "$result"
+          grep -Fxq 'renewal-upgrade: PASS 08c28bba964472edf6e0c84e4eae148bd527cb50' "$result"
+          echo "verified=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
+
+  billing-renewal-gate:
+    name: Billing Renewal Upgrade
+    needs: [billing-renewal-upgrade]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require an executed upgrade for this revision
+        env:
+          RESULT: ${{ needs.billing-renewal-upgrade.result }}
+          VERIFIED: ${{ needs.billing-renewal-upgrade.outputs.verified }}
+        run: |
+          set -euo pipefail
+          test "$RESULT" = success
+          test -n "$VERIFIED"
+          test "$VERIFIED" = "$GITHUB_SHA"
 
   password-management:
     name: Password Management

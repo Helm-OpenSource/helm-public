@@ -1,5 +1,7 @@
 import { MembershipStatus, Prisma, WorkspaceRole } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { POST as claimRoute } from "@/app/api/public-auth/ai-device/claim/route";
+import { POST as pairRoute } from "@/app/api/public-auth/ai-device/pair/route";
 import { db } from "@/lib/db";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { decideMemberAgentConnection, listMyCapabilityCatalog, requestMemberAgentConnection, revokeMemberAgentConnection } from "@/lib/member-mcp/connection-service";
@@ -7,7 +9,7 @@ import {
   claimAiDevice, readAiDeviceIdentity, readAiDeviceIdentityInTransaction, refreshAiDevice, revokeAiDevice,
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import { AI_DEVICE_POLL_INTERVAL, AI_DEVICE_STORAGE_CLASSES, digestAiDeviceSecret, mintAiDeviceSecret, type AiDeviceStorageClass } from "./device-contract";
 import { CALL_QC_READOUT_SCOPE, DISPATCH_HEALTH_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { claimBusinessAccessToken, databaseNow, enableBusinessActionChannel } from "./business-action.mysql-test-fixtures";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
@@ -59,7 +61,7 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"]) {
+  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"], storageClass?: AiDeviceStorageClass) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
       resourceType: "shared_business_read", scopeIds, now,
@@ -67,19 +69,23 @@ mysql("shared AI grant persistence", () => {
     await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
     const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
     const pair = await requestAiDevicePairing({
-      clientType: "codex", source: `198.18.${++fixtureNetwork}.42`, deviceLabel: "Managed test device", now,
+      clientType: "codex", source: `198.18.${++fixtureNetwork}.42`, deviceLabel: "Managed test device", now, storageClass,
     });
+    await markBound(pair.pollSecret, connection);
+    return { pair, connection };
+  }
+
+  // Isolate the grants store. A separate website test must exercise the real
+  // subject/session/password binding gate before any production claim.
+  async function markBound(pollSecret: string, connection: { id: string; version: number }) {
     const generations = {
       passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: actor.userId } })).passwordSetAt,
       membershipJoinedAt: (await db.membership.findUniqueOrThrow({ where: { id: membershipId } })).joinedAt,
     };
-    // Isolate the grants store. A separate website test must exercise the real
-    // subject/session/password binding gate before any production claim.
-    await db.aiDevicePairing.update({
-      where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) },
+    return db.aiDevicePairing.update({
+      where: { pollDigest: digestAiDeviceSecret(pollSecret) },
       data: { status: "bound", boundConnectionId: connection.id, boundVersion: connection.version, codeDigest: null, ...generations },
     });
-    return { pair, connection };
   }
 
   it("projects only the current member's approval without issuing a grant", async () => {
@@ -119,6 +125,9 @@ mysql("shared AI grant persistence", () => {
       accessDigest: digestAiDeviceSecret(grant.accessToken),
       refreshDigest: digestAiDeviceSecret(grant.refreshToken),
     });
+    // One activation, one time: the row's update stamp is the claim's own, not a second clock.
+    expect(await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id }, select: { issuedAt: true, updatedAt: true } }))
+      .toEqual({ issuedAt: now, updatedAt: now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toMatchObject(grant.identity);
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now });
     expect(await readAiDeviceIdentity(grant.accessToken, now)).toBeNull();
@@ -253,6 +262,88 @@ mysql("shared AI grant persistence", () => {
       await revokeAiDevice(rotated.refreshToken, cutoff);
     } finally {
       await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
+    }
+  });
+
+  it("caps a pairing declared as Linux file storage at 24 hours from pairing, which no refresh extends", async () => {
+    const DAY_MS = 24 * 3600 * 1000;
+    const plain = await requestBoundFixture();
+    const plainClaim = await claimAiDevice(plain.pair.pollSecret, now);
+    if (plainClaim.status !== "claimed") throw new Error("Missing fixture credential");
+    // Undeclared: the existing 30 days, and no new field in the answer.
+    expect(plainClaim).not.toHaveProperty("storageClass");
+    expect(plainClaim).not.toHaveProperty("refreshExpiresAt");
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: plain.connection.id } })).expiresAt.getTime())
+      .toBe(now.getTime() + 30 * DAY_MS);
+    await revokeAiDevice(plainClaim.refreshToken, now);
+
+    const filed = await requestBoundFixture(undefined, "linux-file");
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(filed.pair.pollSecret) } })).storageClass)
+      .toBe("linux-file");
+    // Claimed later than pairing: the cap still counts from pairing.
+    const claimed = await claimAiDevice(filed.pair.pollSecret, new Date(now.getTime() + 60_000));
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    const end = new Date(now.getTime() + DAY_MS);
+    expect(claimed).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: end.toISOString(), expiresIn: 900 });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: filed.connection.id } })).expiresAt.getTime()).toBe(end.getTime());
+    let refresh = claimed.refreshToken;
+    for (const offset of [3600_000, DAY_MS - 900_000]) {
+      const rotated = await refreshAiDevice(refresh, new Date(now.getTime() + offset));
+      if (!rotated) throw new Error("Missing refresh result");
+      refresh = rotated.refreshToken;
+    }
+    const lastSecond = await refreshAiDevice(refresh, new Date(end.getTime() - 1000));
+    expect(lastSecond?.expiresIn).toBe(1);
+    if (!lastSecond) throw new Error("Missing refresh result");
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: filed.connection.id } })).expiresAt.getTime()).toBe(end.getTime());
+    expect(await readAiDeviceIdentity(lastSecond.accessToken, end)).toBeNull();
+    expect(await refreshAiDevice(lastSecond.refreshToken, end)).toBeNull();
+    expect(await refreshAiDevice(lastSecond.refreshToken, new Date(end.getTime() + 1000))).toBeNull();
+    await revokeAiDevice(lastSecond.refreshToken, end);
+  });
+
+  it("stores a declared Secret Service class at the shared pairing entry and caps its grant at 24 hours from pairing", async () => {
+    const declared = await requestBoundFixture(undefined, "linux-secret-service");
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(declared.pair.pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    const claimed = await claimAiDevice(declared.pair.pollSecret, new Date(now.getTime() + 60_000));
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    const end = new Date(now.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: declared.connection.id } })).expiresAt).toEqual(end);
+    await revokeAiDevice(claimed.refreshToken, now);
+  });
+
+  it.each([...AI_DEVICE_STORAGE_CLASSES, undefined])("carries a declared class (%s) from the pairing route to the row and back in the claim route's answer", async (storageClass) => {
+    const send = async (route: (request: Request) => Promise<Response>, operation: string, body: unknown) => {
+      const response = await route(new Request(`${issuer}/api/public-auth/ai-device/${operation}`, {
+        method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": `198.18.${++fixtureNetwork}.42` }, body: JSON.stringify(body),
+      }));
+      expect(response.status).toBe(200);
+      return response.json() as Promise<Record<string, unknown>>;
+    };
+    // The routes run on live clocks, not on fixture time, so the approval is a current one.
+    const approvedAt = new Date();
+    const requested = await requestMemberAgentConnection({
+      workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
+      resourceType: "shared_business_read", scopeIds: ["identity.read"], now: approvedAt,
+    });
+    await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now: approvedAt });
+    const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
+    // One trusted proxy: each request counts against its own address, not the budget shared by requests without one.
+    vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
+    try {
+      const { pollSecret } = await send(pairRoute, "pair", { clientType: "codex", deviceLabel: "Managed test device", storageClass }) as { pollSecret: string };
+      const stored = await markBound(pollSecret, connection);
+      expect(stored.storageClass).toBe(storageClass ?? null);
+      const answer = await send(claimRoute, "claim", { pollSecret });
+      expect(answer).toMatchObject({ status: "claimed", identity: { connectionId: connection.id } });
+      const end = new Date(stored.createdAt.getTime() + (storageClass ? 1 : 30) * 24 * 3600_000);
+      expect([answer.storageClass, answer.refreshExpiresAt]).toEqual(storageClass ? [storageClass, end.toISOString()] : [undefined, undefined]);
+      expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    } finally {
+      vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "");
+      await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor, now: new Date() });
     }
   });
 

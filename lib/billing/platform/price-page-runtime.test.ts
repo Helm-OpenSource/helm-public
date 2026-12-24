@@ -68,7 +68,7 @@ describe("approved-price page reauthentication", () => {
     state.verify.mockResolvedValue({ proof: true });
     expect(await pricePageReauthenticator(session, "synthetic-pass", () => {})()).toBe("verified");
     expect(state.verify).toHaveBeenCalledTimes(1);
-    expect(state.verify).toHaveBeenCalledWith({ userId: "u-checker", password: "synthetic-pass" });
+    expect(state.verify).toHaveBeenCalledWith({ userId: "u-checker", authSessionId: "as-1", password: "synthetic-pass", stampSession: false });
     expect(state.matches).toHaveBeenCalledWith({ proof: true }, "u-checker", state.passwordSetAt, expect.any(Date));
     state.matches.mockReturnValue(false);
     expect(await pricePageReauthenticator(session, "synthetic-pass", () => {})()).toBe("reauthentication_required");

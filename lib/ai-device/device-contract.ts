@@ -10,6 +10,24 @@ export const AI_DEVICE_ACCESS_TTL = 900;
 export const AI_DEVICE_ABSOLUTE_TTL = 30 * 86400;
 export const AI_DEVICE_MAX_ACTIVE_PER_MEMBER = 3;
 
+// Where a terminal keeps its refresh credential, declared when it pairs. On
+// Linux (a plain file, or the desktop Secret Service when the deployment opts
+// in) Core caps that grant's absolute lifetime at 24 hours from pairing;
+// refreshes never extend it. The value is Core's own, never taken from the request.
+export const AI_DEVICE_STORAGE_CLASSES = ["linux-file", "linux-secret-service"] as const;
+export type AiDeviceStorageClass = (typeof AI_DEVICE_STORAGE_CLASSES)[number];
+export const AI_DEVICE_LINUX_FILE_TTL = 24 * 3600;
+
+// The latest absolute end a grant may have for its declared storage, in epoch
+// milliseconds. Unbounded only when nothing was declared: a stored value this
+// code does not know is still a declaration and gets the 24-hour cap.
+const isStorageClass = (value: string | null): value is AiDeviceStorageClass =>
+  (AI_DEVICE_STORAGE_CLASSES as readonly (string | null)[]).includes(value);
+
+export function storageClassNotAfter(storageClass: string | null, pairedAt: Date) {
+  return storageClass === null ? Number.POSITIVE_INFINITY : pairedAt.getTime() + AI_DEVICE_LINUX_FILE_TTL * 1000;
+}
+
 // Separate opaque credential families; none is accepted by D1 or member MCP.
 const prefix = { poll: "hap_", access: "haa_", refresh: "har_" } as const;
 type Kind = keyof typeof prefix;
@@ -21,6 +39,7 @@ export const aiDeviceSchemas = {
   pair: z.object({
     clientType: z.enum(MEMBER_MCP_CLIENT_TYPES),
     deviceLabel: z.string().min(2).max(80),
+    storageClass: z.enum(AI_DEVICE_STORAGE_CLASSES).optional(),
   }).strict(),
   claim: poll,
   cancel: poll,
@@ -53,13 +72,21 @@ export type AiDeviceIdentity = {
   destinationPolicyRef: string;
 };
 
+// Returned only to a terminal that declared its storage: the grant's absolute
+// end, so it can check Core applied the cap before keeping the credential.
+export type AiDeviceStorageAnswer = { storageClass?: AiDeviceStorageClass; refreshExpiresAt?: string };
+
 export type AiDeviceGrantAnswer = {
   status: "claimed";
   accessToken: string;
   refreshToken: string;
   expiresIn: number;
   identity: AiDeviceIdentity;
-};
+} & AiDeviceStorageAnswer;
+
+export function storageAnswer(storageClass: string | null, expiresAt: Date): AiDeviceStorageAnswer {
+  return isStorageClass(storageClass) ? { storageClass, refreshExpiresAt: expiresAt.toISOString() } : {};
+}
 
 export function readAiDeviceConfig(env: Readonly<Record<string, string | undefined>> = process.env) {
   if (env.HELM_MEMBER_MCP_ENABLED !== "true" || env.HELM_SHARED_AI_DEVICE_ENABLED !== "true") return null;

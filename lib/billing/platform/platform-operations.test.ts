@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import type { Prisma } from "@prisma/client";
+import { describe, expect, it, vi } from "vitest";
+import { readApprovedBillingPrice } from "./approved-price";
 import { parseOperationList, parsePlatformBatchArgs } from "./platform-batch";
 import { normalizePlatformOperation, type PlatformOperationRequest } from "./platform-operations";
 
@@ -45,7 +47,11 @@ describe("price and grant normalization (E1b)", () => {
     expect(normalized.contentHash).not.toBe(planning.contentHash);
     const parse = (fields: object) => parseOperationList(list({ evidenceRef: RULING, entries: [{ ...approved, ...fields }] }));
     expect(parse({}).entries).toEqual([approved]);
+    expect(parse({ effectiveUntil: null }).entries).toEqual([{ ...approved, effectiveUntil: null }]); // Historical list
+    expect(parse({ effectiveUntil: "2030-01-01T00:00:00.001Z" }).entries).toHaveLength(1);
     for (const bad of [{ approvalRef: "" }, { approvalRef: undefined }, { priceLabel: [approved.priceLabel] },
+      { effectiveUntil: undefined }, { effectiveUntil: approved.effectiveFrom }, { effectiveUntil: "2029-12-31T23:59:59.999Z" },
+      { effectiveUntil: "2030-02-30T00:00:00.000Z" },
       { priceLabel: null }, { priceLabel: undefined }, { priceLabel: "__proto__" }, { reviewedByUserId: "checker" }]) {
       expect(() => parse(bad)).toThrow("platform_operation_input_invalid");
     }
@@ -71,6 +77,24 @@ describe("price and grant normalization (E1b)", () => {
     expect(normalizePlatformOperation(RULING, grant(1)).operationKey).not.toBe(normalizePlatformOperation(RULING, grant(2)).operationKey);
     expect(() => normalizePlatformOperation(RULING, grant(0))).toThrow("platform_operation_input_invalid");
     expect(() => normalizePlatformOperation(RULING, grant(1, "-1"))).toThrow("platform_operation_input_invalid");
+  });
+});
+
+describe("approved price lookup", () => {
+  it("checks event and unit syntax before any query, including on a catalog miss", async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    const client = { $queryRaw: query } as unknown as Prisma.TransactionClient;
+    const input = { productCode: "synthetic.parse", at: new Date(), quantity: BigInt(1),
+      billingEventRef: "A.:/-_" + "1".repeat(185), meterUnit: "a" + "_2".repeat(15) + "b" };
+    for (const billingEventRef of [undefined, null, 1, ["event"], "", ":event", "event name", input.billingEventRef + "x"]) {
+      await expect(readApprovedBillingPrice(client, { ...input, billingEventRef } as typeof input)).rejects.toThrow("price_input_invalid");
+    }
+    for (const meterUnit of [undefined, null, 1, ["page"], "", "Page", "1page", "a-b", input.meterUnit + "x"]) {
+      await expect(readApprovedBillingPrice(client, { ...input, meterUnit } as typeof input)).rejects.toThrow("price_input_invalid");
+    }
+    expect(query).not.toHaveBeenCalled();
+    await expect(readApprovedBillingPrice(client, input)).rejects.toThrow("price_version_not_effective");
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });
 

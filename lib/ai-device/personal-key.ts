@@ -172,8 +172,9 @@ export async function generatePersonalKey(input: GenerateInput) {
   await loadSession(db, input, confirmTime, true);
   // The gateway must be able to introspect what the key will be exchanged for.
   if (!readAiDeviceIntrospectionCredential()) throw new PersonalKeyError("unavailable", 1);
-  const proof = await verifyDeviceConfirmationPassword({ userId: input.userId, password: input.password, now: confirmTime })
-    .catch(fromSeatSecurity);
+  const proof = await verifyDeviceConfirmationPassword({
+    userId: input.userId, authSessionId: input.authSessionId, password: input.password, now: confirmTime, stampSession: false,
+  }).catch(fromSeatSecurity);
   const minted = mintPersonalKey();
   const row = await runWithWriteConflictRetry(() => db.$transaction(async (tx) => {
     const now = await aiDeviceNow(tx, input.now);

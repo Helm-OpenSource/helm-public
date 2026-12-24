@@ -80,7 +80,9 @@ async function answer(request: Request, resolveSession: () => Promise<SeatDevice
     // Session type, switches and workspace first: only then is the password
     // judged (and a wrong one counted).
     await assertSeatDeviceApprovalPreconditions({ ...member, expectedWorkspaceId: body.workspaceId });
-    passwordProof = await verifySeatDeviceApprovalPassword({ userId: session.userId, password: body.password });
+    passwordProof = await verifySeatDeviceApprovalPassword({
+      userId: session.userId, authSessionId: session.authSessionId, password: body.password,
+    });
   }
   const decided = await decideSeatDeviceAuthorization({
     ...member,

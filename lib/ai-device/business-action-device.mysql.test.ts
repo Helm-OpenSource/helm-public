@@ -37,7 +37,7 @@ import { handleBusinessActionDeviceRequest } from "./business-action-routes";
 import { digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
 import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
-import { requestAiDevicePairing } from "./pairing";
+import { cancelAiDevicePairing, requestAiDevicePairing } from "./pairing";
 import { handleBusinessActionWebsiteRequest } from "./website-routes";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -46,6 +46,9 @@ const mysql = databaseUrl ? describe.sequential : describe.skip;
 // judge the website session against the database clock.
 const now = new Date();
 const at = (seconds: number) => new Date(now.getTime() + seconds * 1000);
+// Default limits: 7 days absolute, 24 hours idle.
+const SESSION = 7 * 86400;
+const IDLE = 86400;
 const issuer = "https://issuer.example.test";
 const audience = "https://site.example.test/business-actions";
 const suffix = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
@@ -150,7 +153,7 @@ mysql("business action device pairing and claim", () => {
     }
   });
 
-  it("binds in a fresh password session and claims one 900-second credential inside a 12-hour session", async () => {
+  it("binds in a fresh password session and claims one 900-second credential inside a 7-day session", async () => {
     const connection = await approved();
     const pair = await pairAt(now);
     const session = await passwordSession("bind");
@@ -189,7 +192,7 @@ mysql("business action device pairing and claim", () => {
     const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
     expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).toMatchObject({
       audience, accessDigest: digestAiDeviceSecret(claimed.accessToken), refreshDigest: digestAiDeviceSecret(claimed.refreshToken),
-      expiresAt: new Date(pairing.createdAt.getTime() + 12 * 3600_000), accessExpiresAt: at(6 + 900),
+      expiresAt: new Date(pairing.createdAt.getTime() + SESSION * 1000), accessExpiresAt: at(6 + 900),
     });
     const audits = await db.auditLog.findMany({ where: { targetId: connection.id }, orderBy: { createdAt: "asc" }, select: { actionType: true } });
     expect(audits.map((entry) => entry.actionType)).toEqual(expect.arrayContaining(["BUSINESS_ACTION_DEVICE_BOUND", "BUSINESS_ACTION_DEVICE_CLAIMED"]));
@@ -229,6 +232,84 @@ mysql("business action device pairing and claim", () => {
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
+  it("takes the Secret Service class at its own pairing entry and caps the session at 24 hours", async () => {
+    const routed = await handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.241.7" },
+      body: JSON.stringify({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "linux-secret-service" }),
+    }));
+    expect(routed.status).toBe(200);
+    const { pollSecret } = await routed.json() as { pollSecret: string };
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    await cancelAiDevicePairing(pollSecret);
+
+    const connection = await approved();
+    const pair = await bound(connection, now, (when: Date) => requestBusinessActionPairing({
+      deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, storageClass: "linux-secret-service", now: when,
+    }));
+    const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
+    if (claimed.status !== "claimed") throw new Error(`Missing declared session: ${claimed.status}`);
+    const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
+    const end = new Date(pairing.createdAt.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    await revokeBusinessActionDevice(claimed.refreshToken, at(8));
+  });
+
+  it("takes a declared storage class at its own pairing entry, applies the 24-hour cap and records the class in the claim audit", async () => {
+    const pairRoute = (body: unknown) => handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.240.7" }, body: JSON.stringify(body),
+    }));
+    expect((await pairRoute({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "keychain" })).status).toBe(400);
+    const routed = await pairRoute({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "linux-file" });
+    expect(routed.status).toBe(200);
+    const { pollSecret } = await routed.json() as { pollSecret: string };
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } })).storageClass).toBe("linux-file");
+    await cancelAiDevicePairing(pollSecret);
+
+    const connection = await approved();
+    const declared = (when: Date) => requestBusinessActionPairing({
+      deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, storageClass: "linux-file", now: when,
+    });
+    const pair = await bound(connection, now, declared);
+    const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
+    if (claimed.status !== "claimed") throw new Error(`Missing declared session: ${claimed.status}`);
+    const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
+    // Both limits hold and the earlier wins: the configured 7-day session is cut to the store's 24 hours.
+    const end = new Date(pairing.createdAt.getTime() + Math.min(SESSION, 24 * 3600) * 1000);
+    expect(end).toEqual(new Date(pairing.createdAt.getTime() + 24 * 3600_000));
+    expect(claimed).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    // A configured session shorter than 24 hours wins over the store's cap.
+    await revokeBusinessActionDevice(claimed.refreshToken, at(8));
+    vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "7200");
+    vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "900");
+    try {
+      const short = await bound(connection, at(9), declared);
+      const shortClaim = await claimBusinessActionDevice(short.pollSecret, at(15));
+      if (shortClaim.status !== "claimed") throw new Error(`Missing short session: ${shortClaim.status}`);
+      const shortPairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(short.pollSecret) } });
+      expect(shortClaim).toMatchObject({
+        storageClass: "linux-file", refreshExpiresAt: new Date(shortPairing.createdAt.getTime() + 7200_000).toISOString(),
+      });
+      await revokeBusinessActionDevice(shortClaim.refreshToken, at(16));
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "");
+    }
+    const audit = async () => JSON.parse((await db.auditLog.findFirstOrThrow({
+      where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_CLAIMED" }, orderBy: { createdAt: "desc" },
+    })).payload ?? "{}");
+    expect(await audit()).toMatchObject({ storageClass: "linux-file" });
+    // Without a declaration nothing changes: no new answer fields, no class in the audit.
+    const plain = await claimBusinessActionDevice((await bound(connection, at(20))).pollSecret, at(26));
+    if (plain.status !== "claimed") throw new Error(`Missing plain session: ${plain.status}`);
+    expect(plain).not.toHaveProperty("storageClass");
+    expect(plain).not.toHaveProperty("refreshExpiresAt");
+    expect(await audit()).not.toHaveProperty("storageClass");
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
   it("pairs again after the session ends without a new approval, and the ended session's credentials are gone", async () => {
     const connection = await approved();
     const first = await claimBusinessActionDevice((await bound(connection)).pollSecret, now);
@@ -237,7 +318,8 @@ mysql("business action device pairing and claim", () => {
     expect(await outcome(claimBusinessActionDevice(busy.pollSecret, at(61)))).toBe("state_conflict");
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).accessDigest)
       .toBe(digestAiDeviceSecret(first.accessToken));
-    const later = at(12 * 3600 + 60);
+    // Never refreshed since its issue, the first session has ended once idle for the idle limit.
+    const later = at(IDLE + 60);
     const second = await claimBusinessActionDevice((await bound(connection, later)).pollSecret, new Date(later.getTime() + 1000));
     if (second.status !== "claimed") throw new Error(`Missing second session: ${second.status}`);
     const grants = await db.aiDeviceGrant.findMany({ where: { connectionId: connection.id } });
@@ -380,6 +462,67 @@ mysql("business action device pairing and claim", () => {
     for (const id of ids) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: member, now });
   });
 
+  it("ends a session idle for 24 hours: no refresh, not listed as live, and a new pairing replaces it", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const issuedAt = (await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).issuedAt;
+    const since = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    const kept = await refreshBusinessActionDevice(first.refreshToken, since(IDLE - 60));
+    if (!kept) throw new Error("A refresh inside the idle limit must rotate");
+    expect(await readLiveBusinessSessions([connection.id], since(IDLE - 60 + IDLE - 1))).toEqual({ [connection.id]: expect.any(String) });
+    // Idle for the whole limit since that refresh: ended, though the absolute limit is days away.
+    expect(await readLiveBusinessSessions([connection.id], since(IDLE - 60 + IDLE))).toEqual({});
+    expect(await refreshBusinessActionDevice(kept.refreshToken, since(IDLE - 60 + IDLE))).toBeNull();
+    expect(await claimBusinessActionDevice((await bound(connection, since(IDLE - 60 + IDLE))).pollSecret,
+      since(IDLE - 60 + IDLE + 1))).toMatchObject({ status: "claimed" });
+    // Ending a session by idleness keeps the approval.
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("action_approved");
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("leaves the read-only family without an idle limit: it still refreshes after a day unused", async () => {
+    const shared = await approved("shared_business_read");
+    const theirs = await claimAiDevice((await bound(shared, now, sharedPairAt)).pollSecret, now);
+    if (theirs.status !== "claimed") throw new Error(`Missing read-only fixture session: ${theirs.status}`);
+    expect(await refreshAiDevice(theirs.refreshToken, at(IDLE + 60))).toMatchObject({ status: "claimed" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: shared.id, actor: member, now });
+  });
+
+  it("applies a shortened absolute limit to sessions already issued, at refresh, classification and on the settings list", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    // Issued 2,000 seconds ago and refreshed 30 seconds ago; the expiry written at the claim is days away.
+    await db.aiDeviceGrant.update({ where: { connectionId: connection.id }, data: { issuedAt: at(-2000), lastRefreshAt: at(-30) } });
+    const grant = await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } });
+    expect(grant.expiresAt.getTime()).toBeGreaterThan(at(SESSION - 3600).getTime());
+    vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "1800");
+    vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "900");
+    try {
+      expect(await classify(first.accessToken, at(0))).toEqual({ ok: false, code: "token_expired" });
+      expect(await refreshBusinessActionDevice(first.refreshToken, at(0))).toBeNull();
+      expect(await readLiveBusinessSessions([connection.id], at(0))).toEqual({});
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "");
+    }
+    // Under the default limits the same session stands, and the list shows its idle cut-off.
+    expect(await readLiveBusinessSessions([connection.id], at(0))).toEqual({ [connection.id]: at(-30 + IDLE).toISOString() });
+    expect(await classify(first.accessToken, at(0))).toMatchObject({ ok: true, connectionId: connection.id });
+    expect(await refreshBusinessActionDevice(first.refreshToken, at(0))).toMatchObject({ status: "claimed" });
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("still treats a replayed refresh credential as theft after the session ended by idleness", async () => {
+    const connection = await approved();
+    const first = await claimed(connection);
+    const issuedAt = (await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).issuedAt;
+    const since = (seconds: number) => new Date(issuedAt.getTime() + seconds * 1000);
+    if (!(await refreshBusinessActionDevice(first.refreshToken, since(60)))) throw new Error("Missing rotation");
+    expect(await refreshBusinessActionDevice(first.refreshToken, since(60 + IDLE))).toBeNull();
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).revokedAt).toEqual(since(60 + IDLE));
+    expect((await db.memberAgentConnection.findUniqueOrThrow({ where: { id: connection.id } })).status).toBe("revoked");
+  });
+
   it("rotates refresh credentials inside the session and treats a replayed one as theft", async () => {
     const connection = await approved();
     const first = await claimed(connection);
@@ -391,11 +534,18 @@ mysql("business action device pairing and claim", () => {
     expect(await classify(first.accessToken, at(61))).toEqual({ ok: false, code: "token_invalid" });
     expect(await classify(second.accessToken, at(61))).toMatchObject({ ok: true, expiresAt: at(960) });
     expect(await outcome(refreshBusinessActionDevice(second.refreshToken, at(65)))).toBe("rate_limited");
-    const sessionEnd = 12 * 3600;
-    const late = await refreshBusinessActionDevice(second.refreshToken, at(sessionEnd - 100));
+    const sessionEnd = SESSION;
+    // Kept active by a refresh every 20 hours, the session still ends at its absolute limit.
+    let current = second;
+    for (let t = 20 * 3600; t < sessionEnd - 100; t += 20 * 3600) {
+      const next = await refreshBusinessActionDevice(current.refreshToken, at(t));
+      if (!next) throw new Error(`Missing rotation at ${t}`);
+      current = next;
+    }
+    const late = await refreshBusinessActionDevice(current.refreshToken, at(sessionEnd - 100));
     if (!late) throw new Error("Missing late rotation");
     expect(late).toMatchObject({ status: "claimed", expiresIn: 100 });
-    // The 12-hour session is absolute: nothing outlives it.
+    // The 7-day session is absolute: nothing outlives it.
     expect(await classify(late.accessToken, at(sessionEnd))).toEqual({ ok: false, code: "token_expired" });
     expect(await refreshBusinessActionDevice(late.refreshToken, at(sessionEnd))).toBeNull();
 
@@ -490,7 +640,7 @@ mysql("business action device pairing and claim", () => {
     const connection = await approved();
     const shared = await approved("shared_business_read");
     const session = await claimed(connection);
-    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(12 * 3600).toISOString() });
+    expect(await readLiveBusinessSessions([connection.id, shared.id], at(10))).toEqual({ [connection.id]: at(IDLE).toISOString() });
     const bystanderUser = await db.user.create({ data: { name: "Fixture bystander", email: `business-bystander-${suffix}@example.test` } });
     await db.membership.create({ data: { workspaceId, userId: bystanderUser.id, status: MembershipStatus.ACTIVE, role: WorkspaceRole.OPERATOR } });
     const bystander: MemberMcpActor = { userId: bystanderUser.id, name: bystanderUser.name, role: WorkspaceRole.OPERATOR, membershipActive: true };
@@ -571,13 +721,14 @@ mysql("business action device pairing and claim", () => {
     // The settings list can still have a connection ID looked up before revocation.
     expect(await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: gone.id } })).toMatchObject({ revokedAt: null });
     expect(await readLiveBusinessSessions([live.id, gone.id], at(120))).toEqual({
-      [live.id]: at(100 + 12 * 3600).toISOString(),
+      // The idle cut-off comes before the absolute limit.
+      [live.id]: at(100 + IDLE).toISOString(),
     });
 
     for (const actor of [member, approver]) {
       await signedIn(actor);
       const body = await atClock(at(200), async () => (await settingsRoute.GET()).json());
-      expect(body.businessSessions[live.id]).toBe(at(100 + 12 * 3600).toISOString());
+      expect(body.businessSessions[live.id]).toBe(at(100 + IDLE).toISOString());
       expect(body.businessSessions).not.toHaveProperty(gone.id);
     }
     vi.stubEnv("HELM_BUSINESS_ACTION_ENABLED", "false");
@@ -631,7 +782,7 @@ mysql("business action device pairing and claim", () => {
     expect(await claimBusinessActionDevice((await bound(connection, at(60))).pollSecret, at(60))).toEqual({ status: "expired" });
     const renewed = await approved("business_action", at(60));
 
-    // A session invalidated by a password change does not hold the approval for the rest of its 12 hours.
+    // A session invalidated by a password change does not hold the approval until the session would have ended.
     const beforeReset = await claimed(renewed, at(60));
     expect(await classify(beforeReset.accessToken, at(61))).toMatchObject({ ok: true });
     const session = await passwordSession("password-change");
