@@ -59,14 +59,21 @@ export type BillingPriceRow = { id: string; productId: string; version: number; 
   meterUnit: string; unitPriceFenNumerator: bigint; unitPriceDenominator: bigint; effectiveFrom: Date; effectiveUntil: Date | null;
   contentHash: string };
 
+/** The catalog and approved-price lookup use the same event and unit syntax. */
+export function assertPriceMeter(input: { billingEventRef: string; meterUnit: string }) {
+  reference(input.billingEventRef, "price_input_invalid");
+  if (typeof input.meterUnit !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(input.meterUnit)) refuse("price_input_invalid");
+}
+
 /** Pure validation and content hash; the same (product, version) replays only with this exact content. */
 export function normalizePriceVersion(input: PublishPriceVersionInput) {
   if (!input || typeof input !== "object" || input.actor?.type !== "SYSTEM") refuse("price_input_invalid");
   reference(input.actor.ref, "price_input_invalid");
   if (typeof input.productCode !== "string" || !/^[a-z][a-z0-9_.-]{0,63}$/.test(input.productCode)) refuse("price_input_invalid");
   if (!Number.isSafeInteger(input.version) || input.version < 1 || input.version > 2147483647) refuse("price_input_invalid");
-  for (const value of [input.billingEventRef, input.acceptanceRef, input.approvalRef]) reference(value, "price_input_invalid");
-  if (typeof input.meterUnit !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(input.meterUnit)) refuse("price_input_invalid");
+  assertPriceMeter(input);
+  reference(input.acceptanceRef, "price_input_invalid");
+  reference(input.approvalRef, "price_input_invalid");
   if (input.scopeKind !== "workspace" && input.scopeKind !== "consumer_principal") refuse("price_input_invalid");
   if (input.priceLabel !== undefined && input.priceLabel !== "planning_estimate_not_a_quote" &&
       input.priceLabel !== "approved_billing_price") refuse("price_input_invalid");

@@ -121,6 +121,11 @@ export function normalizePlatformOperation(evidenceRef: unknown, request: Platfo
   return { evidenceRef, request: canonical, operationKey: `pbo:${canonical.kind}:${key}`,
     contentHash: sha256({ v: 1, evidenceRef, ...canonical }) };
 }
+// Check only new drafts and approvals. Historical lists must still normalize to their original key and digest.
+export function isOpenEndedApprovedPrice(request: PlatformOperationRequest) {
+  return request.kind === "price_publish" && request.priceLabel === "approved_billing_price" && request.effectiveUntil === null;
+}
+
 const isEnforce = (request: PlatformOperationRequest) => request.kind === "billing_mode" && request.toMode === "enforce";
 /** A replay of an applied mode or limit step must not report success once the payer has moved on (e.g. a second rollback). */
 async function staleStep(tx: Prisma.TransactionClient, request: PlatformOperationRequest) {
@@ -184,6 +189,7 @@ export async function draftPlatformOperation(client: PrismaClient, input: DraftP
       return { operation: existing, replayed: true };
     }
     const { request } = op;
+    if (isOpenEndedApprovedPrice(request)) refuse("platform_operation_input_invalid");
     // A price is platform-wide: its operation is filed under the reserved workspace and checks no customer workspace.
     const workspaceId = request.kind === "price_publish" ? reservedWorkspaceId : request.workspaceId;
     let payerAccountId: string | null = null;
@@ -236,6 +242,7 @@ export async function reviewPlatformOperation(client: PrismaClient, input: Revie
     }
     if (row.state !== "drafted") refuse("platform_operation_not_pending");
     if (row.draftedByUserId === input.actorUserId) refuse("platform_operation_self_review_forbidden");
+    if (approve && isOpenEndedApprovedPrice(op.request)) refuse("platform_operation_input_invalid");
     // Bind the approved price id before appending. Both records and the audit commit or roll back together.
     const approvedPrice = approve && op.request.kind === "price_publish" && op.request.priceLabel === "approved_billing_price"
       ? op.request : null;
