@@ -12,7 +12,7 @@ import {
 } from "@/lib/seat-device/store-authorize";
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
-import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, readBusinessActionConfig } from "./business-action-contract";
+import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, businessSessionEnd, readBusinessActionConfig } from "./business-action-contract";
 import { businessActionStandingColumns, classifyBusinessActionAccessToken, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
@@ -398,18 +398,21 @@ async function connectionStanding(
   const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface && !isInternal(surface) ? surface.externalMemberSurface : undefined);
   const grant = standing && await tx.aiDeviceGrant.findUnique({
     where: { connectionId: actor.connectionId },
-    select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true,
+    select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true, issuedAt: true, lastRefreshAt: true,
       passwordSetAt: true, membershipJoinedAt: true, accessDigest: true, accessExpiresAt: true },
   });
+  // The session ends at today's absolute or idle limit, whichever is first.
+  const sessionEnd = grant ? businessSessionEnd(grant, config) : null;
   if (!connection || !standing?.identity.scopes.includes(actor.capability) || !grant || (grantId && grant.id !== grantId)
-    || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now
+    || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt
+    || !sessionEnd || sessionEnd <= now
     || (accessDigest && (grant.accessDigest !== accessDigest || grant.accessExpiresAt <= now))) {
     throw new BusinessActionConfirmationError("not_found");
   }
   if (!sameGenerations(grant, standing.generations)) throw new BusinessActionConfirmationError("reauthentication_required");
   return {
     grantId: grant.id, deviceLabel: connection.deviceLabel, passwordSetAt: standing.generations.passwordSetAt,
-    authorizationExpiresAt: new Date(Math.min(standing.notAfter, grant.expiresAt.getTime(),
+    authorizationExpiresAt: new Date(Math.min(standing.notAfter, sessionEnd.getTime(),
       accessDigest ? grant.accessExpiresAt.getTime() : Infinity)),
   };
 }
@@ -1083,7 +1086,7 @@ async function decideWebsiteConfirmation(
     throw new BusinessActionConfirmationError("not_found");
   requireState(preview, "pending", previewedAt);
   const verifiedAt = decision.kind === "confirm" && preview.reauth ? await aiDeviceNow(db) : null;
-  const proof = verifiedAt ? await verifyWebsitePassword(website.userId, decision, verifiedAt) : null;
+  const proof = verifiedAt ? await verifyWebsitePassword(website, decision, verifiedAt) : null;
   const decide = async (tx: Prisma.TransactionClient) => {
     if (surface?.websiteQualification) {
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
@@ -1142,10 +1145,12 @@ async function decideWebsiteConfirmation(
   return runWithWriteConflictRetry(() => host ? host.transaction(decide) : db.$transaction(decide, TX));
 }
 
-async function verifyWebsitePassword(userId: string, decision: Decision, now: Date) {
+async function verifyWebsitePassword(website: WebsiteSession, decision: Decision, now: Date) {
   if (decision.kind !== "confirm" || !decision.password) throw new BusinessActionConfirmationError("reauthentication_required");
   try {
-    return await verifyDeviceConfirmationPassword({ userId, password: decision.password, now });
+    return await verifyDeviceConfirmationPassword({
+      userId: website.userId, authSessionId: website.authSessionId, password: decision.password, now,
+    });
   } catch (error) {
     if (error instanceof SeatDeviceAuthError
       && (error.code === "password_invalid" || error.code === "rate_limited" || error.code === "reauthentication_required")) {

@@ -124,9 +124,10 @@ describeMysql("seat device authorization (request, decide, cancel) on MySQL", ()
   const request = (now: Date, source: string | null = freshSource(), generatePairingCode?: () => string) =>
     requestSeatDeviceAuthorization({ ...device, source, now, generatePairingCode });
 
-  // A real proof: the member's password verified at `verifiedAt`.
+  // A real proof: the member's password verified at `verifiedAt`. These cases judge the proof itself, so the
+  // session stamp it also writes goes to an id no row has (the stamp has its own cases in password-management).
   const proofAt = (who: Member, verifiedAt: Date) =>
-    verifySeatDeviceApprovalPassword({ userId: who.userId, password: PASSWORD, now: verifiedAt });
+    verifySeatDeviceApprovalPassword({ userId: who.userId, authSessionId: "synthetic-no-session", password: PASSWORD, now: verifiedAt });
 
   // By default the password was verified 30 seconds before `now`.
   async function decide(

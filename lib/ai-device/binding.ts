@@ -33,7 +33,7 @@ export type PairingFamily = {
   audit: { bound: string; rejected: string; boundSummary: string; rejectedSummary: string };
 };
 
-const SHARED_READ: PairingFamily = {
+export const SHARED_READ: PairingFamily = {
   config: readAiDeviceConfig,
   async approved(tx, row, audience, now) {
     if (row.status !== SHARED_APPROVED || !row.claimDeadlineAt || row.claimDeadlineAt <= now) return null;
@@ -76,7 +76,7 @@ async function loadPasswordSession(tx: Prisma.TransactionClient, input: BindingI
   return session;
 }
 
-async function loadApprovedConnection(tx: Prisma.TransactionClient, family: PairingFamily, input: BindingInput, audience: string, now: Date) {
+export async function loadApprovedConnection(tx: Prisma.TransactionClient, family: PairingFamily, input: BindingInput, audience: string, now: Date) {
   const row = await tx.memberAgentConnection.findFirst({
     where: { id: input.connectionId, userId: input.userId, workspaceId: input.workspaceId },
   });
@@ -85,7 +85,7 @@ async function loadApprovedConnection(tx: Prisma.TransactionClient, family: Pair
   return { row, ...standing };
 }
 
-function fromSeatSecurity(error: unknown): never {
+export function fromSeatSecurity(error: unknown): never {
   if (error instanceof SeatDeviceAuthError) {
     if (error.code === "rate_limited") throw new AiDeviceError("rate_limited", error.retryAfterSeconds ?? 1);
     if (error.code === "password_invalid") throw new AiDeviceError("password_invalid");
@@ -145,7 +145,7 @@ export async function decideDevicePairing(
   await loadPasswordSession(db, input, confirmTime);
   if (decision.kind === "bind" && !family.bindReady()) throw new AiDeviceError("unavailable", 1);
   const proof = decision.kind === "bind" ? await verifyDeviceConfirmationPassword({
-    userId: input.userId, password: decision.password, now: confirmTime,
+    userId: input.userId, authSessionId: input.authSessionId, password: decision.password, now: confirmTime,
   }).catch(fromSeatSecurity) : null;
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
   const digest = hashSeatDevicePairingCode(input.userCode);

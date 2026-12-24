@@ -177,6 +177,11 @@ describe("input normalizers", () => {
     expect(normalizeDeviceLabel("  办公室   MacBook ")).toBe("办公室 MacBook");
     expect(normalizeDeviceLabel("x")).toBeNull();
     expect(normalizeDeviceLabel("a\u0007b")).toBeNull();
+    // Invisible and direction-changing marks: zero-width, bidi embeddings, overrides and isolates.
+    for (const mark of ["\u200b", "\u200d", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u2060", "\u061c", "\u0085"]) {
+      expect(normalizeDeviceLabel(`Office${mark}laptop`)).toBeNull();
+    }
+    expect(normalizeDeviceLabel("办公室 Mac-mini (2)")).toBe("办公室 Mac-mini (2)");
     expect(normalizeDeviceLabel("a".repeat(81))).toBeNull();
   });
 

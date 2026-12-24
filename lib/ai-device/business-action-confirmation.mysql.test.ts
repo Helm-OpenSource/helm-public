@@ -480,6 +480,15 @@ mysql("business action confirmations against MySQL", () => {
     } finally {
       await db.aiDeviceGrant.update({ where, data: { revokedAt: null } });
     }
+    // A session unused past its idle limit has ended, though its written expiry is still ahead.
+    const times = await db.aiDeviceGrant.findUniqueOrThrow({ where, select: { issuedAt: true, lastRefreshAt: true } });
+    const idleSince = new Date(revokedAt.getTime() - 86_460_000);
+    await db.aiDeviceGrant.update({ where, data: { issuedAt: idleSince, lastRefreshAt: idleSince } });
+    try {
+      await expect(consume(ref, intent)).rejects.toMatchObject({ code: "not_found" });
+    } finally {
+      await db.aiDeviceGrant.update({ where, data: times });
+    }
     const workspace = await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } });
     await db.workspace.update({ where: { id: workspace.id }, data: { featureFlagsJson: "{}" } });
     try {
@@ -654,7 +663,7 @@ mysql("business action confirmations against MySQL", () => {
     for (let attempt = 0; attempt < 8; attempt++) {
       await expect(confirm(ref, "wrong")).rejects.toMatchObject({ code: "password_invalid" });
     }
-    await expect(verifyDeviceConfirmationPassword({ userId: actor.userId, password })).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(verifyDeviceConfirmationPassword({ userId: actor.userId, authSessionId: website.authSessionId, password })).rejects.toMatchObject({ code: "rate_limited" });
     await expect(confirm(ref, password)).rejects.toMatchObject({ code: "rate_limited" });
     expect(await readBusinessActionConfirmation(actor, ref)).toMatchObject({ state: "pending" });
   });
