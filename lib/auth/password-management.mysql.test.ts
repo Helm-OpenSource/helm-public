@@ -330,6 +330,29 @@ run("transactional password management on MySQL", () => {
     expect(stamp.passwordVerifiedAt!.getTime()).toBeGreaterThanOrEqual(before - 1);
     expect(stamp.passwordVerifiedAt!.getTime()).toBeLessThanOrEqual(Date.now() + 1);
   });
+  it("password login and a re-check without a given time stamp on the database clock, whatever the server clock says", async () => {
+    const dbNow = async () => (await db.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`)[0].now.getTime();
+    const within = async (run: () => Promise<string>) => {
+      const before = await dbNow();
+      const id = await run();
+      const after = await dbNow();
+      const stamped = (await stampOf(id)).passwordVerifiedAt!.getTime();
+      expect(stamped).toBeGreaterThanOrEqual(before);
+      expect(stamped).toBeLessThanOrEqual(after);
+    };
+    // The application server runs 30 minutes behind the database; the freshness window is judged on the database clock.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() - 30 * 60_000));
+    try {
+      await within(async () => (await loginTarget()).id);
+      await within(async () => {
+        await verifyDeviceConfirmationPassword({ userId: actor.user.id, authSessionId: actor.context.sessionId, password: old });
+        return actor.context.sessionId;
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("a successful password re-check stamps only the caller's live password session", async () => {
     const at = new Date(Date.now() - 5000);
     await reverify(target.user.id, target.context.sessionId, old, at);

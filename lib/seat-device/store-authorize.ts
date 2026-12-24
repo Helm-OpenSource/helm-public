@@ -801,9 +801,11 @@ export async function verifySeatDeviceApprovalPassword(input: {
 // Shared password confirmation primitive. Callers independently require a
 // password-backed session and validate the proof against its current subject.
 // A match also stamps the caller's session (authSessionId, required so no
-// re-check goes unrecorded) with the same time and password generation as the
-// proof. Only a live PASSWORD session of this user is stamped; a session ended
-// in between keeps its old stamp, which can only be stricter.
+// re-check goes unrecorded) with the password generation of the proof, at the
+// caller's time when it passes one (callers pass the database clock), else on
+// the database clock, which is what the stamp is later judged against. Only a
+// live PASSWORD session of this user is stamped; a session ended in between
+// keeps its old stamp, which can only be stricter.
 export async function verifyDeviceConfirmationPassword(input: {
   userId: string;
   authSessionId: string;
@@ -830,12 +832,13 @@ export async function verifyDeviceConfirmationPassword(input: {
     return false;
   }, TX), "rate_limited", isCodeEntryConflict);
   if (!accepted) throw new SeatDeviceAuthError("password_invalid");
+  const stampedAt = input.now ?? await databaseClock();
   await db.authSession.updateMany({
     where: {
       id: input.authSessionId, userId: input.userId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
-      revokedAt: null, expiresAt: { gt: now },
+      revokedAt: null, expiresAt: { gt: stampedAt },
     },
-    data: { passwordVerifiedAt: now, passwordSetAt: user.passwordSetAt },
+    data: { passwordVerifiedAt: stampedAt, passwordSetAt: user.passwordSetAt },
   });
   const proof = Object.freeze({}) as SeatDevicePasswordProof;
   issuedPasswordProofs.set(proof, { userId: input.userId, passwordSetAt: user.passwordSetAt?.getTime() ?? null, verifiedAt: now.getTime() });
@@ -1039,4 +1042,10 @@ async function assertDeviceCap(tx: Prisma.TransactionClient, member: MemberConte
   if (counted.length >= SEAT_DEVICE_MAX_ACTIVE_PER_MEMBER || live.length >= SEAT_DEVICE_MAX_ACTIVE_TOTAL_PER_MEMBER) {
     throw new SeatDeviceAuthError("too_many_devices");
   }
+}
+
+async function databaseClock() {
+  const [clock] = await db.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+  if (!(clock?.now instanceof Date) || !Number.isFinite(clock.now.getTime())) throw new SeatDeviceAuthError("reauthentication_required");
+  return clock.now;
 }

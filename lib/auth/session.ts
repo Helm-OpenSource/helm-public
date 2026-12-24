@@ -1225,8 +1225,9 @@ export async function createSession(input: {
   const authSession = input.expectedPasswordHash === undefined ? await create(db) : await db.$transaction(async tx => {
     const current = await tx.user.findUnique({ where: { id: input.userId }, select: { passwordHash: true, passwordSetAt: true } });
     if (!current || current.passwordHash !== input.expectedPasswordHash) throw new Error("Credential changed; sign in again");
+    // The stamp is judged later against the database clock, so it is written on that clock too.
     const stamp = input.providerType === AUTH_SESSION_PROVIDER_TYPES.PASSWORD
-      ? { verifiedAt: createdAt, passwordSetAt: current.passwordSetAt } : undefined;
+      ? { verifiedAt: await databaseClock(tx), passwordSetAt: current.passwordSetAt } : undefined;
     return create(tx, stamp);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 5000, timeout: 15000 });
 
@@ -1469,4 +1470,10 @@ export async function revokeWorkspaceAuthSessionsByScope(input: {
   }
 
   return { ok: true as const, revokedCount };
+}
+
+async function databaseClock(client: Prisma.TransactionClient) {
+  const [clock] = await client.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+  if (!(clock?.now instanceof Date) || !Number.isFinite(clock.now.getTime())) throw new Error("Database clock unavailable");
+  return clock.now;
 }
