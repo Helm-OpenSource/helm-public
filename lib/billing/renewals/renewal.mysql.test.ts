@@ -12,6 +12,7 @@ import { markUnknown, quote, release, reserve, resolveUnknown, settle } from "..
 import { revokeBinding } from "../payer/payer-accounts";
 import { balanceStatus } from "../balance/balance-status";
 import { changeCreditFacility, proposeCreditFacility } from "../credit/credit-facilities";
+import { manageRollout } from "./rollout";
 import { runRenewalCommand } from "./command";
 import { digest, renewalList } from "./renewal";
 
@@ -60,6 +61,12 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
     return (await reviewPlatformOperation(db, { request, evidenceRef: ruling, actorUserId: checker,
       reviewEvidenceRef: "review:synthetic", decision: "approve" })).operation.resultRef!;
   }
+  const readers = ["quote/a", "reserve/a", "balance/a", "platform/a"];
+  let generation: string | null = null;
+  async function enableReaders() {
+    generation = (await manageRollout(db, ["begin", readers])).generation;
+    for (const reader of readers) await manageRollout(db, ["confirm", generation, reader]);
+  }
   const prices: { priceVersionId: string; priceContentHash: string }[] = [];
   beforeAll(async () => {
     const datadir = assertIsolatedTarget(url);
@@ -67,6 +74,7 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
       const [server] = await db.$queryRaw<Array<{ offline: bigint; directory: string }>>`SELECT @@skip_networking AS offline, @@datadir AS directory`;
       if (Number(server.offline) !== 1 || realpathSync(server.directory) !== realpathSync(datadir)) throw new Error("synthetic_server_identity_invalid");
     }
+    await enableReaders();
     const existing = await db.workspace.findUnique({ where: { systemKey: "helm_reserved_primary" } });
     const reserved = existing?.id ?? prefix + "reserved";
     if (!existing) await db.$executeRaw`INSERT INTO Workspace (id,name,slug,workspaceClass,systemKey,updatedAt)
@@ -87,7 +95,10 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
       prices.push({ priceVersionId, priceContentHash: price.contentHash });
     }
   }, 30000);
-  afterAll(async () => { await Promise.all([db, ...clocks.values()].map(c => c.$disconnect())); });
+  afterAll(async () => {
+    try { if (generation) await manageRollout(db, ["close", generation]); }
+    finally { await Promise.all([db, ...clocks.values()].map(c => c.$disconnect())); }
+  });
 
   let count = 0;
   async function setup(until = cut, dailyLimitFen = "10000") {
@@ -155,6 +166,36 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
   const refused = (code: string) => ({ ok: false, plan: [{ ok: false, code }] });
   const noGrant = { ok: false, code: "grant_not_active" };
   const over = { ok: false, code: "limit_exceeded" };
+
+  it("refuses an incomplete inventory, duplicates, stale generations and unregistered readers", async () => {
+    await expect(manageRollout(db, ["begin", readers.slice(1)])).rejects.toMatchObject({ name: "ZodError" });
+    await expect(manageRollout(db, ["begin", [...readers, readers[0]]])).rejects.toMatchObject({ name: "ZodError" });
+    await expect(manageRollout(db, ["begin", readers])).rejects.toMatchObject({ code: "P2002" });
+    await expect(manageRollout(db, ["confirm", randomUUID(), readers[0]])).rejects.toThrow("rollout_changed");
+    await expect(manageRollout(db, ["close", randomUUID()])).rejects.toThrow("rollout_changed");
+    await expect(manageRollout(db, ["confirm", generation, "reserve/b"])).rejects.toThrow("reader_not_registered");
+    const ready = { generation, ready: true, missing: [] };
+    expect(await manageRollout(db, ["confirm", generation, readers[0]])).toEqual(ready);
+    expect(await manageRollout(db, ["status"])).toEqual(ready);
+  });
+
+  it("blocks a fresh approval without reader receipts but still permits rejection", async () => {
+    const { request } = await setup();
+    const bytes = list(request);
+    await apply(draft, bytes);
+    const other = list((await setup()).request);
+    await apply(draft, other);
+    const stale = await prepare(review, other);
+    await manageRollout(db, ["close", generation]);
+    generation = null;
+    try {
+      expect(await run(review, bytes)).toMatchObject(refused("renewal_readers_not_ready"));
+      expect(await run(check, bytes)).toMatchObject({ ok: true, results: [{ state: "drafted" }] });
+      await apply(review.map(arg => arg.replace("approve", "reject")), bytes);
+    } finally { await enableReaders(); }
+    expect(await stale()).toMatchObject({ ok: false, code: "plan_sha_mismatch" });
+    expect(await run(check, other)).toMatchObject({ ok: true, results: [{ state: "drafted" }] });
+  });
 
   it("switches exactly once at the intersection boundary, preserving the original grant and first-issue refusal", async () => {
     const { request, ask, hold, first } = await setup(end);
@@ -475,6 +516,7 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
     expect(grant.monthlyLimitFen).toBe(BigInt(5000));
   });
 
+  // Synthetic compatibility only: the pinned pre-renewal release cannot issue any renewal draft.
   it("allows lookup and rejection of a legacy draft without approving an unconfirmed budget", async () => {
     const fixture = await setup();
     const bytes = list(fixture.request);

@@ -32,7 +32,7 @@ function assertIsolatedTarget(raw: string) {
   }
   if (process.env.GITHUB_ACTIONS !== "true" || !/^[a-f0-9]{12,64}$/.test(process.env.BILLING_MYSQL_CI_CONTAINER ?? "") ||
       parsed.protocol !== "mysql:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "3306" ||
-      parsed.pathname !== "/helm_caio_p1d_ci") throw new Error("ephemeral_ci_target_invalid");
+      !["/helm_caio_p1d_ci", "/helm_billing_rollback_ci"].includes(parsed.pathname)) throw new Error("ephemeral_ci_target_invalid");
   return null;
 }
 
@@ -444,7 +444,10 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(await fires(later.condition)).toBe(1); // revert the reconciliation indexes first
     const [indexes] = guards("20261222_rollback_billing_reconciliation_indexes.sql");
     expect(indexes.message).toContain("later billing migration is applied");
-    expect(await fires(indexes.condition)).toBe(0);
+    expect(await fires(indexes.condition)).toBe(1); // the reader rollout now follows the indexes
+    const [rollout] = guards("20261224_rollback_billing_renewal_rollout.sql");
+    expect(rollout.message).toContain("later billing migration is applied");
+    expect(await fires(rollout.condition)).toBe(0);
     expect(await fires(rows.condition)).toBe(1); // the cases above recorded repayments
   });
 

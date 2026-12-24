@@ -4,6 +4,36 @@
 
 Use the existing [platform finance roles and CLI](../../../docs/operations/BILLING_PLATFORM_OPERATIONS.md). The CLI runs on a trusted server and accepts the operator's user ID. It checks the role and membership, not the human's identity. Keep the ordinary `spend_grant` path for initial issuance. Its duplicate guard still applies.
 
+## Reader rollout
+
+**先迁移，再确认每个读端。** 运行 `npm run db:migrate` 新增空表，不回填、不复制原预算。
+由部署控制器从实际服务清单列出全部询价、预占、余额估算和平台操作实例，包含后台进程与同一服务的各副本。
+逐个升级并核实健康状态、旧版本已退出后，由部署控制器对该实例执行确认命令。缺少任何确认时，新批准返回
+`renewal_readers_not_ready`。缺表或无读取权限也会拒绝写入。制单、拒绝、旧决定重放和回查无需开启新批准。
+
+Only the trusted deployment controller can attest to the inventory and completion of each replacement. It must
+drain old processes and verify the deployed artifact before confirming each role on each instance. Core cannot
+discover unlisted hosts. Never infer the inventory from responding nodes. Grant the controller SELECT, INSERT,
+UPDATE and DELETE only on `BillingRenewalRollout` via its dedicated `BILLING_RENEWAL_ROLLOUT_DATABASE_URL`.
+Give the platform principal SELECT only on that table. Do not pass the deployment credential to billing operators
+or the application. Existing metering and settlement principals need no access to this table.
+
+The inventory file is a JSON array, for example
+`["quote/api-1","reserve/api-1","reserve/worker-1","balance/web-1","platform/ops-1"]`.
+Use stable non-sensitive instance labels. The deployment CLI never takes a ready flag.
+
+```bash
+npm run billing:renewal-readers -- begin "$INVENTORY"
+npm run billing:renewal-readers -- status
+# On the controller, confirm each verified replacement with its registered role/instance.
+npm run billing:renewal-readers -- confirm "$GENERATION" "$READER"
+```
+
+An existing generation cannot be overwritten. A repeated receipt for one instance never counts for another.
+On a topology change, restore or downgrade, **close before replacing any reader**, then start a fresh inventory.
+The approval transaction holds a shared lock on this generation, binds it to the preview and records it in the audit.
+Re-preview after a generation change. A completed operation still replays after closure.
+
 ## 操作步骤 / Operator workflow
 
 1. 取得原付款账户、有效绑定和前一份授权的 ID 与版本。按[正式价回查](../../../docs/operations/BILLING_PRICE_GRANTS.md)确认新版本 ID、摘要、计费事件和单位。不要把试算价或手填金额作为定价依据。
@@ -74,4 +104,15 @@ Under the payer lock, admission uses the tightest linked limits and subtracts se
 
 Run `npm run test -- lib/billing/renewals/` and `npm run test:billing:mysql` with an isolated migrated synthetic database. The integration suite drives the platform CLI and checks refusals, independent receipts, concurrent approval and reservations, the millisecond boundary, old snapshots, mode and period separation, partial settlement and transaction rollback.
 
-Deploy all readers and admission checks before permitting renewals. There is no migration or backfill. To stop, disable renewal writes and reject pending drafts. If successors exist, retain the linked admission checks and pause affected spending before any reader downgrade. Old readers can miss prior usage or pauses. Preserve operations, grants, holds, charges and audits. Reconcile outstanding holds under the original references.
+The blocking upgrade job runs `npm run test:billing:upgrade` on a fresh, isolated MySQL service. It boots the
+pre-renewal Core at `08c28bba964472edf6e0c84e4eae148bd527cb50` with its own client and migrations, creates usage
+through the old APIs and runs the candidate's `db:migrate` on the same database. The older release cannot draft a
+renewal. The synthetic unpinned-draft test covers compatibility only. A missing, skipped, failed or wrong-revision
+upgrade receipt fails the gate. The native GitHub Actions Build and Test jobs also require this gate. When using an external CI provider, require the Billing Renewal Upgrade check separately on the same candidate.
+
+回退前先执行 `npm run billing:renewal-readers -- close "$GENERATION"` 关闭新批准。若已产生后继，必须先暂停受影响的消费，
+确认无旧读端在提供服务后再恢复。保留原单、审批、审计和预算，按原业务单号核对未决预占。
+Closing approvals does not suspend spending on existing successors. Reject pending drafts. If successors exist, retain the linked admission checks and pause affected spending before any reader downgrade. Old readers can miss prior usage or pauses. Preserve operations, grants, holds, charges and audits. Reconcile outstanding holds under the original references.
+
+仅当清单已关闭且没有待审或已批准的换新时，才可在停止部署和审批写入、等待在途事务结束后执行[结构回滚](../../../prisma/rollback/20261224_rollback_billing_renewal_rollout.sql)。已有后继时保留表和关联校验，向前修复。
+For a schema rollback, close the inventory and drain all writers. Use a stop-on-error client before reverting earlier billing migrations. Pending or approved renewals block the rollback.

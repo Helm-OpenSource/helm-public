@@ -8,6 +8,7 @@ import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-rec
 import { changeSpendGrantInTransaction, SpendGrantRefusal } from "../grants/price-grants";
 import { resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { readApprovedBillingPrice } from "../platform/approved-price";
+import { readyGeneration } from "./rollout";
 import { activeLineage, begins, describeWindow, ends, meterWindows, overlapsMeter, RENEWAL, sharedLimits, successorId } from "./windows";
 
 export const ref = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,190}$/);
@@ -95,12 +96,12 @@ async function verify(tx: Tx, request: Request, payer: { id: string; version: nu
   } };
 }
 
-async function audit(tx: Tx, reserved: string, op: PlatformBillingOperation, actor: string, listSha: string) {
+async function audit(tx: Tx, reserved: string, op: PlatformBillingOperation, actor: string, listSha: string, readerGeneration?: string | null) {
   const actionType = "BILLING_PLATFORM_OPERATION_" + op.state.toUpperCase();
   for (const workspaceId of [reserved, op.workspaceId]) {
     await writeAuditLog({ workspaceId, userId: actor, actor, actorType: ActorType.USER, actionType,
       targetType: "PlatformBillingOperation", targetId: op.id, sourcePage: "/billing/platform-operations",
-      summary: "Spend grant renewal " + op.state, payload: { request: op.request, evidenceRef: op.evidenceRef,
+      summary: "Spend grant renewal " + op.state, payload: { ...(readerGeneration && { readerGeneration }), request: op.request, evidenceRef: op.evidenceRef,
         reviewEvidenceRef: op.reviewEvidenceRef, resultRef: op.resultRef, batchRef: "list-sha256:" + listSha } }, { client: tx });
   }
 }
@@ -168,7 +169,9 @@ export function processRenewal(client: PrismaClient, input: Action, evidenceRef:
     if (approve && (maker !== reserved || head?.draftedByUserId !== op.draftedByUserId)) refuse("platform_operation_forbidden");
     const verified = command === "draft" || approve ? await verify(tx, request, payer) : null;
     if (approve && !isDeepStrictEqual(pinned, verified?.budget)) refuse("grant_budget_conflict");
-    const plan = { ...base, operationId: op?.id ?? null, state: op?.state ?? null, ...verified?.preview };
+    const readerGeneration = approve ? await readyGeneration(tx) : null;
+    if (approve && !readerGeneration) refuse("renewal_readers_not_ready");
+    const plan = { ...base, ...(readerGeneration && { readerGeneration }), operationId: op?.id ?? null, state: op?.state ?? null, ...verified?.preview };
     if (expectedPlan === undefined) return plan;
     if (digest(plan) !== expectedPlan) refuse("plan_sha_mismatch");
     if (command === "draft") {
@@ -205,7 +208,7 @@ export function processRenewal(client: PrismaClient, input: Action, evidenceRef:
         ${approve ? Prisma.sql`AND UTC_TIMESTAMP(3) < ${new Date(request.validFrom)}` : Prisma.empty}`;
     if (decided !== 1) refuse("platform_write_conflict");
     const final = await tx.platformBillingOperation.findUniqueOrThrow({ where: { id: op.id } });
-    await audit(tx, reserved, final, actorUserId, listSha);
+    await audit(tx, reserved, final, actorUserId, listSha, readerGeneration);
     return receipt(final, false);
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 10000 });
 }

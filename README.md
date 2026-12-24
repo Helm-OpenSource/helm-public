@@ -16,7 +16,7 @@
 通用用量的可选去重与追加更正见 [Scoped usage observations / 工作区用量记录](docs/operations/USAGE_OBSERVATION_IDEMPOTENCY.md)；不自动迁移旧调用，不创建账单、退款或供应商调用。
 计费 V1 付款主体与范围绑定见 [Billing payer accounts / 付款主体](docs/operations/BILLING_PAYER_ACCOUNTS.md)：仅身份与可撤销绑定，默认 `billingMode=off`，无余额、扣费或收款。
 
-[消费授权换新](lib/billing/renewals/README.md)支持平台提前双人复核、到点接续和原预占回查。新旧授权共享原有日月预算。
+[消费授权换新](lib/billing/renewals/README.md)支持平台提前双人复核、到点接续和原预占回查。新旧授权共享原有日月预算。所有读端升级并确认后才能批准换新。
 
 WorkBuddy 部署准入见 [固定路由合同](docs/operations/CAIO_WORKBUDDY_ROUTE_ADMISSION.md)：关闭或未知固定绑定先于入口配置和数据库依赖加载拒绝，Core 默认保留旧行为；源码验证不代表现场激活。
 

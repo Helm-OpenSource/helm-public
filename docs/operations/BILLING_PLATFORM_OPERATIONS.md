@@ -91,6 +91,8 @@ have a page and routes behind a default-off gate ([below](#approved-price-page--
   Refuses `price_version_unavailable`, `grant_limits_zero`, and `grant_active_exists` while the payer still has a disabled, active or
   paused grant for the product. It also refuses overlapping usable intervals across products with the same payer, event and unit.
 - For a price change or an extension, use [spend grant renewal](../../lib/billing/renewals/README.md) before the cutoff.
+  Run `npm run db:migrate` and complete the [reader rollout](../../lib/billing/renewals/README.md#reader-rollout) first.
+  缺少任一读端的部署确认时，禁止批准换新。制单、拒绝及回查仍可使用。
   Keep the predecessor active. Its usable interval closes automatically. Pausing or revoking it blocks every successor,
   including for the switch to enforce and pending estimates. Re-draft if the approved budget chain changes.
   换价或续期须在到期前通过换新命令办理。保留旧授权，等原有效期自然结束。暂停或撤销前序授权会阻断后续各期。

@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 
@@ -7,7 +10,8 @@ type Job = {
   services?: { mysql?: { ports: string[] } };
   if?: string;
   needs?: string[];
-  steps: Array<{ name?: string; run?: string; "continue-on-error"?: boolean }>;
+  outputs?: Record<string, string>;
+  steps: Array<{ name?: string; id?: string; env?: Record<string, string>; run?: string; "continue-on-error"?: boolean }>;
 };
 type Workflow = { on: { pull_request: null | { types: string[] } }; jobs: Record<string, Job> };
 
@@ -178,7 +182,8 @@ describe("maintainer-selected protected PR workflows", () => {
     const visited = new Set<string>();
     while (pending.length) {
       const id = pending.pop()!;
-      if (visited.has(id)) continue;
+      // This dependency runs on every PR. Its unconditional path is checked separately below.
+      if (visited.has(id) || id === "billing-renewal-gate") continue;
       visited.add(id);
       expect(ci.jobs[id].if, id).toBe(failOnSkippedPrerequisite.has(id) ? dependentSelection : selection);
       if (failOnSkippedPrerequisite.has(id)) {
@@ -205,5 +210,78 @@ describe("maintainer-selected protected PR workflows", () => {
     expect(job.steps[run].run).toContain('test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
     expect(job.steps[run].run).toContain('export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"');
     expect(job.steps[run]["continue-on-error"]).not.toBe(true);
+  });
+});
+
+describe("blocking spend grant upgrade", () => {
+  const job = ci.jobs["billing-renewal-upgrade"];
+  const gate = ci.jobs["billing-renewal-gate"];
+  const upgrade = job.steps.find(step => step.id === "upgrade")!;
+  it("requires the pinned upgrade and its receipt on ordinary PRs and in both protected paths", () => {
+    expect(ci.on).toHaveProperty("pull_request");
+    expect(job.if).toBeUndefined();
+    expect(job.needs).toBeUndefined();
+    expect(job.outputs?.verified).toBe("${{ steps.upgrade.outputs.verified }}");
+    expect(upgrade).not.toHaveProperty("if");
+    expect(upgrade["continue-on-error"]).not.toBe(true);
+    expect(upgrade.run).toContain("npm run test:billing:upgrade");
+    expect(gate.needs).toEqual(["billing-renewal-upgrade"]);
+    expect(gate.if).toBe("${{ always() }}");
+    expect(gate.steps).toHaveLength(1);
+    expect(gate.steps[0]).not.toHaveProperty("if");
+    expect(gate.steps[0]["continue-on-error"]).not.toBe(true);
+    expect(gate.steps[0].env).toEqual({
+      RESULT: "${{ needs.billing-renewal-upgrade.result }}",
+      VERIFIED: "${{ needs.billing-renewal-upgrade.outputs.verified }}",
+    });
+    for (const id of ["build", "test"]) expect(ci.jobs[id].needs).toContain("billing-renewal-gate");
+  });
+
+  it("retains applied renewals and tests earlier rollbacks with real repayments on a separate database", () => {
+    const steps = ci.jobs["model-egress-mysql"].steps;
+    const billing = steps.findIndex(step => step.run === "npm run test:billing:mysql");
+    const rollback = steps.findIndex(step => step.run?.includes("rollback_billing_inflow_repay.sql"));
+    expect(billing).toBeGreaterThan(-1);
+    expect(rollback).toBeGreaterThan(billing);
+    const step = steps[rollback];
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    let last = -1;
+    for (const command of ["set -euo pipefail", "test \"$count\" -gt 0", "rollback refused: renewal pending or applied",
+      "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci", "npm run db:migrate",
+      "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$rollout"', "rollback_billing_reconciliation_indexes.sql",
+      "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist"]) {
+      const index = step.run!.indexOf(command, last + 1);
+      expect(index, command).toBeGreaterThan(last);
+      last = index;
+    }
+  });
+
+  it("executes the workflow checks against missing, skipped, failed and wrong-revision results", () => {
+    const sha = "f".repeat(40);
+    const receipt = "renewal-upgrade: PASS 08c28bba964472edf6e0c84e4eae148bd527cb50";
+    // Exercise the exact gate shell. Only the expensive producer is replaced in this negative test.
+    const produce = (output: string, code: number) => {
+      const dir = mkdtempSync(join(tmpdir(), "upgrade-gate-"));
+      const file = join(dir, "output");
+      try {
+        writeFileSync(file, "");
+        const { status } = spawnSync("bash", ["-c", 'npm() { echo "$OUTPUT"; return "$CODE"; }\n' + upgrade.run!], {
+          env: { PATH: process.env.PATH, GITHUB_SHA: sha, GITHUB_OUTPUT: file, OUTPUT: output, CODE: String(code) },
+        });
+        return { status, verified: readFileSync(file, "utf8").trim() };
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    expect(produce(receipt, 0)).toEqual({ status: 0, verified: "verified=" + sha });
+    for (const result of [produce("", 0), produce("skipped", 0), produce(receipt, 1)]) {
+      expect(result.status).not.toBe(0);
+      expect(result.verified).toBe("");
+    }
+    const verify = (result: string, verified: string) => spawnSync("bash", ["-c", gate.steps[0].run!], {
+      env: { GITHUB_SHA: sha, RESULT: result, VERIFIED: verified },
+    }).status;
+    expect(verify("success", sha)).toBe(0);
+    for (const state of ["", "skipped", "cancelled", "failure"]) expect(verify(state, sha)).not.toBe(0);
+    for (const evidence of ["", "wrong-sha"]) expect(verify("success", evidence)).not.toBe(0);
   });
 });
