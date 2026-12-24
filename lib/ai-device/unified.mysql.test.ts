@@ -164,6 +164,10 @@ mysql("unified terminal sign-in", () => {
     if (answer.status !== "claimed") throw new Error(`Expected a claim, got ${answer.status}`);
     return answer;
   };
+  // The claim of a pairing with a loopback address: its receipt and the PKCE verifier.
+  const viaReceipt = (terminal: { pollSecret: string }, bound: { redirectUri?: string }) => ({
+    pollSecret: terminal.pollSecret, receipt: receiptOf(bound.redirectUri), codeVerifier: verifier,
+  });
   const receiptOf = (redirectUri: string | undefined) => {
     const url = new URL(redirectUri ?? "");
     expect(`${url.origin}${url.pathname}`).toBe(callback);
@@ -186,7 +190,7 @@ mysql("unified terminal sign-in", () => {
     const shared = await approved("shared_business_read");
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     expect(p).toMatchObject({ verificationUri: `${issuer}/ai-device/unified`, expiresIn: 600, interval: 5 });
     expect(p.pollSecret).toMatch(/^hup_/);
     const lookup = await lookupUnifiedPairing(web(s.id, p));
@@ -194,24 +198,25 @@ mysql("unified terminal sign-in", () => {
     // The page never sees the two digits: the member reads them off the terminal.
     expect(lookup).not.toHaveProperty("matchCode");
     expect(lookup).toMatchObject({
-      clientType: "codex", deviceLabel: "Fixture laptop", callbackRegistered: false, sameNetwork: false,
+      clientType: "codex", deviceLabel: "Fixture laptop", callbackRegistered: true, sameNetwork: false,
       shared: [{ connectionId: shared.id, scopes: ["identity.read"], oneClick: false }],
       business: [{ connectionId: business.id, scopes: readOnly, oneClick: false }],
     });
     const bind = { ...web(s.id, p), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id };
-    // No callback was registered (port taken): one click is impossible, the password is required.
+    // No password-confirmed baseline yet: one click is impossible, the password is required.
     expect(await outcome(bindUnifiedPairing(bind))).toBe("password_required");
     expect(await outcome(bindUnifiedPairing({ ...bind, password: "FIXTURE_WRONG_PASSWORD_PLACEHOLDER" }))).toBe("password_invalid");
     expect(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(1))).toEqual({ status: "pending" });
-    expect(await bindUnifiedPairing({ ...bind, password: fixturePassword })).toEqual({ status: "bound", oneClick: false });
-    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+    const bound = await bindUnifiedPairing({ ...bind, password: fixturePassword });
+    expect(bound).toMatchObject({ status: "bound", oneClick: false });
+    const answer = claimed(await claimUnifiedPairing(viaReceipt(p, bound), at(6)));
     expect(answer.shared).toMatchObject({ status: "claimed", identity: { connectionId: shared.id } });
     expect(answer.business).toMatchObject({ status: "claimed", identity: { connectionId: business.id, audience, scopes: readOnly } });
     if (answer.shared?.status !== "claimed" || answer.business?.status !== "claimed") throw new Error("Missing credentials");
     expect(answer.shared.accessToken).toMatch(/^haa_/);
     expect(answer.business.accessToken).toMatch(/^hba_/);
     // Spent: a second claim gets nothing.
-    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12))).toEqual({ status: "expired" });
+    expect(await claimUnifiedPairing(viaReceipt(p, bound), at(12))).toEqual({ status: "expired" });
     // The password confirmation fixed each connection's baseline.
     expect(JSON.parse((await db.aiDeviceOneClickBaseline.findUniqueOrThrow({ where: { connectionId: business.id } })).scopesJson)).toEqual([...readOnly].sort());
     const audits = await db.auditLog.findMany({ where: { targetId: { in: [shared.id, business.id] } }, select: { actionType: true } });
@@ -226,15 +231,15 @@ mysql("unified terminal sign-in", () => {
     const shared = await approved("shared_business_read");
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false, storageClass);
+    const p = await pair(true, storageClass);
     expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { pollDigest: digestUnifiedSecret(p.pollSecret) } })).storageClass)
       .toBe(storageClass);
     const lookup = await lookupUnifiedPairing(web(s.id, p));
-    await bindUnifiedPairing({
+    const bound = await bindUnifiedPairing({
       ...web(s.id, p), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id,
       password: fixturePassword,
     });
-    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+    const answer = claimed(await claimUnifiedPairing(viaReceipt(p, bound), at(6)));
     if (answer.shared?.status !== "claimed" || answer.business?.status !== "claimed") throw new Error("Missing credentials");
     // Shared read would last 30 days and the business session 7 days: each is capped at 24 hours.
     expect(answer.shared).toMatchObject({ storageClass, refreshExpiresAt: at(24 * 3600).toISOString() });
@@ -262,17 +267,19 @@ mysql("unified terminal sign-in", () => {
     // One trusted proxy: each request counts against its own address, not the budget shared by requests without one.
     vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
     try {
-      const p = await read(await pairRoute(terminal("pair", { clientType: "codex", deviceLabel: "Fixture laptop", storageClass })));
+      const p = await read(await pairRoute(terminal("pair", {
+        clientType: "codex", deviceLabel: "Fixture laptop", storageClass, callbackUri: callback, codeChallenge: challenge,
+      })));
       const row = await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { pollDigest: digestUnifiedSecret(p.pollSecret) } });
       expect(row.storageClass).toBe(storageClass ?? null);
       const { pairingId } = await website({ action: "lookup", userCode: p.userCode });
-      await website({
+      const bound = await website({
         action: "bind", userCode: p.userCode, matchCode: p.matchCode, pairingId,
         sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
       });
       const children = await db.aiDevicePairing.findMany({ where: { boundConnectionId: { in: [shared.id, business.id] } } });
       expect(children.map((child) => child.storageClass)).toEqual([storageClass ?? null, storageClass ?? null]);
-      const answer = await read(await claimRoute(terminal("claim", { pollSecret: p.pollSecret })));
+      const answer = await read(await claimRoute(terminal("claim", viaReceipt(p, bound))));
       const day = new Date(row.createdAt.getTime() + 24 * 3600_000).toISOString();
       for (const [family, connection] of [[answer.shared, shared], [answer.business, business]] as const) {
         expect(family).toMatchObject({ status: "claimed", identity: { connectionId: connection.id } });
@@ -350,7 +357,7 @@ mysql("unified terminal sign-in", () => {
     expect(JSON.stringify(voided)).not.toMatch(/hur_|hup_/);
   });
 
-  it("voids a password confirmation that is offered a receipt, and refuses a bind from a non-password session", async () => {
+  it("hands a password confirmation with a loopback address back only through its receipt, and refuses a bind from a non-password session", async () => {
     const business = await approved("business_action");
     const s = await session();
     const p = await pair();
@@ -360,14 +367,62 @@ mysql("unified terminal sign-in", () => {
     expect(await outcome(bindUnifiedPairing({ ...web(phone.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword })))
       .toBe("reauthentication_required");
     expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: lookup.pairingId } })).status).toBe("pending");
-    expect(await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword }))
-      .toEqual({ status: "bound", oneClick: false });
-    // A password confirmation issues no receipt: one offered anyway cannot be genuine.
-    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret, receipt: `hur_${"R".repeat(43)}`, codeVerifier: verifier }, at(6))).toEqual({ status: "cancelled" });
-    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12))).toEqual({ status: "cancelled" });
-    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: lookup.pairingId, actionType: "AI_DEVICE_UNIFIED_VOIDED" } });
-    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({ reason: "receipt_on_password_confirmation" });
+    const bound = await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
+    expect(bound).toMatchObject({ status: "bound", oneClick: false });
+    const receipt = receiptOf(bound.redirectUri);
+    // The poll secret alone never claims it, even after a password: the terminal waits for the browser.
+    expect(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6))).toEqual({ status: "pending" });
     expect(await db.aiDeviceGrant.count({ where: { connectionId: business.id, revokedAt: null } })).toBe(0);
+    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret, receipt, codeVerifier: verifier }, at(12)));
+    if (answer.business?.status !== "claimed") throw new Error("Missing business credential");
+    await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
+
+    // Unreached by the browser: once the receipt has expired the pairing is void and nothing was issued.
+    const other = await approved("business_action");
+    const lost = await pair();
+    const lostLookup = await lookupUnifiedPairing(web(s.id, lost));
+    const lostBound = await bindUnifiedPairing({
+      ...web(s.id, lost), pairingId: lostLookup.pairingId, businessConnectionId: other.id, password: fixturePassword,
+    });
+    expect(lostBound.redirectUri).toBeDefined();
+    expect(await claimUnifiedPairing({ pollSecret: lost.pollSecret }, at(25))).toEqual({ status: "pending" });
+    expect(await claimUnifiedPairing({ pollSecret: lost.pollSecret }, at(31))).toEqual({ status: "cancelled" });
+    const expiredAudit = await db.auditLog.findFirstOrThrow({ where: { targetId: lostLookup.pairingId, actionType: "AI_DEVICE_UNIFIED_VOIDED" } });
+    expect(JSON.parse(expiredAudit.payload ?? "{}")).toMatchObject({ reason: "receipt_expired" });
+
+    // Without a loopback address there is no receipt: one offered anyway cannot be genuine.
+    const shared = await approved("shared_business_read");
+    const typed = await pair(false);
+    const typedLookup = await lookupUnifiedPairing(web(s.id, typed));
+    expect(await bindUnifiedPairing({ ...web(s.id, typed), pairingId: typedLookup.pairingId, sharedConnectionId: shared.id, password: fixturePassword }))
+      .toEqual({ status: "bound", oneClick: false });
+    expect(await claimUnifiedPairing({ pollSecret: typed.pollSecret, receipt: `hur_${"R".repeat(43)}`, codeVerifier: verifier }, at(36)))
+      .toEqual({ status: "cancelled" });
+    const audit = await db.auditLog.findFirstOrThrow({ where: { targetId: typedLookup.pairingId, actionType: "AI_DEVICE_UNIFIED_VOIDED" } });
+    expect(JSON.parse(audit.payload ?? "{}")).toMatchObject({ reason: "receipt_without_callback" });
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: { in: [business.id, other.id, shared.id] }, revokedAt: null } })).toBe(0);
+  });
+
+  it("keeps business connections out of a pairing without a loopback address, at lookup and at bind", async () => {
+    const shared = await approved("shared_business_read");
+    const business = await approved("business_action");
+    const s = await session();
+    const typed = await pair(false);
+    const lookup = await lookupUnifiedPairing(web(s.id, typed));
+    expect(lookup).toMatchObject({ callbackRegistered: false, business: [] });
+    expect(lookup.shared.map((row) => row.connectionId)).toContain(shared.id);
+    // A business connection named in the form anyway is refused by the server, and nothing is bound.
+    const bind = { ...web(s.id, typed), pairingId: lookup.pairingId, password: fixturePassword };
+    expect(await outcome(bindUnifiedPairing({ ...bind, businessConnectionId: business.id }))).toBe("forbidden");
+    expect(await outcome(bindUnifiedPairing({ ...bind, sharedConnectionId: shared.id, businessConnectionId: business.id }))).toBe("forbidden");
+    expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: lookup.pairingId } })).status).toBe("pending");
+    // Shared read alone binds and is claimed with the poll secret.
+    expect(await bindUnifiedPairing({ ...bind, sharedConnectionId: shared.id })).toEqual({ status: "bound", oneClick: false });
+    const answer = claimed(await claimUnifiedPairing({ pollSecret: typed.pollSecret }, at(6)));
+    expect(answer.business).toBeUndefined();
+    if (answer.shared?.status !== "claimed") throw new Error("Missing shared credential");
+    expect(await db.aiDeviceGrant.count({ where: { connectionId: business.id } })).toBe(0);
+    await revokeAiDevice(answer.shared.refreshToken, at(20));
   });
 
   it("never skips the password for a capability that is not a read, whatever the allowlist holds", async () => {
@@ -391,9 +446,9 @@ mysql("unified terminal sign-in", () => {
     const shared = await approved("shared_business_read");
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     const lookup = await lookupUnifiedPairing(web(s.id, p));
-    await bindUnifiedPairing({
+    const bound = await bindUnifiedPairing({
       ...web(s.id, p), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
     });
     const connectionsBefore = await db.memberAgentConnection.findMany({
@@ -402,7 +457,7 @@ mysql("unified terminal sign-in", () => {
     // The business family fails on its last write, after its pairing and grant writes.
     auditFault.action = "BUSINESS_ACTION_DEVICE_CLAIMED";
     try {
-      expect(await outcome(claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)))).toBe("unavailable");
+      expect(await outcome(claimUnifiedPairing(viaReceipt(p, bound), at(6)))).toBe("unavailable");
     } finally {
       auditFault.action = null;
     }
@@ -417,7 +472,7 @@ mysql("unified terminal sign-in", () => {
       where: { id: { in: [shared.id, business.id] } }, select: { id: true, status: true, version: true }, orderBy: { id: "asc" },
     })).toEqual(connectionsBefore);
     // The fault gone, the same pairing claims both.
-    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(12)));
+    const answer = claimed(await claimUnifiedPairing(viaReceipt(p, bound), at(12)));
     expect(answer.shared).toMatchObject({ status: "claimed" });
     expect(answer.business).toMatchObject({ status: "claimed" });
     if (answer.business?.status === "claimed") await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
@@ -510,22 +565,22 @@ mysql("unified terminal sign-in", () => {
     // Only a business approval: the confirmation binds that one alone.
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     const lookup = await lookupUnifiedPairing(web(s.id, p));
     expect(lookup.shared.every((row) => row.connectionId !== business.id)).toBe(true);
-    await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
-    const one = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+    const first = await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
+    const one = claimed(await claimUnifiedPairing(viaReceipt(p, first), at(6)));
     expect(one.shared).toBeUndefined();
     expect(one.business).toMatchObject({ status: "claimed" });
     // Its session is live; a second unified sign-in with a new shared approval
     // claims shared-read and reports the business family refused, without undoing the other.
     const shared = await approved("shared_business_read");
-    const q = await pair(false);
+    const q = await pair();
     const again = await lookupUnifiedPairing(web(s.id, q));
-    await bindUnifiedPairing({
+    const second = await bindUnifiedPairing({
       ...web(s.id, q), pairingId: again.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
     });
-    const both = claimed(await claimUnifiedPairing({ pollSecret: q.pollSecret }, at(12)));
+    const both = claimed(await claimUnifiedPairing(viaReceipt(q, second), at(12)));
     expect(both.shared).toMatchObject({ status: "claimed", identity: { connectionId: shared.id } });
     expect(both.business).toEqual({ status: "refused", code: "state_conflict" });
     const child = await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: again.pairingId } });
@@ -583,10 +638,10 @@ mysql("unified terminal sign-in", () => {
     try {
       const business = await approved("business_action");
       const s = await session();
-      const p = await pair(false);
+      const p = await pair();
       const lookup = await lookupUnifiedPairing(web(s.id, p));
-      await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
-      const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+      const bound = await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
+      const answer = claimed(await claimUnifiedPairing(viaReceipt(p, bound), at(6)));
       if (answer.business?.status !== "claimed") throw new Error("Missing business credential");
       expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).expiresAt).toEqual(at(7200));
       await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
@@ -613,7 +668,7 @@ mysql("unified terminal sign-in", () => {
       expect(await outcome(bindUnifiedPairing({ ...bind, userCode: "ZZZZ-ZZZZ" }))).toBe("pairing_code_invalid");
       expect(await failures()).toBe(before + 3);
       expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { id: lookup.pairingId } })).status).toBe("pending");
-      expect(await bindUnifiedPairing(bind)).toEqual({ status: "bound", oneClick: false });
+      expect(await bindUnifiedPairing(bind)).toMatchObject({ status: "bound", oneClick: false, redirectUri: expect.any(String) });
     } finally {
       await db.failedLoginAttempt.deleteMany({ where: { identifierHash: counter } });
     }
@@ -662,10 +717,10 @@ mysql("unified terminal sign-in", () => {
   it("issues one credential when the same confirmed pairing is claimed twice at once", async () => {
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     const lookup = await lookupUnifiedPairing(web(s.id, p));
-    await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
-    const answers = await Promise.all([0, 1].map(() => claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)).then(
+    const bound = await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
+    const answers = await Promise.all([0, 1].map(() => claimUnifiedPairing(viaReceipt(p, bound), at(6)).then(
       (answer) => answer, (error: { code?: string }) => ({ status: error.code ?? "error" }),
     )));
     const won = answers.filter((answer) => answer.status === "claimed");
@@ -679,7 +734,7 @@ mysql("unified terminal sign-in", () => {
   it("issues nothing when the terminal cancels after the confirmation", async () => {
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     const lookup = await lookupUnifiedPairing(web(s.id, p));
     await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
     expect(await cancelUnifiedPairing(p.pollSecret, at(2))).toEqual({ status: "cancelled" });
@@ -692,9 +747,9 @@ mysql("unified terminal sign-in", () => {
   it.each(["membership ended", "password changed"] as const)("issues nothing when the %s between confirmation and claim", async (change) => {
     const business = await approved("business_action");
     const s = await session();
-    const p = await pair(false);
+    const p = await pair();
     const lookup = await lookupUnifiedPairing(web(s.id, p));
-    await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
+    const bound = await bindUnifiedPairing({ ...web(s.id, p), pairingId: lookup.pairingId, businessConnectionId: business.id, password: fixturePassword });
     const user = await db.user.findUniqueOrThrow({ where: { id: member.userId }, select: { passwordSetAt: true } });
     if (change === "membership ended") {
       await db.membership.update({ where: { id: membershipId }, data: { status: MembershipStatus.INACTIVE } });
@@ -702,7 +757,7 @@ mysql("unified terminal sign-in", () => {
       await db.user.update({ where: { id: member.userId }, data: { passwordSetAt: at(1) } });
     }
     try {
-      const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+      const answer = claimed(await claimUnifiedPairing(viaReceipt(p, bound), at(6)));
       expect(answer.business).toEqual({ status: "expired" });
       expect(await db.aiDeviceGrant.count({ where: { connectionId: business.id } })).toBe(0);
     } finally {

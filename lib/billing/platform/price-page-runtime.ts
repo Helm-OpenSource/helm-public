@@ -37,7 +37,8 @@ export function pricePageReauthenticator(session: PricePageSession, password: st
         current.workspaceId !== session.workspaceId) return "reauthentication_required";
     let proof;
     try {
-      proof = await verifyDeviceConfirmationPassword({ userId: session.userId, authSessionId: session.authSessionId, password });
+      // A price approval's password is its own: it does not stamp the session for a passwordless terminal sign-in.
+      proof = await verifyDeviceConfirmationPassword({ userId: session.userId, authSessionId: session.authSessionId, password, stampSession: false });
     } catch (error) {
       if (error instanceof SeatDeviceAuthError && PASSWORD_REFUSALS.has(error.code)) {
         if (error.retryAfterSeconds) onRetryAfter(error.retryAfterSeconds);

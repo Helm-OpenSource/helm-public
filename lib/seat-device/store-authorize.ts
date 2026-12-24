@@ -795,12 +795,16 @@ export async function verifySeatDeviceApprovalPassword(input: {
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
   assertDeploymentEnabled();
-  return verifyDeviceConfirmationPassword(input);
+  return verifyDeviceConfirmationPassword({ ...input, stampSession: true });
 }
 
 // Shared password confirmation primitive. Callers independently require a
 // password-backed session and validate the proof against its current subject.
-// A match also stamps the caller's session (authSessionId, required so no
+// Each caller states whether its re-check counts as the session's password
+// stamp, which a later terminal sign-in may skip the password on. A re-check
+// made for something else (a price approval) passes stampSession: false, so
+// a password typed there never lets a terminal sign in without one.
+// A stamping match stamps the caller's session (authSessionId, required so no
 // re-check goes unrecorded) with the password generation of the proof, at the
 // caller's time when it passes one (callers pass the database clock), else on
 // the database clock, which is what the stamp is later judged against. Only a
@@ -810,8 +814,10 @@ export async function verifyDeviceConfirmationPassword(input: {
   userId: string;
   authSessionId: string;
   password: string;
+  stampSession: boolean;
   now?: Date;
 }): Promise<SeatDevicePasswordProof> {
+  if (typeof input.stampSession !== "boolean") throw new TypeError("A password re-check states whether it stamps the session.");
   // The stamp below is matched by session id; without one there is no session
   // to stamp, so a caller that lost it must fail rather than prove nothing.
   if (typeof input.authSessionId !== "string" || input.authSessionId.length === 0) {
@@ -832,14 +838,16 @@ export async function verifyDeviceConfirmationPassword(input: {
     return false;
   }, TX), "rate_limited", isCodeEntryConflict);
   if (!accepted) throw new SeatDeviceAuthError("password_invalid");
-  const stampedAt = input.now ?? await databaseClock();
-  await db.authSession.updateMany({
-    where: {
-      id: input.authSessionId, userId: input.userId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
-      revokedAt: null, expiresAt: { gt: stampedAt },
-    },
-    data: { passwordVerifiedAt: stampedAt, passwordSetAt: user.passwordSetAt },
-  });
+  if (input.stampSession) {
+    const stampedAt = input.now ?? await databaseClock();
+    await db.authSession.updateMany({
+      where: {
+        id: input.authSessionId, userId: input.userId, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+        revokedAt: null, expiresAt: { gt: stampedAt },
+      },
+      data: { passwordVerifiedAt: stampedAt, passwordSetAt: user.passwordSetAt },
+    });
+  }
   const proof = Object.freeze({}) as SeatDevicePasswordProof;
   issuedPasswordProofs.set(proof, { userId: input.userId, passwordSetAt: user.passwordSetAt?.getTime() ?? null, verifiedAt: now.getTime() });
   return proof;

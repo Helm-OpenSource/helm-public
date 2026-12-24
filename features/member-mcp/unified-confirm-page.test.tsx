@@ -130,7 +130,9 @@ describe("unified terminal sign-in confirmation page", () => {
       workspaceId: "work", userCode: "ABCD-EFGH", action: "bind", pairingId: "pairing-1", matchCode: "47", businessConnectionId: "business-1",
     });
     expect(assign).toHaveBeenCalledWith(redirectUri);
-    expect(view.container.textContent).toContain("改用配对码加密码");
+    expect(view.container.textContent).toContain("正在交回终端");
+    expect(view.container.textContent).toContain("不要把地址栏内容发给任何人");
+    expect(view.container.textContent).toContain("不经本机监听的登录方式");
     // The receipt is handed over by navigation, never rendered.
     expect(view.container.textContent).not.toContain("hur_");
     await view.done();
@@ -154,10 +156,34 @@ describe("unified terminal sign-in confirmation page", () => {
       await view.choose("fixture.record.read");
       await view.typeDigits("47");
       await view.click("确认登录");
-      expect(view.container.textContent).toContain("请在终端重新登录，改用配对码加密码");
+      expect(view.container.textContent).toContain("无法交回终端");
+      expect(view.container.textContent).toContain("远程终端");
       await view.done();
     }
     expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("hands a password confirmation back through the loopback receipt too, and waits for the terminal without one", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    const redirectUri = `http://127.0.0.1:53682/callback?receipt=hur_${"R".repeat(43)}&state=${"C".repeat(43)}`;
+    const view = await render([
+      { status: 200, body: { ...lookup(true), shared: [] } },
+      { status: 403, body: { error: { code: "password_required" } } },
+      { status: 200, body: { status: "bound", oneClick: false, redirectUri } },
+    ]);
+    await view.click("核对设备");
+    await view.choose("fixture.record.read");
+    await view.typeDigits("47");
+    await view.click("确认登录");
+    const password = view.container.querySelector<HTMLInputElement>("input[type=password]")!;
+    await act(async () => setValue(password, "FIXTURE_PASSWORD_PLACEHOLDER"));
+    await view.click("确认登录");
+    expect(view.bodies()[2]).toMatchObject({ action: "bind", password: "FIXTURE_PASSWORD_PLACEHOLDER" });
+    expect(assign).toHaveBeenCalledWith(redirectUri);
+    expect(view.container.textContent).toContain("正在交回终端");
+    expect(view.container.textContent).not.toContain("hur_");
+    await view.done();
   });
 
   it("falls back to the password when the server requires it, and sends the password only then", async () => {
@@ -198,6 +224,25 @@ describe("unified terminal sign-in confirmation page", () => {
       { workspaceId: "work", userCode: "WXYZ-2345", action: "lookup" },
     ]);
     expect(view.digits()).not.toBeNull();
+    await view.done();
+  });
+
+  it("warns prominently on a typed code without a loopback address and offers read-only access only", async () => {
+    const view = await render([
+      { status: 200, body: { ...lookup(false), callbackRegistered: false, business: [] } },
+      { status: 200, body: { status: "bound", oneClick: false } },
+    ], "");
+    await view.typeCode("WXYZ-2345");
+    await view.click("核对设备");
+    const alerts = [...view.container.querySelectorAll("[role=alert]")].map((node) => node.textContent ?? "");
+    expect(alerts.some((text) => text.includes("只有你自己刚在自己的终端上发起登录时才继续"))).toBe(true);
+    expect([...view.container.querySelectorAll("fieldset legend")].map((legend) => legend.textContent)).toEqual(["只读访问"]);
+    await view.typeDigits("47");
+    const password = view.container.querySelector<HTMLInputElement>("input[type=password]")!;
+    await act(async () => setValue(password, "FIXTURE_PASSWORD_PLACEHOLDER"));
+    await view.click("确认登录");
+    expect(view.bodies()[1]).toMatchObject({ action: "bind", sharedConnectionId: "shared-1" });
+    expect(view.bodies()[1]).not.toHaveProperty("businessConnectionId");
     await view.done();
   });
 

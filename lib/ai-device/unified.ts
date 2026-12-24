@@ -197,13 +197,18 @@ export async function claimUnifiedPairing(
       return touch();
     }
     if (row.status !== "bound") return { status: "expired" };
-    // Confirmed in one click, the receipt still on its way through the
-    // browser: polling without it changes nothing.
-    if (row.oneClick && receiptLive && !offered) return touch();
-    // A one-click confirmation is claimable only with its receipt, before it
-    // expires, by the holder of the PKCE verifier; a password confirmation
-    // takes neither. Any mismatch voids the pairing: the member starts again.
-    const verified = row.oneClick
+    // A terminal that registered a loopback address gets its pairing back only
+    // through the browser, whether the member confirmed in one click or with
+    // the password: the poll secret alone never claims it. Without a loopback
+    // address there is no receipt, and the member typed the code by hand.
+    const viaReceipt = row.callbackUri !== null;
+    // Confirmed, the receipt still on its way through the browser: polling
+    // without it changes nothing.
+    if (viaReceipt && receiptLive && !offered) return touch();
+    // Claimable only with the receipt, before it expires, by the holder of the
+    // PKCE verifier; a pairing without a loopback address takes neither. Any
+    // mismatch voids the pairing: the member starts again.
+    const verified = viaReceipt
       ? receiptLive && input.receipt !== undefined && input.codeVerifier !== undefined && row.receiptDigest !== null
         && row.codeChallenge !== null && digestUnifiedSecret(input.receipt) === row.receiptDigest
         && pkceMatches(input.codeVerifier, row.codeChallenge)
@@ -213,7 +218,7 @@ export async function claimUnifiedPairing(
       // A bound pairing knows its member: record why the terminal's claim was
       // refused. The terminal is told only that the pairing ended.
       if (row.workspaceId && row.userId) {
-        const reason = !row.oneClick ? "receipt_on_password_confirmation"
+        const reason = !viaReceipt ? "receipt_without_callback"
           : !receiptLive ? "receipt_expired"
           : input.receipt === undefined || row.receiptDigest === null || digestUnifiedSecret(input.receipt) !== row.receiptDigest ? "receipt_mismatch"
           : "verifier_mismatch";
@@ -276,10 +281,13 @@ async function loadSession(tx: Prisma.TransactionClient, input: UnifiedWebsiteIn
 
 type Slot = { kind: "shared" | "business"; family: PairingFamily; audience: string; clientType: string; status: string };
 
+// Business actions only for a pairing with a loopback address: one whose code
+// was typed by hand may be a code someone else passed on, so it binds shared
+// read at most. The business terminal's own pairing entry stays available.
 function slots(config: UnifiedConfig, row: Unified): Slot[] {
   return [
     { kind: "shared", family: SHARED_READ, audience: config.shared.audience, clientType: row.sharedClientType, status: SHARED_APPROVED },
-    ...(config.business ? [{
+    ...(config.business && row.callbackUri !== null ? [{
       kind: "business" as const, family: BUSINESS_ACTION, audience: config.business.audience, clientType: OPERATOR_CLI_CLIENT_TYPE,
       status: ACTION_APPROVED,
     }] : []),
@@ -381,7 +389,7 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
   const confirmTime = await aiDeviceNow(db, input.now);
   await loadSession(db, input, confirmTime);
   const proof = input.password === undefined ? null : await verifyDeviceConfirmationPassword({
-    userId: input.userId, authSessionId: input.authSessionId, password: input.password, now: confirmTime,
+    userId: input.userId, authSessionId: input.authSessionId, password: input.password, stampSession: true, now: confirmTime,
   }).catch(fromSeatSecurity);
   const keys = codeEntryKeys(input.userId, input.source, "shared-ai-code");
   const bound = await retried(() => db.$transaction(async (tx) => {
@@ -390,6 +398,9 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
     const found = await findPending(tx, input, now, keys, input.pairingId, { matchCode: input.matchCode });
     if (!found) return null;
     const { row, digest } = found;
+    // Refused, not dropped: a business connection named for a pairing without
+    // a loopback address binds nothing at all.
+    if (chosen.business && row.callbackUri === null) throw new AiDeviceError("forbidden");
     const picked = [];
     for (const slot of slots(config, row)) {
       const id = chosen[slot.kind];
@@ -428,7 +439,9 @@ export async function bindUnifiedPairing(input: UnifiedBindInput) {
       });
       children[slot.kind] = child.id;
     }
-    const receipt = oneClick ? mintUnifiedSecret("receipt") : null;
+    // Every confirmation of a pairing with a loopback address, one click or
+    // password, is handed back through the browser with a receipt.
+    const receipt = row.callbackUri !== null ? mintUnifiedSecret("receipt") : null;
     const changed = await tx.aiDeviceUnifiedPairing.updateMany({
       where: { id: row.id, status: "pending", version: row.version, codeDigest: digest, expiresAt: { gt: writeTime } },
       data: {

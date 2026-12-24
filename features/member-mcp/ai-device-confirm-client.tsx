@@ -108,6 +108,9 @@ export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, fa
             <dt className="font-medium">发起时间</dt><dd><time dateTime={pair.requestedAt}>{new Date(pair.requestedAt).toLocaleString("zh-CN")}</time></dd>
             <dt className="font-medium">获批范围</dt><dd>{pair.scopes.join("、")}{pair.destinationPolicyRef ? ` · ${pair.destinationPolicyRef}` : ""}</dd>
           </dl>
+          {family === "business" && <p role="alert" className="rounded-md border-2 border-destructive p-3 font-semibold text-destructive">
+            配对码是手动输入的，确认后该终端可以执行业务操作。只有你自己刚在自己的终端上发起时才继续；别人发给你的，请点“不授权”。
+          </p>}
           <label className="block">重新输入登录密码<Input required type="password" autoComplete="current-password" maxLength={256} value={password} onChange={event => setPassword(event.target.value)} /></label>
         </>}
         <p role="status" className="text-sm">{message}</p>

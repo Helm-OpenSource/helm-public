@@ -28,6 +28,9 @@ const messages: Record<string, string> = {
 };
 
 const ENDPOINT = "/api/settings/ai-device/unified";
+// Going back to the terminal: a browser on another machine than the terminal
+// cannot reach its local listener, so that terminal signs in without one.
+const SIGN_IN_AGAIN = "请回到终端重新登录。如果浏览器和终端不在同一台机器上（远程终端），请在终端改用不经本机监听的登录方式。";
 // The server builds the address from the loopback callback and the code
 // challenge the terminal registered; the page follows nothing else.
 const LOOPBACK_RECEIPT = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/callback\?receipt=hur_[A-Za-z0-9_-]{43}&state=[A-Za-z0-9_-]{43}$/;
@@ -127,13 +130,16 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: ini
       setUserCode("");
       setLinkCode("");
       setMatchCode("");
-      if (result?.oneClick && loopbackReceipt(result.redirectUri)) {
+      // A terminal with a loopback address gets every confirmation, one click
+      // or password, back through the browser; one without it polls with the
+      // code the member typed.
+      if (loopbackReceipt(result?.redirectUri)) {
         setDone("redirecting");
         // Only the loopback address the terminal registered; the server built it.
         window.location.assign(result.redirectUri);
-      } else if (result?.oneClick) {
-        // Confirmed without the password, but the hand-back address is not one
-        // the page follows: the terminal cannot receive its receipt.
+      } else if (result?.redirectUri !== undefined) {
+        // Confirmed, but the hand-back address is not one the page follows:
+        // the terminal cannot receive its receipt.
         setDone("unreachable");
       } else {
         setDone("bound");
@@ -163,14 +169,18 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: ini
     <h1 className="text-xl font-semibold">确认终端登录</h1>
     <p>当前工作区：{workspaceName}</p>
     <p className="text-sm text-muted-foreground">只确认你刚在自己终端上发起的登录。不要批准别人通过聊天发来的码或链接。本页面不显示任何访问凭据。</p>
-    {done === "redirecting" ? <p role="status">已确认，正在交回终端。若终端没有反应，请在终端重新登录，改用配对码加密码确认。</p>
-      : done === "unreachable" ? <p role="status">无法交回终端。请在终端重新登录，改用配对码加密码。</p>
+    {done === "redirecting" ? <p role="status">已确认，正在交回终端。不要把地址栏内容发给任何人。若终端没有反应，{SIGN_IN_AGAIN}</p>
+      : done === "unreachable" ? <p role="status">无法交回终端。{SIGN_IN_AGAIN}</p>
       : done === "bound" ? <p role="status">已确认。请回到终端完成登录；每次操作仍按获批范围和工作区当前设置核验。</p>
       : <form className="space-y-4" onSubmit={event => { event.preventDefault(); void run(pair ? "bind" : "lookup"); }}>
         {linkCode && !pair
           ? <p className="text-sm">已从终端打开的链接带入配对码，请核对设备。</p>
           : <label className="block">终端显示的配对码<Input required autoComplete="off" maxLength={32} disabled={pending || !!pair} value={userCode} onChange={event => setUserCode(event.target.value)} /></label>}
         {pair && <>
+          {!pair.callbackRegistered && <p role="alert" className="rounded-md border-2 border-destructive p-3 font-semibold text-destructive">
+            这次登录没有经过终端打开的链接，配对码是手动输入的。只有你自己刚在自己的终端上发起登录时才继续；如果配对码是别人发给你的，请点“不授权”。
+            这次只能绑定只读访问；业务操作请在终端改用单独的业务终端配对。
+          </p>}
           {!pair.sameNetwork && <p role="alert" className="rounded-md border border-destructive p-3 font-medium text-destructive">
             注意：这个浏览器与发起登录的终端不在同一网络。只确认你本人刚在自己终端上发起的登录；如果不是，请点“不授权”。
           </p>}
