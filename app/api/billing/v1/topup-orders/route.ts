@@ -8,9 +8,9 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 // Billing V1 S2-d2: create (or replay) a wallet top-up order for the session's workspace and hand back the signed cashier URL.
-// The client sends only the provider and the amount in fen; payer, merchant, order number and every signed field are server-side.
+// The target, when required by server policy, is evidence to verify, never an account selector.
 const STATUS: Record<string, number> = { topup_input_invalid: 400, topup_amount_out_of_range: 400, topup_amount_not_multiple: 400,
-  topup_forbidden: 403,
+  topup_forbidden: 403, topup_target_invalid: 403,
   payer_unresolved: 404, payer_account_unavailable: 404, topup_billing_off: 409, topup_idempotency_conflict: 409,
   topup_rate_limited: 429 };
 const MAX_BODY_CHARS = 1024;
@@ -33,6 +33,7 @@ export async function POST(request: Request) {
   const refs = alipayTopupRefs(config)(config.sellerId, config.appId)!;
   try {
     const { order, replayed } = await createOrReplayTopupOrder(db, { actorUserId: session.user.id, workspaceId: session.workspace.id,
+      authSessionId: session.authSessionId, target: input.target,
       provider: "alipay", amountFen: BigInt(input.amountFen), ...refs, idempotencyKey });
     const open = order.state === "created" || order.state === "pending";
     return json({ order: { id: order.id, provider: order.provider, state: order.state, amountFen: order.amountFen.toString(),

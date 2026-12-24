@@ -1,8 +1,10 @@
 import { notFound } from "next/navigation";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
+import { db } from "@/lib/db";
 import { alipayTopupGateOpen, getAlipayTopupConfig, topupAppOrigin } from "@/lib/billing/topup/alipay-topup";
 import { parseSuggestedFen } from "@/lib/billing/topup/topup-page";
+import { readTopupPageTarget } from "@/lib/billing/topup/topup-target-link";
 import { TopupPanel } from "@/features/billing/topup-panel";
 
 export const dynamic = "force-dynamic";
@@ -16,10 +18,14 @@ export default async function TopupPage({ searchParams }: { searchParams: Promis
   const session = await getCurrentWorkspaceSession();
   const params = await searchParams;
   const order = typeof params.order === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(params.order) ? params.order : null;
+  const target = await readTopupPageTarget(db, {
+    actorUserId: session.user.id, workspaceId: session.workspace.id, authSessionId: session.authSessionId,
+  }, params.target);
   // Read-only availability (no alert): the create route decides again and logs when it refuses.
   const available = Boolean(getAlipayTopupConfig() && topupAppOrigin());
   return <section className="p-6">
-    <TopupPanel canTopUp={canManageWorkspaceBilling(session.membership.role)} alipayAvailable={available}
-      suggestedFen={parseSuggestedFen(params.suggestedFen)} returnedOrderId={order} />
+    <TopupPanel key={target?.token ?? order} target={target}
+      canTopUp={target !== null && canManageWorkspaceBilling(session.membership.role)} alipayAvailable={available}
+      suggestedFen={parseSuggestedFen(params.suggestedFen)} returnedOrderId={params.target === undefined ? order : null} />
   </section>;
 }
