@@ -359,6 +359,8 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
     expect((await retry()).status).toBe(201);
     const binding = await a.payerScopeBinding.findFirstOrThrow({ where: { activeScopeRef: ws } });
     await revokeBinding(b, { actorUserId: admin, bindingId: binding.id, expectedVersion: binding.version, evidenceRef: "test:revoke" });
+    expect(await retry()).toEqual({ status: 404, body: { error: "payer_unresolved" } });
+    expect(await orders(ws)).toBe(1);
     const payer = await a.payerAccount.findUniqueOrThrow({ where: { id: payerId } });
     await bindScope(b, { actorUserId: admin, payerAccountId: payerId, expectedPayerVersion: payer.version,
       scopeKind: "workspace", scopeRef: ws, evidenceRef: "test:rebind" });
@@ -506,6 +508,32 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
         expect(await a.auditLog.count({ where: { targetId: row.id, actionType: "BILLING_TOPUP_ORDER_CREATED" } })).toBe(1);
         expect(await a.fundsTransaction.count({ where: { payerAccountId: account.payerId } })).toBe(0);
       }
+    });
+
+    it.each([
+      { ageMs: -5_001, accepted: false },
+      { ageMs: -5_000, accepted: true },
+      { ageMs: 599_999, accepted: true },
+      { ageMs: 600_000, accepted: false },
+    ])("checks a target aged $ageMs ms on the page, creation and replay", async ({ ageMs, accepted }) => {
+      const { org } = await fixtures();
+      const client = await browser(org.ws), token = await issue(org.ws), key = "target-clock-001";
+      const issuedAt = Number(token.split(".")[1]);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(issuedAt + ageMs);
+      if (accepted) {
+        expect(await client.page(token)).toContain("去支付宝付款");
+        expect((await client.submit(token, key)).status).toBe(201);
+        expect(await client.submit(token, key)).toMatchObject({ status: 200, body: { replayed: true } });
+      } else {
+        expect(await client.page(token)).toContain("失效");
+        expect(await client.submit(token, key)).toEqual(denied);
+        expect(await orders(org.ws)).toBe(0);
+        clock.mockReturnValue(issuedAt);
+        expect((await client.submit(token, key)).status).toBe(201);
+        clock.mockReturnValue(issuedAt + ageMs);
+        expect(await client.submit(token, key)).toEqual(denied);
+      }
+      expect(await orders(org.ws)).toBe(1);
     });
 
     it("refuses missing, malformed, expired and invalidated credentials without falling back to legacy", async () => {

@@ -8,6 +8,7 @@ import { topupTargetPolicy, type TopupTargetPolicy } from "./topup-target-policy
 type Actor = { actorUserId: string; workspaceId: string };
 type Controlled = Exclude<TopupTargetPolicy, "legacy">;
 const LIFETIME_MS = 10 * 60 * 1000;
+const MAX_ISSUER_LEAD_MS = 5_000;
 
 export function invalidTarget(): never { throw new Error("topup_target_invalid"); }
 
@@ -66,7 +67,7 @@ export async function checkTopupTarget(tx: Prisma.TransactionClient, actor: Acto
   const { payer, identity, personal, sign } = await destination(tx, policy, actor);
   // Check the clock after waiting for locks, including the membership lock in the order transaction.
   const now = Date.now(), issuedAt = Number(match[1]);
-  if (session.expiresAt.getTime() <= now || issuedAt > now || now - issuedAt >= LIFETIME_MS ||
+  if (session.expiresAt.getTime() <= now || issuedAt - now > MAX_ISSUER_LEAD_MS || now - issuedAt >= LIFETIME_MS ||
       !timingSafeEqual(Buffer.from(match[2]), Buffer.from(sign(issuedAt)))) invalidTarget();
   const organizationName = personal ? null : session.name.trim();
   if (organizationName === "") invalidTarget();

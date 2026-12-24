@@ -123,7 +123,7 @@ Route `POST /api/billing/v1/topup-orders` (`app/api/billing/v1/topup-orders/rout
 - **Rules** (`createOrReplayTopupOrder`, one transaction after the creator's membership row lock): OWNER/BILLING_ADMIN (403), payer
   bound and `shadow|enforce` (409 `topup_billing_off`); amount (`checkTopupAmountFen`, the one rule for every provider, owner
   2026-11-12 11:24 「100 的整倍数，上不封顶」): whole multiples of 100 yuan (400 `topup_amount_not_multiple`), at least 100 yuan and no
-  business cap — only Alipay's documented 100 000 000 yuan maximum as a technical bound (400 `topup_amount_out_of_range`); the same key with the same request replays the order (200,
+  business cap — only Alipay's documented 100 000 000 yuan maximum as a technical bound (400 `topup_amount_out_of_range`); with the original binding still active and all checks passing, the same key and request replay the order (200,
   `replayed: true`), with a different request 409 `topup_idempotency_conflict`; per creator and workspace at most 5 open unpaid orders and
   5 creations a minute (429 `topup_rate_limited`). The transaction runs at READ COMMITTED (no gap locks, so different creators'
   first orders do not deadlock; needs ROW binlog like reservations); the creator's membership row lock serializes one creator and the
@@ -183,11 +183,14 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
 
 1. 受控模式由已认证的发起端提供用户与工作区。服务端核对权限和有效绑定，分别读取工作区、付款账户的个人标记。
    任一标记未知、两者不符或个人账户不归本工作区管理时拒绝。通过后签发十分钟有效的 `target`。
+   签发时间最多可比校验端时间快 5 秒，超过即拒绝。自签发起满十分钟即失效，会话到期时间也不顺延。
    链接不含用户、工作区或付款账户编号。`suggestedFen` 只预填金额。
 2. 页面用浏览器当前会话复核，显示“充值到：个人版”或“充值到：机构「机构名称」”。目标缺失、重复、被修改、过期或身份不符时不显示付款表单，
    提示切换身份并重新获取链接。支付返回页可以继续查看原订单，不能用订单号代替目标。
-3. 下单和同号重放都在事务内重新核对会话、权限、付款账户、绑定及版本。目标无效返回 403，原操作号对应不同请求
-   返回 409，均不返回付款链接。旧入口也不再重放已换绑账户的付款链接。
+3. 下单和同号重放都在事务内重新核对会话、权限、付款账户、绑定及版本。绑定撤销后，重放旧订单会报错。
+   没有有效绑定时，受控入口用旧链接重试返回 `403 topup_target_invalid`，旧入口返回 `404 payer_unresolved`。
+   重新绑定后，即使付款账户相同，用新链接或旧入口重放原操作号也返回 `409 topup_idempotency_conflict`。
+   原操作号对应不同请求也返回 409。上述错误均不返回付款链接，不新增订单。
 
 The deployment policy in `lib/billing/topup/topup-target-policy.ts` explicitly selects legacy mode. Only isolated tests supply
 the identity lookup and a per-run 32-byte key. A controlled deployment requires the target on every creation request, even
@@ -198,10 +201,14 @@ still requires a valid binding. The page identifies an organization explicitly, 
 - Call `issueTopupTargetUrl(client, { actorUserId, workspaceId }, suggestedFen?)` in `topup-target-link.ts` from an authenticated
   server context. It uses its own transaction, outside the lock-free balance read. Never source the actor or workspace from
   browser input. The URL carries a version, issue time and HMAC-SHA256 over the time and server-resolved user, workspace,
-  identity marker, payer, binding and binding version. Do not log the link or forward the target to a payment provider.
+  identity marker, payer, binding and binding version. The issuer clock may lead the verifier by up to 5 seconds.
+  The target expires exactly 10 minutes after issuance. Session expiry remains strict. Do not log the link or forward the target to a payment provider.
 - The page and `createOrReplayTopupOrder` verify against current state. Send the unchanged token in the JSON `target` field.
   A rejected target returns `403 topup_target_invalid`. A refreshed link for the same destination can replay the same request.
-  A changed binding or a different request under the same key conflicts. Legacy request hashes are unchanged.
+  Revoking the binding prevents replay. With no active binding, the old target returns 403 and a legacy retry returns
+  `404 payer_unresolved`. After rebinding, even to the same payer, a fresh target or legacy retry under the original key
+  returns `409 topup_idempotency_conflict`, as does a different request under that key. None of these errors returns a payment
+  URL or creates an order. Legacy request hashes are unchanged.
 - Verify with `npm run test:billing:mysql` on an isolated migrated database and the top-up page and panel tests in `npm run test`.
   Before activation, validate the authoritative personal marker and payer ownership, provision a dedicated key, and coordinate
   every link producer with the page and order API. Do not mix legacy and controlled servers. To roll back, pause creation and
