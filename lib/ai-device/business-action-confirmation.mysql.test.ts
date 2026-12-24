@@ -480,6 +480,15 @@ mysql("business action confirmations against MySQL", () => {
     } finally {
       await db.aiDeviceGrant.update({ where, data: { revokedAt: null } });
     }
+    // A session unused past its idle limit has ended, though its written expiry is still ahead.
+    const times = await db.aiDeviceGrant.findUniqueOrThrow({ where, select: { issuedAt: true, lastRefreshAt: true } });
+    const idleSince = new Date(revokedAt.getTime() - 86_460_000);
+    await db.aiDeviceGrant.update({ where, data: { issuedAt: idleSince, lastRefreshAt: idleSince } });
+    try {
+      await expect(consume(ref, intent)).rejects.toMatchObject({ code: "not_found" });
+    } finally {
+      await db.aiDeviceGrant.update({ where, data: times });
+    }
     const workspace = await db.workspace.findUniqueOrThrow({ where: { id: actor.workspaceId } });
     await db.workspace.update({ where: { id: workspace.id }, data: { featureFlagsJson: "{}" } });
     try {

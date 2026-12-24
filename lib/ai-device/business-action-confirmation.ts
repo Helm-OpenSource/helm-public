@@ -12,7 +12,7 @@ import {
 } from "@/lib/seat-device/store-authorize";
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
-import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, readBusinessActionConfig } from "./business-action-contract";
+import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, businessSessionEnd, readBusinessActionConfig } from "./business-action-contract";
 import { businessActionStandingColumns, classifyBusinessActionAccessToken, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
@@ -398,18 +398,21 @@ async function connectionStanding(
   const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface && !isInternal(surface) ? surface.externalMemberSurface : undefined);
   const grant = standing && await tx.aiDeviceGrant.findUnique({
     where: { connectionId: actor.connectionId },
-    select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true,
+    select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true, issuedAt: true, lastRefreshAt: true,
       passwordSetAt: true, membershipJoinedAt: true, accessDigest: true, accessExpiresAt: true },
   });
+  // The session ends at today's absolute or idle limit, whichever is first.
+  const sessionEnd = grant ? businessSessionEnd(grant, config) : null;
   if (!connection || !standing?.identity.scopes.includes(actor.capability) || !grant || (grantId && grant.id !== grantId)
-    || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt || grant.expiresAt <= now
+    || grant.connectionVersion !== connection.version || grant.audience !== config.audience || grant.revokedAt
+    || !sessionEnd || sessionEnd <= now
     || (accessDigest && (grant.accessDigest !== accessDigest || grant.accessExpiresAt <= now))) {
     throw new BusinessActionConfirmationError("not_found");
   }
   if (!sameGenerations(grant, standing.generations)) throw new BusinessActionConfirmationError("reauthentication_required");
   return {
     grantId: grant.id, deviceLabel: connection.deviceLabel, passwordSetAt: standing.generations.passwordSetAt,
-    authorizationExpiresAt: new Date(Math.min(standing.notAfter, grant.expiresAt.getTime(),
+    authorizationExpiresAt: new Date(Math.min(standing.notAfter, sessionEnd.getTime(),
       accessDigest ? grant.accessExpiresAt.getTime() : Infinity)),
   };
 }
