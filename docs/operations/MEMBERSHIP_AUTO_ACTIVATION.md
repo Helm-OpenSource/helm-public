@@ -13,10 +13,25 @@ public_safety: Generic workspace membership lifecycle behavior and settings only
 ## Compatibility and operations
 
 - Missing keys and older workspace settings preserve the existing behavior (enabled). This is a compatibility opt-out, not an opt-in rollout.
-- New workspaces use the same enabled default. Workspace owners/admins can disable it in **Settings → Pilot → Automatic invite activation**; the setting change is audited and preserves other feature flag keys.
+- New workspaces use the same enabled default. Workspace owners/admins can disable it in **Settings → Pilot → Automatic invite activation**; the setting change is audited and preserves other feature flag keys, including keys written by other modules. If the stored settings text is not a JSON object, the save is refused and nothing changes; see [Unreadable stored settings](#unreadable-stored-settings).
 - No database migration is needed: the existing workspace JSON settings field stores this flag. Existing workspaces that should stop automatic activation must explicitly turn the switch off.
 
 The switch never accepts an invitation or activates a membership on another person's behalf. Only the member's own authenticated login/workspace selection or verified invitation signup flow can trigger the guarded transition. When disabled, an invited membership stays `INVITED`; active-member authorization and a workspace-bound signup session are not granted. Verified signup returns the member to `/invite-pending`, which explains that the owner/admin may review the setting and that only the member can complete a later login. The transition uses an `INVITED` compare-and-swap and records the member as actor in the same transaction as the audit row. A concurrent revocation remains authoritative.
+
+## Unreadable stored settings
+
+When `featureFlagsJson` holds text that is not a JSON object, both settings saves are refused and the server logs `[settings] workspace_flags_save_refused` with the workspace id and the reason, never the text. Until it is repaired, readers fall back to their own defaults: automatic activation counts as enabled and cannot be turned off in Settings.
+
+Find the affected workspaces with this read-only query:
+
+```sql
+SELECT id FROM Workspace
+WHERE TRIM(COALESCE(featureFlagsJson, '')) <> ''
+  AND CASE WHEN JSON_VALID(featureFlagsJson)
+        THEN JSON_TYPE(featureFlagsJson) NOT IN ('OBJECT', 'NULL') ELSE TRUE END;
+```
+
+Repair the text; do not clear the column, because it also held keys written by other modules. Recover the other modules' keys from `before.featureFlagsJson` in the workspace's latest readable `WORKSPACE_OPERATIONAL_CONTROLS_UPDATED` audit entry: it holds the whole text as it was before that save, and `after.featureFlags` holds the switches that save set. Use a backup when there is no such entry. Confirm the values with whoever operates those modules, then write one JSON object back while holding the row lock.
 
 ## Account password management / 账号密码管理
 

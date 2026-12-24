@@ -1111,6 +1111,13 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="${DATABASE_URL:?}"
           npx vitest run lib/imports/contact-csv.mysql.test.ts lib/imports/opportunity-csv.mysql.test.ts lib/imports/meeting-csv.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
 
+      - name: Verify workspace settings saves keep keys written by other modules against MySQL
+        env:
+          WORKSPACE_FLAGS_MYSQL_REQUIRED: '1'
+        run: |
+          export WORKSPACE_FLAGS_DATABASE_URL="${DATABASE_URL:?}"
+          npx vitest run features/settings/workspace-feature-flags.mysql.test.ts --config vitest.public.config.ts --fileParallelism=false
+
       - name: Verify memory correction snapshots and rollback against MySQL
         env:
           MEMORY_CORRECTION_MYSQL_REQUIRED: '1'
