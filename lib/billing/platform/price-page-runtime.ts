@@ -37,7 +37,7 @@ export function pricePageReauthenticator(session: PricePageSession, password: st
         current.workspaceId !== session.workspaceId) return "reauthentication_required";
     let proof;
     try {
-      proof = await verifyDeviceConfirmationPassword({ userId: session.userId, password });
+      proof = await verifyDeviceConfirmationPassword({ userId: session.userId, authSessionId: session.authSessionId, password });
     } catch (error) {
       if (error instanceof SeatDeviceAuthError && PASSWORD_REFUSALS.has(error.code)) {
         if (error.retryAfterSeconds) onRetryAfter(error.retryAfterSeconds);

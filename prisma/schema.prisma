@@ -1588,6 +1588,12 @@ model AuthSession {
   lastWorkspaceSwitchAt DateTime?
   expiresAt             DateTime
   revokedAt             DateTime?
+  /// When this session's holder last typed the password: password login, or a successful password re-check on this
+  /// session. Copied on rotation (which asks for no password). Null for every other provider.
+  passwordVerifiedAt    DateTime?
+  /// User.passwordSetAt as read at passwordVerifiedAt (the password generation). The stamp counts only while it
+  /// still equals the user's current passwordSetAt.
+  passwordSetAt         DateTime?
   createdAt             DateTime   @default(now())
   updatedAt             DateTime   @updatedAt
   user                  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
