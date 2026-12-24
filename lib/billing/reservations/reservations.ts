@@ -6,6 +6,7 @@ import { FundsRefusal, heldEnforceFenInTransaction, postSettleChargeFundsInTrans
   settleDrawSourceRef } from "../funds/funds-journal";
 import { MAX_FEN } from "../funds/money";
 import { resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { quotedGrant, reservationCeilings } from "../renewals/windows";
 import { type BillingPeriodKeys, chargeFenForQuantity, lockSpendGrantForUseInTransaction, SpendGrantRefusal,
   type SpendGrantRefusalCode, type SpendGrantRow } from "../grants/price-grants";
 
@@ -214,6 +215,11 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
     return { day: used(buckets[0]), month: used(buckets[1]) };
   });
   const { grant, chargeFen, billingMode } = admitted;
+  const limits = await reservationCeilings(tx, req, admitted);
+  for (const bucket of buckets) {
+    const ceiling = bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen;
+    if (bucket.settledFen + bucket.reservedFen + chargeFen > ceiling) reject("limit_exceeded");
+  }
   if (billingMode === "enforce" && !postDelivery) { // post_delivery: already delivered; settle records any tail as overdraft
     // Non-locking reads: every hold and wallet writer holds this PayerAccount lock, so each read (READ COMMITTED) is
     // current; FOR SHARE range locks here deadlocked first reserves across payers. Callers must not read before calling.
@@ -225,7 +231,7 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
   }
   for (const bucket of buckets) {
     await moveBucket(tx, grant.id, billingMode, bucket, { reservedDelta: chargeFen, settledDelta: ZERO,
-      ceiling: bucket.periodKind === "day" ? grant.dailyLimitFen : grant.monthlyLimitFen });
+      ceiling: bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen });
   }
   const row = await tx.billingReservation.create({ data: { payerAccountId, idempotencyKey: req.idempotencyKey,
     operationRef: req.operationRef, contentHash, grantId: grant.id, grantVersion: grant.version, productId: grant.productId,
@@ -438,14 +444,8 @@ export async function quoteInTransaction(tx: Prisma.TransactionClient, actor: Se
   // No active binding: the workspace is not billed today (status quo). A suspended payer fails closed.
   const payer = await workspaceBinding(tx, workspaceId, "billing_mode_off");
   if (payer.billingMode === "off") reject("billing_mode_off");
-  const grants = await tx.$queryRaw<Array<{ grantId: string; priceVersionId: string }>>`SELECT g.id AS grantId,
-      g.priceVersionId FROM SpendGrant g JOIN BillingPriceVersion p ON p.id = g.priceVersionId
-    WHERE g.payerAccountId = ${payer.payerAccountId} AND g.state = 'active' AND g.validFrom <= UTC_TIMESTAMP(3)
-      AND g.validUntil > UTC_TIMESTAMP(3) AND p.billingEventRef = ${req.billingEventRef} AND p.meterUnit = ${req.meterUnit}
-      AND p.effectiveFrom <= UTC_TIMESTAMP(3) AND (p.effectiveUntil IS NULL OR p.effectiveUntil > UTC_TIMESTAMP(3))
-    ORDER BY g.id LIMIT 2`;
-  if (grants.length !== 1) reject("grant_not_active");
-  return { payerRef: payer.payerAccountId, grantId: grants[0].grantId, priceVersionId: grants[0].priceVersionId,
+  const grant = await quotedGrant(tx, payer.payerAccountId, req);
+  return { payerRef: payer.payerAccountId, grantId: grant.id, priceVersionId: grant.priceVersionId,
     mode: payer.billingMode };
 }
 

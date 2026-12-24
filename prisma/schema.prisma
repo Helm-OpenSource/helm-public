@@ -2573,6 +2573,14 @@ enum PlatformBillingOperationState {
   rejected
 }
 
+// Singleton managed only by the deployment controller. Platform review reads it under a shared lock.
+model BillingRenewalRollout {
+  id         Int    @id @db.TinyInt
+  generation String @db.Char(36)
+  inventory  Json
+  confirmed  Json
+}
+
 // Billing V1 E1a: maker/checker record of a platform billing operation; `kind` is a closed set in the service.
 model PlatformBillingOperation {
   id                String                        @id @default(cuid())
