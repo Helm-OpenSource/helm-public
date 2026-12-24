@@ -344,7 +344,7 @@ brackets):
    the OWNER readout; the data asset authorization's expiry (`authorizationValidUntil`) in the asset
    catalog; each external agent connection's `expiresAt` in the connection list; whether G0 still reads
    accepted. (`not_owner`, `observation_denied`)
-2. Renew the data asset authorization: `recordCatalogAuthorization`; the asset version goes up by one.
+2. Renew the data asset authorization with `recordCatalogAuthorization`; the asset version goes up by one.
    (`catalog_conflict`: the version changed, re-read; `catalog_rejected`: fields or stage order not met)
 3. Record the connection receipt and the initialization receipt again against the new authorization
    receipt: `recordCatalogConnection`, `recordCatalogInitialization`; each bumps the version again.

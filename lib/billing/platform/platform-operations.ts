@@ -8,6 +8,7 @@ import { MAX_FEN } from "../funds/money";
 import { changeSpendGrantInTransaction, createSpendGrantInTransaction, normalizePriceVersion,
   publishPriceVersionInTransaction, type PriceLabel } from "../grants/price-grants";
 import { assertApprovedPriceWindow } from "./approved-price";
+import { begins, currentMeterGrants, ends, lockedMeterWindows, overlapsMeter } from "../renewals/windows";
 
 /**
  * Billing V1 E1a platform billing operations: a platform finance maker drafts, a different checker approves or rejects; approval
@@ -308,12 +309,8 @@ async function applyInTransaction(tx: Prisma.TransactionClient, request: Platfor
 /** Enforce must not stop the payer at once: one active grant per event and unit (at least one), headroom = wallet + undrawn credit -
  * held/unknown enforce reservations > 0. Advisory: this snapshot may lag a concurrent writer (reserve reads under RC); every use re-checks. */
 async function assertEnforceReady(tx: Prisma.TransactionClient, payerAccountId: string) {
-  // Same predicate as quote (reservations.ts): active, inside its validity, on a price inside its effective window, at DB time.
-  const grants = await tx.$queryRaw<Array<{ n: bigint }>>`SELECT COUNT(*) AS n FROM SpendGrant g
-    JOIN BillingPriceVersion v ON v.id = g.priceVersionId WHERE g.payerAccountId = ${payerAccountId} AND g.state = 'active'
-      AND g.validFrom <= UTC_TIMESTAMP(3) AND g.validUntil > UTC_TIMESTAMP(3) AND v.effectiveFrom <= UTC_TIMESTAMP(3)
-      AND (v.effectiveUntil IS NULL OR v.effectiveUntil > UTC_TIMESTAMP(3)) GROUP BY v.billingEventRef, v.meterUnit`;
-  if (grants.length === 0 || grants.some(row => Number(row.n) !== 1)) refuse("enforce_grant_not_ready");
+  const grants = await currentMeterGrants(tx, [payerAccountId], true);
+  if (!grants.size || [...grants.values()].includes(null)) refuse("enforce_grant_not_ready");
   const [{ held }] = await tx.$queryRaw<Array<{ held: bigint }>>`SELECT CAST(COALESCE(SUM(chargeFen), 0) AS SIGNED) AS held
     FROM BillingReservation WHERE payerAccountId = ${payerAccountId} AND billingMode = 'enforce' AND state IN ('held', 'unknown')`;
   const [wallet] = await tx.$queryRaw<Array<{ balanceFen: bigint }>>`SELECT balanceFen FROM FundsAccountProjection
@@ -329,12 +326,17 @@ async function assertEnforceReady(tx: Prisma.TransactionClient, payerAccountId: 
  */
 async function openSpendGrant(tx: Prisma.TransactionClient, request: Extract<PlatformOperationRequest, { kind: "spend_grant" }>,
   row: PlatformBillingOperation, payerAccountId: string, actorUserId: string) {
-  const [price] = await tx.$queryRaw<Array<{ id: string; productId: string }>>`SELECT v.id, v.productId FROM BillingPriceVersion v
+  const [price] = await tx.$queryRaw<Array<{ id: string; productId: string; billingEventRef: string; meterUnit: string;
+    effectiveFrom: Date; effectiveUntil: Date | null }>>`SELECT v.id, v.productId, v.billingEventRef, v.meterUnit,
+    v.effectiveFrom, v.effectiveUntil FROM BillingPriceVersion v
     JOIN BillingProduct p ON p.id = v.productId WHERE p.code = ${request.productCode} AND v.version = ${request.priceVersion} FOR SHARE`;
   if (!price) refuse("price_version_unavailable");
   const [open] = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM SpendGrant WHERE payerAccountId = ${payerAccountId}
     AND productId = ${price.productId} AND state IN ('disabled', 'active', 'paused') LIMIT 1 FOR SHARE`;
   if (open) refuse("grant_active_exists");
+  const windows = await lockedMeterWindows(tx, payerAccountId, price);
+  const interval = { ...price, validFrom: new Date(request.validFrom), validUntil: new Date(request.validUntil) };
+  if (overlapsMeter(windows, begins(interval), ends(interval))) refuse("grant_active_exists");
   const common = { actorUserId, evidenceRef: row.evidenceRef };
   const { grant } = await createSpendGrantInTransaction(tx, { ...common, payerAccountId, priceVersionId: price.id,
     operationKey: `platform-op:${row.id}`, validFrom: new Date(request.validFrom), validUntil: new Date(request.validUntil) },
