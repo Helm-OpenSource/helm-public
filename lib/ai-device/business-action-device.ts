@@ -23,7 +23,10 @@ import {
   readStoredBusinessActionApproval,
   type BusinessActionPolicy,
 } from "./business-action-contract";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret } from "./device-contract";
+import {
+  AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, storageAnswer, storageClassNotAfter, type AiDeviceStorageAnswer,
+  type AiDeviceStorageClass,
+} from "./device-contract";
 import { aiDeviceNow } from "./device-clock";
 import { findRefreshGrant, rotateDeviceGrant, sameGenerations } from "./grants";
 import { AiDeviceError, createDevicePairing } from "./pairing";
@@ -118,7 +121,9 @@ export function readBusinessActionStanding(
   return readBusinessActionCredentialStanding(tx, row, audience, now, externalMemberSurface ?? null);
 }
 
-export async function requestBusinessActionPairing(input: { deviceLabel: string; source: string | null; now?: Date }) {
+export async function requestBusinessActionPairing(input: {
+  deviceLabel: string; source: string | null; storageClass?: AiDeviceStorageClass; now?: Date;
+}) {
   const config = readBusinessActionConfig();
   if (!config) throw new AiDeviceError("disabled");
   return createDevicePairing(config, () => mintBusinessActionSecret("poll"), { ...input, clientType: OPERATOR_CLI_CLIENT_TYPE });
@@ -161,7 +166,7 @@ export type BusinessActionGrantAnswer = {
   refreshToken: string;
   expiresIn: number;
   identity: BusinessActionIdentity;
-};
+} & AiDeviceStorageAnswer;
 
 export type BusinessClaim = BusinessActionGrantAnswer | { status: "pending" | "expired" | "cancelled" };
 
@@ -207,7 +212,10 @@ export async function claimBoundBusinessActionPairInTx(
     const previousLive = previous && !previous.revokedAt && businessSessionEnd(previous, config) > now &&
       sameGenerations(previous, standing.generations);
     if (previousLive) throw new AiDeviceError("state_conflict");
-    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + config.sessionSeconds * 1000, standing.notAfter));
+    // The earliest of the configured absolute limit, the approval's end and a
+    // declared Linux store's 24 hours; the idle limit applies on use.
+    const expiresAt = new Date(Math.min(pair.createdAt.getTime() + config.sessionSeconds * 1000, standing.notAfter,
+      storageClassNotAfter(pair.storageClass, pair.createdAt)));
     const expiresIn = Math.min(BUSINESS_ACTION_ACCESS_TTL, Math.floor((expiresAt.getTime() - now.getTime()) / 1000));
     if (expiresIn < 1) return { status: "expired" };
     const claimDeadline = Math.min(pair.expiresAt.getTime(), standing.notAfter);
@@ -232,12 +240,16 @@ export async function claimBoundBusinessActionPairInTx(
     await writeAuditLog({
       workspaceId: identity.workspaceId, userId: identity.subjectId, actor: "Operator terminal", actorType: "USER",
       actionType: "BUSINESS_ACTION_DEVICE_CLAIMED", targetType: "MemberAgentConnection", targetId: identity.connectionId,
-      summary: "领取业务操作终端凭据", payload: { scopes: identity.scopes, replacedEndedSession: previous !== null },
+      summary: "领取业务操作终端凭据",
+      payload: { scopes: identity.scopes, replacedEndedSession: previous !== null, ...(pair.storageClass && { storageClass: pair.storageClass }) },
     }, { client: tx });
     // A write that waited on another transaction must not commit a claim
     // that expired while it was waiting.
     if ((await aiDeviceNow(tx, fixtureTime)).getTime() >= claimDeadline) throw new AiDeviceError("state_conflict");
-    return { status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity };
+    return {
+      status: "claimed", accessToken: access.value, refreshToken: refresh.value, expiresIn, identity,
+      ...storageAnswer(pair.storageClass, expiresAt),
+    };
 }
 
 type BusinessRevokeReason = "device_logout" | "session_ended" | "refresh_reuse" | "membership_inactive";

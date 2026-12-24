@@ -17,6 +17,7 @@ import {
   digestAiDeviceSecret,
   mintAiDeviceSecret,
   readAiDeviceConfig,
+  type AiDeviceStorageClass,
 } from "./device-contract";
 
 export class AiDeviceError extends Error {
@@ -32,7 +33,7 @@ const retries = { maxAttempts: 8, retryDelayMs: 50 } as const;
 const MAX_REQUESTS_PER_BUCKET = 10;
 const MAX_REQUESTS_GLOBAL = 300;
 
-type PairingInput = { deviceLabel: string; source: string | null; now?: Date };
+type PairingInput = { deviceLabel: string; source: string | null; storageClass?: AiDeviceStorageClass; now?: Date };
 
 // Children of a unified pairing are written already bound, under this source
 // digest; the unified row itself carries the request budget, so they never count.
@@ -96,6 +97,7 @@ export async function createDevicePairing(
             sourceDigest,
             audience: config.audience,
             status: "pending",
+            storageClass: input.storageClass ?? null,
             createdAt: now,
             expiresAt,
           },

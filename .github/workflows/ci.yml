@@ -1125,6 +1125,18 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false lib/ai-device/business-action-memory-read-routes.mysql.test.ts lib/ai-device/business-action-memory-references.mysql.test.ts
 
+      # The shared-read pairing and grant suites otherwise run only in the
+      # member gateway job, which pull requests do not reach. Last in this job,
+      # so their pairings cannot spend a request budget a later suite expects.
+      - name: Verify shared AI device pairing and grants against MySQL
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false \
+            lib/ai-device/pairing.mysql.test.ts lib/ai-device/grants.mysql.test.ts
+
   caio-inference-mysql:
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:required-checks')) }}
     name: CAIO Inference Queue MySQL

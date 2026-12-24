@@ -4,7 +4,7 @@ import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { isExternalMemberScopeKey } from "@/lib/auth/external-member-scope-key";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
 import { BUSINESS_ACTION_RESOURCE } from "./access-contract";
-import { digestAiDeviceSecret } from "./device-contract";
+import { AI_DEVICE_STORAGE_CLASSES, digestAiDeviceSecret } from "./device-contract";
 
 // A business-action connection lets a member's own operator terminal call the
 // workspace's business actions, reads and writes alike, one capability at a
@@ -201,7 +201,11 @@ const poll = z.object({ pollSecret: secret("poll") }).strict();
 const refresh = z.object({ refreshToken: secret("refresh") }).strict();
 
 export const businessActionDeviceSchemas = {
-  pair: z.object({ clientType: z.literal(OPERATOR_CLI_CLIENT_TYPE), deviceLabel: z.string().min(2).max(80) }).strict(),
+  pair: z.object({
+    clientType: z.literal(OPERATOR_CLI_CLIENT_TYPE), deviceLabel: z.string().min(2).max(80),
+    // Same declaration and the same 24-hour cap as the shared-read pairing.
+    storageClass: z.enum(AI_DEVICE_STORAGE_CLASSES).optional(),
+  }).strict(),
   claim: poll,
   cancel: poll,
   refresh,

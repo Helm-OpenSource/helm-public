@@ -3,7 +3,7 @@ import { z } from "zod";
 import { MEMBER_MCP_CLIENT_TYPES } from "@/lib/member-mcp/client-types";
 import { sharedScopesRequirePassword } from "./access-contract";
 import { readBusinessActionConfig } from "./business-action-contract";
-import { readAiDeviceConfig } from "./device-contract";
+import { AI_DEVICE_STORAGE_CLASSES, readAiDeviceConfig } from "./device-contract";
 
 // Unified terminal sign-in: one pairing, one website confirmation, the member's
 // approved shared-read and business connections each get their own credential.
@@ -42,6 +42,7 @@ export const unifiedSchemas = {
     deviceLabel: z.string().min(2).max(80),
     callbackUri: z.string().max(64).optional(),
     codeChallenge: challenge.optional(),
+    storageClass: z.enum(AI_DEVICE_STORAGE_CLASSES).optional(),
   }).strict().refine((body) => (body.callbackUri === undefined) === (body.codeChallenge === undefined)),
   cancel: z.object({ pollSecret: secret("poll") }).strict(),
   claim: z.object({

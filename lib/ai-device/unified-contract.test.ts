@@ -55,6 +55,8 @@ describe("unified sign-in contract", () => {
     expect(unifiedSchemas.pair.safeParse({ ...base, callbackUri: "http://127.0.0.1:53682/callback" }).success).toBe(false);
     expect(unifiedSchemas.pair.safeParse({ ...base, codeChallenge: challenge }).success).toBe(false);
     expect(unifiedSchemas.pair.safeParse({ ...base, redirect: "x" }).success).toBe(false);
+    expect(unifiedSchemas.pair.safeParse({ ...base, storageClass: "linux-file" }).success).toBe(true);
+    expect(unifiedSchemas.pair.safeParse({ ...base, storageClass: "keychain" }).success).toBe(false);
     const poll = mintUnifiedSecret("poll").value;
     expect(poll).toMatch(/^hup_/);
     expect(unifiedSchemas.claim.safeParse({ pollSecret: poll, receipt: mintUnifiedSecret("receipt").value, codeVerifier: "v".repeat(43) }).success).toBe(true);

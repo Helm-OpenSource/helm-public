@@ -7,7 +7,7 @@ import {
   claimAiDevice, readAiDeviceIdentity, readAiDeviceIdentityInTransaction, refreshAiDevice, revokeAiDevice,
 } from "./grants";
 import { requestAiDevicePairing } from "./pairing";
-import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
+import { AI_DEVICE_POLL_INTERVAL, digestAiDeviceSecret, mintAiDeviceSecret, type AiDeviceStorageClass } from "./device-contract";
 import { CALL_QC_READOUT_SCOPE, DISPATCH_HEALTH_SCOPE, OUTSOURCE_AGENCY_LIST_SCOPE, SEAT_ROSTER_DIRECTORY_SCOPE, readOfferedSharedScopes, readSharedBusinessDestinationPolicies } from "./access-contract";
 import { claimBusinessAccessToken, databaseNow, enableBusinessActionChannel } from "./business-action.mysql-test-fixtures";
 import { classifyBusinessActionAccessToken } from "./business-action-device";
@@ -59,7 +59,7 @@ mysql("shared AI grant persistence", () => {
     await db.$disconnect();
   });
 
-  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"]) {
+  async function requestBoundFixture(scopeIds = ["identity.read", "principal.read"], storageClass?: AiDeviceStorageClass) {
     const requested = await requestMemberAgentConnection({
       workspaceId, membershipId, actor, clientType: "codex", deviceLabel: "Managed test device",
       resourceType: "shared_business_read", scopeIds, now,
@@ -67,7 +67,7 @@ mysql("shared AI grant persistence", () => {
     await decideMemberAgentConnection({ workspaceId, connectionId: requested.id, actor, decision: "approve", now });
     const connection = await db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
     const pair = await requestAiDevicePairing({
-      clientType: "codex", source: `198.18.${++fixtureNetwork}.42`, deviceLabel: "Managed test device", now,
+      clientType: "codex", source: `198.18.${++fixtureNetwork}.42`, deviceLabel: "Managed test device", now, storageClass,
     });
     const generations = {
       passwordSetAt: (await db.user.findUniqueOrThrow({ where: { id: actor.userId } })).passwordSetAt,
@@ -254,6 +254,55 @@ mysql("shared AI grant persistence", () => {
     } finally {
       await db.workspace.update({ where: { id: workspaceId }, data: { featureFlagsJson: workspace.featureFlagsJson } });
     }
+  });
+
+  it("caps a pairing declared as Linux file storage at 24 hours from pairing, which no refresh extends", async () => {
+    const DAY_MS = 24 * 3600 * 1000;
+    const plain = await requestBoundFixture();
+    const plainClaim = await claimAiDevice(plain.pair.pollSecret, now);
+    if (plainClaim.status !== "claimed") throw new Error("Missing fixture credential");
+    // Undeclared: the existing 30 days, and no new field in the answer.
+    expect(plainClaim).not.toHaveProperty("storageClass");
+    expect(plainClaim).not.toHaveProperty("refreshExpiresAt");
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: plain.connection.id } })).expiresAt.getTime())
+      .toBe(now.getTime() + 30 * DAY_MS);
+    await revokeAiDevice(plainClaim.refreshToken, now);
+
+    const filed = await requestBoundFixture(undefined, "linux-file");
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(filed.pair.pollSecret) } })).storageClass)
+      .toBe("linux-file");
+    // Claimed later than pairing: the cap still counts from pairing.
+    const claimed = await claimAiDevice(filed.pair.pollSecret, new Date(now.getTime() + 60_000));
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    const end = new Date(now.getTime() + DAY_MS);
+    expect(claimed).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: end.toISOString(), expiresIn: 900 });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: filed.connection.id } })).expiresAt.getTime()).toBe(end.getTime());
+    let refresh = claimed.refreshToken;
+    for (const offset of [3600_000, DAY_MS - 900_000]) {
+      const rotated = await refreshAiDevice(refresh, new Date(now.getTime() + offset));
+      if (!rotated) throw new Error("Missing refresh result");
+      refresh = rotated.refreshToken;
+    }
+    const lastSecond = await refreshAiDevice(refresh, new Date(end.getTime() - 1000));
+    expect(lastSecond?.expiresIn).toBe(1);
+    if (!lastSecond) throw new Error("Missing refresh result");
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: filed.connection.id } })).expiresAt.getTime()).toBe(end.getTime());
+    expect(await readAiDeviceIdentity(lastSecond.accessToken, end)).toBeNull();
+    expect(await refreshAiDevice(lastSecond.refreshToken, end)).toBeNull();
+    expect(await refreshAiDevice(lastSecond.refreshToken, new Date(end.getTime() + 1000))).toBeNull();
+    await revokeAiDevice(lastSecond.refreshToken, end);
+  });
+
+  it("stores a declared Secret Service class at the shared pairing entry and caps its grant at 24 hours from pairing", async () => {
+    const declared = await requestBoundFixture(undefined, "linux-secret-service");
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(declared.pair.pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    const claimed = await claimAiDevice(declared.pair.pollSecret, new Date(now.getTime() + 60_000));
+    if (claimed.status !== "claimed") throw new Error("Missing fixture credential");
+    const end = new Date(now.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: declared.connection.id } })).expiresAt).toEqual(end);
+    await revokeAiDevice(claimed.refreshToken, now);
   });
 
   it("issues workspace-gated read scopes only while the workspace policy lists them", async () => {

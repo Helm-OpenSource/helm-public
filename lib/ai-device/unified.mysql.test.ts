@@ -11,7 +11,9 @@ import {
   type MemberMcpActor,
 } from "@/lib/member-mcp/connection-service";
 import { revokeBusinessActionDevice } from "./business-action-device";
-import { digestAiDeviceSecret } from "./device-contract";
+import { revokeAiDevice } from "./grants";
+import { AI_DEVICE_STORAGE_CLASSES, digestAiDeviceSecret, type AiDeviceStorageClass } from "./device-contract";
+import { digestUnifiedSecret } from "./unified-contract";
 import { requestAiDevicePairing } from "./pairing";
 import {
   bindUnifiedPairing, cancelUnifiedPairing, claimUnifiedPairing, lookupUnifiedPairing, rejectUnifiedPairing,
@@ -132,8 +134,8 @@ mysql("unified terminal sign-in", () => {
     return db.memberAgentConnection.findUniqueOrThrow({ where: { id: requested.id } });
   }
 
-  const pair = (withCallback = true) => requestUnifiedPairing({
-    clientType: "codex", deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now,
+  const pair = (withCallback = true, storageClass?: AiDeviceStorageClass) => requestUnifiedPairing({
+    clientType: "codex", deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, now, storageClass,
     ...(withCallback && { callbackUri: callback, codeChallenge: challenge }),
   });
 
@@ -216,6 +218,29 @@ mysql("unified terminal sign-in", () => {
     await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).revokedAt).not.toBeNull();
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: shared.id } })).revokedAt).toBeNull();
+  });
+
+  it.each(AI_DEVICE_STORAGE_CLASSES)("carries a declared %s store to both families and caps each at the stricter of its own end and 24 hours", async (storageClass) => {
+    const shared = await approved("shared_business_read");
+    const business = await approved("business_action");
+    const s = await session();
+    const p = await pair(false, storageClass);
+    expect((await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { pollDigest: digestUnifiedSecret(p.pollSecret) } })).storageClass)
+      .toBe(storageClass);
+    const lookup = await lookupUnifiedPairing(web(s.id, p));
+    await bindUnifiedPairing({
+      ...web(s.id, p), pairingId: lookup.pairingId, sharedConnectionId: shared.id, businessConnectionId: business.id,
+      password: fixturePassword,
+    });
+    const answer = claimed(await claimUnifiedPairing({ pollSecret: p.pollSecret }, at(6)));
+    if (answer.shared?.status !== "claimed" || answer.business?.status !== "claimed") throw new Error("Missing credentials");
+    // Shared read would last 30 days and the business session 7 days: each is capped at 24 hours.
+    expect(answer.shared).toMatchObject({ storageClass, refreshExpiresAt: at(24 * 3600).toISOString() });
+    expect(answer.business).toMatchObject({ storageClass, refreshExpiresAt: at(24 * 3600).toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: shared.id } })).expiresAt).toEqual(at(24 * 3600));
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).expiresAt).toEqual(at(24 * 3600));
+    await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
+    await revokeAiDevice(answer.shared.refreshToken, at(20));
   });
 
   it("confirms in one click only inside the window, within the baseline and the allowlist, and only with the receipt", async () => {

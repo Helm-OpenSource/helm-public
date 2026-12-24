@@ -37,7 +37,7 @@ import { handleBusinessActionDeviceRequest } from "./business-action-routes";
 import { digestAiDeviceSecret, mintAiDeviceSecret } from "./device-contract";
 import { claimAiDevice, readAiDeviceIdentity, refreshAiDevice, revokeAiDevice } from "./grants";
 import { introspectAiDeviceRequest } from "./introspection";
-import { requestAiDevicePairing } from "./pairing";
+import { cancelAiDevicePairing, requestAiDevicePairing } from "./pairing";
 import { handleBusinessActionWebsiteRequest } from "./website-routes";
 
 const databaseUrl = process.env.MEMBER_MCP_DATABASE_URL;
@@ -229,6 +229,84 @@ mysql("business action device pairing and claim", () => {
     const attempts = await Promise.all([0, 1].map(() => outcome(claimBusinessActionDevice(pair.pollSecret, now))));
     expect(attempts.filter((status) => status === "claimed")).toHaveLength(1);
     expect(await db.aiDeviceGrant.count({ where: { connectionId: connection.id } })).toBe(1);
+    await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
+  });
+
+  it("takes the Secret Service class at its own pairing entry and caps the session at 24 hours", async () => {
+    const routed = await handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.241.7" },
+      body: JSON.stringify({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "linux-secret-service" }),
+    }));
+    expect(routed.status).toBe(200);
+    const { pollSecret } = await routed.json() as { pollSecret: string };
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } })).storageClass)
+      .toBe("linux-secret-service");
+    await cancelAiDevicePairing(pollSecret);
+
+    const connection = await approved();
+    const pair = await bound(connection, now, (when: Date) => requestBusinessActionPairing({
+      deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, storageClass: "linux-secret-service", now: when,
+    }));
+    const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
+    if (claimed.status !== "claimed") throw new Error(`Missing declared session: ${claimed.status}`);
+    const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
+    const end = new Date(pairing.createdAt.getTime() + 24 * 3600_000);
+    expect(claimed).toMatchObject({ storageClass: "linux-secret-service", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    await revokeBusinessActionDevice(claimed.refreshToken, at(8));
+  });
+
+  it("takes a declared storage class at its own pairing entry, applies the 24-hour cap and records the class in the claim audit", async () => {
+    const pairRoute = (body: unknown) => handleBusinessActionDeviceRequest("pair", new Request(`${issuer}/api/public-auth/business-action/pair`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.19.240.7" }, body: JSON.stringify(body),
+    }));
+    expect((await pairRoute({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "keychain" })).status).toBe(400);
+    const routed = await pairRoute({ clientType: "operator_cli", deviceLabel: "Fixture laptop", storageClass: "linux-file" });
+    expect(routed.status).toBe(200);
+    const { pollSecret } = await routed.json() as { pollSecret: string };
+    expect((await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pollSecret) } })).storageClass).toBe("linux-file");
+    await cancelAiDevicePairing(pollSecret);
+
+    const connection = await approved();
+    const declared = (when: Date) => requestBusinessActionPairing({
+      deviceLabel: "Fixture laptop", source: `198.19.${++network}.7`, storageClass: "linux-file", now: when,
+    });
+    const pair = await bound(connection, now, declared);
+    const claimed = await claimBusinessActionDevice(pair.pollSecret, at(6));
+    if (claimed.status !== "claimed") throw new Error(`Missing declared session: ${claimed.status}`);
+    const pairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(pair.pollSecret) } });
+    // Both limits hold and the earlier wins: the configured 7-day session is cut to the store's 24 hours.
+    const end = new Date(pairing.createdAt.getTime() + Math.min(SESSION, 24 * 3600) * 1000);
+    expect(end).toEqual(new Date(pairing.createdAt.getTime() + 24 * 3600_000));
+    expect(claimed).toMatchObject({ storageClass: "linux-file", refreshExpiresAt: end.toISOString() });
+    expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: connection.id } })).expiresAt).toEqual(end);
+    // A configured session shorter than 24 hours wins over the store's cap.
+    await revokeBusinessActionDevice(claimed.refreshToken, at(8));
+    vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "7200");
+    vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "900");
+    try {
+      const short = await bound(connection, at(9), declared);
+      const shortClaim = await claimBusinessActionDevice(short.pollSecret, at(15));
+      if (shortClaim.status !== "claimed") throw new Error(`Missing short session: ${shortClaim.status}`);
+      const shortPairing = await db.aiDevicePairing.findUniqueOrThrow({ where: { pollDigest: digestAiDeviceSecret(short.pollSecret) } });
+      expect(shortClaim).toMatchObject({
+        storageClass: "linux-file", refreshExpiresAt: new Date(shortPairing.createdAt.getTime() + 7200_000).toISOString(),
+      });
+      await revokeBusinessActionDevice(shortClaim.refreshToken, at(16));
+    } finally {
+      vi.stubEnv("HELM_BUSINESS_ACTION_SESSION_SECONDS", "");
+      vi.stubEnv("HELM_BUSINESS_ACTION_IDLE_SECONDS", "");
+    }
+    const audit = async () => JSON.parse((await db.auditLog.findFirstOrThrow({
+      where: { targetId: connection.id, actionType: "BUSINESS_ACTION_DEVICE_CLAIMED" }, orderBy: { createdAt: "desc" },
+    })).payload ?? "{}");
+    expect(await audit()).toMatchObject({ storageClass: "linux-file" });
+    // Without a declaration nothing changes: no new answer fields, no class in the audit.
+    const plain = await claimBusinessActionDevice((await bound(connection, at(20))).pollSecret, at(26));
+    if (plain.status !== "claimed") throw new Error(`Missing plain session: ${plain.status}`);
+    expect(plain).not.toHaveProperty("storageClass");
+    expect(plain).not.toHaveProperty("refreshExpiresAt");
+    expect(await audit()).not.toHaveProperty("storageClass");
     await revokeMemberAgentConnection({ workspaceId, connectionId: connection.id, actor: member, now });
   });
 
