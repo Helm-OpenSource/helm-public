@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { POST as claimRoute } from "@/app/api/public-auth/ai-device/unified/claim/route";
+import { POST as pairRoute } from "@/app/api/public-auth/ai-device/unified/pair/route";
 import { hashPassword } from "@/lib/auth/formal-auth";
 import { hashLoginIdentifier } from "@/lib/auth/login-rate-limit";
 import { db } from "@/lib/db";
@@ -241,6 +243,44 @@ mysql("unified terminal sign-in", () => {
     expect((await db.aiDeviceGrant.findUniqueOrThrow({ where: { connectionId: business.id } })).expiresAt).toEqual(at(24 * 3600));
     await revokeBusinessActionDevice(answer.business.refreshToken, at(20));
     await revokeAiDevice(answer.shared.refreshToken, at(20));
+  });
+
+  it.each([...AI_DEVICE_STORAGE_CLASSES, undefined])("carries a declared class (%s) from the pairing route to the rows and back in both of the claim route's answers", async (storageClass) => {
+    const shared = await approved("shared_business_read");
+    const business = await approved("business_action");
+    const s = await session();
+    const read = async (response: Response) => {
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const terminal = (operation: string, body: unknown) => new Request(`${issuer}/api/public-auth/ai-device/unified/${operation}`, {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": `198.19.${++network}.7` }, body: JSON.stringify(body),
+    });
+    const website = async (body: Record<string, unknown>) => read(await handleUnifiedWebsiteRequest(new Request(`${issuer}/api/settings/ai-device/unified`, {
+      method: "POST", headers: { "content-type": "application/json", origin: issuer, "sec-fetch-site": "same-origin" }, body: JSON.stringify({ workspaceId, ...body }),
+    }), async () => ({ authSessionId: s.id, userId: member.userId })));
+    // One trusted proxy: each request counts against its own address, not the budget shared by requests without one.
+    vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
+    try {
+      const p = await read(await pairRoute(terminal("pair", { clientType: "codex", deviceLabel: "Fixture laptop", storageClass })));
+      const row = await db.aiDeviceUnifiedPairing.findUniqueOrThrow({ where: { pollDigest: digestUnifiedSecret(p.pollSecret) } });
+      expect(row.storageClass).toBe(storageClass ?? null);
+      const { pairingId } = await website({ action: "lookup", userCode: p.userCode });
+      await website({
+        action: "bind", userCode: p.userCode, matchCode: p.matchCode, pairingId,
+        sharedConnectionId: shared.id, businessConnectionId: business.id, password: fixturePassword,
+      });
+      const children = await db.aiDevicePairing.findMany({ where: { boundConnectionId: { in: [shared.id, business.id] } } });
+      expect(children.map((child) => child.storageClass)).toEqual([storageClass ?? null, storageClass ?? null]);
+      const answer = await read(await claimRoute(terminal("claim", { pollSecret: p.pollSecret })));
+      const day = new Date(row.createdAt.getTime() + 24 * 3600_000).toISOString();
+      for (const [family, connection] of [[answer.shared, shared], [answer.business, business]] as const) {
+        expect(family).toMatchObject({ status: "claimed", identity: { connectionId: connection.id } });
+        expect([family.storageClass, family.refreshExpiresAt]).toEqual(storageClass ? [storageClass, day] : [undefined, undefined]);
+      }
+    } finally {
+      vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "");
+    }
   });
 
   it("confirms in one click only inside the window, within the baseline and the allowlist, and only with the receipt", async () => {
