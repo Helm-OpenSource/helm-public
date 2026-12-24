@@ -1,6 +1,12 @@
 # Spend grant renewal / 消费授权换新
 
-平台可提前为一个付款账户审批下一期消费授权。系统取授权有效期和正式价格有效期的交集，按数据库时间从旧授权切到新授权。两期共享原预算。换新不会发布价格、调整额度、恢复暂停或切换计费模式。
+> [!WARNING]
+> **换期后不要再撤销旧授权，否则新授权一起停用。**
+> 让旧授权自然到期即可。暂停或撤销任何前序授权，都会让后续各期无法询价和新预占，即使新授权仍显示 `active`。撤销不可恢复。已有预占按原单核验、结算或释放。
+>
+> **Do not revoke the old grant after cutover.** Its window closes automatically. Pausing or revoking any predecessor blocks quotes and new holds on every successor. Revocation is final. Existing holds retain their original terms.
+
+平台可提前为一个付款账户审批下一期消费授权。系统取授权有效期和正式价格有效期的交集，按数据库时间从旧授权切到新授权。两期共享原预算。换新不会发布价格、调整额度、恢复暂停或切换计费模式。需要提高上限时，见[以后要提额怎么办](#以后要提额怎么办)。
 
 Use the existing [platform finance roles and CLI](../../../docs/operations/BILLING_PLATFORM_OPERATIONS.md). The CLI runs on a trusted server and accepts the operator's user ID. It checks the role and membership, not the human's identity. Keep the ordinary `spend_grant` path for initial issuance. Its duplicate guard still applies.
 
@@ -37,7 +43,7 @@ Re-preview after a generation change. A completed operation still replays after 
 ## 操作步骤 / Operator workflow
 
 1. 取得原付款账户、有效绑定和前一份授权的 ID 与版本。按[正式价回查](../../../docs/operations/BILLING_PRICE_GRANTS.md)确认新版本 ID、摘要、计费事件和单位。不要把试算价或手填金额作为定价依据。
-2. 制单人先预检，逐户核对原授权、可用截止时间、下一期授权、审批凭据和沿用的单笔、日、月上限。确认后重复原命令并带上对应的两个摘要。复核人须用同一文件单独预检，再使用自己预检得到的摘要复核。换新后保留原授权，等它自然到期。不要撤销前序授权来完成切价。
+2. 制单人先预检，逐户核对原授权、可用截止时间、下一期授权、审批凭据和沿用的单笔、日、月上限。确认后重复原命令并带上对应的两个摘要。复核人须用同一文件单独预检，再使用自己预检得到的摘要复核。换期后用 `renewal-check` 核对新旧授权和生效区间，保留旧授权。
 3. 遇到连接中断或结果未知时，先用原清单和原业务单号只读回查。保留原操作标识及内容。不得换号重发、自动补扣或释放。
 
 A synthetic list contains 1–500 entries with distinct predecessors. Replace every placeholder, including the digest and UTC times. No amount is accepted.
@@ -80,6 +86,30 @@ npm run billing:platform-ops -- --command=reservation-check --actor-user-id="$CH
 - Under the payer lock the service verifies the governing workspace, active binding, payer and grant versions, the entire proposed window and price approval. A different checker approves before cutover. Both finance roles must still be active. A checker can reject a stale draft with `--decision=reject`. A changed decision needs a new ruling. A completed request replays only with the original request and corresponding actor and review evidence.
 - The immutable platform operation stores `previousGrantId` in its request and the successor ID in `resultRef`. Both audits and the grant commit together. Read back `operationId`, `state`, `reviewEvidenceRef`, `previous` and `successor`. The two windows show grant IDs, current state and version, price version number, ID and digest, nominal validity, price validity and their intersection `[usableFrom, usableUntil)`. An applied receipt is historical. A row marked active may still be in the future or blocked by a paused predecessor.
 - `reservation-check` takes the exact original workspace, payer and operation reference. Add `--reservation-id` if known. It verifies the original binding, grant, price digest, quantity, cap and period keys, even after later changes. Its `grantVersion` and `payerBindingVersion` are frozen values. The cap is the original hold. For final amounts and payment evidence use [reconciliation](../../../docs/operations/BILLING_RESERVATIONS.md). No result, a mismatch or an unknown state requires investigation.
+
+## 以后要提额怎么办
+
+换新沿用原预算。单笔、每日、每月上限**分别取当前授权和全部前序授权中的最低值**。
+
+例如，新旧授权的月上限都是 100 元。只把新授权调到 150 元，实际月上限仍为 100 元。两份都获准调到 150 元后，若同一计费模式下本月已结 80 元、仍占用 19.50 元，月预算还剩 **50.50 元**。实际预占还要满足单笔、日限额和适用的资金检查。
+
+**先单独申请调额。** 将付款账户、计费事件和单位、各期授权 ID、原限额、目标限额、生效要求及审批依据交给管理该账户的工作区所有者（`OWNER`）或计费管理员（`BILLING_ADMIN`）。单笔上限不能超过日上限，日上限不能超过月上限。
+
+| 换新进度 | 处理方式 |
+| --- | --- |
+| 尚未制单 | 先调整并核实各项有效限额，再预检换新。 |
+| 草稿待审 | 请复核人拒绝旧草稿。调额后用最新版本和新的裁定编号重新制单、复核。 |
+| 已批准，含尚未生效的下一期 | 逐份核对前序、当前和已批准的下一期授权。找出低于目标的限额，按获批范围逐份处理。后继不会自动跟随前序提额。 |
+
+平台命令 `billing:platform-ops` 没有给已有授权提额的子命令。受信系统可通过[授权服务](../../../docs/operations/BILLING_PRICE_GRANTS.md)调用 `changeSpendGrant` 的 `set_limits`，以有权限的人员身份提交授权 ID、最新版本、三项限额（分）和依据。每次成功即更新一份授权并记审计。若只允许未来某时生效、要求多份同时变更，或没有受信的调额入口，保留现有设置并交平台另行处理。不要撤销重开、直接改库或在换新清单中填写新额度。
+
+逐份核对新版本、限额和审计记录。遇到版本冲突或结果未知，先停下回查。`renewal-check` 返回的 `budget` 是制单时的快照。调额不会清零同期已结和仍占用的金额。
+
+### Raising spend limits
+
+Each cap is the lowest of its kind across the current grant and all predecessors. Ask the governing workspace's `OWNER` or `BILLING_ADMIN` to review the approved scope, including any already approved successor. Adjust limits before drafting. Reject a pending draft and draft again with fresh versions and a new decision reference after a change.
+
+The platform CLI has no limit increase command for existing grants. The grant service's `set_limits` action updates one grant immediately with its expected version, all three limits in fen and an evidence reference. Verify each version and audit entry. Stop and reconcile conflicts or unknown results. Leave limits unchanged if no authorized integration is available or the change requires a scheduled or atomic update across grants. The renewal receipt retains the draft budget. Settled and outstanding usage still count.
 
 ## 时间和预算 / Admission
 
