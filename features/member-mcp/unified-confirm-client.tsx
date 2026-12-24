@@ -115,7 +115,7 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: ini
       const { ok, result } = await post({
         action, pairingId: pair.pairingId, matchCode,
         ...(sharedId && { sharedConnectionId: sharedId }), ...(businessId && { businessConnectionId: businessId }),
-        ...(password && { password }),
+        ...(passwordShown && password && { password }),
       });
       if (!ok) {
         if (result?.error?.code === "password_required") setNeedsPassword(true);
