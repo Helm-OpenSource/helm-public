@@ -6,6 +6,7 @@ import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { repayArrearsFromInflowInTransaction } from "../credit/inflow-repay";
 import { FundsRefusal, postFundsTransactionInTransaction, runFundsTransactionWithRetry } from "../funds/funds-journal";
 import { lockBillingAuthority, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { checkTopupTarget } from "./topup-target";
 import { observeAlipayTrade, observeWeChatPayTransaction, type MerchantRefLookup, type ObservedPayment, type ObservedRefund,
   type ObservedStatus, type TopupProvider } from "./provider-observation";
 
@@ -61,6 +62,8 @@ function newProviderOrderNo(provider: TopupProvider) {
 }
 
 export type CreateTopupOrderInput = { actorUserId: string; workspaceId: string; provider: TopupProvider; amountFen: bigint;
+  /** authSessionId comes from the server session only. The target is untrusted until checked under lock. */
+  authSessionId?: string; target?: unknown;
   /** Resolved by the server from merchant configuration, never from the client. */
   merchantRef: string; appRef: string; now?: Date;
   /** S2-d2 route: the caller's Idempotency-Key; the same key with the same request replays the order, with another conflicts. */
@@ -87,7 +90,6 @@ export async function createOrReplayTopupOrder(client: PrismaClient, input: Crea
   if (input.idempotencyKey !== undefined && !IDEMPOTENCY_KEY.test(input.idempotencyKey)) refuse("topup_input_invalid");
   const now = input.now ?? new Date();
   const createdBy = `USER:${input.actorUserId}`;
-  const requestHash = sha256(JSON.stringify([input.provider, input.amountFen.toString(), input.merchantRef, input.appRef]));
   // READ COMMITTED (#546 review P2-1): under REPEATABLE READ a creator's first order makes the locking reads below hit an empty
   // (workspace, creator) range and take a shared gap lock; two different creators then insert into that gap and deadlock. RC takes
   // no gap locks. Replay and the limits keep their meaning: the creator's membership row lock still serializes one creator, the
@@ -99,13 +101,23 @@ export async function createOrReplayTopupOrder(client: PrismaClient, input: Crea
       if (error instanceof Error && error.message === "payer_binding_forbidden") refuse("topup_forbidden");
       throw error;
     }
+    const target = await checkTopupTarget(tx, input, input.target);
+    const payer = target?.payer ?? await resolvePayerForWorkspaceInTransaction(tx, input.workspaceId);
+    if (payer.billingMode !== "shadow" && payer.billingMode !== "enforce") refuse("topup_billing_off");
+    // Preserve historical request hashes byte for byte. A new link for the same destination may replay,
+    // but another binding (including re-binding the same payer) or a legacy request cannot replay this order.
+    const request = [input.provider, input.amountFen.toString(), input.merchantRef, input.appRef];
+    if (target) request.push(target.identity);
+    const requestHash = sha256(JSON.stringify(request));
     if (input.idempotencyKey !== undefined) {
-      const [earlier] = await tx.$queryRaw<Array<ReplayedTopupOrder & { requestHash: string | null }>>`
-        SELECT id, provider, providerOrderNo, amountFen, state, expiresAt, requestHash FROM PaymentOrder
+      const [earlier] = await tx.$queryRaw<Array<ReplayedTopupOrder & Pick<PaymentOrder, "requestHash" | "payerAccountId" | "payerBindingId">>>`
+        SELECT id, provider, providerOrderNo, amountFen, state, expiresAt, requestHash, payerAccountId, payerBindingId FROM PaymentOrder
         WHERE workspaceId = ${input.workspaceId} AND createdBy = ${createdBy} AND idempotencyKey = ${input.idempotencyKey} FOR SHARE`;
       if (earlier) {
-        if (earlier.requestHash !== requestHash) refuse("topup_idempotency_conflict");
-        const { requestHash: _hash, ...order } = earlier;
+        const { requestHash: previousHash, payerAccountId, payerBindingId, ...order } = earlier;
+        if (previousHash !== requestHash || payerAccountId !== payer.payerAccountId || payerBindingId !== payer.bindingId) {
+          refuse("topup_idempotency_conflict");
+        }
         return { order: { ...order, amountFen: BigInt(order.amountFen) }, replayed: true };
       }
     }
@@ -114,8 +126,6 @@ export async function createOrReplayTopupOrder(client: PrismaClient, input: Crea
         SUM(createdAt > ${new Date(now.getTime() - 60_000)}) AS recent
       FROM PaymentOrder WHERE workspaceId = ${input.workspaceId} AND createdBy = ${createdBy} FOR SHARE`;
     if (Number(open ?? 0) >= TOPUP_OPEN_ORDER_LIMIT || Number(recent ?? 0) >= TOPUP_CREATIONS_PER_MINUTE) refuse("topup_rate_limited");
-    const payer = await resolvePayerForWorkspaceInTransaction(tx, input.workspaceId);
-    if (payer.billingMode !== "shadow" && payer.billingMode !== "enforce") refuse("topup_billing_off");
     const order = await tx.paymentOrder.create({ data: { payerAccountId: payer.payerAccountId, payerBindingId: payer.bindingId,
       workspaceId: input.workspaceId, orderType: "wallet_topup", provider: input.provider,
       providerOrderNo: newProviderOrderNo(input.provider), amountFen: input.amountFen, currency: "CNY",
