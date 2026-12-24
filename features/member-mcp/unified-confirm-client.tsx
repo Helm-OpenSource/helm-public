@@ -65,6 +65,9 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: ini
   ] : [];
   // The server decides; this only predicts whether to show the password field.
   const passwordShown = needsPassword || chosen.length === 0 || chosen.some(row => !row.oneClick);
+  // A password is kept only while its field is on the page: one the member can
+  // no longer see must not come back with the field or go with a confirmation.
+  if (!passwordShown && password) setPassword("");
 
   async function post(body: Record<string, unknown>, code = userCode) {
     const response = await fetch(ENDPOINT, {
