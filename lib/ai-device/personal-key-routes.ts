@@ -5,8 +5,8 @@ import { readSeatDeviceTrustedProxyHops, resolveSeatDeviceTrustedSource } from "
 import { personalKeySchemas, readPersonalKeyConfig } from "./personal-key-contract";
 import { listPersonalKeysForTerminal, revokePersonalKeyForTerminal } from "./personal-key-terminal";
 import {
-  PersonalKeyError, exchangePersonalKey, generatePersonalKey, listPersonalKeys, personalKeyErrorStatus, revokePersonalKey,
-  type PersonalKeyActor,
+  PersonalKeyError, countPersonalKeyRefusal, exchangePersonalKey, generatePersonalKey, listPersonalKeys, personalKeyErrorStatus,
+  personalKeyFailureKeys, revokePersonalKey, type PersonalKeyActor,
 } from "./personal-key";
 
 const notFound = () => new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
@@ -64,16 +64,27 @@ export async function handlePersonalKeyWebsiteRequest(request: Request, session:
   }
 }
 
+const trustedSource = (request: Request) =>
+  resolveSeatDeviceTrustedSource(request.headers.get("x-forwarded-for"), readSeatDeviceTrustedProxyHops());
+
 // Public: a machine exchanges its key for one short access credential. Every
-// unusable key gets the same answer.
+// unusable key gets the same answer. A request that does not parse is a failed
+// presentation too: it is counted per trusted source bucket before it is answered.
 export async function handlePersonalKeyExchangeRequest(request: Request) {
   if (!readPersonalKeyConfig()) return notFound();
   warnWhenSourceLimitInactive();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
-    const input = personalKeySchemas.exchange.safeParse(await readJson(request));
-    if (!input.success) throw new PersonalKeyError("invalid_input");
-    const source = resolveSeatDeviceTrustedSource(request.headers.get("x-forwarded-for"), readSeatDeviceTrustedProxyHops());
+    const source = trustedSource(request);
+    const body = await readJson(request).catch((error: unknown) => {
+      if (error instanceof InvalidBody) return undefined;
+      throw error;
+    });
+    const input = personalKeySchemas.exchange.safeParse(body);
+    if (!input.success) {
+      await countPersonalKeyRefusal(personalKeyFailureKeys("exchange", source));
+      throw new PersonalKeyError("invalid_input");
+    }
     const answer = await exchangePersonalKey({ ...input.data, source });
     return answer ? Response.json(answer, { headers }) : Response.json({ error: { code: "unauthenticated" } }, { status: 401, headers });
   } catch (error) {
@@ -89,12 +100,15 @@ export async function handlePersonalKeyTerminalRequest(request: Request) {
   warnWhenSourceLimitInactive();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
+    const source = trustedSource(request);
     const bearer = personalKeySchemas.terminalBearer.safeParse(request.headers.get("authorization") ?? "");
-    if (!bearer.success) throw new PersonalKeyError("reauthentication_required");
+    if (!bearer.success) {
+      await countPersonalKeyRefusal(personalKeyFailureKeys("terminal", source));
+      throw new PersonalKeyError("reauthentication_required");
+    }
     const accessToken = bearer.data.slice("Bearer ".length);
     const body = personalKeySchemas.terminal.safeParse(await readJson(request));
     if (!body.success) throw new PersonalKeyError("invalid_input");
-    const source = resolveSeatDeviceTrustedSource(request.headers.get("x-forwarded-for"), readSeatDeviceTrustedProxyHops());
     if (body.data.action === "list") return Response.json(await listPersonalKeysForTerminal({ accessToken, source }), { headers });
     return Response.json(await revokePersonalKeyForTerminal({ accessToken, keyId: body.data.keyId, source }), { headers });
   } catch (error) {

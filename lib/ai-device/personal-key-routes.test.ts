@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { exchangePersonalKey, generatePersonalKey, listPersonalKeys, revokePersonalKey } from "./personal-key";
+import {
+  PersonalKeyError, countPersonalKeyRefusal, exchangePersonalKey, generatePersonalKey, listPersonalKeys, personalKeyFailureKeys, revokePersonalKey,
+} from "./personal-key";
 import { mintPersonalKey } from "./personal-key-contract";
 import { handlePersonalKeyExchangeRequest, handlePersonalKeyWebsiteRequest } from "./personal-key-routes";
 
 vi.mock("./personal-key", async (actual) => ({
   ...(await actual<typeof import("./personal-key")>()),
-  exchangePersonalKey: vi.fn(), generatePersonalKey: vi.fn(), listPersonalKeys: vi.fn(), revokePersonalKey: vi.fn(),
+  countPersonalKeyRefusal: vi.fn(), exchangePersonalKey: vi.fn(), generatePersonalKey: vi.fn(), listPersonalKeys: vi.fn(), revokePersonalKey: vi.fn(),
 }));
 const issuer = "https://issuer.example.test";
 const website = (body: unknown, origin = issuer, site = "same-origin") => new Request(`${issuer}/api/settings/personal-keys`, {
@@ -85,5 +87,39 @@ it("logs an unexpected failure by its class name only and answers a plain 503", 
   expect(line).toContain("PrismaClientKnownRequestError:P2024");
   expect(line).not.toContain(key);
   expect(line).not.toContain("SELECT");
+  log.mockRestore();
+});
+
+it("counts an exchange that does not parse per trusted source before it answers, and never a parsed one here", async () => {
+  vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
+  const key = mintPersonalKey().value;
+  const send = (body: string, type = "application/json") => handlePersonalKeyExchangeRequest(new Request(
+    `${issuer}/api/public-auth/personal-key/exchange`,
+    { method: "POST", headers: { "Content-Type": type, "x-forwarded-for": "198.51.100.9, 203.0.113.5" }, body },
+  ));
+  const valid = JSON.stringify({ key, hostDigest: "a".repeat(64) });
+  const malformed: Array<[string, string?]> = [
+    [JSON.stringify({ key: `${key}x`, hostDigest: "a".repeat(64) })], [JSON.stringify({ key })], ["{"], [valid, "text/plain"],
+  ];
+  for (const [body, type] of malformed) {
+    vi.mocked(countPersonalKeyRefusal).mockClear();
+    expect((await send(body, type)).status).toBe(400);
+    // The trusted hop's bucket, the one the exchange itself counts in; never the hop the caller supplied.
+    expect(vi.mocked(countPersonalKeyRefusal).mock.calls).toEqual([[personalKeyFailureKeys("exchange", "203.0.113.5")]]);
+  }
+  expect(exchangePersonalKey).not.toHaveBeenCalled();
+  vi.mocked(countPersonalKeyRefusal).mockClear();
+  vi.mocked(exchangePersonalKey).mockResolvedValue(null);
+  expect((await send(valid)).status).toBe(401);
+  expect(countPersonalKeyRefusal).not.toHaveBeenCalled();
+
+  vi.mocked(countPersonalKeyRefusal).mockRejectedValueOnce(new PersonalKeyError("rate_limited", 900));
+  const locked = await send("{");
+  expect(locked.status).toBe(429);
+  expect(locked.headers.get("Retry-After")).toBe("900");
+  // A count that cannot be written refuses the request instead of answering it uncounted.
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  vi.mocked(countPersonalKeyRefusal).mockRejectedValueOnce(new Error("fixture"));
+  expect((await send("{")).status).toBe(503);
   log.mockRestore();
 });
