@@ -68,21 +68,24 @@ const trustedSource = (request: Request) =>
   resolveSeatDeviceTrustedSource(request.headers.get("x-forwarded-for"), readSeatDeviceTrustedProxyHops());
 
 // Public: a machine exchanges its key for one short access credential. Every
-// unusable key gets the same answer. A request that does not parse is a failed
+// unusable key gets the same answer. A JSON request that does not parse is a failed
 // presentation too: it is counted per trusted source bucket before it is answered.
+// Any other content type is refused uncounted: a page on another site can make its
+// visitors' browsers send that without a preflight, and so could spend their count.
 export async function handlePersonalKeyExchangeRequest(request: Request) {
   if (!readPersonalKeyConfig()) return notFound();
   warnWhenSourceLimitInactive();
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
     const source = trustedSource(request);
+    const json = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "application/json";
     const body = await readJson(request).catch((error: unknown) => {
       if (error instanceof InvalidBody) return undefined;
       throw error;
     });
     const input = personalKeySchemas.exchange.safeParse(body);
     if (!input.success) {
-      await countPersonalKeyRefusal(personalKeyFailureKeys("exchange", source));
+      if (json) await countPersonalKeyRefusal(personalKeyFailureKeys("exchange", source));
       throw new PersonalKeyError("invalid_input");
     }
     const answer = await exchangePersonalKey({ ...input.data, source });
@@ -101,12 +104,15 @@ export async function handlePersonalKeyTerminalRequest(request: Request) {
   const headers = new Headers({ "Cache-Control": "no-store" });
   try {
     const source = trustedSource(request);
-    const bearer = personalKeySchemas.terminalBearer.safeParse(request.headers.get("authorization") ?? "");
+    const authorization = request.headers.get("authorization");
+    const bearer = personalKeySchemas.terminalBearer.safeParse(authorization ?? "");
     if (!bearer.success) {
-      await countPersonalKeyRefusal(personalKeyFailureKeys("terminal", source));
+      // No header presents nothing, and a page on another site can make a browser send exactly that: not counted.
+      if (authorization !== null) await countPersonalKeyRefusal(personalKeyFailureKeys("terminal", source));
       throw new PersonalKeyError("reauthentication_required");
     }
     const accessToken = bearer.data.slice("Bearer ".length);
+    // Refused before the credential is looked up, so this answer says nothing about it and is not counted.
     const body = personalKeySchemas.terminal.safeParse(await readJson(request));
     if (!body.success) throw new PersonalKeyError("invalid_input");
     if (body.data.action === "list") return Response.json(await listPersonalKeysForTerminal({ accessToken, source }), { headers });

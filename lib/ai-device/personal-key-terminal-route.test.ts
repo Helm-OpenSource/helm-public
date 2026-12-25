@@ -74,7 +74,7 @@ it("passes the trusted source, never a client-supplied hop, and answers a locked
 
 it("counts a credential that does not parse per trusted source, and not a bad body behind a well-formed one", async () => {
   vi.stubEnv("HELM_SEAT_DEVICE_TRUSTED_PROXY_HOPS", "1");
-  const send = (body: unknown, authorization: string) => {
+  const send = (body: unknown, authorization?: string) => {
     const request = terminal(body, authorization);
     request.headers.set("x-forwarded-for", "198.51.100.9, 203.0.113.5");
     return handlePersonalKeyTerminalRequest(request);
@@ -83,6 +83,11 @@ it("counts a credential that does not parse per trusted source, and not a bad bo
   expect(vi.mocked(countPersonalKeyRefusal).mock.calls).toEqual([[personalKeyFailureKeys("terminal", "203.0.113.5")]]);
   vi.mocked(countPersonalKeyRefusal).mockClear();
   expect((await send({ action: "generate" }, `Bearer ${mintAiDeviceSecret("access").value}`)).status).toBe(400);
+  // No credential at all is what another site can make a browser send: refused, not counted.
+  expect((await send({ action: "list" })).status).toBe(401);
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "false");
+  expect((await send({ action: "list" }, "Bearer x")).status).toBe(404);
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "true");
   expect(countPersonalKeyRefusal).not.toHaveBeenCalled();
   vi.mocked(countPersonalKeyRefusal).mockRejectedValueOnce(new PersonalKeyError("rate_limited", 900));
   const locked = await send({ action: "list" }, "Bearer x");

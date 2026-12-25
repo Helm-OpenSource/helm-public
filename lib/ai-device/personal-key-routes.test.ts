@@ -98,17 +98,21 @@ it("counts an exchange that does not parse per trusted source before it answers,
     { method: "POST", headers: { "Content-Type": type, "x-forwarded-for": "198.51.100.9, 203.0.113.5" }, body },
   ));
   const valid = JSON.stringify({ key, hostDigest: "a".repeat(64) });
-  const malformed: Array<[string, string?]> = [
-    [JSON.stringify({ key: `${key}x`, hostDigest: "a".repeat(64) })], [JSON.stringify({ key })], ["{"], [valid, "text/plain"],
-  ];
-  for (const [body, type] of malformed) {
+  for (const body of [JSON.stringify({ key: `${key}x`, hostDigest: "a".repeat(64) }), JSON.stringify({ key }), "{"]) {
     vi.mocked(countPersonalKeyRefusal).mockClear();
-    expect((await send(body, type)).status).toBe(400);
+    expect((await send(body, "application/json; charset=utf-8")).status).toBe(400);
     // The trusted hop's bucket, the one the exchange itself counts in; never the hop the caller supplied.
     expect(vi.mocked(countPersonalKeyRefusal).mock.calls).toEqual([[personalKeyFailureKeys("exchange", "203.0.113.5")]]);
   }
-  expect(exchangePersonalKey).not.toHaveBeenCalled();
   vi.mocked(countPersonalKeyRefusal).mockClear();
+  // What another site can make a browser send without a preflight never spends the visitor's count.
+  for (const type of ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data"]) expect((await send(valid, type)).status).toBe(400);
+  // Nor does anything while the switch is off.
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "false");
+  expect((await send("{")).status).toBe(404);
+  vi.stubEnv("HELM_PERSONAL_KEY_ENABLED", "true");
+  expect(countPersonalKeyRefusal).not.toHaveBeenCalled();
+  expect(exchangePersonalKey).not.toHaveBeenCalled();
   vi.mocked(exchangePersonalKey).mockResolvedValue(null);
   expect((await send(valid)).status).toBe(401);
   expect(countPersonalKeyRefusal).not.toHaveBeenCalled();
