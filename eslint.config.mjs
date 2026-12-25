@@ -54,10 +54,13 @@ const eslintConfig = defineConfig([
   // `.prisma/client`; a client from there treats nested `Prisma.sql` fragments
   // as plain values.
   {
-    files: ["app/**/*.{ts,tsx}", "features/**/*.{ts,tsx}", "hooks/**/*.{ts,tsx}", "lib/**/*.{ts,tsx}"],
+    files: ["**/*.{js,mjs,ts,tsx}"],
     rules: {
       "no-restricted-imports": ["error", {
-        paths: [{ name: ".prisma/client", message: "Import from @prisma/client." }],
+        patterns: [{
+          group: [".prisma/client", ".prisma/client/*", "@prisma/client/runtime/*"],
+          message: "Import from @prisma/client.",
+        }],
       }],
     },
   },
