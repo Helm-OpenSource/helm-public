@@ -69,11 +69,20 @@ export function serializeWorkspaceFeatureFlags(flags: WorkspaceFeatureFlags) {
   return JSON.stringify(flags);
 }
 
+/**
+ * Applies `updates` to the stored flags. Other modules keep their own keys in the same column: those are carried
+ * over with their stored values and stay theirs to interpret. Returns null when the stored text is not a JSON
+ * object; the caller must then refuse to save, because writing would silently discard whatever the text held.
+ */
 export function mergeWorkspaceFeatureFlags(
   current: string | null | undefined,
   updates: Partial<WorkspaceFeatureFlags>,
-) {
-  return { ...parseWorkspaceFeatureFlags(current), ...updates };
+): WorkspaceFeatureFlags | null {
+  // Nothing stored (NULL, blank or a JSON null) has no keys to lose and keeps the defaults. Blank means JSON's own
+  // whitespace: trim() also drops a byte order mark or a full-width space, which JSON.parse and every reader reject.
+  const stored = /^[ \t\n\r]*$/.test(current ?? "") ? {} : safeParseJson<unknown>(current, false) ?? {};
+  if (typeof stored !== "object" || Array.isArray(stored)) return null;
+  return { ...stored, ...parseWorkspaceFeatureFlags(current), ...updates };
 }
 
 export function getEnabledFeatureFlagCount(flags: WorkspaceFeatureFlags) {

@@ -15,6 +15,7 @@ import {
   WorkspaceClass,
   WorkspaceRole,
   WorkspaceStatus,
+  Prisma,
 } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { cookies, headers } from "next/headers";
@@ -128,7 +129,12 @@ import {
 import { sendDingTalkInviteMessage } from "@/lib/connectors/dingtalk-directory-invite";
 import { getLatestDingTalkDirectoryInviteDryRunSnapshot } from "@/lib/connectors/dingtalk-directory-invite-snapshot";
 import { safeParseJson } from "@/lib/utils";
-import { defaultWorkspaceFeatureFlags, mergeWorkspaceFeatureFlags, parseWorkspaceFeatureFlags, serializeWorkspaceFeatureFlags } from "@/lib/workspace-ops";
+import {
+  defaultWorkspaceFeatureFlags,
+  mergeWorkspaceFeatureFlags,
+  serializeWorkspaceFeatureFlags,
+  type WorkspaceFeatureFlags,
+} from "@/lib/workspace-ops";
 import {
   assertHelmReservedWorkspaceAccess,
   getHelmReservedWorkspaceDeniedMessage,
@@ -3322,6 +3328,68 @@ export async function restoreDefaultPoliciesAction() {
   return { ok: true };
 }
 
+// Long enough for a save that queues for the lock below; Prisma's default of 5 s is not. The wait for the lock is
+// shorter than this limit, so it always ends first.
+const FEATURE_FLAG_SAVE_OPTIONS = { maxWait: 5_000, timeout: 60_000 };
+
+/**
+ * Locks the workspace row, then reads its flags; returns "busy" when someone else keeps the row for ten seconds.
+ * The limit is MySQL's own, set for this one statement; the previous value goes back because the pool reuses the
+ * connection.
+ */
+async function lockWorkspaceFeatureFlags(tx: Prisma.TransactionClient, workspaceId: string) {
+  const [{ lockWait }] = await tx.$queryRaw<Array<{ lockWait: bigint }>>`
+    SELECT @@SESSION.innodb_lock_wait_timeout AS lockWait`;
+  await tx.$executeRaw`SET SESSION innodb_lock_wait_timeout = ${lockWait < BigInt(10) ? lockWait : BigInt(10)}`;
+  try {
+    const [row] = await tx.$queryRaw<Array<{ featureFlagsJson: string | null }>>`
+      SELECT featureFlagsJson FROM Workspace WHERE id = ${workspaceId} FOR UPDATE`;
+    return { featureFlagsJson: row?.featureFlagsJson ?? null };
+  } catch (error) {
+    // 1205: lock wait timeout.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && String(error.meta?.code) === "1205") return "busy";
+    throw error;
+  } finally {
+    await tx.$executeRaw`SET SESSION innodb_lock_wait_timeout = ${lockWait}`;
+  }
+}
+
+/**
+ * Saves the switches a settings form manages. The flags column also holds keys written by other modules, so the row
+ * is locked before it is read: a save can never put back a value someone else changed after this request started.
+ * `write` gets the merged column text and runs in the same transaction; it is not called when nothing can be saved.
+ */
+async function saveWorkspaceFeatureFlags<T>(
+  workspaceId: string,
+  updates: Partial<WorkspaceFeatureFlags>,
+  english: boolean,
+  write: (tx: Prisma.TransactionClient, featureFlagsJson: string) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  return db.$transaction(async (tx) => {
+    const stored = await lockWorkspaceFeatureFlags(tx, workspaceId);
+    if (stored === "busy") {
+      return {
+        ok: false,
+        error: english
+          ? "Nothing was saved: someone else is changing this workspace. Please try again in a moment."
+          : "本次没有保存：有人正在改这个工作区，请稍后再试。",
+      };
+    }
+    const featureFlags = mergeWorkspaceFeatureFlags(stored.featureFlagsJson, updates);
+    if (!featureFlags) {
+      // Never log the stored text. How to repair it: docs/operations/MEMBERSHIP_AUTO_ACTIVATION.md.
+      console.warn("[settings] workspace_flags_save_refused", { workspaceId, reason: "stored_text_not_a_json_object" });
+      return {
+        ok: false,
+        error: english
+          ? "Nothing was saved: the stored workspace feature switches are not readable, and saving would discard them. Ask your system operator to repair them, then try again."
+          : "本次没有保存：工作区已存的功能开关内容无法识别，继续保存会把它们丢掉。请联系系统维护人员修复后再试。",
+      };
+    }
+    return { ok: true, value: await write(tx, serializeWorkspaceFeatureFlags(featureFlags)) };
+  }, FEATURE_FLAG_SAVE_OPTIONS);
+}
+
 const workspaceSetupSchema = z.object({
   profileType: z.string(),
   connectedSources: z.array(z.string()),
@@ -3353,28 +3421,29 @@ export async function updateWorkspaceSetupAction(input: z.infer<typeof workspace
 
   const nextLocale = resolveUiLocale(parsed.data.defaultLocale);
 
-  await db.workspace.update({
-    where: { id: workspace.id },
-    data: {
-      profileType: parsed.data.profileType,
-      // Legacy column name. Setup now stores source-intake selections here,
-      // not connector authorization or production connection state.
-      connectedSources: JSON.stringify(
-        parsed.data.connectedSources.map((name) => ({
-          name,
-          status: "diagnostic_selected",
-        })),
-      ),
-      focusAreas: JSON.stringify(parsed.data.focusAreas),
-      defaultStrategies: JSON.stringify(parsed.data.defaultStrategies),
-      defaultLocale: nextLocale,
-      pilotMode: parsed.data.pilotMode,
-      captureConsentRequired: parsed.data.captureConsentRequired,
-      featureFlagsJson: serializeWorkspaceFeatureFlags(
-        mergeWorkspaceFeatureFlags(workspace.featureFlagsJson, parsed.data.featureFlags),
-      ),
-    },
+  const saved = await saveWorkspaceFeatureFlags(workspace.id, parsed.data.featureFlags, english, async (tx, featureFlagsJson) => {
+    await tx.workspace.update({
+      where: { id: workspace.id },
+      data: {
+        profileType: parsed.data.profileType,
+        // Legacy column name. Setup now stores source-intake selections here,
+        // not connector authorization or production connection state.
+        connectedSources: JSON.stringify(
+          parsed.data.connectedSources.map((name) => ({
+            name,
+            status: "diagnostic_selected",
+          })),
+        ),
+        focusAreas: JSON.stringify(parsed.data.focusAreas),
+        defaultStrategies: JSON.stringify(parsed.data.defaultStrategies),
+        defaultLocale: nextLocale,
+        pilotMode: parsed.data.pilotMode,
+        captureConsentRequired: parsed.data.captureConsentRequired,
+        featureFlagsJson,
+      },
+    });
   });
+  if (!saved.ok) return saved;
 
   const cookieStore = await cookies();
   cookieStore.set(UI_LOCALE_COOKIE, nextLocale, {
@@ -4062,34 +4131,35 @@ export async function updateWorkspaceOperationalControlsAction(
     };
   }
 
-  const current = await db.workspace.findUnique({
-    where: { id: workspace.id },
-    select: {
-      defaultLocale: true,
-      pilotMode: true,
-      captureConsentRequired: true,
-      dataRetentionDays: true,
-      featureFlagsJson: true,
-    },
-  });
-
   const nextLocale = resolveUiLocale(parsed.data.defaultLocale);
 
-  await db.workspace.update({
-    where: { id: workspace.id },
-    data: {
-      defaultLocale: nextLocale,
-      pilotMode: parsed.data.pilotMode,
-      captureConsentRequired: parsed.data.captureConsentRequired,
-      dataRetentionDays: parsed.data.dataRetentionDays,
-      // merge 基线 = **现有持久化值**(非 defaults):这样本 action 不管理的 flag 不被重置,
-      // 且已声明的 flag 正确 round-trip(CodeX 运行审计 P1)。
-      featureFlagsJson: serializeWorkspaceFeatureFlags({
-        ...parseWorkspaceFeatureFlags(current?.featureFlagsJson),
-        ...parsed.data.featureFlags,
-      }),
-    },
+  // merge 基线 = **现有持久化值**(非 defaults):这样本 action 不管理的 flag 不被重置,
+  // 且已声明的 flag 正确 round-trip(CodeX 运行审计 P1)。
+  const english = workspace.defaultLocale === "en-US";
+  const saved = await saveWorkspaceFeatureFlags(workspace.id, parsed.data.featureFlags, english, async (tx, featureFlagsJson) => {
+    const before = await tx.workspace.findUnique({
+      where: { id: workspace.id },
+      select: {
+        defaultLocale: true,
+        pilotMode: true,
+        captureConsentRequired: true,
+        dataRetentionDays: true,
+        featureFlagsJson: true,
+      },
+    });
+    await tx.workspace.update({
+      where: { id: workspace.id },
+      data: {
+        defaultLocale: nextLocale,
+        pilotMode: parsed.data.pilotMode,
+        captureConsentRequired: parsed.data.captureConsentRequired,
+        dataRetentionDays: parsed.data.dataRetentionDays,
+        featureFlagsJson,
+      },
+    });
+    return before;
   });
+  if (!saved.ok) return saved;
 
   const cookieStore = await cookies();
   cookieStore.set(UI_LOCALE_COOKIE, nextLocale, {
@@ -4111,7 +4181,7 @@ export async function updateWorkspaceOperationalControlsAction(
         ? `Updated pilot controls: locale=${nextLocale}, pilot=${parsed.data.pilotMode ? "on" : "off"}`
         : `更新试点运营配置：语言=${nextLocale}，pilot=${parsed.data.pilotMode ? "开启" : "关闭"}`,
     payload: {
-      before: current,
+      before: saved.value,
       after: parsed.data,
     },
   });

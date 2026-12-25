@@ -93,6 +93,42 @@ describe("workspace ops", () => {
       multilingualUi: false,
     });
   });
+
+  it("carries over keys written by other modules without changing them or their order", () => {
+    const current = JSON.stringify({
+      memberMcp: true,
+      multilingualUi: true,
+      businessActionCapabilities: ["fixture.record.read"],
+      controlTowerHome: "true",
+      fixtureNull: null,
+    });
+    const next = mergeWorkspaceFeatureFlags(current, { multilingualUi: false });
+
+    expect(JSON.stringify(next)).toBe(
+      '{"memberMcp":true,"multilingualUi":false,"businessActionCapabilities":["fixture.record.read"],' +
+        // An invalid known value still follows its own rule.
+        '"controlTowerHome":false,"fixtureNull":null,"diagnosticsCenter":true,"crmFirstImports":true,' +
+        '"captureAudio":true,"llmEnhancement":true,"evolutionSignals":true,"swarmReadOnlyWorkers":false,' +
+        '"membershipAutoActivation":true}',
+    );
+  });
+
+  it("starts from the defaults when nothing is stored", () => {
+    for (const empty of [null, undefined, "", " \t\r\n", "null", "{}"]) {
+      expect(mergeWorkspaceFeatureFlags(empty, { captureAudio: false })).toEqual({
+        ...parseWorkspaceFeatureFlags(null),
+        captureAudio: false,
+      });
+    }
+  });
+
+  it("refuses to merge over stored text that is not a JSON object", () => {
+    // Behind a byte order mark or a full-width space the keys are off for every reader; a save must not turn them on.
+    const hidden = ['\uFEFF{"memberMcp":true}', '\u3000{"memberMcp":true}', "\uFEFF"];
+    for (const unreadable of ["not-json", '{"memberMcp":', "[]", '"text"', "1", "0", "true", "false", ...hidden]) {
+      expect(mergeWorkspaceFeatureFlags(unreadable, { multilingualUi: false })).toBeNull();
+    }
+  });
 });
 
 describe("resolveWorkspaceDefaultLandingPath", () => {
