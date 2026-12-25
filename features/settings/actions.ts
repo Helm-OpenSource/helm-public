@@ -1,5 +1,6 @@
 "use server";
 
+import { explicitInvitationsEnabled, inviteExisting } from "@/lib/auth/workspace-invitations";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 
 import {
@@ -1097,6 +1098,17 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
         where: { phone: normalizedPhone ?? undefined },
       });
 
+  const explicit = explicitInvitationsEnabled();
+  if (explicit && existingUser) {
+    await db.$transaction(tx => inviteExisting(tx, {
+      workspaceId: workspace.id, userId: existingUser.id, inviterId: user.id,
+      contact: normalizedEmail ?? normalizedPhone!, role: parsed.data.role,
+      title: parsed.data.title ?? null, persona: parsed.data.title ?? localizedRolePreset.label,
+      rolePresetKey: resolvedRolePresetKey, definitionJson: JSON.stringify(memberDefinitionDraft),
+    }));
+    return { ok: true, submitted: true };
+  }
+
   const fallbackEmailForPhone = !normalizedEmail && normalizedPhone
     ? await resolveUniquePhonePlaceholderEmail(normalizedPhone)
     : null;
@@ -1284,6 +1296,7 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
 
   revalidatePath("/settings");
   revalidatePath("/setup");
+  if (explicit) return { ok: true, submitted: true };
   return {
     ok: true,
     member: {

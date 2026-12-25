@@ -1,0 +1,10 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261225110000_workspace_join_invitation",
+  "summary": {"zh":"将待确认的组织邀请与成员权限分开存储。","en":"Keep pending workspace invitations separate from membership grants."},
+  "ddl": [{"table":"WorkspaceJoinInvitation","existingTable":false,"algorithm":"CREATE","lock":"NONE","rebuild":false}],
+  "rollback": {"kind":"sql","path":"prisma/rollback/20261225_rollback_workspace_join_invitation.sql"},
+  "order":"migrate-before-code",
+  "env":[],
+  "verification":[{"zh":"验证邀请唯一索引和本人接受。回滚前停止写入并归档未处理的邀请。","en":"Verify unique recipients and explicit acceptance. Stop writes and archive pending invitations before rollback."}]
+}

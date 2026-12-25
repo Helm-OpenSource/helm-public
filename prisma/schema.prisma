@@ -8972,3 +8972,22 @@ model MailAttachment {
 
   @@index([messageId])
 }
+
+/// No membership or session authority until the recipient explicitly accepts.
+model WorkspaceJoinInvitation {
+  id             String        @id @default(uuid())
+  workspaceId    String
+  userId         String
+  inviterId      String
+  contactHash    String        @db.Char(64)
+  role           WorkspaceRole
+  title          String?
+  persona        String?
+  rolePresetKey  String
+  definitionJson String        @db.LongText
+  createdAt      DateTime      @default(now())
+  expiresAt      DateTime
+
+  @@unique([workspaceId, userId])
+  @@index([userId, expiresAt])
+}

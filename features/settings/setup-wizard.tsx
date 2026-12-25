@@ -327,7 +327,10 @@ function SetupWizardSurface({
         });
       }
 
-      const successMessage = result.inviteDispatch?.sent
+      const sent = result.submitted || result.inviteDispatch?.sent;
+      const successMessage = result.submitted
+        ? (english ? "Invitation request submitted." : "邀请申请已提交。")
+        : sent
         ? english
           ? "Teammate invited on DingTalk. They can enter the organization from the DingTalk invite message."
           : "团队成员已通过钉钉邀请。对方可直接从钉钉邀请消息进入组织。"
@@ -343,10 +346,10 @@ function SetupWizardSurface({
               ? "Team member added. DingTalk invite is pending; sync the DingTalk directory dry-run and retry invite."
               : "团队成员已添加。钉钉邀请待发送，请先同步钉钉目录 dry-run 后重试邀请。";
       setInviteFeedback({
-        tone: result.inviteDispatch?.sent ? "success" : "error",
+        tone: sent ? "success" : "error",
         message: successMessage,
       });
-      if (result.inviteDispatch?.sent) {
+      if (sent) {
         toast.success(successMessage);
       } else {
         toast.error(successMessage);
