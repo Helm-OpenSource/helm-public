@@ -396,6 +396,7 @@ export type SeatDeviceClaimAnswer =
 // with its flag on (review of #551: a flag switched off after approval no
 // longer hands out a pair). Read outside the transaction (P2-7).
 async function loadClaimIdentity(row: {
+  audiencePin: string | null;
   workspaceId: string | null;
   userId: string | null;
   membershipId: string | null;
@@ -403,7 +404,7 @@ async function loadClaimIdentity(row: {
 }): Promise<SeatDeviceIdentity | "workspace_not_enabled" | null> {
   if (!row.workspaceId || !row.userId) return null;
   const [workspace, membership, user] = await Promise.all([
-    db.workspace.findUnique({ where: { id: row.workspaceId }, select: { id: true, name: true, status: true, featureFlagsJson: true } }),
+    db.workspace.findUnique({ where: { id: row.workspaceId }, select: { id: true, name: true, status: true, featureFlagsJson: true, personalOwnerUserId: true } }),
     db.membership.findUnique({
       where: { workspaceId_userId: { workspaceId: row.workspaceId, userId: row.userId } },
       select: { id: true, role: true, status: true, accessScope: true },
@@ -423,6 +424,11 @@ async function loadClaimIdentity(row: {
   }
   if (workspace.status !== WorkspaceStatus.ACTIVE || !isSeatDeviceWorkspaceEnabled(workspace.featureFlagsJson)) {
     return "workspace_not_enabled";
+  }
+  if (workspace.personalOwnerUserId !== null) {
+    const { personalSeatIdentity } = await import("./personal-identity");
+    return personalSeatIdentity({ workspaceId: workspace.id, userId: row.userId, membershipId: membership.id,
+      audiencePin: row.audiencePin }, workspace.personalOwnerUserId, membership.role, user.name);
   }
   return seatDeviceIdentity({ userId: row.userId, displayName: user.name, workspace: { id: workspace.id, name: workspace.name }, role: membership.role });
 }

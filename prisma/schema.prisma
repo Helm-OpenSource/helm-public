@@ -1700,6 +1700,7 @@ model AuthSession {
 }
 
 model Workspace {
+  personalOwnerUserId                      String?                                   @unique
   id                                       String                                    @id @default(cuid())
   name                                     String
   slug                                     String                                    @unique

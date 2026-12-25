@@ -1032,7 +1032,7 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
     return { ok: false, error: english ? "Please provide member email or phone and role" : "请填写成员邮箱或手机号和角色" };
   }
 
-  if (!canManageWorkspaceMembers(membership.role)) {
+  if (workspace.personalOwnerUserId != null || !canManageWorkspaceMembers(membership.role)) {
     return { ok: false, error: english ? "Only owner, billing admin or admin can manage organization members" : "只有组织负责人、计费管理员或管理员可以管理组织成员" };
   }
 
@@ -1651,6 +1651,7 @@ export async function transferOrganizationOwnershipAction(input: z.infer<typeof 
   const user = await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
   const english = workspace.defaultLocale === "en-US";
+  if (workspace.personalOwnerUserId != null) return { ok: false as const, error: english ? "Ownership transfer unavailable" : "不可转移所有权" };
   const parsed = ownershipTransferSchema.safeParse(input);
   const invalid = { ok:false as const, error:english ? "Check the current owner and target." : "请刷新核对当前负责人和接任人。" };
   if (!parsed.success) return invalid;
