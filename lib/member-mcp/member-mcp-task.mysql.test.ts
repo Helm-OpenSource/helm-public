@@ -60,6 +60,7 @@ describeMysql("member MCP P2 tasks with an isolated MySQL database", () => {
         slug: `member-mcp-p2-${suffix}`,
         featureFlagsJson: JSON.stringify({
           memberMcp: true,
+          memberMcpWriteAccess: true,
           memberMcpApprovedClients: ["claude_code"],
           memberMcpContentClassification: { sensitivity: "internal", processingDisposition: "remote_projected", classifiedAt: "2026-09-29T00:00:00.000Z" },
         }),

@@ -36,6 +36,8 @@ type Connection = {
 type Overview = {
   runtimeEnabled: boolean;
   approvedClients: MemberMcpClientType[];
+  // Without it the workspace serves reads only, so the form offers no write option.
+  writeEnabled?: boolean;
   sharedApprovedClients: MemberMcpClientType[];
   sharedDevicePairingAvailable?: boolean;
   endpointPath: string;
@@ -83,6 +85,7 @@ const STATUS_LABELS: Record<string, string> = {
 const ERROR_LABELS: Record<string, string> = {
   RUNTIME_DISABLED: "本工作区尚未开启 AI 工具接入。",
   CLIENT_NOT_APPROVED: "该客户端不在本工作区的许可名单内。",
+  WRITE_NOT_ENABLED: "本工作区没有开放写入，只能申请或批准只读接入。",
   INVALID_INPUT: "输入不符合要求。",
   TOO_MANY_OPEN: "你的在用和待批接入已达上限（5 个），请先吊销不用的。",
   NOT_FOUND: "记录不存在。",
@@ -341,8 +344,8 @@ export function AiAccessClient() {
             }} />{SCOPE_LABELS[scope]}
           </label>)}
         </fieldset> : <>
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeWrite} onChange={event => setIncludeWrite(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请写入（提交工作信号、现场报告与回应 CAIO 提问；信号与报告只作为待审阅的候选）</label>
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeTasks} onChange={event => setIncludeTasks(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请任务（查看一把手派给我的工作包并回报进展；回报只作为待审阅的候选，不会关闭任务）</label>
+        {overview.writeEnabled && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeWrite} onChange={event => setIncludeWrite(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请写入（提交工作信号、现场报告与回应 CAIO 提问；信号与报告只作为待审阅的候选）</label>}
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeTasks} onChange={event => setIncludeTasks(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />{overview.writeEnabled ? "同时申请任务（查看一把手派给我的工作包并回报进展；回报只作为待审阅的候选，不会关闭任务）" : "同时申请任务（只能查看一把手派给我的工作包）"}</label>
         </>}
         <Button type="submit" disabled={!requestOpen || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length) || (business && !businessScopes.length)}>申请接入</Button>
       </form>

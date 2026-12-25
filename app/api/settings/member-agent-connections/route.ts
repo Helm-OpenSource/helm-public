@@ -112,6 +112,7 @@ export async function GET() {
     {
       runtimeEnabled: flags.enabled,
       approvedClients: flags.approvedClients,
+      writeEnabled: flags.writeEnabled,
       sharedApprovedClients,
       capabilityCatalog,
       sharedDevicePairingAvailable: flags.enabled && readAiDeviceConfig() !== null,

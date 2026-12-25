@@ -55,6 +55,7 @@ public_safety: As-built record for member MCP candidate writes (work signals
 - 无新迁移，复用 P0 的表和成员网关已有的表。
 - 新增工作区开关 `memberMcpFieldReportMetricKeys`（字符串数组，可选）。
 - 已签发的 P0 令牌不会自动获得写入权限，要重新申请。
+- 2026-12-25 起，写入另需工作区开关 `memberMcpWriteAccess: true`（缺省只读）。没开时：不能申请写入；任何审批人都批不出写入；任务只能查看、不能回报；此前批准的写入连接下一次调用起只剩读取。已在用写入的工作区，升级前先加这个开关。
 
 ## 验证
 - `lib/member-mcp` 单元测试。
