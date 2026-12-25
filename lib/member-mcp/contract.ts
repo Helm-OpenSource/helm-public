@@ -72,6 +72,19 @@ export const MEMBER_MCP_P2_TASK_SCOPES = [
   "member:task:receipt",
 ] as const satisfies readonly MemberMcpScope[];
 
+// Everything else in the closed set stores something the member sent.
+export const MEMBER_MCP_READ_SCOPES = [
+  "member:brief:read",
+  "member:prompt:read",
+  "member:task:read",
+] as const satisfies readonly MemberMcpScope[];
+
+// The scopes a workspace serves. Without its write opt-in only reads are left,
+// so a scope added later is withheld until it is listed as a read.
+export function servedMemberMcpScopes(scopes: readonly MemberMcpScope[], writeEnabled: boolean): MemberMcpScope[] {
+  return scopes.filter((scope) => writeEnabled || (MEMBER_MCP_READ_SCOPES as readonly string[]).includes(scope));
+}
+
 export function memberMcpScopesForRequest(includeWrite: boolean, includeTasks = false): MemberMcpScope[] {
   return [
     ...MEMBER_MCP_P0_ISSUABLE_SCOPES,
@@ -143,6 +156,9 @@ export function memberRefForUser(userId: string) {
 export type MemberMcpWorkspaceFlags = {
   enabled: boolean;
   approvedClients: MemberMcpClientType[];
+  // Workspace opt-in for the write scopes (memberMcpWriteAccess). Anything but
+  // true means read-only: at the request, at the approval and on every call.
+  writeEnabled: boolean;
   // Allowed field-report metric keys (tenant quick-check template ids, which
   // Core cannot know). Empty means field reports carry text only.
   fieldReportMetricKeys: string[];
@@ -201,6 +217,7 @@ export function readMemberMcpWorkspaceFlags(
   return {
     enabled: env.HELM_MEMBER_MCP_ENABLED === "true" && record.memberMcp === true,
     approvedClients: [...new Set(approved)],
+    writeEnabled: record.memberMcpWriteAccess === true,
     fieldReportMetricKeys: [...new Set(metricKeys)],
     contentClassification: readContentClassification(record.memberMcpContentClassification),
   };

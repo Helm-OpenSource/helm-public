@@ -5,6 +5,8 @@ import {
   decideMemberConnectionApproval,
   effectiveMemberConnectionStatus,
   memberMcpScopesForRequest,
+  MEMBER_MCP_SCOPES,
+  servedMemberMcpScopes,
   memberMcpProviderRef,
   memberRefForUser,
   normalizeDeviceLabel,
@@ -108,8 +110,15 @@ describe("readMemberMcpWorkspaceFlags", () => {
     expect(readMemberMcpWorkspaceFlags(json, on).enabled).toBe(true);
     expect(readMemberMcpWorkspaceFlags(json, {}).enabled).toBe(false);
     expect(readMemberMcpWorkspaceFlags(JSON.stringify({ memberMcp: "true" }), on).enabled).toBe(false);
-    expect(readMemberMcpWorkspaceFlags("not json", on)).toEqual({ enabled: false, approvedClients: [], fieldReportMetricKeys: [], contentClassification: null });
-    expect(readMemberMcpWorkspaceFlags(null, on)).toEqual({ enabled: false, approvedClients: [], fieldReportMetricKeys: [], contentClassification: null });
+    expect(readMemberMcpWorkspaceFlags("not json", on)).toEqual({ enabled: false, approvedClients: [], writeEnabled: false, fieldReportMetricKeys: [], contentClassification: null });
+    expect(readMemberMcpWorkspaceFlags(null, on)).toEqual({ enabled: false, approvedClients: [], writeEnabled: false, fieldReportMetricKeys: [], contentClassification: null });
+  });
+
+  it("opens writes only on a literal true", () => {
+    for (const value of [undefined, false, null, "true", 1, {}]) {
+      expect(readMemberMcpWorkspaceFlags(JSON.stringify({ memberMcp: true, memberMcpWriteAccess: value }), on).writeEnabled).toBe(false);
+    }
+    expect(readMemberMcpWorkspaceFlags(JSON.stringify({ memberMcp: true, memberMcpWriteAccess: true }), on).writeEnabled).toBe(true);
   });
 
   it("keeps only well-formed field-report metric keys", () => {
@@ -142,6 +151,13 @@ describe("memberMcpScopesForRequest", () => {
       "member:task:receipt",
     ]);
     expect(memberMcpScopesForRequest(true)).not.toContain("member:task:read");
+  });
+});
+
+describe("servedMemberMcpScopes", () => {
+  it("leaves only the reads until the workspace opens writes", () => {
+    expect(servedMemberMcpScopes(MEMBER_MCP_SCOPES, false)).toEqual(["member:brief:read", "member:prompt:read", "member:task:read"]);
+    expect(servedMemberMcpScopes(MEMBER_MCP_SCOPES, true)).toEqual([...MEMBER_MCP_SCOPES]);
   });
 });
 
