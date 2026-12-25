@@ -30,7 +30,8 @@ import { db } from "@/lib/db";
 import { __resetPackRegistryForTest, registerPackContributions } from "@/lib/extensions/registry-contract";
 import { hashSeatDeviceToken } from "@/lib/seat-device/contract";
 import { registerSeatDeviceRevocationObserver, type SeatDeviceRevocationNotice } from "@/lib/seat-device/revocation-observer";
-import { requestSeatDeviceAuthorization } from "@/lib/seat-device/store-authorize";
+import { registerPersonalSeatResolver } from "./personal-identity";
+import { claimSeatDeviceAuthorization, loadMemberContext, requestSeatDeviceAuthorization } from "@/lib/seat-device/store-authorize";
 import { handleSeatDeviceWebsiteList, handleSeatDeviceWebsiteRequest, type SeatDeviceWebsiteSession } from "@/lib/seat-device/website-routes";
 
 const integrationDatabaseUrl = process.env.SEAT_DEVICE_DATABASE_URL;
@@ -449,6 +450,37 @@ describeMysql("seat device website pairing on MySQL", () => {
       failure.mockRestore();
     }
     expect(logLines.slice(before)).toEqual([`[seat-device] ${JSON.stringify({ event: "website_endpoint_failed", reason: "Error" })}`]);
+  });
+
+  it("labels personal pairing, checks standing again and never offers an enterprise audience", async () => {
+    nextDay();
+    const personal = await db.workspace.create({ data: { name: "Personal", slug: "personal-" + suffix,
+      featureFlagsJson: JSON.stringify({ seatDesktop: true }) } });
+    const who = await member("PASSWORD", WorkspaceRole.OWNER, personal.id);
+    await db.workspace.update({ where: { id: personal.id }, data: { personalOwnerUserId: who.userId } });
+    const grant = await pending();
+    const lookup = { action: "lookup", pairingCode: grant.pairingCode };
+    const approve = decision("approve", grant, { password: PASSWORD, workspaceId: personal.id });
+    let active = false;
+    registerPersonalSeatResolver(async scope => active && scope.workspaceId === personal.id && scope.userId === who.userId
+      ? { active: true, seatRef: "seat-p" } : null);
+    expect(await post(who, lookup)).toMatchObject({ status: 403, body: errorOf("workspace_not_enabled") });
+    active = true;
+    expect(await loadMemberContext(who.session!.authSessionId, who.userId, new Date())).toMatchObject({ role: "OPERATOR" });
+    const found = await post(who, lookup);
+    expect(found).toMatchObject({ status: 200, body: { workspace: { id: personal.id, personal: true } } });
+    expect(found.body).not.toHaveProperty("audienceOptions");
+    expect(await post(who, { ...approve, audience: "audience:a1" })).toMatchObject({ status: 409, body: errorOf("audience_invalid") });
+    active = false;
+    expect(await post(who, approve)).toMatchObject({ status: 403, body: errorOf("workspace_not_enabled") });
+    active = true;
+    expect(await post(who, approve)).toMatchObject({ status: 200, body: { status: "approved" } });
+    const claim = () => claimSeatDeviceAuthorization({ requestId: grant.requestId, pollToken: grant.pollToken, source: freshSource() });
+    active = false;
+    await expect(claim()).rejects.toMatchObject({ code: "workspace_not_enabled" });
+    active = true;
+    expect(await claim()).toMatchObject({ identity: { subjectId: "user:" + who.userId, kind: "consumer",
+      workspace: null, roles: ["collector_seat"], seat: { active: true, seatRef: "seat-p" } } });
   });
 
   it("never wrote a password or pairing code to a log line (probe over this whole file)", () => {

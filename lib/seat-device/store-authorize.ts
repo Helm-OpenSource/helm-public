@@ -557,7 +557,7 @@ export type MemberContext = {
   userId: string;
   userName: string;
   passwordSetAt: Date | null;
-  workspace: { id: string; name: string; enabled: boolean };
+  workspace: { id: string; name: string; enabled: boolean; personal?: true };
   membershipId: string;
   role: WorkspaceRole;
 };
@@ -575,7 +575,7 @@ export async function loadMemberContext(authSessionId: string, userId: string, n
   }
   const workspaceId = session.activeWorkspaceId;
   const [workspace, membership, user] = await Promise.all([
-    db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true, name: true, featureFlagsJson: true } }),
+    db.workspace.findUnique({ where: { id: workspaceId }, select: { id: true, name: true, featureFlagsJson: true, personalOwnerUserId: true, status: true } }),
     db.membership.findUnique({
       where: { workspaceId_userId: { workspaceId, userId } },
       select: { id: true, role: true, status: true, accessScope: true },
@@ -585,15 +585,22 @@ export async function loadMemberContext(authSessionId: string, userId: string, n
   if (!workspace || !membership || !user || membership.status !== MembershipStatus.ACTIVE || externalScopeOf(membership) !== null) {
     throw new SeatDeviceAuthError("forbidden");
   }
+  const personal = workspace.personalOwnerUserId !== null;
+  if (personal && (workspace.personalOwnerUserId !== userId || membership.role !== "OWNER")) {
+    throw new SeatDeviceAuthError("forbidden");
+  }
   return {
     authSessionId,
     providerType: session.providerType,
     userId,
     userName: user.name,
     passwordSetAt: user.passwordSetAt,
-    workspace: { id: workspace.id, name: workspace.name, enabled: isSeatDeviceWorkspaceEnabled(workspace.featureFlagsJson) },
+    workspace: { id: workspace.id, name: workspace.name,
+      enabled: isSeatDeviceWorkspaceEnabled(workspace.featureFlagsJson) && (!personal || workspace.status === "ACTIVE"),
+      ...(personal ? { personal: true as const } : {}) },
     membershipId: membership.id,
-    role: membership.role,
+    // The storage role must not grant device administration.
+    role: personal ? "OPERATOR" : membership.role,
   };
 }
 
@@ -660,7 +667,7 @@ export type SeatDeviceLookup = {
   requestedAt: string;
   source: string | null;
   expiresInSeconds: number;
-  workspace: { id: string; name: string };
+  workspace: { id: string; name: string; personal?: true };
   // Present only when the extension offers audience options to choose from.
   audienceOptions?: SeatDeviceAudienceOption[];
 };
@@ -678,6 +685,7 @@ function audienceOptionsFailed(reason: "threw" | "timeout" | "invalid"): never {
 
 // null: no extension registered. Read outside any transaction.
 async function loadAudienceOptions(member: MemberContext): Promise<SeatDeviceAudienceOption[] | null> {
+  if (member.workspace.personal) return null;
   const provider = getRegisteredSeatDeviceAudienceOptions();
   if (!provider) return null;
   const controller = new AbortController();
@@ -736,6 +744,7 @@ export async function lookupSeatDeviceAuthorization(input: {
   const now = input.now ?? new Date();
   const member = await loadMemberContext(input.authSessionId, input.userId, now);
   if (!member.workspace.enabled) throw new SeatDeviceAuthError("workspace_not_enabled");
+  await requirePersonalSeat(member);
   const keys = codeEntryKeys(input.userId, input.source);
   const pairingCodeHash = hashSeatDevicePairingCode(input.pairingCode);
   const row = await retried(() => db.$transaction(async (tx) => {
@@ -756,7 +765,7 @@ export async function lookupSeatDeviceAuthorization(input: {
     requestedAt: row.requestedAt.toISOString(),
     source: row.sourceIp,
     expiresInSeconds: Math.max(0, Math.floor((row.requestExpiresAt.getTime() - now.getTime()) / 1000)),
-    workspace: { id: member.workspace.id, name: member.workspace.name },
+    workspace: { id: member.workspace.id, name: member.workspace.name, ...(member.workspace.personal ? { personal: true as const } : {}) },
     ...(audienceOptions && audienceOptions.length > 0 ? { audienceOptions } : {}),
   };
 }
@@ -870,6 +879,14 @@ export function devicePasswordProofMatches(
 
 type Decision = "approve" | "reject";
 
+async function requirePersonalSeat(member: MemberContext) {
+  if (!member.workspace.personal) return;
+  const { resolveActivePersonalSeat } = await import("./personal-identity");
+  const seat = await resolveActivePersonalSeat({ workspaceId: member.workspace.id, userId: member.userId,
+    membershipId: member.membershipId, audiencePin: null });
+  if (!seat) throw new SeatDeviceAuthError("workspace_not_enabled");
+}
+
 // Approval needs both switches, a PASSWORD session and the session still on
 // the workspace the page showed (lookup answers its id, approve sends it
 // back): a workspace switch in between must not bind the device elsewhere.
@@ -889,6 +906,7 @@ export async function assertSeatDeviceApprovalPreconditions(input: {
   const member = await loadMemberContext(input.authSessionId, input.userId, input.now ?? new Date());
   const refusal = approvalRefusal(member, input.expectedWorkspaceId);
   if (refusal) throw new SeatDeviceAuthError(refusal);
+  await requirePersonalSeat(member);
 }
 
 // Approve binds the request to the member, the session's workspace and the
@@ -917,8 +935,10 @@ export async function decideSeatDeviceAuthorization(input: {
   const now = input.now ?? new Date();
   const member = await loadMemberContext(input.authSessionId, input.userId, now);
   if (input.decision === "approve") {
+    if (member.workspace.personal && input.audience != null) throw new SeatDeviceAuthError("audience_invalid");
     const refusal = approvalRefusal(member, input.expectedWorkspaceId);
     if (refusal) throw new SeatDeviceAuthError(refusal);
+    await requirePersonalSeat(member);
     if (!devicePasswordProofMatches(input.passwordProof, member.userId, member.passwordSetAt, now)) {
       throw new SeatDeviceAuthError("reauthentication_required");
     }

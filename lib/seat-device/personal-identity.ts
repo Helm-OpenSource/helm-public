@@ -14,10 +14,16 @@ export function registerPersonalSeatResolver(resolve: ResolveSeat) {
 
 export async function personalSeatIdentity(scope: Scope, owner: string, role: string, displayName: string) {
   if (!owner || owner !== scope.userId || role !== "OWNER") return null;
+  const seat = await resolveActivePersonalSeat(scope);
+  if (!seat) return "workspace_not_enabled" as const;
+  return { subjectId: "user:" + owner, kind: "consumer" as const, displayName, workspace: null,
+    roles: ["collector_seat"] as ["collector_seat"], seat };
+}
+
+export async function resolveActivePersonalSeat(scope: Scope) {
   const seat = await host[key]?.(Object.freeze({ ...scope }));
   if (!seat || seat.active !== true || typeof seat.seatRef !== "string" || !/^[\w.:-]{1,128}$/.test(seat.seatRef)) {
-    return "workspace_not_enabled" as const;
+    return null;
   }
-  return { subjectId: "user:" + owner, kind: "consumer" as const, displayName, workspace: null,
-    roles: ["collector_seat"] as ["collector_seat"], seat: { seatRef: seat.seatRef, active: true as const } };
+  return { seatRef: seat.seatRef, active: true as const };
 }
