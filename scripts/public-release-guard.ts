@@ -967,6 +967,7 @@ const PUBLIC_PACKAGE_SCRIPT_OVERRIDES: Readonly<Record<string, string>> = {
 const PUBLIC_PACKAGE_SCRIPT_ALLOW_LIST: ReadonlySet<string> = new Set([
   "dev",
   "build",
+  "postbuild",
   "start",
   "postinstall",
   "prepare",
