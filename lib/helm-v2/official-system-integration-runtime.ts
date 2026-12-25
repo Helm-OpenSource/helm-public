@@ -30,7 +30,7 @@ import {
   OpportunityStage,
   RiskLevel,
   RuntimeEventStatus,
-} from ".prisma/client";
+} from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { db } from "@/lib/db";
 import { resolveApprovalRule } from "@/lib/helm-v2/approval-matrix";
