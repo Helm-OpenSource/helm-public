@@ -67,6 +67,7 @@ import {
   normalizeGroupTag,
   parseStoredMemberMcpScopes,
   readMemberMcpWorkspaceFlags,
+  servedMemberMcpScopes,
   type MemberMcpClientType,
   type MemberMcpScope,
 } from "@/lib/member-mcp/contract";
@@ -78,6 +79,7 @@ export class MemberAgentConnectionError extends Error {
   readonly code:
     | "RUNTIME_DISABLED"
     | "CLIENT_NOT_APPROVED"
+    | "WRITE_NOT_ENABLED"
     | "INVALID_INPUT"
     | "TOO_MANY_OPEN"
     | "NOT_FOUND"
@@ -382,7 +384,11 @@ export async function requestMemberAgentConnection(input: {
         if (resourceType !== MEMBER_COLLABORATION_RESOURCE || input.scopeIds !== undefined) {
           throw new MemberAgentConnectionError("INVALID_INPUT", "Invalid collaboration request");
         }
-        scopes = memberMcpScopesForRequest(input.includeWrite === true, input.includeTasks === true);
+        if (input.includeWrite === true && !flags.writeEnabled) {
+          throw new MemberAgentConnectionError("WRITE_NOT_ENABLED", "Write access is not enabled for this workspace");
+        }
+        // Asking for tasks alone still works; it is then issued without the report scope.
+        scopes = servedMemberMcpScopes(memberMcpScopesForRequest(input.includeWrite === true, input.includeTasks === true), flags.writeEnabled);
       }
     }
     // Counted inside the Serializable transaction so concurrent requests from
@@ -482,6 +488,13 @@ export async function decideMemberAgentConnection(input: {
           throw new MemberAgentConnectionError("FORBIDDEN", "The shared access policy no longer matches the request");
         }
         if (shared) requireOfferedSharedScopes(flags, connectionScopes(row), target.role);
+        else {
+          // Whoever approves (owner, admin or a designated group approver) cannot grant what the workspace has not opened.
+          const requested = parseStoredMemberMcpScopes(row.scopesJson);
+          if (servedMemberMcpScopes(requested, flags.writeEnabled).length !== requested.length) {
+            throw new MemberAgentConnectionError("WRITE_NOT_ENABLED", "Write access is not enabled for this workspace");
+          }
+        }
       }
     }
     const result = await tx.memberAgentConnection.updateMany({
@@ -1093,7 +1106,8 @@ export async function authenticateMemberMcpToken(token: string, now = new Date()
     deviceRef: row.deviceRef,
     clientType: row.clientType,
     deviceLabel: row.deviceLabel,
-    scopes: parseStoredMemberMcpScopes(row.scopesJson),
+    // Withdrawing the opt-in takes effect on the next call, also for connections approved earlier.
+    scopes: servedMemberMcpScopes(parseStoredMemberMcpScopes(row.scopesJson), flags.writeEnabled),
     expiresAt: row.expiresAt,
     approvedClients: flags.approvedClients,
     fieldReportMetricKeys: flags.fieldReportMetricKeys,

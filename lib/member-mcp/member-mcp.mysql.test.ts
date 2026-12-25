@@ -41,7 +41,7 @@ async function expectCode(promise: Promise<unknown>, code: MemberAgentConnection
 }
 
 const CLASSIFICATION = { sensitivity: "internal", processingDisposition: "remote_projected", classifiedAt: "2026-09-29T00:00:00.000Z" };
-const FLAGS = { memberMcp: true, memberMcpApprovedClients: ["claude_code", "codex"], memberMcpContentClassification: CLASSIFICATION };
+const FLAGS = { memberMcp: true, memberMcpWriteAccess: true, memberMcpApprovedClients: ["claude_code", "codex"], memberMcpContentClassification: CLASSIFICATION };
 
 describeMysql("member MCP P0 with an isolated MySQL database", () => {
   let workspaceId = "";
@@ -241,6 +241,43 @@ describeMysql("member MCP P0 with an isolated MySQL database", () => {
     ]);
   });
 
+  it("serves reads only until the workspace opens writes: at the request, at every approval and on every call", async () => {
+    const readOnly = { ...FLAGS, memberMcpWriteAccess: undefined };
+    const writer = await activeToken("seatA", true);
+    const pending = await request("seatA", "claude_code", true);
+    const counts = async () => [await db.memberWorkSignalChallenge.count({ where: { workspaceId } }), await db.memberWorkSignalReceipt.count({ where: { workspaceId } })];
+    const before = await counts();
+    await setFlags(readOnly);
+
+    await expectCode(request("seatA", "claude_code", true), "WRITE_NOT_ENABLED");
+    // Owner, admin and a designated group approver alike.
+    await db.membership.update({ where: { id: actors.supervisor.membershipId }, data: { role: WorkspaceRole.ADMIN } });
+    const approve = (key: keyof typeof actors) => decideMemberAgentConnection({ workspaceId, connectionId: pending.id, actor: actors[key], decision: "approve" });
+    await expectCode(approve("owner"), "WRITE_NOT_ENABLED");
+    await expectCode(approve("supervisor"), "WRITE_NOT_ENABLED");
+    await db.membership.update({ where: { id: actors.supervisor.membershipId }, data: { role: WorkspaceRole.OPERATOR } });
+    // Back to an operator, whose only authority is the group grant from the first case.
+    await expectCode(approve("supervisor"), "WRITE_NOT_ENABLED");
+
+    // A connection approved while writes were open keeps its reads and loses its writes.
+    const auth = await authenticateMemberMcpToken(writer.token);
+    expect(auth.scopes).toEqual(["member:brief:read", "member:prompt:read"]);
+    expect((await executeMemberMcpTool({ auth, call: { toolName: "get_my_brief", arguments: {} } })).ok).toBe(true);
+    const refused = await executeMemberMcpTool({ auth, call: { toolName: "prepare_work_signal", arguments: { kind: "blocker", summary: "只读工作区", detail: null } } as never });
+    expect(refused.error?.code).toBe("scope_denied");
+    expect(await counts()).toEqual(before);
+
+    // Tasks alone are issued for reading, without the report scope.
+    const tasks = await requestMemberAgentConnection({ workspaceId, membershipId: actors.seatA.membershipId, actor: actors.seatA, clientType: "claude_code", deviceLabel: "只看任务", includeTasks: true });
+    expect(tasks.scopes).toEqual(["member:brief:read", "member:prompt:read", "member:task:read"]);
+    expect((await decideMemberAgentConnection({ workspaceId, connectionId: tasks.id, actor: actors.owner, decision: "approve" })).status).toBe("approved");
+
+    // Cleaning up stays possible.
+    expect((await decideMemberAgentConnection({ workspaceId, connectionId: pending.id, actor: actors.owner, decision: "reject" })).status).toBe("rejected");
+    for (const id of [writer.connectionId, tasks.id]) await revokeMemberAgentConnection({ workspaceId, connectionId: id, actor: actors.owner });
+    await setFlags(FLAGS);
+  });
+
   it("keeps a group supervisor out of other groups", async () => {
     const other = await request("seatB", "codex");
     await expectCode(
@@ -334,7 +371,7 @@ describeMysql("member MCP P0 with an isolated MySQL database", () => {
   });
 
   it("records a field report with registered metric keys only", async () => {
-    await setFlags({ memberMcp: true, memberMcpApprovedClients: ["claude_code", "codex"], memberMcpFieldReportMetricKeys: ["qc.connect_rate"] });
+    await setFlags({ memberMcp: true, memberMcpWriteAccess: true, memberMcpApprovedClients: ["claude_code", "codex"], memberMcpFieldReportMetricKeys: ["qc.connect_rate"] });
     const writer = await activeToken("seatB", true);
     const auth = await authenticateMemberMcpToken(writer.token);
     const report = {
@@ -361,7 +398,7 @@ describeMysql("member MCP P0 with an isolated MySQL database", () => {
     expect(payload.detail.split("\n")[1]).toBe(
       JSON.stringify({ kind: "shadow_check", metrics: [{ key: "qc.connect_rate", value: 0.31, unit: "ratio", window: "2026-09-29", source_ref: null }] }),
     );
-    await setFlags({ memberMcp: true, memberMcpApprovedClients: ["claude_code", "codex"] });
+    await setFlags({ memberMcp: true, memberMcpWriteAccess: true, memberMcpApprovedClients: ["claude_code", "codex"] });
   });
 
   it("cannot forge a field report through the work-signal tools", () => {

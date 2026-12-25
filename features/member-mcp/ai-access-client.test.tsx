@@ -13,7 +13,7 @@ const row = (id: string, userId: string, resourceType: string, status: string, c
 
 function overview(businessOn: boolean) {
   return {
-    runtimeEnabled: true, approvedClients: ["codex"], sharedApprovedClients: ["codex"], sharedDevicePairingAvailable: true,
+    runtimeEnabled: true, approvedClients: ["codex"], writeEnabled: true, sharedApprovedClients: ["codex"], sharedDevicePairingAvailable: true,
     endpointPath: "/api/mcp/member", viewerUserId: "owner",
     businessAction: businessOn ? { capabilities: ["fixture.record.read", "fixture.record-change.submit"] } : null,
     businessSessions: businessOn ? { "other-live-terminal": "2026-12-10T20:00:00.000Z" } : {},
@@ -93,6 +93,13 @@ describe("member connection settings", () => {
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     const post = view.fetch.mock.calls.find(([, init]) => init?.method === "POST");
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ action: "end_session", connectionId: "other-live-terminal" });
+    await view.done();
+  });
+
+  it("offers no write option while the workspace serves reads only", async () => {
+    const view = await render(true, { ...overview(true), writeEnabled: false });
+    expect(view.container.textContent).not.toContain("同时申请写入");
+    expect(view.container.textContent).toContain("同时申请任务（只能查看一把手派给我的工作包）");
     await view.done();
   });
 

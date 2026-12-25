@@ -50,7 +50,7 @@ describeMysql("member MCP P1b prompt responses with an isolated MySQL database",
       data: {
         name: `Member MCP P1b ${suffix}`,
         slug: `member-mcp-p1b-${suffix}`,
-        featureFlagsJson: JSON.stringify({ memberMcp: true, memberMcpApprovedClients: ["claude_code"] }),
+        featureFlagsJson: JSON.stringify({ memberMcp: true, memberMcpWriteAccess: true, memberMcpApprovedClients: ["claude_code"] }),
       },
     });
     workspaceId = workspace.id;
@@ -323,7 +323,7 @@ describeMysql("member MCP P1b prompt responses with an isolated MySQL database",
       data: {
         name: `Member MCP P1b HOL ${suffix}`,
         slug: `member-mcp-p1b-hol-${suffix}`,
-        featureFlagsJson: JSON.stringify({ memberMcp: true, memberMcpApprovedClients: ["claude_code"] }),
+        featureFlagsJson: JSON.stringify({ memberMcp: true, memberMcpWriteAccess: true, memberMcpApprovedClients: ["claude_code"] }),
       },
     });
     const owner = await db.user.create({ data: { email: `mmcp-p1b-hol-owner-${suffix}@example.com`, name: "hol owner" } });
