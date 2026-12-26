@@ -17,6 +17,7 @@
 计费 V1 付款主体与范围绑定见 [Billing payer accounts / 付款主体](docs/operations/BILLING_PAYER_ACCOUNTS.md)，默认 `billingMode=off`，此时不建充值单、不扣费。充值订单、到账通知和充值页见 [Billing wallet top-up orders / 钱包充值](docs/operations/BILLING_TOPUP_ORDERS.md)：建单目前只支持支付宝，微信支付只有到账通知入口。支付宝建单与到账通知、微信支付到账通知缺省打开，商户配置不全时拒绝且不入账。[内部计费路由](docs/operations/BILLING_INTERNAL_ROUTES.md)默认关闭。本仓不含商户凭据，源码验证不代表真实收款或扣费已开通。
 
 [消费授权换新](lib/billing/renewals/README.md)支持平台提前双人复核、到点接续和原预占回查。新旧授权共享原有日月预算。所有读端升级并确认后才能批准换新。
+[原单资金变动](docs/operations/BILLING_RESERVATIONS.md#settlement-funds-movement--原单资金变动)提供受权服务端查询。只有新入账且有独立凭证的原单能返回同一事务内的钱包和授信快照。
 
 WorkBuddy 部署准入见 [固定路由合同](docs/operations/CAIO_WORKBUDDY_ROUTE_ADMISSION.md)：关闭或未知固定绑定先于入口配置和数据库依赖加载拒绝，Core 默认保留旧行为；源码验证不代表现场激活。
 

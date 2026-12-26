@@ -2463,6 +2463,35 @@ model BillingCharge {
   @@index([payerAccountId, createdAt])
 }
 
+// Inserted once, between charge creation and the terminal reservation transition.
+model BillingSettlementMovement {
+  evidenceRef            String   @id @db.VarChar(191)
+  reservationId          String   @unique @db.VarChar(191)
+  chargeId               String   @unique @db.VarChar(191)
+  payerAccountId         String   @db.VarChar(191)
+  chargeTransactionId    String   @unique @db.VarChar(191)
+  creditTransactionId    String?  @unique @db.VarChar(191)
+  overdraftTransactionId String?  @unique @db.VarChar(191)
+  walletBeforeFen        BigInt
+  walletAfterFen         BigInt
+  creditUsedBeforeFen    BigInt
+  creditUsedAfterFen     BigInt
+  createdAt              DateTime @default(now())
+}
+
+// Independently provisioned. Revocation is the only permitted change.
+model BillingMovementReadGrant {
+  id             String    @id @db.VarChar(191)
+  userId         String    @db.VarChar(191)
+  workspaceId    String    @db.VarChar(191)
+  operationRef   String    @db.VarChar(191)
+  payerAccountId String    @db.VarChar(191)
+  approvalRef    String    @db.VarChar(191)
+  validFrom      DateTime
+  validUntil     DateTime
+  revokedAt      DateTime?
+}
+
 // Billing V1 internal route service identity (S3-b3), modeled on LLMSpendIssuerGrant: the caller's Ed25519 public key only
 // (no shared secret), trusted while governed config pins contentHash; immutable except one-way revocation; no issuance API.
 model BillingServiceGrant {

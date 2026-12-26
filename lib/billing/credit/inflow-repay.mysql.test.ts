@@ -401,6 +401,15 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(settled).toMatchObject({ ok: true, chargeFen: "200" });
     const after = await books(q.payerAccountId);
     expect([after.wallet, after.credit + after.overdraft]).toEqual([fen(0), fen(50)]);
+    // If settlement won the lock the inflow repaid 150 later. Otherwise those 150 were already in the wallet.
+    const movement = await a.billingSettlementMovement.findUniqueOrThrow({ where: { reservationId: call.reservationId } });
+    const repaid = await repayRows(q.payerAccountId);
+    const draw = await a.fundsTransaction.findUniqueOrThrow({ where: { id: movement.overdraftTransactionId! }, include: { entries: true } });
+    expect(repaid.length).toBeLessThanOrEqual(1);
+    expect(movement).toMatchObject({ walletBeforeFen: fen(repaid.length ? 0 : 150), walletAfterFen: fen(0),
+      creditUsedBeforeFen: fen(0), creditUsedAfterFen: fen(0), creditTransactionId: null });
+    expect(draw.kind).toBe("overdraft_draw");
+    expect(draw.entries.map(e => e.amountFen)).toEqual([fen(repaid.length ? 200 : 50), fen(repaid.length ? 200 : 50)]);
   });
 
   it("repays only the spendable wallet (wallet - held): a funded hold still settles, the rest stays owed (ruling M-1)", async () => {
@@ -447,7 +456,10 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(await fires(indexes.condition)).toBe(1); // the reader rollout now follows the indexes
     const [rollout] = guards("20261224_rollback_billing_renewal_rollout.sql");
     expect(rollout.message).toContain("later billing migration is applied");
-    expect(await fires(rollout.condition)).toBe(0);
+    expect(await fires(rollout.condition)).toBe(1);
+    const [movement] = guards("20261226_rollback_billing_settlement_movement.sql");
+    expect(movement.message).toContain("later billing migration is applied");
+    expect(await fires(movement.condition)).toBe(0);
     expect(await fires(rows.condition)).toBe(1); // the cases above recorded repayments
   });
 

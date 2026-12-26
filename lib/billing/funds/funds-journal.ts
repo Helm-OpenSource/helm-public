@@ -317,6 +317,7 @@ export async function postSettleChargeFundsInTransaction(tx: Prisma.TransactionC
   if (!open || typeof input.chargeFen !== "bigint" || input.chargeFen <= ZERO || input.chargeFen > BigInt(open.chargeFen)) {
     refuse("funds_input_invalid");
   }
+  let overdraftLeg: { id: string; amountFen: bigint } | null = null;
   if (open.admission === "post_delivery") {
     const [wallet] = await tx.$queryRaw<Array<{ balanceFen: bigint }>>`SELECT balanceFen FROM FundsAccountProjection
       WHERE payerAccountId = ${input.payerAccountId} AND account = 'customer_wallet_available' FOR UPDATE`;
@@ -327,6 +328,7 @@ export async function postSettleChargeFundsInTransaction(tx: Prisma.TransactionC
         entries: [{ account: "overdraft_receivable", direction: "debit", amountFen: shortfall },
           { account: WALLET, direction: "credit", amountFen: shortfall }] }, null, "overdraft_draw"));
       if (overdraft.replayed) throw new Error("funds_settle_invariant_breach");
+      overdraftLeg = { id: overdraft.transaction.id, amountFen: shortfall };
     }
   }
   const charge = await postLocked(tx, payer, normalizeFundsPosting({ payerAccountId: input.payerAccountId, kind: "charge",
@@ -334,7 +336,7 @@ export async function postSettleChargeFundsInTransaction(tx: Prisma.TransactionC
     entries: [{ account: WALLET, direction: "debit", amountFen: input.chargeFen },
       { account: "charge_revenue", direction: "credit", amountFen: input.chargeFen }] }));
   if (charge.replayed) throw new Error("funds_settle_invariant_breach");
-  return charge;
+  return { ...charge, overdraftLeg };
 }
 
 /** C-REPAY only: posts an `overdraft_repay` or `credit_repay`; repayArrearsFromInflowInTransaction computes the amount under the

@@ -830,24 +830,28 @@ jobs:
           q() { docker exec -e MYSQL_PWD -i "${HELM_CI_MYSQL_CONTAINER}" mysql --host=127.0.0.1 --protocol=tcp \
             --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
           rollout=prisma/rollback/20261224_rollback_billing_renewal_rollout.sql
-          applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
-          count="$(q -N -e "$applied")"
+          movement=prisma/rollback/20261226_rollback_billing_settlement_movement.sql
+          evidence="SELECT COUNT(*) FROM BillingSettlementMovement"
+          count="$(q -N -e "$evidence")"
           test "$count" -gt 0
-          if output="$(q <"$rollout" 2>&1)"; then
-            echo "rollback removed the rollout table despite applied renewals" >&2; exit 1
+          if output="$(q <"$movement" 2>&1)"; then
+            echo "rollback removed settlement evidence" >&2; exit 1
           fi
-          grep -q 'rollback refused: renewal pending or applied' <<<"$output"
-          test "$(q -N -e "$applied")" = "$count"
-          q -e 'SELECT COUNT(*) FROM BillingRenewalRollout'
+          grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
+          test "$(q -N -e "$evidence")" = "$count"
 
           # Use a fresh schema with real repayments and no renewal approvals for the successful DDL path.
           export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci
           DATABASE_URL="$(node -e 'const u = new URL(process.env.DATABASE_URL); u.pathname = "/helm_billing_rollback_ci"; process.stdout.write(u.href)')"
           export DATABASE_URL
           npm run db:migrate
-          BILLING_MYSQL_DATABASE_URL="$DATABASE_URL" BILLING_MYSQL_REQUIRED=1 LLM_ENABLED=false \
-            BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER" \
-            npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts
+          export BILLING_MYSQL_DATABASE_URL="$DATABASE_URL" BILLING_MYSQL_REQUIRED=1 LLM_ENABLED=false
+          export BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER"
+          # This fixture repays real credit without settling a reservation, so both new tables stay empty.
+          npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts -t 'repays from the spendable wallet'
+          q <"$movement"
+          q <"$movement"
+          test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('BillingSettlementMovement','BillingMovementReadGrant')")" = 0
           q <"$rollout"
           q <"$rollout"
           test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='BillingRenewalRollout'")" = 0
@@ -863,6 +867,20 @@ jobs:
           grep -q 'rollback refused: repayment rows exist; fix forward' <<<"${output}" || { echo "${output}" >&2; exit 1; }
           after="$(q -e "${state}")" || exit 1
           [ "${after}" = "${before}" ] || { echo "the refused rollback changed the kind ENUM, triggers or migration record" >&2; exit 1; }
+
+          # Reapply on this isolated database, then exercise the renewal refusal with no newer movement history.
+          npm run db:migrate
+          npx --no-install vitest run --config vitest.public.config.ts lib/billing/renewals/renewal.mysql.test.ts -t 'switches exactly once at the intersection boundary'
+          q <"$movement"
+          applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
+          count="$(q -N -e "$applied")"
+          test "$count" -gt 0
+          if output="$(q <"$rollout" 2>&1)"; then
+            echo "rollback removed the rollout table despite applied renewals" >&2; exit 1
+          fi
+          grep -q 'rollback refused: renewal pending or applied' <<<"$output"
+          test "$(q -N -e "$applied")" = "$count"
+          q -e 'SELECT COUNT(*) FROM BillingRenewalRollout'
 
       - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
         env:
