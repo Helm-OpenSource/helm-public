@@ -33,7 +33,7 @@ function assertIsolatedTarget(raw: string) {
   }
   if (process.env.GITHUB_ACTIONS !== "true" || !/^[a-f0-9]{12,64}$/.test(process.env.BILLING_MYSQL_CI_CONTAINER ?? "") ||
       parsed.protocol !== "mysql:" || parsed.hostname !== "127.0.0.1" || parsed.port !== "3306" ||
-      parsed.pathname !== "/helm_caio_p1d_ci") throw new Error("ephemeral_ci_target_invalid");
+      !["/helm_caio_p1d_ci", "/helm_billing_rollback_ci"].includes(parsed.pathname)) throw new Error("ephemeral_ci_target_invalid");
   return null;
 }
 
