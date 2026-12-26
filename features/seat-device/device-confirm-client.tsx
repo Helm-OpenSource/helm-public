@@ -10,7 +10,7 @@ export type SeatDeviceLookupView = {
   requestedAt: string;
   source: string | null;
   expiresInSeconds: number;
-  workspace: { id: string; name: string };
+  workspace: { id: string; name: string; personal?: true };
   // Present only when an extension offers audience options: one must be chosen.
   audienceOptions?: { value: string; label: string }[];
 };
@@ -79,7 +79,9 @@ export function SeatDeviceDecisionPanel(props: {
   const [audience, setAudience] = useState("");
   return (
     <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); props.onReject(); }}>
-      <p>将绑定到机构：<strong>{lookup.workspace.name}</strong></p>
+      {lookup.workspace.personal ? (
+        <p>将绑定到<strong>本人个人账号</strong>。企业案件和余额不会随设备切换。</p>
+      ) : <p>将绑定到机构：<strong>{lookup.workspace.name}</strong></p>}
       {options.length > 0 ? (
         <fieldset className="space-y-1 text-sm">
           <legend>选择这台设备的授权对象</legend>

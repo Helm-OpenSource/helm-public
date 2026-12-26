@@ -1,5 +1,6 @@
 "use server";
 
+import { explicitInvitationsEnabled, inviteExisting } from "@/lib/auth/workspace-invitations";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 
 import {
@@ -1032,7 +1033,7 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
     return { ok: false, error: english ? "Please provide member email or phone and role" : "请填写成员邮箱或手机号和角色" };
   }
 
-  if (!canManageWorkspaceMembers(membership.role)) {
+  if (workspace.personalOwnerUserId != null || !canManageWorkspaceMembers(membership.role)) {
     return { ok: false, error: english ? "Only owner, billing admin or admin can manage organization members" : "只有组织负责人、计费管理员或管理员可以管理组织成员" };
   }
 
@@ -1096,6 +1097,17 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
     : await db.user.findUnique({
         where: { phone: normalizedPhone ?? undefined },
       });
+
+  const explicit = explicitInvitationsEnabled();
+  if (explicit && existingUser) {
+    await db.$transaction(tx => inviteExisting(tx, {
+      workspaceId: workspace.id, userId: existingUser.id, inviterId: user.id,
+      contact: normalizedEmail ?? normalizedPhone!, role: parsed.data.role,
+      title: parsed.data.title ?? null, persona: parsed.data.title ?? localizedRolePreset.label,
+      rolePresetKey: resolvedRolePresetKey, definitionJson: JSON.stringify(memberDefinitionDraft),
+    }));
+    return { ok: true, submitted: true };
+  }
 
   const fallbackEmailForPhone = !normalizedEmail && normalizedPhone
     ? await resolveUniquePhonePlaceholderEmail(normalizedPhone)
@@ -1284,6 +1296,7 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
 
   revalidatePath("/settings");
   revalidatePath("/setup");
+  if (explicit) return { ok: true, submitted: true };
   return {
     ok: true,
     member: {
@@ -1651,6 +1664,7 @@ export async function transferOrganizationOwnershipAction(input: z.infer<typeof 
   const user = await requireCurrentUser();
   const workspace = await getCurrentWorkspace();
   const english = workspace.defaultLocale === "en-US";
+  if (workspace.personalOwnerUserId != null) return { ok: false as const, error: english ? "Ownership transfer unavailable" : "不可转移所有权" };
   const parsed = ownershipTransferSchema.safeParse(input);
   const invalid = { ok:false as const, error:english ? "Check the current owner and target." : "请刷新核对当前负责人和接任人。" };
   if (!parsed.success) return invalid;

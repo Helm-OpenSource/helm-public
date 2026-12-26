@@ -1,3 +1,4 @@
+import { explicitInvitationsEnabled, inviteExisting } from "@/lib/auth/workspace-invitations";
 import { insertAuditLog } from "@/lib/audit";
 import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import { applyCredential, clearCredential } from "./member-private";
@@ -43,6 +44,7 @@ function ensure(value: unknown): asserts value {
 }
 
 async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor, data: z.infer<typeof add>) {
+  ensure(workspace.personalOwnerUserId == null);
   const { normalizedEmail, normalizedPhone } = resolveMemberIdentifier(data.email);
   ensure((normalizedEmail || normalizedPhone) && !normalizedEmail?.endsWith("@placeholder.helm.local"));
   const email = normalizedEmail ?? buildPhonePlaceholderEmail(normalizedPhone!);
@@ -62,6 +64,11 @@ async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor
   return {
     snapshot: [existing?.id, existing?.updatedAt, preset.key],
     apply: async () => {
+      if (existing && explicitInvitationsEnabled()) {
+        return inviteExisting(tx, { workspaceId:workspace.id, inviterId:actor.userId, userId:existing.id,
+          contact:normalizedEmail ?? normalizedPhone!, role:data.role, title:data.title ?? null,
+          persona, rolePresetKey:preset.key, definitionJson:JSON.stringify(draft) });
+      }
       const user = existing ?? await tx.user.create({data:{ email, phone:normalizedPhone, name:data.name, title:data.title }});
       // Creating the membership never overwrites an existing identity or sends external notifications.
       const membership = await tx.membership.create({data:{ workspaceId:workspace.id, userId:user.id, role:data.role, status:"INVITED",

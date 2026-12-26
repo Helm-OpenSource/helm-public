@@ -1,0 +1,16 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261225100000_personal_workspace_owner",
+  "summary": {
+    "zh": "工作区增加可空的唯一个人所有者。已有组织保留空值。",
+    "en": "Add a unique nullable personal owner to workspaces. Existing organizations retain NULL."
+  },
+  "ddl": [{"table":"Workspace","existingTable":true,"algorithm":"INPLACE","lock":"NONE","rebuild":true}],
+  "rollback": {"kind":"sql","path":"prisma/rollback/20261225_rollback_personal_workspace_owner.sql"},
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [{
+    "zh": "先在同版本 MySQL 演练表重建与锁等待。检查唯一索引、旧组织空值和同人并发开户。停写并确认没有个人工作区后才能回滚。",
+    "en": "Rehearse the rebuild and metadata locks on matching MySQL. Check uniqueness, legacy NULLs and concurrent creation. Stop writers and verify no personal workspace exists before rollback."
+  }]
+}

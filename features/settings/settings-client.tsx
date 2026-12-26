@@ -370,6 +370,7 @@ export function SettingsClient({
   billingState,
   connectorConfig,
   llmConfig,
+  showInvitations = false,
   showSeatDevices = false,
   showMailboxEntry = false,
   showAiAccess = false,
@@ -1782,7 +1783,9 @@ export function SettingsClient({
         return;
       }
 
-      if (result.inviteDispatch?.sent) {
+      if (result.submitted) {
+        toast.success(english ? "Invitation request submitted." : "邀请申请已提交。");
+      } else if (result.inviteDispatch?.sent) {
         toast.success(
           english
             ? "Team member invited on DingTalk"
@@ -2757,6 +2760,9 @@ export function SettingsClient({
             {showAiAccess && !settingsAdminView && <Link className="inline-block underline" href="/settings/ai-access">{english ? "AI tool access" : "AI 工具接入（用 Codex / QwenWork / Claude Code / WorkBuddy 连接 CAIO）"}</Link>}
             <AccountSettingsTab
           securityControls={<section id="workspace-password" className="flex flex-wrap items-center justify-between gap-3 py-2">
+            {showInvitations && <Link className="underline" href="/account/invitations">
+              {english ? "Organization invitations" : "组织邀请"}
+            </Link>}
               <strong className="text-sm font-semibold">{english ? "Login password" : "登录密码"}</strong>
               <AntButton onClick={() => setSelfPasswordOpen(true)}>{english ? "Change password" : "修改密码"}</AntButton>
             </section>}

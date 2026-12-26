@@ -1700,6 +1700,7 @@ model AuthSession {
 }
 
 model Workspace {
+  personalOwnerUserId                      String?                                   @unique
   id                                       String                                    @id @default(cuid())
   name                                     String
   slug                                     String                                    @unique
@@ -8970,4 +8971,23 @@ model MailAttachment {
   sizeBytes   Int
 
   @@index([messageId])
+}
+
+/// No membership or session authority until the recipient explicitly accepts.
+model WorkspaceJoinInvitation {
+  id             String        @id @default(uuid())
+  workspaceId    String
+  userId         String
+  inviterId      String
+  contactHash    String        @db.Char(64)
+  role           WorkspaceRole
+  title          String?
+  persona        String?
+  rolePresetKey  String
+  definitionJson String        @db.LongText
+  createdAt      DateTime      @default(now())
+  expiresAt      DateTime
+
+  @@unique([workspaceId, userId])
+  @@index([userId, expiresAt])
 }

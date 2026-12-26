@@ -1276,6 +1276,7 @@ export async function completeTrialSignupVerificationAction(
     const invitedWorkspace = await db.workspace.findUnique({
       where: { id: invitedWorkspaceId },
       select: {
+        personalOwnerUserId: true,
         id: true,
         slug: true,
         systemKey: true,
@@ -1284,6 +1285,7 @@ export async function completeTrialSignupVerificationAction(
 
     if (
       !invitedWorkspace ||
+      invitedWorkspace.personalOwnerUserId != null ||
       !isWorkspaceAllowedForDeployment(invitedWorkspace, deploymentConfig)
     ) {
       return {
