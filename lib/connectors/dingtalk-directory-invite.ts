@@ -1,6 +1,7 @@
 import { ActorType, MembershipStatus, WorkspaceRole } from "@prisma/client";
 import { pinyin } from "pinyin-pro";
 import { suggestRolePresetKeyFromText } from "@/lib/definitions/role-presets";
+import { explicitInvitationsEnabled } from "@/lib/auth/workspace-invitations";
 import { db } from "@/lib/db";
 import { discoverDingTalkMcpSubjects } from "@/lib/connectors/dingtalk-mcp-client";
 import { fetchDingTalkAppAccessToken, getDingTalkAppMessageConfig } from "@/lib/connectors/dingtalk";
@@ -516,6 +517,7 @@ export async function syncAndInviteDingTalkDirectory(input: {
     select: {
       id: true,
       name: true,
+      personalOwnerUserId: true,
       profileType: true,
       description: true,
     },
@@ -524,6 +526,10 @@ export async function syncAndInviteDingTalkDirectory(input: {
     throw new Error("Workspace not found");
   }
 
+  if (workspace.personalOwnerUserId != null) {
+    throw new Error("Personal workspaces do not accept directory invitations");
+  }
+  const requireAcceptance = explicitInvitationsEnabled();
   const appConfig = getDingTalkAppMessageConfig();
   if (!appConfig.agentId) {
     throw new Error("DINGTALK_AGENT_ID is not configured");
@@ -697,7 +703,7 @@ export async function syncAndInviteDingTalkDirectory(input: {
         user = byEmail;
         reusedUsers += 1;
         userResolution = "REUSED_BY_PLACEHOLDER_EMAIL";
-        if (!dryRun && !byEmail.phone) {
+        if (!dryRun && !requireAcceptance && !byEmail.phone) {
           user = await db.user.update({
             where: { id: byEmail.id },
             data: { phone: normalizedPhone },
@@ -733,9 +739,13 @@ export async function syncAndInviteDingTalkDirectory(input: {
       continue;
     }
 
-    if (!user) {
+    // A directory match is not consent to join. Use the explicit invitation
+    // flow for existing accounts, without attaching a phone or changing roles.
+    if (!user || (requireAcceptance && userResolution !== "CREATED_PLACEHOLDER_EMAIL")) {
       skipped += 1;
-      detailNote = `skip ${employee.userId}: cannot resolve or create user`;
+      detailNote = user
+        ? `skip ${employee.userId}: explicit invitation required`
+        : `skip ${employee.userId}: cannot resolve or create user`;
       errors.push(detailNote);
       details.push({
         dingtalkUserId: employee.userId,
