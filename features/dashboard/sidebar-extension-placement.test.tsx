@@ -4,14 +4,15 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { mobileSettingsLinks } from "@/lib/shell/mobile-settings";
 import type { DemoMode } from "@/lib/demo/demo-modes";
 import type { WorkspaceNavExtensionCluster } from "@/lib/extensions/registry";
 import type { MemberRoleHomeWorkstation } from "@/lib/shell/member-role-home";
 
-const uiState = vi.hoisted(() => ({ controlTowerHome: false, pilotMode: false, demoMode: null as DemoMode | null }));
+const uiState = vi.hoisted(() => ({ pathname: "/dashboard", controlTowerHome: false, pilotMode: false, demoMode: null as DemoMode | null }));
 
 vi.mock("next/navigation", () => ({
-  usePathname: () => "/dashboard",
+  usePathname: () => uiState.pathname,
   useSearchParams: () => new URLSearchParams(),
 }));
 vi.mock("@/components/providers/workspace-ui-provider", async () => {
@@ -149,6 +150,7 @@ function extensionHrefs(cluster: WorkspaceNavExtensionCluster) {
 
 afterEach(() => {
   cleanup();
+  uiState.pathname = "/dashboard";
   uiState.controlTowerHome = false;
   uiState.pilotMode = false;
   uiState.demoMode = null;
@@ -251,6 +253,26 @@ describe("Sidebar extension placement", () => {
     for (const href of extensionHrefs(legacyCluster)) {
       expect(linkHrefs(panel)).toContain(href);
       expect(document.querySelectorAll(`a[href="${href}"]`)).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ["/sample-board", "/sample-board"],
+    ["/sample-board/details", "/sample-board"],
+    ["/settings", "/settings"],
+    ["/settings/account", "/settings"],
+    ["/imports", "/imports"],
+    ["/sample-board-other", null],
+  ])("highlights only the matching peer for %s", (pathname, expected) => {
+    uiState.pathname = pathname!;
+    renderSidebar({ controlTowerHome: false, clusters: [{ ...legacyCluster, settingsSection: true }] });
+    const settings = screen.getByRole("link", { name: "设置" });
+    const panel = settings.parentElement!;
+    expect(panel.querySelector('a[href="/sample-board"]')?.parentElement).toBe(panel);
+    for (const link of panel.querySelectorAll("a")) {
+      const selected = link.getAttribute("href") === expected;
+      expect(link.classList.contains("theme-primary-action")).toBe(selected);
+      expect(link.getAttribute("aria-current")).toBe(selected ? "page" : null);
     }
   });
 
@@ -428,5 +450,18 @@ describe("Sidebar extension placement", () => {
     ]) {
       expect(document.querySelector(`a[href="${href}"]`)).toBeNull();
     }
+  });
+});
+
+describe("mobile settings", () => {
+  it("uses only explicitly mobile links from authorized desktop settings", () => {
+    const enabled = { ...legacyCluster.items[0], mobileSettings: true };
+    const cluster = { ...legacyCluster, settingsSection: true, items: [enabled, approvalsArchiveItem] };
+    expect(mobileSettingsLinks([cluster, customerAssetsCluster], null)).toEqual([
+      { href: enabled.href, label: enabled.label },
+    ]);
+    expect(mobileSettingsLinks([], null)).toEqual([]);
+    expect(mobileSettingsLinks([{ ...cluster, settingsSection: false }], null)).toEqual([]);
+    expect(mobileSettingsLinks([cluster], boundWorkstation)).toEqual([]);
   });
 });

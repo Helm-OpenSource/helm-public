@@ -1135,12 +1135,8 @@ describe("shared surface hierarchy guards", () => {
     expect(sidebar).toContain("Mic className=");
 
     expect(topbar).toContain('{ href: "/capture", label: messages.shell.nav.capture }');
-    expect(topbar).toContain(
-      "Data sources, field notes, outcome change and readiness checks",
-    );
-    expect(topbar).toContain(
-      "数据接入、现场记录、效果变化和就绪检查统一留在基础层。",
-    );
+    expect(topbar).toContain("<UtilityLinks items={settingsNavItems}");
+    expect(topbar).toContain('{ href: "/settings", label: messages.shell.nav.settings }');
   });
 
   it("keeps workspace navigation grouped by user workstream instead of flat product modules", () => {

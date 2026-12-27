@@ -2,6 +2,7 @@
 
 import { CAIO_ATTENTION_DESTINATION } from "@/features/caio-attention/copy";
 import Link from "next/link";
+import { UtilityLinks } from "@/components/layout/utility-links";
 import type { FormEvent } from "react";
 import { useState, useTransition } from "react";
 import { usePathname, useRouter } from "next/navigation";
@@ -70,6 +71,7 @@ import { CAIO_PRIMARY_DESTINATION } from "@/lib/shell/role-home";
 import type { WorkspaceChoice } from "@/lib/auth/workspace-choices";
 
 type TopbarProps = {
+  mobileSettings?: ReadonlyArray<{ href: string; label: string }>;
   workspaceId: string;
   workspaceChoices: WorkspaceChoice[];
   workspaceName: string;
@@ -129,6 +131,7 @@ type MeetingFormState = {
 };
 
 export function Topbar({
+  mobileSettings = [],
   workspaceId,
   workspaceChoices,
   workspaceName,
@@ -479,6 +482,7 @@ export function Topbar({
   ];
   const settingsNavItems = [
     { href: "/settings", label: messages.shell.nav.settings },
+    ...mobileSettings,
     { href: "/imports", label: messages.shell.nav.imports },
     { href: "/capture", label: messages.shell.nav.capture },
     { href: "/analytics", label: messages.shell.nav.analytics },
@@ -1150,26 +1154,7 @@ export function Topbar({
               ))}
             </div>
             <div className="workspace-panel-muted space-y-2 rounded-2xl p-3">
-              <div className="space-y-1 px-1">
-                <p className="text-xs font-medium text-[color:var(--muted-foreground)]">
-                  {messages.shell.nav.settings}
-                </p>
-                <p className="text-sm text-[color:var(--muted-foreground)]">
-                  {english
-                    ? "Data sources, field notes, outcome change and readiness checks stay here as the foundation."
-                    : "数据接入、现场记录、效果变化和就绪检查统一留在基础层。"}
-                </p>
-              </div>
-              {settingsNavItems.map((item) => (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className="block rounded-2xl border border-[color:var(--border)] bg-[color:color-mix(in_oklab,var(--surface)_92%,white_8%)] px-4 py-3 text-sm font-medium text-[color:var(--foreground)] transition hover:border-[color:var(--border-strong)] hover:bg-[color:var(--surface-subtle)]"
-                  onClick={() => setMobileNavOpen(false)}
-                >
-                  {item.label}
-                </Link>
-              ))}
+              <UtilityLinks items={settingsNavItems} onNavigate={() => setMobileNavOpen(false)} />
             </div>
             <div className="workspace-panel-muted rounded-2xl px-4 py-4">
               <p className="font-medium text-[color:var(--foreground)]">{userName}</p>
