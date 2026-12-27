@@ -192,3 +192,137 @@ To reproduce with generated ids on an isolated, migrated MySQL test instance, se
 to the isolated target and run `npm run test:billing:mysql -- -t "read-only billing reconciliation"`.
 Use the existing reservation, charge and journal schemas, including the resolution, idempotency and evidence fields.
 No new migration or change to the settlement writer is required.
+
+## Settlement funds movement / 原单资金变动
+
+Server-only contract `billing-settlement-movement/v1` in `lib/billing/reconciliation/movement.ts`.
+This separate read never augments `billing-reconciliation/v1`, charge responses, outbox payloads or service scopes.
+The authenticated host supplies the current member, workspace and independently issued read grant. Only
+`workspaceId` and the exact original `operationRef` belong in the query. No range, cursor, payer or balance lookup.
+
+```ts
+import { readSettlementMovement } from "@/lib/billing/reconciliation/movement";
+const result = await readSettlementMovement(reader, {
+  userId: session.user.id, workspaceId: session.workspace.id, grantId: trustedGrant.id,
+}, { workspaceId: session.workspace.id, operationRef: "document:example-1" });
+```
+
+Require active workspace and membership, unscoped OWNER or BILLING_ADMIN, plus a live, unrevoked
+`BillingMovementReadGrant` bound to this user, subject workspace, original operation and frozen payer.
+The grant is provisioned separately by a trusted controller. Never take identity or authority from request data.
+Check on every call. Rebinding, sharing a payer, a settlement key or a finance role alone grants no access.
+The host must keep balances internal, including logs and error handling.
+
+Synthetic success for a charge of 70 fen / 合成示例，钱包支付 20 分、授信支用 50 分：
+
+```json
+{
+  "ok": true,
+  "version": "billing-settlement-movement/v1",
+  "basis": "settlement_transaction",
+  "evidenceRef": "movement:62d68ede-3544-4779-b235-45ebcf1b07aa",
+  "workspaceId": "workspace-1",
+  "operationRef": "document:example-1",
+  "billingEventRef": "document:processed",
+  "payerAccountId": "payer-1",
+  "reservationId": "reservation-1",
+  "chargeId": "charge-1",
+  "transactionIds": ["draw-1", "payment-1"],
+  "walletBeforeFen": "20",
+  "walletAfterFen": "0",
+  "creditUsedBeforeFen": "12",
+  "creditUsedAfterFen": "62",
+  "overdraftDrawFen": "0"
+}
+```
+
+The four snapshots are nonnegative decimal strings in fen, read under the payer mutex inside the settlement:
+`customer_wallet_available` and total `CreditFacility.usedFen` including closed facilities with outstanding debt.
+IDs cover credit draw, overdraft draw and charge in posting order, omitting absent legs. Overdraft is separate
+from credit. Consumers supporting wallet and credit only must refuse a nonzero `overdraftDrawFen`.
+
+失败只返回 `{ ok: false, code }`。身份、授权、跨户或撤权失败为 `movement_forbidden`，查询格式无效为
+`request_invalid`。找不到唯一可用凭证时，旧单、未结、影子、零分和缺证返回 `movement_unavailable`，
+同号多单或证据矛盾返回 `movement_conflict`。读取出错为 `query_failed`。任何失败均不能认定未扣或核平。
+丢失回执后只读原号，不补扣、不换号、不根据分录或当前余额回填。影子和零分不读取账户快照。
+
+### Write path, access and rollout / 写入、权限及部署
+
+`settle`, `resolveUnknown` with a settled outcome and prepaid settlement converge on `settleFrom`.
+Trusted callers of `settleInTransaction` must use READ COMMITTED, the same Prisma runtime and the original
+transaction, and propagate errors until rollback. A service authenticated for settlement can use the existing call:
+
+```ts
+const receipt = await settle(writer, serviceActor, {
+  reservationId: "reservation-1", operationRef: "document:example-1", quantityUsed: "1",
+  idempotencyKey: "settle:example-1", evidenceRef: "acceptance:example-1",
+});
+```
+
+The writer retains the payer lock through both reads. Snapshot the wallet and the sum of all facility usage
+before drawing and after posting. Check usage against `credit_receivable` at each read. A missing wallet account
+starts at zero. The independent evidence id and actual transaction ids are inserted once before closing the
+reservation. Derive workspace, operation and event from the immutable reservation on read. Refuse a pre-existing
+draw outside this settlement. A replay returns the old charge without creating or changing evidence.
+For a positive enforce charge the wallet change equals credit drawn plus overdraft drawn minus the charge.
+Only credit draws raise used credit. The reader rechecks the links, operation keys, paired journal entries,
+amounts and uniqueness across all days. No current account balance or live payer binding participates in the read.
+
+授权控制方须核实原单归属及授权人的审批依据，单独签发短期 `BillingMovementReadGrant`，写入独立
+`id`、`userId`、`workspaceId`、`operationRef`、`payerAccountId`、`approvalRef`、`validFrom`、`validUntil`。
+有效期为数据库 UTC 时间的左闭右开区间。撤销时按 id 将 `revokedAt` 从空改为数据库当前时间，仅能撤销一次。
+每次读取对成员、工作区和授权行加共享锁，撤权与读取串行。未命中授权付款方的原单与不存在的原单统一拒绝。
+已有成员查询、服务签名及工作区管理员身份均不能单独读取。不得将数据库凭据交给终端或普通对账进程。
+
+Column grants for the two new tables are listed below. No application principal receives DDL, DELETE or table-wide grants.
+No identity is installed by the migration. Existing shadow and ordinary member readers need no change.
+
+| Principal | Table | Privilege and exact columns |
+|---|---|---|
+| Enforce settlement writer | BillingSettlementMovement | INSERT (evidenceRef, reservationId, chargeId, payerAccountId, chargeTransactionId, creditTransactionId, overdraftTransactionId, walletBeforeFen, walletAfterFen, creditUsedBeforeFen, creditUsedAfterFen) |
+| Separate trusted movement reader | BillingSettlementMovement | SELECT on the same eleven columns only |
+| Separate trusted movement reader | BillingMovementReadGrant | SELECT (id, userId, workspaceId, operationRef, payerAccountId, validFrom, validUntil, revokedAt) |
+| Grant controller | BillingMovementReadGrant | INSERT (id, userId, workspaceId, operationRef, payerAccountId, approvalRef, validFrom, validUntil), SELECT (id, revokedAt), UPDATE (revokedAt) |
+
+The settlement writer already needs SELECT on `FundsAccountProjection(payerAccountId, account, balanceFen)` and
+`CreditFacility(payerAccountId, usedFen)`. No readback of the new table. The movement reader also needs these SELECTs,
+without wallet, facility, grant-management or outbox access:
+
+- `Membership(userId, workspaceId, role, status, accessScope)`, `Workspace(id, status)`.
+- `BillingReservation(id, subjectWorkspaceId, payerAccountId, operationRef, reservedAt, dayKey, state, resolvedAt, billingMode, admission, grantId, billingEventRef, meterUnit, quantity, chargeFen, priceVersionId, priceContentHash, resolutionKey, resolutionEvidenceRef)`.
+- `BillingCharge(id, reservationId, payerAccountId, operationRef, billingMode, quantity, chargeFen, capFen, grantId, priceVersionId, priceContentHash, dayKey, createdAt, fundsTransactionId, idempotencyKey, evidenceRef)`.
+- `FundsTransaction(id, payerAccountId, operationKey, kind, evidenceRef)`, `FundsJournalEntry(id, transactionId, lineNo, payerAccountId, account, direction, amountFen)`.
+
+1. Apply [the additive migration](../../prisma/upgrade-notes/20261226110000_billing_settlement_movement.json)
+   before code. Regenerate Prisma. Verify InnoDB on all participating tables, ROW logging when enabled,
+   and five triggers. Keep the trigger definer valid with TRIGGER, access to referenced NEW/OLD fields
+   and SELECT on the reservation and charge fields used by the origin guard.
+2. Drain old writers before a strict privilege check changes. Update the writer allowlist, negative tests and
+   exact grant verification together. Check that missing INSERT rolls back the charge and both draws.
+   Old writers can coexist with the schema but leave evidence gaps. Keep consumers gated until all writers are upgraded.
+3. Verify the separate read identity and grant controller, expiry, revocation and denial on other workspaces.
+   Run `npm run test:billing:mysql` on a migrated isolated target and the reconciliation unit tests.
+   Column privileges alone do not restrict rows. Treat the host and controller as trusted services.
+4. To roll back, disable reads, drain writers and revoke the new permissions in step with their allowlists.
+   Retain both tables and triggers for any existing record, including revoked grants. Only for two empty tables
+   and no later billing migration, use [the schema rollback](../../prisma/rollback/20261226_rollback_billing_settlement_movement.sql)
+   with a stop-on-error client before earlier rollbacks. Do not erase evidence to allow a rollback.
+
+### Synthetic verification / 合成验证记录
+
+The MySQL reservation suite discards the settlement response, looks up the original reference, compares
+the independent receipt with both journal lines per transaction, posts a later top-up and repeats the lookup.
+For the 70 fen fixtures, a replay returns the original charge and the read returns the original evidence id.
+
+| 初始钱包 / Wallet before | 结算后 / Wallet after | 已用授信变化 / Credit used change | 资金交易 / Postings |
+|---:|---:|---:|---|
+| 205 | 135 | 0 | charge |
+| 20 | 0 | +50 | credit_draw, charge |
+| 0 | 0 | +70 | credit_draw, charge |
+
+| 范围 / Scope | 判定 / Result |
+|---|---|
+| 已验证 / Verified | 隔离 MySQL 下，同号重放、同户并发、缺权回滚、旧单缺证、重绑重号、撤权和独立只读查询均按上述契约处理。 The synthetic tests cover original-order recovery and isolation. |
+| 已成形但仍需下一层 / Remaining | 受信宿主仍需验明身份、管理逐单授权并核对数据库实际权限。 Host authentication, grant provisioning and deployment verification remain external. |
+| 刻意未做 / Excluded | 不回填、不加普通成员入口、不在影子或零分结算中读取余额。 No backfill, member route or shadow balance snapshot. |
+| 风险项 / Risks | 混用旧写端会留下永久缺证的订单。先更新严格权限清单再启用写端。 Legacy settlements remain unverifiable. Keep privilege checks synchronized with code. |

@@ -12,5 +12,6 @@ export type OwnershipLookupContract = Assert<Equal<keyof Parameters<BillingOwner
 type EvidenceKeys = keyof Row | keyof NonNullable<Row["charge"]> | keyof Row["funds"][number] | keyof Row["funds"][number]["entries"][number];
 export type WithheldEvidenceFields = Assert<Equal<Extract<EvidenceKeys,
   "payerAccountId" | "grantId" | "payerBindingId" | "resolutionKey" | "resolutionEvidenceRef" |
-  "idempotencyKey" | "evidenceRef" | "operationKey">, never>>;
+  "idempotencyKey" | "evidenceRef" | "operationKey" | "walletBeforeFen" | "walletAfterFen" |
+  "creditUsedBeforeFen" | "creditUsedAfterFen" | "overdraftDrawFen">, never>>;
 export type FundsKindContract = Assert<Equal<Row["funds"][number]["kind"], "charge" | "credit_draw" | "overdraft_draw">>;

@@ -1,0 +1,28 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261226110000_billing_settlement_movement",
+  "summary": {
+    "zh": "新增只追加的结算资金凭证表和按原单授权的只读许可表。不补历史，不自动授权。",
+    "en": "Add append-only settlement evidence and revocable, order-specific read grants. No backfill or automatic grants."
+  },
+  "ddl": [
+    { "table": "BillingSettlementMovement", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false },
+    { "table": "BillingMovementReadGrant", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261226_rollback_billing_settlement_movement.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "先停用查询，停止并排空结算和授权写入。存在凭证或许可时只回退代码，保留两表和触发器。旧代码不写凭证。",
+      "en": "Retire reads and drain settlement and grant writers. Revert only code if evidence or grants exist. Keep tables and triggers. Legacy writers produce no evidence."
+    },
+    {
+      "zh": "核对触发器、写入及独立只读权限。验证缺权整单回滚、重放、原单唯一性及撤权拒绝。旧版写入的订单保持缺证。",
+      "en": "Verify triggers and separate writer and reader permissions. Test atomic refusal on missing INSERT, replay, unique lookup and revocation. Legacy orders stay unavailable."
+    }
+  ]
+}
