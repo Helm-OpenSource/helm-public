@@ -10,10 +10,11 @@ import { postFundsTransactionInTransaction, postSettleChargeFundsInTransaction, 
 import { changeSpendGrant, createSpendGrant, publishPriceVersion } from "../grants/price-grants";
 import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import { readPayerBalanceSummaries } from "../balance/balance-status";
+import { readSettlementMovement } from "../reconciliation/movement";
 import { readBillingReconciliation, type BillingOwnershipResolver, type BillingReconciliationQuery } from "../reconciliation";
 import { draftPlatformOperation, reviewPlatformOperation } from "../platform/platform-operations";
 import { markUnknown as markUnknownSpend, quote as quoteSpend, release as releaseSpend, type ReleaseReasonCode, reserve as reserveSpend,
-  resolveUnknown as resolveSpend, settle as settleSpend } from "./reservations";
+  resolveUnknown as resolveSpend, settleInTransaction, settle as settleSpend } from "./reservations";
 
 // Runs only against a fully migrated, explicitly isolated database; never DATABASE_URL or the app's connection.
 const url = process.env.BILLING_MYSQL_DATABASE_URL;
@@ -44,7 +45,7 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
   const service = { type: "SYSTEM" as const, ref: "synthetic-metering" };
   // 2026-11-30 23:59:59.900 in Asia/Shanghai; the next instants below fall on 12-01.
   const lateNov = new Date("2026-11-30T15:59:59.900Z"), earlyDec = new Date("2026-11-30T16:00:00.100Z"), midNov = new Date("2026-11-20T04:00:00Z");
-  let a: PrismaClient, priceId = "", cheapId = "";
+  let a: PrismaClient, priceId = "", cheapId = "", unitId = "";
   beforeAll(async () => {
     const datadir = assertIsolatedTarget(url);
     a = new PrismaClient({ datasources: { db: { url } } });
@@ -75,6 +76,7 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       unitPriceFenNumerator: fen(numerator), unitPriceDenominator: fen(denominator), effectiveFrom: new Date("2026-11-01T00:00:00Z"),
       effectiveUntil: null, approvalRef: "approval:synthetic" });
     priceId = (await publish("r", 100, 1)).priceVersion.id; // 100 fen per document
+    unitId = (await publish("u", 1, 1)).priceVersion.id;
     cheapId = (await publish("c", 1, 3)).priceVersion.id; // 1/3 fen per document
   });
   // Entry points run their own transactions; one-connection clients with a pinned session clock stand in for database time.
@@ -296,6 +298,8 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     expect(await reconcile(cheap.workspaceId)).toMatchObject({ ok: true, rows: [{ reservationId: cheapReservation,
       evidenceStatus: "none", billingMode: "enforce", charge: { chargeFen: "0", fundsTransactionId: null }, funds: [] }] });
     expect(await a.fundsTransaction.count({ where: { payerAccountId: cheap.payerAccountId, kind: "charge" } })).toBe(0);
+    expect(await readSettlementMovement(a, await movementGrant(cheap, "ref:op:c"),
+      { workspaceId: cheap.workspaceId, operationRef: "ref:op:c" })).toEqual(rejected("movement_unavailable"));
     expect(await buckets(cheap)).toEqual(settledBuckets(0, 0)); // the 1-fen hold left; nothing settled
     expect(await a.billingOutbox.count({ where: { aggregateId: zero.ok ? zero.chargeId : "", eventType: "billing.charge.settled" } })).toBe(1);
   });
@@ -544,6 +548,171 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
     const result = await deliver(ids, key, quantity); if (!result.ok) throw new Error(result.code); return result; };
   const summaryOf = async (workspaceId: string) => (await readPayerBalanceSummaries(a, [workspaceId])).get(workspaceId)!;
 
+  async function movementGrant(ids: Ids, operationRef: string, userId = owner) {
+    const { workspaceId, payerAccountId } = ids;
+    const id = randomUUID();
+    await a.$executeRaw`INSERT INTO BillingMovementReadGrant
+      (id, userId, workspaceId, payerAccountId, operationRef, approvalRef, validFrom, validUntil)
+      VALUES (${id}, ${userId}, ${workspaceId}, ${payerAccountId}, ${operationRef}, 'approval:synthetic',
+        UTC_TIMESTAMP(3) - INTERVAL 1 HOUR, UTC_TIMESTAMP(3) + INTERVAL 1 HOUR)`;
+    return { userId, workspaceId, grantId: id };
+  }
+
+  describe("original settlement movement", () => {
+    it.each([205, 20, 0])("recovers a lost receipt and independently verifies a 70 fen posting with wallet %i", async wallet => {
+      const ids = await setup("enforce", wallet, undefined, () => unitId);
+      const { workspaceId, payerAccountId } = ids;
+      const operationRef = "ref:movement", query = { workspaceId, operationRef };
+      const actor = await movementGrant(ids, operationRef);
+      const read = () => readSettlementMovement(a, actor, query);
+      await credit(payerAccountId, 200);
+      const hold = await reserve(ids, "movement", 70, 0, lateNov, unitId);
+      if (!hold.ok) throw new Error(hold.code);
+      const { reservationId } = hold;
+      expect(await read()).toEqual(rejected("movement_unavailable"));
+      // Discard the settle response entirely. The query starts only with the original workspace and operation.
+      await settle(reservationId, "pay:movement", "70");
+      const result = await read();
+      if (!result.ok) throw new Error(result.code);
+      const borrowed = Math.max(0, 70 - wallet);
+      const transactions = await a.fundsTransaction.findMany({ where: { payerAccountId, kind: { in: ["charge", "credit_draw"] } },
+        include: { entries: true } });
+      const payment = transactions.find(t => t.kind === "charge")!;
+      const draw = transactions.find(t => t.kind === "credit_draw");
+      expect(transactions).toHaveLength(borrowed ? 2 : 1);
+      for (const t of transactions) {
+        expect(t.entries).toHaveLength(2);
+        const amount = t.kind === "charge" ? 70 : borrowed;
+        expect(t.entries.find(e => e.direction === "debit")?.amountFen).toBe(fen(amount));
+        expect(t.entries.find(e => e.direction === "credit")?.amountFen).toBe(fen(amount));
+      }
+      const charge = await a.billingCharge.findUniqueOrThrow({ where: { reservationId } });
+      expect(result).toEqual({ ok: true, version: "billing-settlement-movement/v1", basis: "settlement_transaction",
+        evidenceRef: expect.stringMatching(/^movement:[0-9a-f-]{36}$/), workspaceId, operationRef,
+        billingEventRef: "service-billing-event-v1:synthetic", payerAccountId, reservationId, chargeId: charge.id,
+        transactionIds: draw ? [draw.id, payment.id] : [payment.id], overdraftDrawFen: "0",
+        walletBeforeFen: String(wallet), walletAfterFen: String(Math.max(0, wallet - 70)),
+        creditUsedBeforeFen: "0", creditUsedAfterFen: String(borrowed) });
+      expect(result.evidenceRef).not.toBe(charge.evidenceRef);
+      expect(await usedFen(payerAccountId)).toBe(fen(borrowed));
+      expect((await a.$transaction(tx => recomputeFundsProjection(tx, payerAccountId))).consistent).toBe(true);
+      const page = await reconcile(workspaceId, { operationRef });
+      expect(page).toMatchObject({ version: "billing-reconciliation/v1", rows: [{ evidenceStatus: "posted" }] });
+      expect(JSON.stringify(page)).not.toMatch(/payerAccountId|walletBeforeFen|creditUsed|movement:|evidenceRef/);
+      await topup(payerAccountId, 500, "topup:after");
+      expect(await settle(reservationId, "pay:movement", "70")).toEqual({
+        ok: true, state: "settled", chargeFen: "70", chargeId: charge.id });
+      expect(await settle(reservationId, "pay:movement", "69")).toEqual(rejected("idempotency_conflict"));
+      expect(await read()).toEqual(result);
+      await expect(a.$executeRaw`UPDATE BillingSettlementMovement SET walletBeforeFen = 888 WHERE reservationId = ${reservationId}`)
+        .rejects.toThrow(/billing_movement_immutable/);
+      await expect(a.$executeRaw`DELETE FROM BillingSettlementMovement WHERE reservationId = ${reservationId}`)
+        .rejects.toThrow(/billing_movement_immutable/);
+    });
+
+    it("serializes same-payer settlements and concurrent retries without interleaving snapshots", async () => {
+      const ids = await setup("enforce", 150);
+      await credit(ids.payerAccountId, 200);
+      const first = await held(ids, "serial-A", 1), second = await held(ids, "serial-B", 1);
+      const [one, retry, two] = await Promise.all([settle(first.reservationId, "serial-A", "1", "proof", 0),
+        settle(first.reservationId, "serial-A", "1", "proof", 1), settle(second.reservationId, "serial-B", "1", "proof", 2)]);
+      expect(one).toEqual(retry);
+      expect(one.ok && two.ok).toBe(true);
+      const records = await a.billingSettlementMovement.findMany({ where: { payerAccountId: ids.payerAccountId },
+        orderBy: { walletBeforeFen: "desc" } });
+      expect(records.map(m => [m.walletBeforeFen, m.walletAfterFen, m.creditUsedBeforeFen, m.creditUsedAfterFen]))
+        .toEqual([[150, 50, 0, 0].map(fen), [50, 0, 0, 50].map(fen)]);
+      expect(await draws(ids.payerAccountId)).toBe(1);
+      const next = await held(ids, "serial-C", 1);
+      await unknown(next.reservationId, "unknown-C");
+      expect(await resolve(next.reservationId, "resolve-C", "settled", "1")).toMatchObject({ ok: true });
+      expect(await a.billingSettlementMovement.findUnique({ where: { reservationId: next.reservationId } }))
+        .toMatchObject({ creditUsedBeforeFen: fen(50), creditUsedAfterFen: fen(150) });
+    });
+
+    it("rolls back a failure after inserting evidence, including credit, journal, charge and buckets", async () => {
+      const ids = await setup("enforce", 20);
+      const { payerAccountId } = ids;
+      await credit(payerAccountId, 200);
+      const { reservationId } = await held(ids, "abort", 1);
+      const before = await buckets(ids), outbox = await a.billingOutbox.count();
+      await expect((await clocked(earlyDec, 0)).$transaction(async tx => {
+        await settleInTransaction(tx, service, { reservationId, idempotencyKey: "idem:abort", operationRef: "ref:abort",
+          quantityUsed: "1", evidenceRef: "proof:abort" });
+        expect(await tx.billingSettlementMovement.count({ where: { reservationId } })).toBe(1);
+        throw new Error("synthetic_abort");
+      }, { isolationLevel: "ReadCommitted" })).rejects.toThrow("synthetic_abort");
+      expect(await a.billingSettlementMovement.count({ where: { reservationId } })).toBe(0);
+      expect(await a.billingCharge.count({ where: { reservationId } })).toBe(0);
+      expect(await a.billingOutbox.count()).toBe(outbox);
+      expect(await buckets(ids)).toEqual(before);
+      expect(await usedFen(payerAccountId)).toBe(fen(0));
+      expect(await balances(payerAccountId)).toEqual({ customer_wallet_available: fen(20), topup_clearing: fen(20) });
+      expect(await settle(reservationId, "abort", "1", "proof:abort")).toMatchObject({ ok: true });
+    });
+
+    it("refuses a draw committed separately under a reservation key and never certifies it retrospectively", async () => {
+      const ids = await setup("enforce", 0);
+      await credit(ids.payerAccountId, 200);
+      const { reservationId } = await held(ids, "outside", 1);
+      const prior = await (await clocked(earlyDec, 0)).$transaction(tx => drawCreditShortfallInTransaction(tx, {
+        payerAccountId: ids.payerAccountId, chargeFen: fen(100), sourceRef: `reservation:${reservationId}`,
+        actor: service, reservedAt: lateNov,
+      }), { isolationLevel: "ReadCommitted" });
+      expect(prior.borrowedFen).toBe(fen(100));
+      expect(await settle(reservationId, "pay:outside", "1")).toEqual(rejected("idempotency_conflict"));
+      expect(await a.billingSettlementMovement.count({ where: { reservationId } })).toBe(0);
+      expect(await a.billingCharge.count({ where: { reservationId } })).toBe(0);
+      expect(await draws(ids.payerAccountId)).toBe(1);
+      expect(await readSettlementMovement(a, await movementGrant(ids, "ref:outside"),
+        { workspaceId: ids.workspaceId, operationRef: "ref:outside" })).toEqual(rejected("movement_conflict"));
+    });
+
+    it("isolates shadow, revoked, scoped, inactive and cross-tenant reads, even for billing managers", async () => {
+      const ids = await setup("enforce", 100), shadow = await setup("shadow", 200);
+      const query = { workspaceId: ids.workspaceId, operationRef: "ref:private" };
+      const actor = await movementGrant(ids, query.operationRef), other = await movementGrant(shadow, query.operationRef);
+      const denied = rejected("movement_forbidden");
+      for (const data of [ids, shadow]) {
+        const { reservationId } = await held(data, "private", 1);
+        expect(await settle(reservationId, "pay:private", "1")).toMatchObject({ ok: true });
+      }
+      const read = () => readSettlementMovement(a, actor, query);
+      expect(await read()).toMatchObject({ ok: true });
+      expect(await readSettlementMovement(a, other, { ...query, workspaceId: other.workspaceId })).toEqual(rejected("movement_unavailable"));
+      expect(await a.billingSettlementMovement.count({ where: { payerAccountId: shadow.payerAccountId } })).toBe(0);
+      expect(await readSettlementMovement(a, other, query)).toEqual(denied);
+      expect(await readSettlementMovement(a, { ...actor, grantId: other.grantId }, query)).toEqual(denied);
+      expect(await readSettlementMovement(a, { ...actor, userId: owner.toUpperCase() }, query)).toEqual(denied);
+      expect(await readSettlementMovement(a, actor, { ...query, operationRef: "ref:Private" })).toEqual(denied);
+      const missing = { ...query, operationRef: "ref:absent" };
+      expect(await readSettlementMovement(a, await movementGrant(ids, missing.operationRef), missing)).toEqual(denied);
+      const stale = await movementGrant(ids, query.operationRef, maker);
+      expect(await readSettlementMovement(a, { ...actor, grantId: stale.grantId }, query)).toEqual(denied);
+      const wrong = await movementGrant({ ...ids, payerAccountId: shadow.payerAccountId }, query.operationRef);
+      expect(await readSettlementMovement(a, wrong, query)).toEqual(denied);
+      const where = { workspaceId_userId: { userId: owner, workspaceId: ids.workspaceId } };
+      for (const data of [{ role: "MEMBER" }, { role: "OWNER", accessScope: "external" },
+        { accessScope: null, status: "INACTIVE" }] as const) {
+        await a.membership.update({ where, data });
+        expect(await read()).toEqual(denied);
+      }
+      await a.membership.update({ where, data: { role: "BILLING_ADMIN", status: "ACTIVE" } });
+      expect(await read()).toMatchObject({ ok: true });
+      const reader = new PrismaClient({ datasources: { db: { url: url + (url.includes("?") ? "&" : "?") + "connection_limit=1" } } });
+      try {
+        await reader.$executeRaw`SET SESSION TRANSACTION READ ONLY`;
+        expect(await readSettlementMovement(reader, actor, query)).toMatchObject({ ok: true });
+        await reader.$executeRaw`SET timestamp = UNIX_TIMESTAMP() + 7200`;
+        expect(await readSettlementMovement(reader, actor, query)).toEqual(denied);
+      } finally { await reader.$disconnect(); }
+      await a.$executeRaw`UPDATE BillingMovementReadGrant SET revokedAt = UTC_TIMESTAMP(3) WHERE id = ${actor.grantId}`;
+      expect(await read()).toEqual(denied);
+      await expect(a.$executeRaw`UPDATE BillingMovementReadGrant SET revokedAt = NULL WHERE id = ${actor.grantId}`)
+        .rejects.toThrow(/billing_movement_grant_immutable/);
+    });
+  });
+
   describe("read-only billing reconciliation", () => {
     const list = async (...args: Parameters<typeof reconcile>) => {
       const result = await reconcile(...args);
@@ -670,6 +839,18 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       } });
       const { rows } = await list(workspaceId);
       expect(rows).toMatchObject([{ reservationId, evidenceStatus: status }]);
+      const actor = await movementGrant(ids, "ref:proof");
+      const read = () => readSettlementMovement(a, actor, { workspaceId, operationRef: "ref:proof" });
+      expect(await read()).toEqual(rejected(conflict === "none" ? "movement_unavailable" : "movement_conflict"));
+      if (conflict === "none" && payment) {
+        const charge = await a.billingCharge.findUniqueOrThrow({ where: { reservationId } });
+        expect(await settle(reservationId, "proof-resolution", "1", evidenceRef)).toMatchObject({ ok: true, chargeId: charge.id });
+        await expect(a.billingSettlementMovement.create({ data: { evidenceRef: "movement:" + randomUUID(),
+          reservationId, chargeId: charge.id, payerAccountId, chargeTransactionId: payment.id, walletBeforeFen: fen(100),
+          walletAfterFen: fen(0), creditUsedBeforeFen: fen(0), creditUsedAfterFen: fen(0) } }))
+          .rejects.toThrow(/billing_movement_origin_invalid/);
+        expect(await read()).toEqual(rejected("movement_unavailable"));
+      }
       expect(JSON.stringify(rows)).not.toMatch(/resolution|evidenceRef|idempotency|proof:accepted|proof:other/i);
     });
 
@@ -815,6 +996,10 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       await bindScope(a, { actorUserId: owner, payerAccountId: second.payerAccountId, expectedPayerVersion: 2,
         scopeKind: "workspace", scopeRef: workspaceId, evidenceRef: "consent:moved" });
       const newer = await held({ ...second, workspaceId }, "across", 1, 0, earlyDec);
+      const actor = await movementGrant(first, "ref:across");
+      expect(await readSettlementMovement(a, actor, { workspaceId, operationRef: "ref:across" })).toEqual(rejected("movement_conflict"));
+      const miss = await movementGrant({ ...first, payerAccountId: "unrelated" }, "ref:across");
+      expect(await readSettlementMovement(a, miss, { workspaceId, operationRef: "ref:across" })).toEqual(rejected("movement_forbidden"));
       await held(await setup("shadow", 0), "across", 1);
       const query = { fromDay: "2026-11-20", toDay: "2026-12-01", limit: 1 };
       const reader = new PrismaClient({ datasources: { db: { url } }, log: [{ level: "query", emit: "event" }] });
@@ -900,6 +1085,12 @@ describe.skipIf(!url)("budget buckets and reservations against MySQL", () => {
       if (limit === 10000) expect(await reserve(ids, "op:std-after", 1, 0, earlyDec)).toEqual(rejected("insufficient_funds"));
       expect(await settle(call.reservationId, `set:od-${limit}`, "2")).toEqual(first); // a replay never overdraws again
       expect(await overdrafts(ids.payerAccountId)).toBe(1);
+      const operationRef = `ref:op:od-${limit}`;
+      const actor = await movementGrant(ids, operationRef);
+      const movement = await readSettlementMovement(a, actor, { workspaceId: ids.workspaceId, operationRef });
+      expect(movement).toMatchObject({ ok: true, walletBeforeFen: "50", walletAfterFen: "0", creditUsedBeforeFen: "0",
+        creditUsedAfterFen: "100", overdraftDrawFen: "50" });
+      if (movement.ok) expect(movement.transactionIds).toHaveLength(3);
       expect((await a.$transaction(tx => recomputeFundsProjection(tx, ids.payerAccountId))).consistent).toBe(true);
       if (limit !== 30) continue;
       await topup(ids.payerAccountId, 100, "topup:od-30"); // money in, overdraft still over its limit: stopped until repaid
