@@ -8,6 +8,8 @@ import { checkTarget } from "./billing-renewal-target.mjs";
 
 const previous = "08c28bba964472edf6e0c84e4eae148bd527cb50"; // #754, before renewal readers or writes
 const root = process.cwd();
+const revision = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+if (process.env.GITHUB_ACTIONS === "true") assert.equal(revision, process.env.GITHUB_SHA);
 const target = await checkTarget(true);
 const work = mkdtempSync(join(tmpdir(), "renewal-upgrade-"));
 const env = { ...process.env, ...target, LLM_ENABLED: "false", HELM_MEMBER_MAIL_DATABASE: "" };
@@ -37,6 +39,10 @@ try {
   const receipt = run(root, process.execPath, [...nodeArgs, "scripts/ci/billing-renewal-after.ts", state], true);
   assert.equal(receipt.trim(), "mixed-blocked budget-carried pause-inherited original-settled original-released");
   console.log("renewal-upgrade: PASS", previous);
+  assert(data.movement?.receipt?.chargeId && data.movement.pending.reservationId && data.movement.transactionId);
+  const movement = run(root, process.execPath, [...nodeArgs, "scripts/ci/billing-movement-after.ts", state], true);
+  assert.equal(movement.trim(), "original-unavailable insert-denied rollback-verified held-settled reader-verified");
+  console.log("movement-upgrade: PASS", previous, revision);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

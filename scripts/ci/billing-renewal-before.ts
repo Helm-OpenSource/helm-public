@@ -5,6 +5,8 @@ import { PrismaClient } from "@prisma/client";
 import { checkTarget } from "./billing-renewal-target.mjs";
 import { grantPlatformFinanceRole } from "../../lib/billing/bank-receipts/bank-receipts";
 import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "../../lib/billing/platform/platform-operations";
+import { postFundsTransactionInTransaction } from "../../lib/billing/funds/funds-journal";
+import { proposeCreditFacility, changeCreditFacility } from "../../lib/billing/credit/credit-facilities";
 import { markUnknown, quote, reserve, settle } from "../../lib/billing/reservations/reservations";
 
 async function before(db: PrismaClient) {
@@ -16,9 +18,10 @@ async function before(db: PrismaClient) {
   const service = { type: "SYSTEM", ref: "synthetic-meter" } as const;
   const subjectScope = { kind: "workspace", workspaceId } as const;
   const platform = async (request: PlatformOperationRequest) => {
-    await draftPlatformOperation(db, { request, evidenceRef, actorUserId: maker });
+    const confirmEnforce = request.kind === "billing_mode" && request.toMode === "enforce";
+    await draftPlatformOperation(db, { request, evidenceRef, actorUserId: maker, confirmEnforce });
     return (await reviewPlatformOperation(db, { request, evidenceRef, actorUserId: checker,
-      decision: "approve", reviewEvidenceRef })).operation.resultRef!;
+      decision: "approve", reviewEvidenceRef, confirmEnforce })).operation.resultRef!;
   };
 
   await db.$executeRaw`INSERT INTO Workspace (id,name,slug,workspaceClass,systemKey,updatedAt)
@@ -63,7 +66,40 @@ async function before(db: PrismaClient) {
   const month = await db.budgetBucket.findFirstOrThrow({ where: { grantId: previousGrantId, periodKind: "month" } });
   assert.equal(month.settledFen, BigInt(8000));
   assert.equal(month.reservedFen, BigInt(1950));
-  return { maker, checker, owner, service, subjectScope, held, unknown, previousPrice: prices[0], paidId: settled.chargeId,
+  // A second payer uses the same approved price, but actually posts funds on the old release.
+  // Leave one paid order and one live hold. Neither the migration nor a replay may invent old snapshots.
+  const workspace = "upgrade-enforced";
+  await db.$executeRaw`INSERT INTO Workspace (id,name,slug,updatedAt) VALUES (${workspace},'Synthetic enforced',${workspace},NOW(3))`;
+  await db.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt)
+    VALUES ('m-upgrade-enforced',${workspace},${owner},'OWNER','ACTIVE',NOW(3))`;
+  const payerId = await platform({ kind: "payer_onboard", workspaceId: workspace, contractSubjectRef: "synthetic-enforced" });
+  await platform({ kind: "billing_mode", workspaceId: workspace, fromMode: "off", toMode: "shadow" });
+  const grantId = await platform({ kind: "spend_grant", workspaceId: workspace, productCode, priceVersion: 1,
+    validFrom: start, validUntil: cut, perChargeLimitFen: "100", dailyLimitFen: "200", monthlyLimitFen: "300" });
+  await db.$transaction(tx => postFundsTransactionInTransaction(tx, { payerAccountId: payerId, kind: "topup",
+    operationKey: "topup:upgrade", actor: service, evidenceRef, entries: [
+      { account: "topup_clearing", direction: "debit", amountFen: BigInt(50) },
+      { account: "customer_wallet_available", direction: "credit", amountFen: BigInt(50) },
+    ] }));
+  const { facility } = await proposeCreditFacility(db, { actorUserId: maker, payerAccountId: payerId, limitFen: BigInt(100),
+    validUntil: null, operationKey: "credit:upgrade", evidenceRef });
+  await changeCreditFacility(db, { facilityId: facility.id, actorUserId: checker, action: "approve", expectedVersion: 1, evidenceRef });
+  await changeCreditFacility(db, { facilityId: facility.id, actorUserId: maker, action: "activate", expectedVersion: 2, evidenceRef });
+  await platform({ kind: "billing_mode", workspaceId: workspace, fromMode: "shadow", toMode: "enforce" });
+  const enforced = async (operationRef: string, quantity: string) => {
+    const result = await reserve(db, service, { subjectScope: { kind: "workspace", workspaceId: workspace }, ...meter,
+      payerRef: payerId, grantId, priceVersionId, quantity, operationRef, idempotencyKey: "reserve:" + operationRef });
+    assert(result.ok && result.mode === "enforce" && result.state === "held" && result.capFen === quantity);
+    return { reservationId: result.reservationId, operationRef, evidenceRef, idempotencyKey: "settle:" + operationRef, quantityUsed: quantity };
+  };
+  const paid = await enforced("enforced-paid", "30");
+  const receipt = await settle(db, service, paid);
+  assert(receipt.ok && receipt.chargeFen === "30");
+  const charge = await db.billingCharge.findUniqueOrThrow({ where: { id: receipt.chargeId } });
+  assert(charge.billingMode === "enforce" && charge.fundsTransactionId);
+  const pending = await enforced("enforced-held", "70");
+  const movement = { workspaceId: workspace, payerAccountId: payerId, paid, receipt, transactionId: charge.fundsTransactionId, pending };
+  return { movement, maker, checker, owner, service, subjectScope, held, unknown, previousPrice: prices[0], paidId: settled.chargeId,
     request: { kind: "spend_grant_renewal", workspaceId, payerAccountId, expectedPayerVersion: payer.version,
       bindingId: binding.id, expectedBindingVersion: binding.version, previousGrantId, expectedGrantVersion: grant.version,
       ...meter, productCode, ...prices[1], validFrom: cut, validUntil: end } };

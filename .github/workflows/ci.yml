@@ -2252,6 +2252,9 @@ jobs:
           root_password="$(openssl rand -hex 24)"
           echo "::add-mask::${app_password}"
           echo "::add-mask::${root_password}"
+          # Keep privileged credentials inside the disposable service, out of npm and child environments.
+          printf '[client]\npassword=%s\n' "${root_password}" | \
+            docker exec -i "${HELM_CI_MYSQL_CONTAINER}" sh -c 'umask 077; set -C; cat > /tmp/upgrade-acl.cnf'
           bootstrap_sql="$(mktemp)"
           chmod 600 "${bootstrap_sql}"
           {
@@ -2296,6 +2299,7 @@ jobs:
           trap 'rm -f "$result"' EXIT
           npm run test:billing:upgrade | tee "$result"
           grep -Fxq 'renewal-upgrade: PASS 08c28bba964472edf6e0c84e4eae148bd527cb50' "$result"
+          grep -Fxq "movement-upgrade: PASS 08c28bba964472edf6e0c84e4eae148bd527cb50 $GITHUB_SHA" "$result"
           echo "verified=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
 
   billing-renewal-gate:
