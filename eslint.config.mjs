@@ -50,6 +50,20 @@ const eslintConfig = defineConfig([
       ],
     },
   },
+  // One Prisma module. A packaged build can hold a second runtime copy behind
+  // `.prisma/client`; a client from there treats nested `Prisma.sql` fragments
+  // as plain values.
+  {
+    files: ["**/*.{js,mjs,ts,tsx}"],
+    rules: {
+      "no-restricted-imports": ["error", {
+        patterns: [{
+          group: [".prisma/client", ".prisma/client/*", "@prisma/client/runtime/*"],
+          message: "Import from @prisma/client.",
+        }],
+      }],
+    },
+  },
   // Override default ignores of eslint-config-next.
   globalIgnores([
     // Default ignores of eslint-config-next:

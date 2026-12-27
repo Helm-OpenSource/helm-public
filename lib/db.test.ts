@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({ options: {} as { log?: unknown }, emit: (_event: { message: string }) => {} }));
-vi.mock(".prisma/client", () => ({
+vi.mock("@prisma/client", () => ({
   PrismaClient: class {
     constructor(options: typeof state.options) { state.options = options; }
     $on(level: string, emit: typeof state.emit) {

@@ -1,4 +1,6 @@
-import { PrismaClient } from ".prisma/client";
+// Same module as every `Prisma.sql` / `Prisma.empty` / `Prisma.join` caller. A packaged build can hold
+// a second runtime copy behind `.prisma/client`, and a client from there treats nested fragments as values.
+import { PrismaClient } from "@prisma/client";
 import { readEnvVarFromRootFiles } from "@/lib/root-env";
 
 declare global {
