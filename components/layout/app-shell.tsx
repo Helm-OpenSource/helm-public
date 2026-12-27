@@ -2,6 +2,7 @@ import { WorkspaceUiProvider } from "@/components/providers/workspace-ui-provide
 import { DemoTourBanner } from "@/components/layout/demo-tour-banner";
 import { ShellChromeGate } from "@/components/layout/shell-chrome-gate";
 import { Sidebar } from "@/components/layout/sidebar";
+import { mobileSettingsLinks } from "@/lib/shell/mobile-settings";
 import { Topbar } from "@/components/layout/topbar";
 import type { DemoMode } from "@/lib/demo/demo-modes";
 import type { WorkspaceNavExtensionCluster } from "@/lib/extensions/registry";
@@ -142,6 +143,7 @@ export function AppShell({
         )}
         <div className="min-w-0 flex-1 overflow-x-hidden px-0 pb-6">
           <Topbar
+            mobileSettings={mobileSettingsLinks(navExtensionClusters, workstationHomeEntry)}
             workspaceId={workspaceId}
             workspaceChoices={workspaceChoices}
             workspaceName={workspaceName}

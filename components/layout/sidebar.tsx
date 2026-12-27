@@ -2,7 +2,7 @@
 
 import { CAIO_ATTENTION_DESTINATION } from "@/features/caio-attention/copy";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { UtilityLinks } from "@/components/layout/utility-links";
 import {
   Activity,
   BarChart3,
@@ -223,7 +223,6 @@ export function Sidebar({
     canAccessTenantHealth,
     isHelmReserved,
   } = useWorkspaceUi();
-  const pathname = usePathname();
   const english = locale === "en-US";
   const reviewPresentation = getSidebarReviewPresentation(
     canReviewGovernedActions,
@@ -280,6 +279,11 @@ export function Sidebar({
       showExtensionClusters: workstationPresentation.showExtensionClusters,
     });
   const settingsLinks: SidebarNavItem[] = [
+    {
+      href: "/settings",
+      label: messages.shell.nav.settings,
+      icon: <Settings className="h-4 w-4" />,
+    },
     ...settingsItems.map((item) => ({
       href: item.href,
       label: item.label,
@@ -311,9 +315,6 @@ export function Sidebar({
         ]
       : []),
   ];
-  const settingsActive =
-    pathname === "/settings" ||
-    settingsLinks.some((item) => pathname === item.href || pathname.startsWith(`${item.href}/`));
   const navSections: SidebarNavSection[] = [
     {
       key: "today",
@@ -603,42 +604,8 @@ export function Sidebar({
           ) : null}
 
           {workstationPresentation.showUtilityPanel ? (
-            <div className="mt-3 workspace-panel-muted rounded-[26px] p-3">
-              <Link
-                href="/settings"
-                className={cn(
-                  "flex items-center gap-3 rounded-[20px] px-3 py-2.5 text-sm font-medium transition",
-                  settingsActive
-                    ? "theme-primary-action"
-                    : "text-[color:var(--foreground)] hover:bg-[color:var(--surface-subtle)]",
-                )}
-              >
-                <Settings className="h-4 w-4" />
-                <span>{messages.shell.nav.settings}</span>
-              </Link>
-              <div className="mt-2 space-y-1">
-                {settingsLinks.map((item) => {
-                  const active =
-                    pathname === item.href ||
-                    pathname.startsWith(`${item.href}/`);
-                  return (
-                    <Link
-                      key={item.href}
-                      href={item.href}
-                      className={cn(
-                        "flex items-center gap-3 rounded-[18px] px-3 py-2 text-sm transition",
-                        active
-                          ? "bg-[color:color-mix(in_oklab,var(--surface)_88%,white_12%)] text-[color:var(--foreground)] shadow-[0_14px_28px_-26px_rgba(15,23,42,0.65)]"
-                          : "text-[color:var(--muted-foreground)] hover:bg-[color:var(--surface-subtle)] hover:text-[color:var(--foreground)]",
-                      )}
-                    >
-                      {item.icon}
-                      <span>{item.label}</span>
-                      {item.trailing && <span className="ml-auto">{item.trailing}</span>}
-                    </Link>
-                  );
-                })}
-              </div>
+            <div className="mt-3 space-y-1 workspace-panel-muted rounded-[26px] p-3">
+              <UtilityLinks items={settingsLinks} />
             </div>
           ) : null}
         </nav>
