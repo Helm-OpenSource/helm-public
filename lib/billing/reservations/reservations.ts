@@ -4,6 +4,7 @@ import { Prisma, type PrismaClient } from "@prisma/client";
 import { availableCreditFen, CreditFacilityRefusal, drawCreditShortfallInTransaction } from "../credit/credit-facilities";
 import { FundsRefusal, heldEnforceFenInTransaction, postSettleChargeFundsInTransaction,
   settleDrawSourceRef } from "../funds/funds-journal";
+import { recordSettlementMovement, settlementSnapshot } from "./settlement-movement";
 import { MAX_FEN } from "../funds/money";
 import { resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { quotedGrant, reservationCeilings } from "../renewals/windows";
@@ -412,11 +413,12 @@ async function settleFrom(tx: Prisma.TransactionClient, actor: ServiceActor, req
   // funds check) takes what credit can lend and overdraws all the rest; the soft limit never refuses it. Any other keeps the S3-w
   // rule (the whole shortfall from credit, else insufficient_funds). Bound to this locked reservation and its frozen
   // reservedAt; a replay returned above and never draws again.
-  if (posting) {
-    const postDelivery = reservation.admission === "post_delivery";
-    await drawCreditShortfallInTransaction(tx, { payerAccountId: reservation.payerAccountId, chargeFen,
-      sourceRef: settleDrawSourceRef(reservation.id), actor, reservedAt: reservation.reservedAt, upToAvailable: postDelivery });
-  }
+  const before = posting ? await settlementSnapshot(tx, reservation.payerAccountId, "before") : null;
+  const draw = posting ? await drawCreditShortfallInTransaction(tx, { payerAccountId: reservation.payerAccountId, chargeFen,
+    sourceRef: settleDrawSourceRef(reservation.id), actor, reservedAt: reservation.reservedAt,
+    upToAvailable: reservation.admission === "post_delivery" }) : null;
+  // A draw already committed outside this transaction cannot be certified as part of this settlement.
+  if (draw?.replayed) reject("idempotency_conflict");
   // One funds call posts the post_delivery overdraft (if any) and the charge together; it refuses a recorded one (replays above).
   const funds = !posting ? null : await postSettleChargeFundsInTransaction(tx, { payerAccountId: reservation.payerAccountId,
     reservationId: reservation.id, chargeFen, actor, evidenceRef: req.evidenceRef });
@@ -425,6 +427,13 @@ async function settleFrom(tx: Prisma.TransactionClient, actor: ServiceActor, req
     billingMode: reservation.billingMode, fundsTransactionId: funds?.transaction.id ?? null, priceVersionId: reservation.priceVersionId, priceContentHash: reservation.priceContentHash,
     quantity: quantityUsed, chargeFen, capFen: reservation.chargeFen, dayKey: buckets[0].periodKey, monthKey: buckets[1].periodKey,
     evidenceRef: req.evidenceRef, createdBy: resolvedBy } });
+  if (posting) {
+    if (!before || !draw || !funds) invariantBreach();
+    await recordSettlementMovement(tx, { payerAccountId: reservation.payerAccountId, reservationId: reservation.id,
+      chargeId: charge.id, before, charge: { id: funds.transaction.id, amountFen: chargeFen },
+      credit: draw.fundsTransactionId ? { id: draw.fundsTransactionId, amountFen: draw.borrowedFen } : null,
+      overdraft: funds.overdraftLeg });
+  }
   await transition(tx, reservation, Prisma.sql`state = 'settled', resolutionKey = ${req.idempotencyKey},
     resolutionEvidenceRef = ${req.evidenceRef}, resolvedBy = ${resolvedBy}, resolvedAt = UTC_TIMESTAMP(3)`);
   const payload = JSON.stringify({ chargeId: charge.id, reservationId: reservation.id, mode: charge.billingMode, payerAccountId: charge.payerAccountId,

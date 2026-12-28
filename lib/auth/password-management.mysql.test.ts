@@ -309,7 +309,7 @@ run("transactional password management on MySQL", () => {
     const counted = () => db.failedLoginAttempt.count();
     const before = await counted();
     for (const authSessionId of ["", undefined, null, 7]) {
-      await expect(reverify(target.user.id, authSessionId as unknown as string, "wrong-password-placeholder")).rejects.toBeInstanceOf(TypeError);
+      await expect(reverify(target.user.id, authSessionId as unknown as string, "FIXTURE_INVALID_REVERIFY_PASSWORD")).rejects.toBeInstanceOf(TypeError);
     }
     expect(await counted()).toBe(before);
   });
@@ -363,7 +363,7 @@ run("transactional password management on MySQL", () => {
     // The choice is explicit: a caller that does not state it is refused before any attempt is counted.
     const counted = await db.failedLoginAttempt.count();
     await expect(verifyDeviceConfirmationPassword({
-      userId: target.user.id, authSessionId: target.context.sessionId, password: "wrong-password-placeholder",
+      userId: target.user.id, authSessionId: target.context.sessionId, password: "FIXTURE_INVALID_REVERIFY_PASSWORD",
     } as unknown as Parameters<typeof verifyDeviceConfirmationPassword>[0])).rejects.toBeInstanceOf(TypeError);
     expect(await db.failedLoginAttempt.count()).toBe(counted);
   });

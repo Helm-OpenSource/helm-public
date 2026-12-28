@@ -247,10 +247,12 @@ describe("blocking spend grant upgrade", () => {
     expect(step).not.toHaveProperty("if");
     expect(step["continue-on-error"]).not.toBe(true);
     let last = -1;
-    for (const command of ["set -euo pipefail", "test \"$count\" -gt 0", "rollback refused: renewal pending or applied",
-      "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci", "npm run db:migrate",
-      "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$rollout"', "rollback_billing_reconciliation_indexes.sql",
-      "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist"]) {
+    for (const command of ["set -euo pipefail", "rollback_billing_settlement_movement.sql", 'test "$count" -gt 0',
+      "rollback refused: movement evidence or read grants exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
+      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$movement"', 'q <"$rollout"',
+      "rollback_billing_reconciliation_indexes.sql", "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist",
+      "npm run db:migrate", "lib/billing/renewals/renewal.mysql.test.ts", 'q <"$movement"', 'test "$count" -gt 0',
+      "rollback refused: renewal pending or applied"]) {
       const index = step.run!.indexOf(command, last + 1);
       expect(index, command).toBeGreaterThan(last);
       last = index;
@@ -259,7 +261,10 @@ describe("blocking spend grant upgrade", () => {
 
   it("executes the workflow checks against missing, skipped, failed and wrong-revision results", () => {
     const sha = "f".repeat(40);
-    const receipt = "renewal-upgrade: PASS 08c28bba964472edf6e0c84e4eae148bd527cb50";
+    const previous = "08c28bba964472edf6e0c84e4eae148bd527cb50";
+    const renewal = "renewal-upgrade: PASS " + previous;
+    const movement = "movement-upgrade: PASS " + previous + " " + sha;
+    const receipt = renewal + "\n" + movement;
     // Exercise the exact gate shell. Only the expensive producer is replaced in this negative test.
     const produce = (output: string, code: number) => {
       const dir = mkdtempSync(join(tmpdir(), "upgrade-gate-"));
@@ -273,7 +278,8 @@ describe("blocking spend grant upgrade", () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     };
     expect(produce(receipt, 0)).toEqual({ status: 0, verified: "verified=" + sha });
-    for (const result of [produce("", 0), produce("skipped", 0), produce(receipt, 1)]) {
+    for (const result of [produce("", 0), produce("skipped", 0), produce(renewal, 0), produce(movement, 0),
+      produce(receipt.replace(sha, "a".repeat(40)), 0), produce(receipt, 1)]) {
       expect(result.status).not.toBe(0);
       expect(result.verified).toBe("");
     }

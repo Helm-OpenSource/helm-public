@@ -181,6 +181,8 @@ export type WorkspaceNavExtensionItem = {
   href: string;
   label: string;
   iconKey: WorkspaceNavExtensionIconKey;
+  // Opt an authorized settingsSection item into the mobile drawer. Desktop-only by default.
+  mobileSettings?: boolean;
   description?: string;
   // Optional, additive: when set, renders a small status badge after the label.
   // Existing items without it render unchanged (backward compatible).

@@ -188,7 +188,7 @@ mysql("personal access keys", () => {
 
   it("needs a password session, the right password and the session's own workspace", async () => {
     const source = await approvedSource();
-    await expect(generate(self(), source, { password: "wrong-fixture-password" })).rejects.toMatchObject({ code: "password_invalid" });
+    await expect(generate(self(), source, { password: "FIXTURE_INVALID_PERSONAL_KEY_PASSWORD" })).rejects.toMatchObject({ code: "password_invalid" });
     await expect(generate({ ...self(), sessionId: nonPasswordSessionId }, source)).rejects.toMatchObject({ code: "reauthentication_required" });
     await expect(generate({ ...self(), sessionId: otherWorkspaceSessionId }, source)).rejects.toMatchObject({ code: "forbidden" });
     expect(await db.personalAccessKey.count({ where: { sourceConnectionId: source } })).toBe(0);
