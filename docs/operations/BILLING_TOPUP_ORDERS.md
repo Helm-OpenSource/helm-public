@@ -181,6 +181,8 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
 **本地候选，未启用。** 服务端统一选择旧入口或强制核验。现有版本只选旧入口，未带目标的旧链接和请求格式保留，
 收到目标就拒绝。合成测试使用两个独立的企业账户和测试专用的个人标记，未开放个人账户、实际签发入口或收款。
 
+[个人账户隔离测试 / Consumer tests](../../lib/billing/prepaid/README.md)另用真实个人付款方类型验证签发、页面、下单、验签和查单。The synthetic provider and owner do not enable a live issuer.
+
 1. 受控模式由已认证的发起端提供用户与工作区。服务端核对权限和有效绑定，分别读取工作区、付款账户的个人标记。
    任一标记未知、两者不符或个人账户不归本工作区管理时拒绝。通过后签发十分钟有效的 `target`。
    签发时间最多可比校验端时间快 5 秒，超过即拒绝。自签发起满十分钟即失效，会话到期时间也不顺延。

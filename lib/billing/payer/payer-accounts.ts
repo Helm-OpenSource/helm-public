@@ -1,4 +1,6 @@
 import "server-only";
+import { createHash } from "node:crypto";
+import { consumerPolicy } from "./consumer-policy";
 import { ActorType, Prisma, type PrismaClient, type WorkspaceRole } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
@@ -89,19 +91,37 @@ function transaction<T>(client: PrismaClient, run: (tx: Prisma.TransactionClient
   });
 }
 
+export async function matchesOwner(tx: Prisma.TransactionClient, workspaceId: string, owner: string | null) {
+  const policy = consumerPolicy();
+  return policy ? (await policy.owner(tx, workspaceId)) === owner : owner === null;
+}
+
 export async function createPayerAccount(client: PrismaClient, input: CreatePayerAccountInput) {
   reference(input.actorUserId, "payer_binding_forbidden");
   reference(input.workspaceId, "payer_workspace_invalid");
-  // Consumer payers need a trusted consumer-service identity (later slice); fail closed until it exists.
-  if (input.kind === "consumer") fail("payer_kind_not_enabled");
-  if (input.kind !== "enterprise_contract") fail("payer_kind_invalid");
+  const personal = input.kind === "consumer";
+  if (personal && !consumerPolicy()) fail("payer_kind_not_enabled");
+  if (!personal && input.kind !== "enterprise_contract") fail("payer_kind_invalid");
   reference(input.contractSubjectRef, "payer_contract_subject_invalid");
   if (input.collectionSubjectRef != null) reference(input.collectionSubjectRef, "payer_collection_subject_invalid");
   if ((input.currency ?? "CNY") !== "CNY") fail("payer_currency_not_supported");
   return transaction(client, async tx => {
-    await lockBillingAuthority(tx, input.actorUserId, [input.workspaceId], canManageWorkspaceBilling);
+    await lockBillingAuthority(tx, input.actorUserId, [input.workspaceId], personal ? ownerOnly : canManageWorkspaceBilling);
+    if (!await matchesOwner(tx, input.workspaceId, personal ? input.actorUserId : null)) fail("payer_binding_forbidden");
+    if (personal && (input.contractSubjectRef !== input.actorUserId || input.collectionSubjectRef != null ||
+        await consumerPolicy()?.authorize(tx, "open", input) !== true)) fail("payer_binding_forbidden");
+    // One immutable payer per owner even across concurrent openings or a withdrawn binding.
+    const id = personal ? "consumer-" + createHash("sha256").update(input.actorUserId).digest("hex") : undefined;
+    if (id) {
+      const prior = await tx.payerAccount.findUnique({ where: { id } });
+      if (prior) {
+        if (prior.kind !== "consumer" || prior.contractSubjectRef !== input.actorUserId ||
+            prior.governingWorkspaceId !== input.workspaceId || prior.status !== "active") fail("payer_account_unavailable");
+        return prior;
+      }
+    }
     const account = await tx.payerAccount.create({ data: {
-      kind: "enterprise_contract", governingWorkspaceId: input.workspaceId, contractSubjectRef: input.contractSubjectRef,
+      ...(id ? { id } : {}), kind: input.kind, governingWorkspaceId: input.workspaceId, contractSubjectRef: input.contractSubjectRef,
       collectionSubjectRef: input.collectionSubjectRef ?? null, currency: "CNY",
     } });
     await writeAuditLog({ workspaceId: input.workspaceId, userId: input.actorUserId, actor: input.actorUserId,
@@ -127,11 +147,17 @@ export async function bindScope(client: PrismaClient, input: BindScopeInput) {
     if (!governing || governing.id !== input.payerAccountId || !governing.governingWorkspaceId) fail("payer_account_unavailable");
     await lockBillingAuthority(tx, input.actorUserId, [governing.governingWorkspaceId, input.scopeRef], ownerOnly);
     const [payer] = await tx.$queryRaw<Array<{ id: string; kind: string; status: string; version: number;
-      governingWorkspaceId: string | null }>>`
-      SELECT id, kind, status, version, governingWorkspaceId FROM PayerAccount
+      contractSubjectRef: string; governingWorkspaceId: string | null }>>`
+      SELECT id, kind, status, version, contractSubjectRef, governingWorkspaceId FROM PayerAccount
       WHERE id = ${input.payerAccountId} FOR UPDATE`;
-    if (!payer || payer.id !== input.payerAccountId || payer.status !== "active" || payer.kind !== "enterprise_contract" ||
+    if (!payer || payer.id !== input.payerAccountId || payer.status !== "active" ||
         payer.governingWorkspaceId !== governing.governingWorkspaceId) fail("payer_account_unavailable");
+    if (payer.kind === "consumer") {
+      if (payer.contractSubjectRef !== input.actorUserId || payer.governingWorkspaceId !== input.scopeRef ||
+          !await matchesOwner(tx, input.scopeRef, input.actorUserId) ||
+          await consumerPolicy()?.authorize(tx, "bind", input) !== true) fail("payer_binding_forbidden");
+    } else if (payer.kind !== "enterprise_contract" || !await matchesOwner(tx, input.scopeRef, null) ||
+        !await matchesOwner(tx, governing.governingWorkspaceId, null)) fail("payer_binding_forbidden");
     if (Number(payer.version) !== input.expectedPayerVersion) fail("payer_version_conflict");
     const existing = await tx.payerScopeBinding.findFirst({ where: { scopeKind: "workspace", activeScopeRef: input.scopeRef } });
     if (existing) fail("payer_scope_already_bound");
@@ -166,13 +192,17 @@ export async function revokeBinding(client: PrismaClient, input: RevokeBindingIn
     if (!binding || binding.id !== input.bindingId || binding.scopeKind !== "workspace") fail("payer_binding_unavailable");
     // OWNER of either side may withdraw: the payer's governing OWNER stops paying; the bound workspace's OWNER
     // declines this payer for its own workspace. BILLING_ADMIN is refused on both sides.
-    const payer = await tx.payerAccount.findUnique({ where: { id: binding.payerAccountId }, select: { governingWorkspaceId: true } });
+    const payer = await tx.payerAccount.findUnique({ where: { id: binding.payerAccountId },
+      select: { governingWorkspaceId: true, kind: true, contractSubjectRef: true } });
     const authorityCandidates = [binding.scopeRef, payer?.governingWorkspaceId].filter((id): id is string => !!id);
     let authorized: string | null = null;
     for (const workspaceId of authorityCandidates) {
       try { await lockBillingAuthority(tx, input.actorUserId, [workspaceId], ownerOnly); authorized = workspaceId; break; }
       catch (error) { if (!(error instanceof Error) || error.message !== "payer_binding_forbidden") throw error; }
     }
+    if (payer?.kind === "consumer" && (payer.contractSubjectRef !== input.actorUserId ||
+        payer.governingWorkspaceId !== binding.scopeRef || !await matchesOwner(tx, binding.scopeRef, input.actorUserId) ||
+        await consumerPolicy()?.authorize(tx, "revoke", input) !== true)) fail("payer_binding_forbidden");
     if (!authorized) fail("payer_binding_forbidden");
     if (binding.state !== "active") fail("payer_binding_not_active");
     const revoked = await tx.$executeRaw`UPDATE PayerScopeBinding SET state = 'revoked', activeScopeRef = NULL,
@@ -202,18 +232,19 @@ export async function revokeBinding(client: PrismaClient, input: RevokeBindingIn
  * Store the returned snapshot with the operation: history keeps the payerAccountId/bindingId/bindingVersion it ran
  * under even after a later revoke or rebind. Fails closed.
  */
-export async function resolvePayerForWorkspaceInTransaction(tx: Prisma.TransactionClient, workspaceId: string): Promise<PayerSnapshot> {
+export async function resolvePayerForWorkspaceInTransaction(tx: Prisma.TransactionClient, workspaceId: string,
+  kind: "enterprise_contract" | "consumer" = "enterprise_contract"): Promise<PayerSnapshot> {
   reference(workspaceId, "payer_unresolved");
   const rows = await tx.$queryRaw<Array<{ bindingId: string; bindingVersion: number; scopeRef: string;
-    payerAccountId: string; status: string; billingMode: PayerSnapshot["billingMode"]; currency: string }>>`
-    SELECT b.id AS bindingId, b.version AS bindingVersion, b.scopeRef, a.id AS payerAccountId, a.status,
+    payerAccountId: string; kind: string; status: string; billingMode: PayerSnapshot["billingMode"]; currency: string }>>`
+    SELECT b.id AS bindingId, b.version AS bindingVersion, b.scopeRef, a.id AS payerAccountId, a.kind, a.status,
       a.billingMode, a.currency
     FROM PayerScopeBinding b JOIN PayerAccount a ON a.id = b.payerAccountId
     WHERE b.scopeKind = 'workspace' AND b.state = 'active' AND b.activeScopeRef = ${workspaceId}
     FOR SHARE OF b`;
   if (rows.length !== 1 || rows[0].scopeRef !== workspaceId) fail("payer_unresolved");
   const [row] = rows;
-  if (row.status !== "active" || row.currency !== "CNY") fail("payer_account_unavailable");
+  if (row.kind !== kind || row.status !== "active" || row.currency !== "CNY") fail("payer_account_unavailable");
   return { payerAccountId: row.payerAccountId, bindingId: row.bindingId, bindingVersion: Number(row.bindingVersion),
     scopeKind: "workspace", scopeRef: row.scopeRef, billingMode: row.billingMode, currency: "CNY" };
 }

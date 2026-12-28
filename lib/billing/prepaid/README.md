@@ -19,6 +19,55 @@ This server-only candidate issues a funding receipt only after the initial hold 
 The host must enforce one execution per operation, the covered quantity, the pricing deadline and all business permissions.
 A client cannot present this object as a bearer credential. There is no route or automatic execution.
 
+## 分段预付候选 / Consumer window candidate
+
+本节是独立的服务端测试契约。默认 `consumerPolicy()` 返回空，充值仍用旧策略，未接入身份服务。
+没有可开启个人资金的环境变量、生产路由或执行许可。下文单笔 v1 的请求与限制保持原样。
+The window candidate is disconnected. Only isolated tests supply owner, session, funding and activation evidence.
+Single-hold v1 remains separate. Neither API permits execution.
+
+1. 可信宿主在事务内锁定权威工作区记录。`ConsumerPolicy.owner` 返回本人 ID，已核实的机构返回
+   `null`，未知必须抛错。`authorize` 校验当前主体和完整命令。开户传 `kind=consumer`，
+   `contractSubjectRef` 必须等于本人，绑定和治理使用同一个人工作区，要求在用、无范围限制的 OWNER。
+   每位本人仅一个付款方，默认关闭。机构开户和绑定也要核实目标类型。
+2. 在隔离库用不同的合成经办和复核主体开通影子模式、发布有截止时间的正式价格。
+   本人依次创建和激活 `scheduled` 授权。沿用签发目标、页面、下单、支付验签、回调和查单。
+   充值仍按一百元整数倍。到账后复核切到强制计费。禁止授信、透支、普通分录直充和事后补记。
+3. 调用 [prepaidWindow](./index.ts) 时传入数据库客户端、可信服务端授权器、动作和
+   [WindowOrder](./window-transaction.ts)。`reserve` 使用段号 0 和空 `holdRef`。
+   `renew` 递增段号，每段一个计量单位，沿用最初的 `holdRef`，每次使用新的 `requestId`。
+   `lookup` 传原请求全文，不能按新付款方查旧单。
+4. `WindowAuthority.authorize` 从可信原记录确定当前可访问的本人、工作区和付款方。
+   `verify` 在付款方锁内锁定原始授权、动作和发送记录，独立还原完整请求及对应的授权版本、价格、
+   计划、上限、执行阶段和最晚计价时间。暂停、撤销、待核、过期、不能限制用量时返回空。
+   首段和续段各自核验硬预算，单次硬上限按整项累计。个人自设日限只拦首段。
+   日累计含已结实扣和所有未结预占。余额扣除全部在途和结果未知的冻结才是可用金额。
+
+| 返回 / Result | 处理 / Handling |
+| --- | --- |
+| `held` | 新冻结。保存首段 `holdRef` 和各段 `reservationId`。Only a committed new hold includes the funding snapshot. |
+| `recorded` | 原单查询或重放。Read state only, never dispatch again. |
+| `insufficient` | 仅在拒绝记录提交后返回 `closed=true`，回显原请求、本人及原因 `funds`、`daily_cap`、`hard_limit`。Only this attempt is closed. Existing holds stay intact. |
+| `rejected` | 无权、输入冲突或证据不足。No proof of closure. |
+| `unknown` | 连接中断或查不到原单。Keep the original request and use lookup only. Never reissue or release on timeout. |
+
+Each workspace retains one immutable decision per request and per operation/stream segment. A new attempt on the
+same segment is unsupported, even after a deposit. The host must independently authorize each scheduled step under
+lock and retain the exact activation, operation and dispatch evidence. A personal daily cap blocks new starts only.
+All holds count toward cash and hard limits. Require a single local billing day and the original grant, binding,
+meter, plan and approved price throughout. No automatic retries, cross-day execution or partial settlement.
+
+**升级和退出 / Upgrade and rollback**
+
+先应用 [只追加的 SQL 迁移](../../../prisma/migrations/20261228100000_billing_prepaid_windows/migration.sql)，
+核对两个保留触发器及 SELECT、INSERT 权限。旧服务必须先退出写入。
+[合成用例](../topup/alipay-topup.mysql.test.ts) 在真实数据库中验证重复通知、切换身份、并发续占、丢失响应及终拒重放。
+只有空安装可在停止写入后执行[回退脚本](../../../prisma/rollback/20261228_rollback_billing_prepaid_windows.sql)。
+有账户或凭证时保留数据，停新单并向前修复。整项统一计价、多笔核销、差额、异常恢复、跨日重核与实际身份联验完成前保持关闭。
+Apply the SQL migration before code. Verify retention and writer privileges. Drain older writers.
+Rollback is restricted to empty installations. Preserve all evidence and fix forward otherwise.
+Keep the integration disconnected pending complete resolution, reconciliation and recovery.
+
 ## 单笔适用范围 / Single hold scope
 
 凭证中的 `scope: "single_reservation"` 和 `authorizesExecution: false` 表明本次仅锁定资金。

@@ -46,11 +46,11 @@ async function financeActor(tx: Prisma.TransactionClient, userId: string, roles:
   return workspaceId;
 }
 /** Re-entrant inside one transaction: a caller that already holds the payer lock just re-reads the row. */
-async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string) {
-  const [payer] = await tx.$queryRaw<Array<{ id: string; status: string; currency: string }>>`
-    SELECT id, status, currency FROM PayerAccount
+async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string, reading = false) {
+  const [payer] = await tx.$queryRaw<Array<{ id: string; kind: string; status: string; currency: string }>>`
+    SELECT id, kind, status, currency FROM PayerAccount
     WHERE id = ${payerAccountId} AND CAST(id AS BINARY) = CAST(${payerAccountId} AS BINARY) FOR UPDATE`;
-  if (!payer || payer.id !== payerAccountId) refuse("payer_account_unavailable");
+  if (!payer || payer.id !== payerAccountId || (!reading && payer.kind === "consumer")) refuse("payer_account_unavailable");
   return payer;
 }
 type FacilityRow = { id: string; payerAccountId: string; state: CreditFacility["state"]; limitFen: bigint; usedFen: bigint;
@@ -181,7 +181,8 @@ export async function changeCreditFacilityInTransaction(tx: Prisma.TransactionCl
  * for a non-active payer). Held reservations are not netted out: reservable = wallet available + this - held (S3-b). */
 export async function availableCreditFen(tx: Prisma.TransactionClient, payerAccountId: string): Promise<bigint> {
   reference(payerAccountId, "payer_account_unavailable");
-  const payer = await lockPayer(tx, payerAccountId);
+  const payer = await lockPayer(tx, payerAccountId, true);
+  if (payer.kind === "consumer") return ZERO;
   const facility = await lockDrawable(tx, payerAccountId);
   const remaining = facility && facility.inTerm ? facility.limitFen - facility.usedFen : ZERO;
   return payer.status === "active" && remaining > ZERO ? remaining : ZERO; // held settles may leave usedFen > limitFen

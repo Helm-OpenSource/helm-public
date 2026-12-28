@@ -831,14 +831,15 @@ jobs:
             --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
           rollout=prisma/rollback/20261224_rollback_billing_renewal_rollout.sql
           movement=prisma/rollback/20261226_rollback_billing_settlement_movement.sql
-          evidence="SELECT COUNT(*) FROM BillingSettlementMovement"
-          count="$(q -N -e "$evidence")"
+          windows=prisma/rollback/20261228_rollback_billing_prepaid_windows.sql
+          attempts="SELECT COUNT(*) FROM BillingPrepaidWindow"
+          count="$(q -N -e "$attempts")"
           test "$count" -gt 0
-          if output="$(q <"$movement" 2>&1)"; then
-            echo "rollback removed settlement evidence" >&2; exit 1
+          if output="$(q <"$windows" 2>&1)"; then
+            echo "rollback removed consumer evidence" >&2; exit 1
           fi
-          grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
-          test "$(q -N -e "$evidence")" = "$count"
+          grep -q 'rollback refused: consumer accounts exist' <<<"$output"
+          test "$(q -N -e "$attempts")" = "$count"
 
           # Use a fresh schema with real repayments and no renewal approvals for the successful DDL path.
           export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci
@@ -849,6 +850,9 @@ jobs:
           export BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER"
           # This fixture repays real credit without settling a reservation, so both new tables stay empty.
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts -t 'repays from the spendable wallet'
+          q <"$windows"
+          q <"$windows"
+          test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='BillingPrepaidWindow'")" = 0
           q <"$movement"
           q <"$movement"
           test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('BillingSettlementMovement','BillingMovementReadGrant')")" = 0
@@ -871,6 +875,7 @@ jobs:
           # Reapply on this isolated database, then exercise the renewal refusal with no newer movement history.
           npm run db:migrate
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/renewals/renewal.mysql.test.ts -t 'switches exactly once at the intersection boundary'
+          q <"$windows"
           q <"$movement"
           applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
           count="$(q -N -e "$applied")"
@@ -881,6 +886,19 @@ jobs:
           grep -q 'rollback refused: renewal pending or applied' <<<"$output"
           test "$(q -N -e "$applied")" = "$count"
           q -e 'SELECT COUNT(*) FROM BillingRenewalRollout'
+
+          # Reapply only the missing movement and window migrations, then retire the empty window table.
+          npm run db:migrate
+          q <"$windows"
+          npx --no-install vitest run --config vitest.public.config.ts lib/billing/reservations/reservations.mysql.test.ts -t 'settles exactly once into the journal'
+          evidence="SELECT COUNT(*) FROM BillingSettlementMovement"
+          count="$(q -N -e "$evidence")"
+          test "$count" -gt 0
+          if output="$(q <"$movement" 2>&1)"; then
+            echo "rollback removed settlement evidence" >&2; exit 1
+          fi
+          grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
+          test "$(q -N -e "$evidence")" = "$count"
 
       - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
         env:

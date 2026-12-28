@@ -248,11 +248,12 @@ describe("blocking spend grant upgrade", () => {
     expect(step["continue-on-error"]).not.toBe(true);
     let last = -1;
     for (const command of ["set -euo pipefail", "rollback_billing_settlement_movement.sql", 'test "$count" -gt 0',
-      "rollback refused: movement evidence or read grants exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
-      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$movement"', 'q <"$rollout"',
+      "rollback refused: consumer accounts exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
+      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$windows"', 'q <"$movement"', 'q <"$rollout"',
       "rollback_billing_reconciliation_indexes.sql", "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist",
       "npm run db:migrate", "lib/billing/renewals/renewal.mysql.test.ts", 'q <"$movement"', 'test "$count" -gt 0',
-      "rollback refused: renewal pending or applied"]) {
+      "rollback refused: renewal pending or applied", "npm run db:migrate", 'q <"$windows"',
+      "settles exactly once into the journal", "rollback refused: movement evidence or read grants exist"]) {
       const index = step.run!.indexOf(command, last + 1);
       expect(index, command).toBeGreaterThan(last);
       last = index;

@@ -123,10 +123,10 @@ export function normalizeFundsPosting(input: PostFundsInput, reversalOfId: strin
     evidenceRef: input.evidenceRef, createdBy, actor: input.actor, entries, contentHash: sha256(basis) };
 }
 
-type PayerRow = { id: string; status: string; billingMode: string; currency: string; governingWorkspaceId: string | null };
+type PayerRow = { id: string; kind: string; status: string; billingMode: string; currency: string; governingWorkspaceId: string | null };
 async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string) {
   const [payer] = await tx.$queryRaw<PayerRow[]>`
-    SELECT id, status, billingMode, currency, governingWorkspaceId FROM PayerAccount
+    SELECT id, kind, status, billingMode, currency, governingWorkspaceId FROM PayerAccount
     WHERE id = ${payerAccountId} AND CAST(id AS BINARY) = CAST(${payerAccountId} AS BINARY) FOR UPDATE`;
   if (!payer || payer.id !== payerAccountId) refuse("payer_account_unavailable");
   return payer;
@@ -152,7 +152,8 @@ async function readTransaction(tx: Prisma.TransactionClient, where: Prisma.Sql) 
   return row ?? null;
 }
 
-async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized): Promise<PostedFunds> {
+async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized, verifiedTopup = false): Promise<PostedFunds> {
+  if (payer.kind === "consumer" && (!verifiedTopup || posting.kind !== "topup")) refuse("funds_accounts_not_allowed");
   const existing = await readTransaction(tx, Prisma.sql`payerAccountId = ${posting.payerAccountId}
     AND operationKey = ${posting.operationKey}`);
   if (existing) {
@@ -286,6 +287,12 @@ export async function runFundsTransactionWithRetry<T>(client: PrismaClient, run:
 export async function postFundsTransactionInTransaction(tx: Prisma.TransactionClient, input: PostFundsInput) {
   const posting = normalizeFundsPosting(input);
   return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting);
+}
+
+/** Only the payment verifier calls this after validating the signed observation and locking the original order. */
+export async function postVerifiedTopupInTransaction(tx: Prisma.TransactionClient, input: PostFundsInput & { kind: "topup" }) {
+  const posting = normalizeFundsPosting(input);
+  return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting, true);
 }
 
 /** S3-e only: posts a `credit_draw`; `drawCreditShortfallInTransaction` moves the facility's usedFen in the same transaction. */

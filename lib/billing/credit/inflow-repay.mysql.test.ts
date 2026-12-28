@@ -397,7 +397,8 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(await books(p.payerAccountId)).toEqual({ wallet: fen(60), credit: fen(0), overdraft: fen(0) });
     // A delivered 200 (reserved beforehand) settling while 150 arrives: either order ends with an empty wallet and 50 owed.
     const q = await payer(), call = await hold(q, 2, "post_delivery");
-    const [settled] = await contended(q.payerAccountId, () => [call.settle(b), inflow(q.payerAccountId, 150, "topup", a)]);
+    type ConcurrentResult = Awaited<ReturnType<typeof call.settle> | ReturnType<typeof inflow>>;
+    const [settled] = await contended<ConcurrentResult>(q.payerAccountId, () => [call.settle(b), inflow(q.payerAccountId, 150, "topup", a)]);
     expect(settled).toMatchObject({ ok: true, chargeFen: "200" });
     const after = await books(q.payerAccountId);
     expect([after.wallet, after.credit + after.overdraft]).toEqual([fen(0), fen(50)]);
@@ -459,7 +460,9 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     expect(await fires(rollout.condition)).toBe(1);
     const [movement] = guards("20261226_rollback_billing_settlement_movement.sql");
     expect(movement.message).toContain("later billing migration is applied");
-    expect(await fires(movement.condition)).toBe(0);
+    expect(await fires(movement.condition)).toBe(1);
+    const [windows] = guards("20261228_rollback_billing_prepaid_windows.sql");
+    expect(await fires(windows.condition)).toBe(0);
     expect(await fires(rows.condition)).toBe(1); // the cases above recorded repayments
   });
 

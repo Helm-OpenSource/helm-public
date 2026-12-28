@@ -250,3 +250,6 @@ export function markPrepaidUnknown(client: PrismaClient, authority: PrepaidAutho
   const parsed = uncertain.safeParse(input);
   return run(client, authority, parsed.success ? { action: "mark_unknown", request: parsed.data } : null);
 }
+
+export { prepaidWindow } from "../reservations/reservations";
+export type { WindowAuthority, WindowOrder } from "./window-transaction";

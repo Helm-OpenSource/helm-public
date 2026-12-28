@@ -4,8 +4,8 @@ import { ActorType, Prisma, type PaymentOrder, type PaymentOrderState, type Pris
 import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { repayArrearsFromInflowInTransaction } from "../credit/inflow-repay";
-import { FundsRefusal, postFundsTransactionInTransaction, runFundsTransactionWithRetry } from "../funds/funds-journal";
-import { lockBillingAuthority, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { FundsRefusal, postVerifiedTopupInTransaction, runFundsTransactionWithRetry } from "../funds/funds-journal";
+import { lockBillingAuthority, matchesOwner, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { checkTopupTarget } from "./topup-target";
 import { observeAlipayTrade, observeWeChatPayTransaction, type MerchantRefLookup, type ObservedPayment, type ObservedRefund,
   type ObservedStatus, type TopupProvider } from "./provider-observation";
@@ -148,10 +148,19 @@ const QUERYABLE: PaymentOrderState[] = ["created", "pending", "unknown", "closed
 export type TopupOrderView = { id: string; provider: TopupProvider; state: PaymentOrderState; amountFen: string; expiresAt: string;
   createdAt: string };
 type SessionOrderInput = { actorUserId: string; workspaceId: string; paymentOrderId: string };
-type SessionOrder = Pick<PaymentOrder, "id" | "provider" | "providerOrderNo" | "state" | "amountFen" | "expiresAt" | "createdAt" |
+type SessionOrder = Pick<PaymentOrder, "id" | "payerAccountId" | "provider" | "providerOrderNo" | "state" | "amountFen" | "expiresAt" | "createdAt" |
   "lastQueriedAt" | "queryWindowStartedAt" | "queryCount">;
 const view = (order: SessionOrder): TopupOrderView => ({ id: order.id, provider: order.provider, state: order.state,
   amountFen: order.amountFen.toString(), expiresAt: order.expiresAt.toISOString(), createdAt: order.createdAt.toISOString() });
+
+async function checkOrderOwner(tx: Prisma.TransactionClient, input: SessionOrderInput, row: SessionOrder) {
+  const payer = await tx.payerAccount.findUnique({ where: { id: row.payerAccountId },
+    select: { kind: true, contractSubjectRef: true, governingWorkspaceId: true } });
+  if (!payer || (payer.kind === "consumer" && (payer.contractSubjectRef !== input.actorUserId ||
+      payer.governingWorkspaceId !== input.workspaceId || !await matchesOwner(tx, input.workspaceId, input.actorUserId)))) {
+    refuse("topup_forbidden");
+  }
+}
 
 /** The order of the session's workspace, for its OWNER/BILLING_ADMIN; any other order is unknown (never another workspace's). */
 async function lockSessionOrder(tx: Prisma.TransactionClient, input: SessionOrderInput) {
@@ -161,10 +170,11 @@ async function lockSessionOrder(tx: Prisma.TransactionClient, input: SessionOrde
     throw error;
   }
   // A locking read of every column used: a plain read would see the snapshot from before the membership lock was granted.
-  const [row] = await tx.$queryRaw<SessionOrder[]>`SELECT id, provider, providerOrderNo, state, amountFen, expiresAt, createdAt,
+  const [row] = await tx.$queryRaw<SessionOrder[]>`SELECT id, payerAccountId, provider, providerOrderNo, state, amountFen, expiresAt, createdAt,
     lastQueriedAt, queryWindowStartedAt, queryCount FROM PaymentOrder WHERE id = ${input.paymentOrderId}
     AND workspaceId = ${input.workspaceId} AND orderType = 'wallet_topup' FOR UPDATE`;
   if (!row) refuse("topup_order_unknown");
+  await checkOrderOwner(tx, input, row);
   return { ...row, amountFen: BigInt(row.amountFen), queryCount: Number(row.queryCount) };
 }
 
@@ -181,7 +191,7 @@ export async function readTopupOrderForSession(client: PrismaClient, input: Sess
 export async function readTopupOrderSnapshot(client: PrismaClient, input: SessionOrderInput) {
   reference(input.actorUserId); reference(input.workspaceId); reference(input.paymentOrderId);
   return client.$transaction(async tx => {
-    const [row] = await tx.$queryRaw<SessionOrder[]>`SELECT id, provider, providerOrderNo, state, amountFen, expiresAt, createdAt,
+    const [row] = await tx.$queryRaw<SessionOrder[]>`SELECT id, payerAccountId, provider, providerOrderNo, state, amountFen, expiresAt, createdAt,
       lastQueriedAt, queryWindowStartedAt, queryCount FROM PaymentOrder WHERE id = ${input.paymentOrderId}
       AND workspaceId = ${input.workspaceId} AND orderType = 'wallet_topup'`;
     try { await readBillingAuthority(tx, input.actorUserId, [input.workspaceId], canManageWorkspaceBilling); } catch (error) {
@@ -189,6 +199,7 @@ export async function readTopupOrderSnapshot(client: PrismaClient, input: Sessio
       throw error;
     }
     if (!row) refuse("topup_order_unknown");
+    await checkOrderOwner(tx, input, row);
     return view({ ...row, amountFen: BigInt(row.amountFen) });
   }, { maxWait: 5000, timeout: 10000, isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 }
@@ -357,7 +368,7 @@ async function verifyInTransaction(tx: Prisma.TransactionClient, provider: Topup
   // S2-b decision: a verified success after we closed the order still credits exactly once (money arrived), flagged for reconciliation.
   const lateAfterClose = order.state === "closed_unpaid";
   const amountFen = observed.amountFen as bigint;
-  const funds = await postFundsTransactionInTransaction(tx, { payerAccountId: order.payerAccountId, kind: "topup",
+  const funds = await postVerifiedTopupInTransaction(tx, { payerAccountId: order.payerAccountId, kind: "topup",
     operationKey: `topup:${provider}:${txnId}`, actor: VERIFIER, evidenceRef: `payment-order:${order.id}`,
     entries: [{ account: "topup_clearing", direction: "debit", amountFen }, { account: "customer_wallet_available", direction: "credit", amountFen }] })
     .catch((error: unknown) => { throw error instanceof FundsRefusal && error.code === "payer_billing_off"

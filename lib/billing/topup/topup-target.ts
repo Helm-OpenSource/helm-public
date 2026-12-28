@@ -2,7 +2,8 @@ import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
-import { readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { consumerPolicy } from "../payer/consumer-policy";
+import { matchesOwner, ownerOnly, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { topupTargetPolicy, type TopupTargetPolicy } from "./topup-target-policy";
 
 type Actor = { actorUserId: string; workspaceId: string };
@@ -17,11 +18,16 @@ export function invalidTarget(): never { throw new Error("topup_target_invalid")
 async function destination(tx: Prisma.TransactionClient, policy: Controlled, { actorUserId, workspaceId }: Actor) {
   if (!Buffer.isBuffer(policy.key) || policy.key.length !== 32) invalidTarget();
   // Lock payer before binding. The canonical resolver then locks the active binding and checks status / currency.
-  const [account] = await tx.$queryRaw<Array<{ id: string; kind: string; governingWorkspaceId: string | null }>>`
-    SELECT a.id, a.kind, a.governingWorkspaceId FROM PayerScopeBinding b JOIN PayerAccount a ON a.id = b.payerAccountId
+  const [account] = await tx.$queryRaw<Array<{ id: string; kind: "consumer" | "enterprise_contract"; contractSubjectRef: string; governingWorkspaceId: string | null }>>`
+    SELECT a.id, a.kind, a.contractSubjectRef, a.governingWorkspaceId FROM PayerScopeBinding b JOIN PayerAccount a ON a.id = b.payerAccountId
     WHERE b.scopeKind = 'workspace' AND b.activeScopeRef = ${workspaceId} AND b.state = 'active' FOR SHARE OF a`;
-  if (!account || account.kind !== "enterprise_contract") invalidTarget();
-  const payer = await resolvePayerForWorkspaceInTransaction(tx, workspaceId).catch((error: unknown) => {
+  if (!account) invalidTarget();
+  if (account.kind === "consumer") {
+    if (account.contractSubjectRef !== actorUserId || account.governingWorkspaceId !== workspaceId ||
+        !await matchesOwner(tx, workspaceId, actorUserId)) invalidTarget();
+    await readBillingAuthority(tx, actorUserId, [workspaceId], ownerOnly);
+  } else if (!await matchesOwner(tx, workspaceId, null)) invalidTarget();
+  const payer = await resolvePayerForWorkspaceInTransaction(tx, workspaceId, account.kind).catch((error: unknown) => {
     if (error instanceof Error && ["payer_unresolved", "payer_account_unavailable"].includes(error.message)) invalidTarget();
     throw error;
   });
@@ -31,6 +37,7 @@ async function destination(tx: Prisma.TransactionClient, policy: Controlled, { a
       ownership.workspacePersonal !== ownership.payerPersonal) invalidTarget();
   // An enterprise can pay for several authorized workspaces. Personal accounts are exclusive to their own workspace.
   const personal = ownership.workspacePersonal;
+  if (consumerPolicy() && personal !== (account.kind === "consumer")) invalidTarget();
   if (personal && account.governingWorkspaceId !== workspaceId) invalidTarget();
   const identity = JSON.stringify(["wallet-topup-v1", actorUserId, workspaceId, personal,
     payer.payerAccountId, payer.bindingId, payer.bindingVersion]);
