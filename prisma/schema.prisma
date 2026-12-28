@@ -1193,7 +1193,20 @@ enum PreferenceSignalType {
   WORKFLOW_PATTERN
 }
 
+/// Global suspension, separate from an individual workspace's membership status.
+model AccountHold {
+  userId   String  @id
+  deleted  Boolean @default(false)
+  held     Boolean @default(true)
+  members  String  @db.Text
+  revision String  @db.VarChar(36)
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([deleted, userId])
+}
+
 model User {
+  accountHold                          AccountHold?
   id                                   String                            @id @default(cuid())
   email                                String                            @unique
   phone                                String?                           @unique

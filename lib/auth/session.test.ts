@@ -21,6 +21,7 @@ const {
   dbMock: {
     $executeRaw: vi.fn(),
     $transaction: vi.fn(),
+    accountHold: {findFirst: vi.fn(async () => null)},
     authSession: {
       findUnique: vi.fn(),
       findMany: vi.fn(),

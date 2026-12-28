@@ -1,5 +1,7 @@
 "use client";
 
+import { PlatformAccounts } from "./platform-accounts.client";
+
 import { ArrowRightOutlined, DownOutlined, RightOutlined } from "@ant-design/icons";
 
 import Link from "next/link";
@@ -374,6 +376,7 @@ export function SettingsClient({
   showMailboxEntry = false,
   showAiAccess = false,
   managedReset = false,
+  showPlatformAccounts = false,
   activationMemberIds = [],
 }: SettingsClientProps) {
   const [selfPasswordOpen, setSelfPasswordOpen] = useState(false);
@@ -576,6 +579,7 @@ export function SettingsClient({
     settingsAdminView,
     policyRulesReadable,
     showSeatDevices,
+    showPlatformAccounts,
   );
   const [pilotDraft, setPilotDraft] = useState({
     defaultLocale: locale,
@@ -602,6 +606,7 @@ export function SettingsClient({
       settingsAdminView,
       policyRulesReadable,
       showSeatDevices,
+      showPlatformAccounts,
     );
     if (tab === activeTab) {
       return;
@@ -2727,6 +2732,10 @@ export function SettingsClient({
             )}
           </div>
         ) },
+        ...(showPlatformAccounts && settingsAdminView ? [{ key:"platform-accounts",
+          label:english ? "Platform accounts" : "平台账号管理",
+          children:<PlatformAccounts english={english} />,
+        }] : []),
         ...(showSeatDevices ? [{ key: "seat-devices", label: english ? "Seat devices" : "坐席客户端设备", children: (
           <SeatDevicesClient embedded english={english} />
         ) }] : []),

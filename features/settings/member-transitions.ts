@@ -11,6 +11,9 @@ import { disconnectMailboxesForDepartedMember } from "@/lib/mail/connect";
 type Actor = {id:string; name:string};
 export async function changeStatusInTx(tx: Prisma.TransactionClient, workspace:{id:string}, user:Actor,
   targetMembership: Pick<Membership,"id"|"joinedAt"|"status"|"userId">, nextStatus:MembershipStatus) {
+  if (nextStatus !== MembershipStatus.INACTIVE && await tx.accountHold.findFirst({where:{held:true,userId:targetMembership.userId}})) {
+    throw new Error("account_unavailable");
+  }
   const nextJoinedAt =
     nextStatus === MembershipStatus.ACTIVE && targetMembership.status !== MembershipStatus.ACTIVE
       ? new Date()
