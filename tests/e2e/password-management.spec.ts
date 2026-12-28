@@ -105,9 +105,21 @@ test("admin sees refusal on click and resets selected member", async ({ page, co
   await resetPassword.click();
   const resetDialog = page.getByRole("dialog").filter({ hasText: "Edit member" });
   await expect(resetDialog.getByLabel("My current password", { exact: true })).toBeVisible();
-  await resetDialog.getByRole("button", { name: "Transfer owner", exact: true }).click();
-  await page.getByRole("button", { name: "Transfer ownership", exact: true }).click();
-  await expect(resetDialog).toHaveCount(0);
+  await expect(resetDialog.getByRole("button", { name: /^Transfer owner/ })).toHaveCount(0);
+
+  await context.addCookies([{ name: "helm-auth-session", value: owner.key, url: baseURL! }]);
+  await page.goto("/settings?tab=permissions");
+  await ownerRow.getByRole("button", { name: "Edit member", exact: true }).click();
+  const ownerEditor = page.getByRole("dialog", { name: "Edit member · Synthetic OWNER" });
+  await ownerEditor.getByRole("button", { name: "Transfer ownership", exact: true }).click();
+  const transfer = page.getByRole("dialog", { name: "Transfer ownership", exact: true });
+  const confirm = transfer.getByRole("button", { name: "Confirm transfer", exact: true });
+  await expect(confirm).toBeDisabled();
+  await transfer.getByRole("combobox", { name: "New owner" }).click();
+  await page.getByText(`Synthetic updated · ${target.user.email}`, { exact: true }).click();
+  await confirm.click();
+  await expect(transfer).toHaveCount(0);
+  await expect(ownerEditor).toHaveCount(0);
   for (const [person, role] of [[admin, "ADMIN"], [owner, "ADMIN"], [target, "OWNER"]] as const) {
     expect((await db.membership.findUniqueOrThrow({ where: { id: person.membership.id } })).role).toBe(role);
   }
