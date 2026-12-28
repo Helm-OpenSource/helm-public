@@ -67,14 +67,14 @@ export async function changeStatusInTx(tx: Prisma.TransactionClient, workspace:{
   }
 
 function getOwnershipTransferGuardMessage(
-  code: "ADMIN_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED",
+  code: "OWNER_REQUIRED" | "TARGET_ALREADY_OWNER" | "TARGET_MUST_BE_ACTIVE" | "SELF_TRANSFER_NOT_ALLOWED",
   english: boolean,
 ) {
   switch (code) {
-    case "ADMIN_REQUIRED":
+    case "OWNER_REQUIRED":
       return english
-        ? "Only administrators can transfer ownership."
-        : "只有管理员可以转移组织所有权。";
+        ? "Only the current owner can transfer ownership."
+        : "只有当前所有者可以转让组织所有权。";
     case "SELF_TRANSFER_NOT_ALLOWED":
       return english ? "Choose another active member as the next owner." : "请选择另一位活跃成员作为新负责人。";
     case "TARGET_ALREADY_OWNER":
@@ -90,7 +90,7 @@ export async function transferOwnerInTx(tx: Prisma.TransactionClient, workspaceI
   data:{membershipId:string; ownerId:string}, english:boolean) {
   const invalid = { ok:false as const, error:english ? "Check the current owner and target." : "请刷新核对当前负责人和接任人。" };
     const actor = await tx.membership.findUnique({ where: { workspaceId_userId: {workspaceId, userId:user.id} } });
-    if (!actor || actor.status !== "ACTIVE" || actor.accessScope || actor.role !== "ADMIN") return invalid;
+    if (!actor || actor.status !== "ACTIVE" || actor.accessScope !== null || actor.role !== "OWNER" || actor.id !== data.ownerId) return invalid;
     const target = await tx.membership.findFirst({
       where: { workspaceId, id:data.membershipId, accessScope:null },
       include: { user: { select: {id:true} } },
