@@ -66,9 +66,6 @@ async function suspend(tx:Tx,row:Row,actor:{id:string;name:string},deleted:boole
   const revoked:SeatDeviceRevocationNotice[]=[];
   const members=[];
   for (const m of row.memberships) {
-    if(m.role==="OWNER"&&m.status==="ACTIVE"){
-      check(await tx.membership.count({where:{workspaceId:m.workspaceId,role:"OWNER",status:"ACTIVE",accessScope:null,userId:{not:row.id}}}));
-    }
     const result=m.status==="INACTIVE"?null:await changeStatusInTx(tx,{id:m.workspaceId},actor,{...m,userId:row.id},"INACTIVE");
     if(result) revoked.push(...result.revokedDevices);
     members.push({id:m.id,workspaceId:m.workspaceId,status:m.status,role:m.role,scope:m.accessScope,
