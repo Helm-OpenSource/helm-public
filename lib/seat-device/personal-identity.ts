@@ -27,3 +27,7 @@ export async function resolveActivePersonalSeat(scope: Scope) {
   }
   return { seatRef: seat.seatRef, active: true as const };
 }
+
+export function hasPersonalSeatResolver() {
+  return typeof host[key] === "function";
+}

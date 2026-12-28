@@ -668,6 +668,7 @@ export type SeatDeviceLookup = {
   source: string | null;
   expiresInSeconds: number;
   workspace: { id: string; name: string; personal?: true };
+  workspaceOptions?: { id: string; name: string; personal?: true }[];
   // Present only when the extension offers audience options to choose from.
   audienceOptions?: SeatDeviceAudienceOption[];
 };
@@ -757,6 +758,25 @@ export async function lookupSeatDeviceAuthorization(input: {
   }, TX), "rate_limited", isCodeEntryConflict);
   if (!row) throw new SeatDeviceAuthError("pairing_code_invalid");
   const audienceOptions = await loadAudienceOptions(member);
+  // Display choices only. Approval still checks the active workspace and password.
+  const { hasPersonalSeatResolver } = await import("./personal-identity");
+  let workspaceOptions: SeatDeviceLookup["workspaceOptions"];
+  if (hasPersonalSeatResolver()) {
+    const memberships = await db.membership.findMany({
+      where: { userId: member.userId, status: MembershipStatus.ACTIVE, accessScope: null,
+        workspace: { status: WorkspaceStatus.ACTIVE } },
+      select: { role: true, workspace: { select: { id: true, name: true, personalOwnerUserId: true, featureFlagsJson: true } } },
+      orderBy: { workspaceId: "asc" },
+    });
+    const choices = memberships.flatMap(({ role, workspace }): NonNullable<SeatDeviceLookup["workspaceOptions"]> => {
+      if (!isSeatDeviceWorkspaceEnabled(workspace.featureFlagsJson)) return [];
+      if (workspace.personalOwnerUserId === null) return [{ id: workspace.id, name: workspace.name }];
+      return workspace.personalOwnerUserId === member.userId && role === "OWNER"
+        ? [{ id: workspace.id, name: "个人版", personal: true }] : [];
+    });
+    if (choices.some(x => x.personal) && choices.some(x => !x.personal)) workspaceOptions = choices;
+  }
+
   return {
     requestId: row.id,
     deviceName: row.deviceLabel,
@@ -766,6 +786,7 @@ export async function lookupSeatDeviceAuthorization(input: {
     source: row.sourceIp,
     expiresInSeconds: Math.max(0, Math.floor((row.requestExpiresAt.getTime() - now.getTime()) / 1000)),
     workspace: { id: member.workspace.id, name: member.workspace.name, ...(member.workspace.personal ? { personal: true as const } : {}) },
+    ...(workspaceOptions ? { workspaceOptions } : {}),
     ...(audienceOptions && audienceOptions.length > 0 ? { audienceOptions } : {}),
   };
 }
