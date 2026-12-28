@@ -46,6 +46,7 @@ export default async function CaioOperatorPage() {
     <div className="space-y-6" data-source-page="/caio/operator" data-caio-owner-surface="true">
       <PageHeader
         english={english}
+        showBreadcrumb={false}
         eyebrow={english ? "CEO-direct AI" : "CEO 直属 AI"}
         title={english ? "Helm CAIO operator registration" : "Helm CAIO 运营登记"}
         description={
