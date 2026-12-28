@@ -87,7 +87,14 @@ async function resume(tx:Tx,row:Row) {
     const old=previous[i];
     check(m.id===old.id&&m.workspaceId===old.workspaceId&&m.role===old.role&&m.accessScope===old.scope&&
       m.status==="INACTIVE"&&m.updatedAt.toISOString()===old.stamp);
-    if(old.status!=="INACTIVE")await tx.membership.update({where:{id:m.id},data:{status:old.status}});
+    if (old.status === MembershipStatus.ACTIVE) {
+      await tx.membership.update({
+        where: { id: m.id },
+        data: { status: MembershipStatus.ACTIVE, joinedAt: new Date() },
+      });
+    } else if (old.status === MembershipStatus.INVITED) {
+      await tx.membership.update({ where: { id: m.id }, data: { status: MembershipStatus.INVITED } });
+    }
   }
   await tx.accountHold.update({where:{userId:row.id},data:{held:false,members:"[]",revision:randomUUID()}});
 }

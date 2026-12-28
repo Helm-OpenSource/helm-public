@@ -44,8 +44,9 @@ run("global account holds",()=>{
     type Row=AccountPage["rows"][number];
     const cmd=(r:Row)=>({id:r.id,revision:r.revision,password,action:"delete" as const});
     try{
-      const m=await db.membership.create({data:{workspaceId:first.id,userId:target.id,role:"OWNER"}});
-      await db.membership.create({data:{workspaceId:second.id,userId:target.id,role:"MEMBER",status:"INVITED"}});
+      const joinedAt = new Date("2020-01-01T00:00:00.000Z");
+      const m=await db.membership.create({data:{workspaceId:first.id,userId:target.id,role:"OWNER",joinedAt}});
+      await db.membership.create({data:{workspaceId:second.id,userId:target.id,role:"MEMBER",status:"INVITED",joinedAt}});
       const owner=(await listAccounts(actor,input)).rows[0];
       expect(owner.links).toHaveLength(2);
       expect((await listAccounts(actor,{...input,workspace:first.id,role:"MEMBER"})).count).toBe(0);
@@ -73,7 +74,11 @@ run("global account holds",()=>{
       expect(await changeAccount(actor,{...cmd(removed),action:"undelete"})).toBe(true);
       expect((await team(first.id))[0].status).toBe("INACTIVE");
       const held=(await listAccounts(actor,input)).rows[0];
+      const resumedAfter = Date.now();
       expect(await changeAccount(actor,{...cmd(held),action:"resume"})).toBe(true);
+      const restored = await db.membership.findMany({where:{userId:target.id}});
+      expect(restored.find(link => link.workspaceId === first.id)?.joinedAt.getTime()).toBeGreaterThanOrEqual(resumedAfter);
+      expect(restored.find(link => link.workspaceId === second.id)?.joinedAt).toEqual(joinedAt);
       expect((await team(first.id))[0].status).toBe("ACTIVE");
       expect((await team(second.id))[0].status).toBe("INVITED");
       const current=(await listAccounts(actor,input)).rows[0];
