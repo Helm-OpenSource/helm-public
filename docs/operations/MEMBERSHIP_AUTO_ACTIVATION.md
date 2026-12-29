@@ -69,3 +69,11 @@ npx playwright test tests/e2e/password-management.spec.ts
 ```
 
 Use only disposable databases and synthetic identities. The required integration suite fails if its database input is absent. The global User model is tested with synthetic independent-workspace and shared-identity cases; no tenant-specific contract is introduced.
+
+## Platform account management
+
+A dedicated deployment may register its workspace and live authorization policy at bootstrap. Without this policy the platform accounts tab is absent and requests are denied. Enable it only on a dedicated identity directory whose entire user population is administered by that workspace. The password session, active unrestricted administrator or owner membership, active workspace, policy and operator password are checked on writes. The deployment policy is also checked before commit.
+
+Apply the Core migration `20261228190000_account_hold` before switching any process. The HTTP identity needs SELECT, INSERT and UPDATE on AccountHold. Reusing the normal membership and session guards makes the table a required dependency for login even without the optional tab. Existing accounts have no hold. The current list includes suspended accounts and pending invitations. Deletion marks a hold as deleted and hides the user from every team. Undo makes the suspended user visible. Resume checks the saved memberships before restoring their prior states. New sessions are required. Disconnected mail and revoked credentials are not restored. Do not roll back to a version ignoring holds while holds are outstanding.
+
+The tab supports display name changes only. No login identifier change, password reset, role change or transfer of ownership is granted by this policy.

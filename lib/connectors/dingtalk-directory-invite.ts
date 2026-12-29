@@ -773,54 +773,68 @@ export async function syncAndInviteDingTalkDirectory(input: {
         workspace.profileType,
         workspace.description,
       );
-      const existingMembership = await db.membership.findUnique({
-        where: {
-          workspaceId_userId: {
-            workspaceId: workspace.id,
-            userId: user.id,
+      const member = user;
+      const saved = await db.$transaction(async tx => {
+        if (await tx.accountHold.findFirst({where:{userId:member.id, held:true}})) return false;
+        const existingMembership = await tx.membership.findUnique({
+          where: {
+            workspaceId_userId: {
+              workspaceId: workspace.id,
+              userId: member.id,
+            },
           },
-        },
-      });
-      const membershipRole = existingMembership?.role ?? WorkspaceRole.MEMBER;
-      const dbMembershipStatus =
-        existingMembership?.status === MembershipStatus.ACTIVE
-          ? MembershipStatus.ACTIVE
-          : MembershipStatus.INVITED;
-      detailMembershipStatus =
-        existingMembership?.status === MembershipStatus.ACTIVE
-          ? "ACTIVE_KEPT"
-          : "INVITED_UPSERTED";
-
-      await db.membership.upsert({
-        where: {
-          workspaceId_userId: {
-            workspaceId: workspace.id,
-            userId: user.id,
-          },
-        },
-        create: {
-          workspaceId: workspace.id,
-          userId: user.id,
-          role: membershipRole,
-          status: dbMembershipStatus,
-          title: employee.title ?? undefined,
-          persona: employee.title ?? undefined,
-          rolePresetKey,
-        },
-        update: {
-          role: membershipRole,
-          status: dbMembershipStatus,
-          title: employee.title ?? undefined,
-          persona: employee.title ?? undefined,
-          rolePresetKey,
-        },
-      });
-
-      if (!user.title && employee.title) {
-        await db.user.update({
-          where: { id: user.id },
-          data: { title: employee.title },
         });
+        const membershipRole = existingMembership?.role ?? WorkspaceRole.MEMBER;
+        const dbMembershipStatus =
+          existingMembership?.status === MembershipStatus.ACTIVE
+            ? MembershipStatus.ACTIVE
+            : MembershipStatus.INVITED;
+        detailMembershipStatus =
+          existingMembership?.status === MembershipStatus.ACTIVE
+            ? "ACTIVE_KEPT"
+            : "INVITED_UPSERTED";
+
+        await tx.membership.upsert({
+          where: {
+            workspaceId_userId: {
+              workspaceId: workspace.id,
+              userId: member.id,
+            },
+          },
+          create: {
+            workspaceId: workspace.id,
+            userId: member.id,
+            role: membershipRole,
+            status: dbMembershipStatus,
+            title: employee.title ?? undefined,
+            persona: employee.title ?? undefined,
+            rolePresetKey,
+          },
+          update: {
+            role: membershipRole,
+            status: dbMembershipStatus,
+            title: employee.title ?? undefined,
+            persona: employee.title ?? undefined,
+            rolePresetKey,
+          },
+        });
+
+        if (!member.title && employee.title) {
+          await tx.user.update({
+            where: { id: member.id },
+            data: { title: employee.title },
+          });
+        }
+        return true;
+      }, {isolationLevel:"Serializable"});
+      if (!saved) {
+        details.push({
+          dingtalkUserId: employee.userId, unionId: employee.unionId, name: employee.name,
+          mobile: employee.mobile, normalizedPhone, title: employee.title, jobNumber: employee.jobNumber,
+          deptIds: employee.deptIds, isLeader: employee.isLeader, placeholderEmail: resolvedPlaceholderEmail,
+          userResolution, membershipStatus: "SKIPPED", messageStatus: "SKIPPED", note: "账号已停用",
+        });
+        continue;
       }
     }
 

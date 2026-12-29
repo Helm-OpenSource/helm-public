@@ -33,16 +33,7 @@ export async function changeMemberPassword(context: Context, command: PasswordCo
     const target = decision?.target ?? actor;
     const resetting = !!decision;
     if (!target.user.passwordHash) throw denied();
-    const identifierHash = hashLoginIdentifier(actor.user.email);
-    // Take the counter row's write lock before spending a password guess. Shared reads
-    // followed by upgrades can deadlock and roll back counts after guesses were verified.
-    const counter = await tx.failedLoginAttempt.upsert({ where: { identifierHash }, create: { identifierHash, windowStartedAt: now }, update: { updatedAt: now } });
-    if (evaluateLock(counter, now).locked) return null;
-    if (!verifyPassword(input.currentPassword, actor.user.passwordHash)) {
-      const next = nextStateOnFailure(counter, now);
-      await tx.failedLoginAttempt.upsert({ where: { identifierHash }, create: { identifierHash, ...next }, update: next });
-      return null;
-    }
+    if (!await confirmCurrentPassword(tx,actor.user,input.currentPassword,now)) return null;
     if (verifyPassword(input.newPassword, target.user.passwordHash)) throw denied();
     const passwordHash = hashPassword(input.newPassword);
     return writeCredential(tx,context,target,passwordHash,now,resetting,decision?.cross === true);
@@ -84,4 +75,21 @@ async function writeCredential(tx: Prisma.TransactionClient, context:Context,
     }
     await writeAuditLog({ workspaceId: context.workspaceId, userId: context.userId, actor: resetting ? "workspace administrator" : "account holder", actorType: "USER", actionType: resetting ? "MEMBER_PASSWORD_RESET" : "PASSWORD_CHANGED", targetType: "Membership", targetId: target.id, summary: "Changed password and revoked existing browser sessions and desktop devices", payload: { ...(cross ? { managedReset: true, targetWorkspaceId: target.workspaceId } : {}), revokedSessions: revoked, revokedDevices: devices.length } }, { client: tx });
     return { notices, resetting };
+}
+
+// Returning false (rather than throwing) lets the caller commit the failed-attempt counter.
+export async function confirmCurrentPassword(tx: Prisma.TransactionClient,
+  actor: {email:string; passwordHash:string|null}, currentPassword:string, now:Date) {
+    if (!actor.passwordHash) return false;
+    const identifierHash = hashLoginIdentifier(actor.email);
+    // Take the counter row's write lock before spending a password guess. Shared reads
+    // followed by upgrades can deadlock and roll back counts after guesses were verified.
+    const counter = await tx.failedLoginAttempt.upsert({ where: { identifierHash }, create: { identifierHash, windowStartedAt: now }, update: { updatedAt: now } });
+    if (evaluateLock(counter, now).locked) return false;
+    if (!verifyPassword(currentPassword, actor.passwordHash)) {
+      const next = nextStateOnFailure(counter, now);
+      await tx.failedLoginAttempt.upsert({ where: { identifierHash }, create: { identifierHash, ...next }, update: next });
+      return false;
+    }
+    return true;
 }

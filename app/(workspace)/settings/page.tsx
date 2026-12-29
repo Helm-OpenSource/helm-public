@@ -1,3 +1,4 @@
+import { canManageAccounts } from "@/lib/auth/platform-account-authority";
 import { explicitInvitationsEnabled } from "@/lib/auth/workspace-invitations";
 import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import type { AccessState, WorkspaceRole } from "@prisma/client";
@@ -73,7 +74,12 @@ export default async function SettingsPage({
     },
     select: { id: true, status: true, role: true },
   }) : [];
+  const showPlatformAccounts = administrative && await db.$transaction(tx => canManageAccounts(tx, {
+    workspaceId:session.workspace.id, userId:session.user.id,
+    membershipId:session.membership.id, sessionId:session.authSessionId,
+  })).catch(() => false);
   return <SettingsClient
+    showPlatformAccounts={showPlatformAccounts}
     {...props}
     showInvitations={active && explicitInvitationsEnabled()}
     showSeatDevices={showSeatDevices}

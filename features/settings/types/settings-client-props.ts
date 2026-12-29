@@ -59,6 +59,7 @@ export type SettingsClientProps = {
   showSeatDevices?: boolean;
   showMailboxEntry?: boolean;
   showAiAccess?: boolean;
+  showPlatformAccounts?: boolean;
   managedReset?: boolean;
   activationMemberIds?: string[];
   data: {

@@ -1,3 +1,4 @@
+import { teamMemberWhere } from "./platform-team-filter";
 import {
   AccessState,
   ActorType,
@@ -502,7 +503,7 @@ export async function getSettingsData(
       [],
     ),
     findMembershipsWithExistingUsers({
-      where: { workspaceId },
+      where: teamMemberWhere(workspaceId),
       orderBy: { createdAt: "asc" },
     }),
     db.notification.findMany({

@@ -160,10 +160,14 @@ describe("callers of the low-level seat device revokes", () => {
     expect(calls("changeStatusInTx").sort()).toEqual([
       "features/settings/actions.ts: ",
       "features/settings/member-commands.ts: const { revokedDevices } = await",
+      'features/settings/platform-accounts.ts: const result=m.status==="INACTIVE"?null:await',
     ]);
     expect(settings("actions.ts")).toContain(
-      "changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus));\n  notifySeatDevicesRevoked(revokedDevices);"
+      "changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus), {isolationLevel:\"Serializable\"});\n  notifySeatDevicesRevoked(revokedDevices);"
     );
+    const accounts = settings("platform-accounts.ts");
+    expect(accounts).toContain("if(result) revoked.push(...result.revokedDevices);");
+    expect(accounts).toContain("return notices;\n  },options);\n  if(result===null)return false;\n  notifySeatDevicesRevoked(result);");
     expect(settings("member-commands.ts")).toContain(
       "changeStatusInTx(tx,workspace,user,target,nextStatus);\n      afterCommit(() => notifySeatDevicesRevoked(revokedDevices));"
     );
