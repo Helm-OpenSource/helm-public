@@ -62,7 +62,7 @@ export const SHARED_CAPABILITY_LABELS = {
   "ops.alerts.read": "查看运营告警",
   "cases.material.list": "查看案件材料状态",
   "seat.call-note.list": "查看通话记录列表（不含录音和催记正文）",
-  "cases.legal-files-online.read": "View online legal case file references and status",
+  "cases.legal-files-online.read": "查看线上法诉案卷的引用和状态",
   "cases.seat-roster.directory": "查看主管坐席目录",
   "cases.outsource-agency.list": "查看在役委外机构和团队计数",
   "ops.call-qc.readout": "查看通话质检统计",
@@ -74,6 +74,9 @@ export const SHARED_CAPABILITY_LABELS = {
   "ops.dispatch-queue.read": "查看派单队列",
   "ops.dispatch-health.read": "查看派单健康状态",
 } as const;
+
+/** What a person reads about a capability; the ID itself is always shown next to it. */
+export type CapabilityDisplay = { label: string; description?: string };
 
 export type CapabilityCatalogEntry = {
   id: string;

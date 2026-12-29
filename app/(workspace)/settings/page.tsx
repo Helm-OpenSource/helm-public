@@ -1,3 +1,4 @@
+import { explicitInvitationsEnabled } from "@/lib/auth/workspace-invitations";
 import { activationTargetRoles } from "@/lib/auth/member-activation-policy";
 import type { AccessState, WorkspaceRole } from "@prisma/client";
 import { canAdministerWorkspaceSettings } from "@/lib/auth/settings-governance";
@@ -74,6 +75,7 @@ export default async function SettingsPage({
   }) : [];
   return <SettingsClient
     {...props}
+    showInvitations={active && explicitInvitationsEnabled()}
     showSeatDevices={showSeatDevices}
     showMailboxEntry={showMailboxEntry}
     showAiAccess={active && process.env.HELM_MEMBER_MCP_ENABLED === "true"}
