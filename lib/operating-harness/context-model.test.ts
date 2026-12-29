@@ -109,6 +109,27 @@ describe("operating harness P3a temporal context model", () => {
     ).toEqual({ ok: true, errors: [] });
   });
 
+  it("projects and replays a relation whose identifier ends in phone-shaped digits", () => {
+    const input = syntheticTemporalOperatingContextInput();
+    // This observation time gives the shared-evidence relation a mobile-shaped suffix.
+    input.signalEvents[0].observedAt = "2026-07-02T08:53:37.000Z";
+    restampSignalEvent(input.signalEvents[0]);
+
+    const { errors, snapshot } = projectTemporalOperatingContext(input);
+    expect(errors).toEqual([]);
+    expect(
+      snapshot?.relations.some(
+        (edge) =>
+          edge.relationKind === "shared_evidence" &&
+          /[a-f]1[3-9]\d{9}$/.test(edge.relationId),
+      ),
+    ).toBe(true);
+    expect(validateTemporalOperatingContextSnapshotBinding({ input, snapshot })).toEqual({
+      ok: true,
+      errors: [],
+    });
+  });
+
   it("is replay-stable when canonical inputs arrive in a different order", () => {
     const input = syntheticTemporalOperatingContextInput();
     const reordered = structuredClone(input);
