@@ -257,11 +257,19 @@ describe("blocking spend grant upgrade", () => {
       "rollback_billing_reconciliation_indexes.sql", "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist",
       "npm run db:migrate", "lib/billing/renewals/renewal.mysql.test.ts", 'q <"$movement"', 'test "$count" -gt 0',
       "rollback refused: renewal pending or applied", "npm run db:migrate", 'q <"$resolution"', 'q <"$windows"',
-      "settles exactly once into the journal", "rollback refused: movement evidence or read grants exist"]) {
+      "settles exactly once into the journal", "rollback refused: movement evidence or read grants exist",
+      "npm run db:migrate", "INSERT INTO PayerAccount", 'if output="$(q <"$resolution" 2>&1)"; then',
+      "rollback refused: consumer accounts exist", 'test "$(q -N -e "$prepaid_state")" = "$before"']) {
       const index = step.run!.indexOf(command, last + 1);
       expect(index, command).toBeGreaterThan(last);
       last = index;
     }
+  });
+
+  it("refuses resolution rollback for an unused consumer before removing tables or migration history", () => {
+    const sql = readFileSync(new URL("../prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql", import.meta.url), "utf8");
+    const checks = sql.split(/DROP TABLE|DELETE FROM _prisma_migrations/i, 1)[0];
+    expect(checks).toMatch(/later billing migration[\s\S]*prepaid evidence exists[\s\S]*IF EXISTS \(SELECT 1 FROM PayerAccount WHERE kind = 'consumer'\) THEN\s+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: consumer accounts exist'/);
   });
 
   it("executes the workflow checks against missing, skipped, failed and wrong-revision results", () => {

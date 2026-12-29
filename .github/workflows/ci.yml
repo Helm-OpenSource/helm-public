@@ -918,6 +918,23 @@ jobs:
           grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
           test "$(q -N -e "$evidence")" = "$count"
 
+          # Last case on the disposable rollback schema: an open wallet with no attempts or events.
+          npm run db:migrate
+          q -e "INSERT INTO PayerAccount (id,kind,governingWorkspaceId,contractSubjectRef,updatedAt)
+            VALUES ('rollback-wallet','consumer','rollback-workspace','rollback-owner',UTC_TIMESTAMP(3))"
+          prepaid_state="SELECT (SELECT COUNT(*) FROM BillingPrepaidWindow),
+            (SELECT COUNT(*) FROM BillingPrepaidEvent), (SELECT COUNT(*) FROM BillingPrepaidScope),
+            COUNT(DISTINCT migration_name), GROUP_CONCAT(id ORDER BY id)
+            FROM _prisma_migrations WHERE migration_name IN
+              ('20261228100000_billing_prepaid_windows','20261229120000_billing_prepaid_resolution')"
+          before="$(q -N -e "$prepaid_state")"
+          [[ "$before" == $'0\t0\t0\t2\t'* ]]
+          if output="$(q <"$resolution" 2>&1)"; then
+            echo "rollback removed wallet tables before first use" >&2; exit 1
+          fi
+          grep -q 'rollback refused: consumer accounts exist' <<<"$output"
+          test "$(q -N -e "$prepaid_state")" = "$before"
+
       - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}

@@ -8,11 +8,20 @@ BEGIN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: later billing migration';
   END IF;
   IF EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'BillingPrepaidEvent') THEN
-    IF EXISTS (SELECT 1 FROM BillingPrepaidEvent) OR EXISTS (SELECT 1 FROM BillingPrepaidWindow) THEN
+    IF EXISTS (SELECT 1 FROM BillingPrepaidEvent) THEN
       SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: prepaid evidence exists';
     END IF;
-    DROP TABLE BillingPrepaidEvent;
   END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'BillingPrepaidWindow') THEN
+    IF EXISTS (SELECT 1 FROM BillingPrepaidWindow) THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: prepaid evidence exists';
+    END IF;
+  END IF;
+  -- Owner wallet reads require the event table even before the first hold.
+  IF EXISTS (SELECT 1 FROM PayerAccount WHERE kind = 'consumer') THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: consumer accounts exist';
+  END IF;
+  DROP TABLE IF EXISTS BillingPrepaidEvent;
   DROP TABLE IF EXISTS BillingPrepaidScope;
   DELETE FROM _prisma_migrations WHERE migration_name = '20261229120000_billing_prepaid_resolution';
 END$$
