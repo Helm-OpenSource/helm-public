@@ -289,8 +289,11 @@ export async function postFundsTransactionInTransaction(tx: Prisma.TransactionCl
   return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting);
 }
 
-/** Only the payment verifier calls this after validating the signed observation and locking the original order. */
-export async function postVerifiedTopupInTransaction(tx: Prisma.TransactionClient, input: PostFundsInput & { kind: "topup" }) {
+/** Redeem once, in the issuing transaction. Load the verifier only on this path, after module initialization. */
+export async function postVerifiedTopupInTransaction(tx: Prisma.TransactionClient, receipt: object) {
+  const { consumeTopupReceipt } = await import("../topup/topup-orders");
+  const input = consumeTopupReceipt(tx, receipt);
+  if (!input) refuse("funds_accounts_not_allowed");
   const posting = normalizeFundsPosting(input);
   return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting, true);
 }

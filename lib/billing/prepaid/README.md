@@ -33,6 +33,8 @@ Single-hold v1 remains separate. Neither API permits execution.
 2. 在隔离库用不同的合成经办和复核主体开通影子模式、发布有截止时间的正式价格。
    本人依次创建和激活 `scheduled` 授权。沿用签发目标、页面、下单、支付验签、回调和查单。
    充值仍按一百元整数倍。到账后复核切到强制计费。禁止授信、透支、普通分录直充和事后补记。
+   个人充值目标、下单和重放、查单与关单均要求本人仍为有效且无范围限制的 OWNER。
+   支付核验在锁定原订单后签发一次性凭证，分录只能在同一事务中使用该凭证入账。
 3. 调用 [prepaidWindow](./index.ts) 时传入数据库客户端、可信服务端授权器、动作和
    [WindowOrder](./window-transaction.ts)。`reserve` 使用段号 0 和空 `holdRef`。
    `renew` 递增段号，每段一个计量单位，沿用最初的 `holdRef`，每次使用新的 `requestId`。
@@ -42,6 +44,8 @@ Single-hold v1 remains separate. Neither API permits execution.
    计划、上限、执行阶段和最晚计价时间。暂停、撤销、待核、过期、不能限制用量时返回空。
    首段和续段各自核验硬预算，单次硬上限按整项累计。个人自设日限只拦首段。
    日累计含已结实扣和所有未结预占。余额扣除全部在途和结果未知的冻结才是可用金额。
+   分段预占只接受换算后为整分的单位价格。例如 70/2 分可用，177/5 分返回
+   `window_rate_unsupported`，不创建冻结。按段四舍五入可能低估整项费用。单笔预付规则不变。
 
 | 返回 / Result | 处理 / Handling |
 | --- | --- |
@@ -56,6 +60,8 @@ same segment is unsupported, even after a deposit. The host must independently a
 lock and retain the exact activation, operation and dispatch evidence. A personal daily cap blocks new starts only.
 All holds count toward cash and hard limits. Require a single local billing day and the original grant, binding,
 meter, plan and approved price throughout. No automatic retries, cross-day execution or partial settlement.
+Window rates must divide exactly into whole fen per unit. Personal order access requires current owner authority.
+Only the verifying transaction can redeem its one-use payment receipt.
 
 **升级和退出 / Upgrade and rollback**
 

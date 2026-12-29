@@ -118,6 +118,8 @@ async function decide(tx: Tx, authority: WindowAuthority, action: "reserve" | "r
   const price = await readApprovedBillingPrice(tx, { ...meter, productCode, at, quantity: BigInt(quantityLimit) });
   if (price.priceVersionId !== priceVersionId || price.productId !== grant.productId || !price.effectiveUntil ||
       priceThrough >= price.effectiveUntil || price.chargeFen <= zero) return denied("price_unverified");
+  // Until settlement prices the whole operation, independent rounding must conserve its full cost.
+  if (BigInt(price.unitPriceFenNumerator) % BigInt(price.unitPriceDenominator) !== zero) return denied("window_rate_unsupported");
   const authorizationHash = hash(who, operationRef, streamRef, request.startedBy, request.caseRef, request.planVersion,
     request.capVersion, productCode, meter, grantId, priceVersionId, price.priceContentHash, binding.bindingId, binding.bindingVersion);
   const [collision] = await tx.$queryRaw<Array<{ requestId: string }>>`SELECT requestId FROM BillingPrepaidWindow

@@ -4,8 +4,8 @@ import { ActorType, Prisma, type PaymentOrder, type PaymentOrderState, type Pris
 import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { repayArrearsFromInflowInTransaction } from "../credit/inflow-repay";
-import { FundsRefusal, postVerifiedTopupInTransaction, runFundsTransactionWithRetry } from "../funds/funds-journal";
-import { lockBillingAuthority, matchesOwner, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
+import { FundsRefusal, postVerifiedTopupInTransaction, runFundsTransactionWithRetry, type PostFundsInput } from "../funds/funds-journal";
+import { lockBillingAuthority, matchesOwner, ownerOnly, readBillingAuthority, resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { checkTopupTarget } from "./topup-target";
 import { observeAlipayTrade, observeWeChatPayTransaction, type MerchantRefLookup, type ObservedPayment, type ObservedRefund,
   type ObservedStatus, type TopupProvider } from "./provider-observation";
@@ -160,6 +160,13 @@ async function checkOrderOwner(tx: Prisma.TransactionClient, input: SessionOrder
       payer.governingWorkspaceId !== input.workspaceId || !await matchesOwner(tx, input.workspaceId, input.actorUserId)))) {
     refuse("topup_forbidden");
   }
+  // The mutating path already holds the membership lock. The snapshot reader stays lock-free.
+  if (payer.kind === "consumer") {
+    try { await readBillingAuthority(tx, input.actorUserId, [input.workspaceId], ownerOnly); } catch (error) {
+      if (error instanceof Error && error.message === "payer_binding_forbidden") refuse("topup_forbidden");
+      throw error;
+    }
+  }
 }
 
 /** The order of the session's workspace, for its OWNER/BILLING_ADMIN; any other order is unknown (never another workspace's). */
@@ -304,6 +311,15 @@ async function recordState(tx: Prisma.TransactionClient, order: OrderRow, to: Pa
     relatedObjectType: "PayerAccount", relatedObjectId: order.payerAccountId, payload: { from: order.state, to, ...payload } }, { client: tx });
 }
 
+// Only the locked verification below can issue a receipt. The caller never supplies journal fields.
+const receipts = new WeakMap<object, { tx: Prisma.TransactionClient; posting: PostFundsInput & { kind: "topup" } }>();
+export function consumeTopupReceipt(tx: Prisma.TransactionClient, receipt: object) {
+  const verified = receipts.get(receipt);
+  if (!verified || verified.tx !== tx) return null;
+  receipts.delete(receipt);
+  return verified.posting;
+}
+
 /** The single, module-private verification entry. Throws TopupRefusal/FundsRefusal; the transaction then rolls back. */
 async function verifyInTransaction(tx: Prisma.TransactionClient, provider: TopupProvider,
   observed: ObservedPayment): Promise<TopupVerification> {
@@ -368,9 +384,11 @@ async function verifyInTransaction(tx: Prisma.TransactionClient, provider: Topup
   // S2-b decision: a verified success after we closed the order still credits exactly once (money arrived), flagged for reconciliation.
   const lateAfterClose = order.state === "closed_unpaid";
   const amountFen = observed.amountFen as bigint;
-  const funds = await postVerifiedTopupInTransaction(tx, { payerAccountId: order.payerAccountId, kind: "topup",
+  const receipt = Object.freeze({});
+  receipts.set(receipt, { tx, posting: { payerAccountId: order.payerAccountId, kind: "topup",
     operationKey: `topup:${provider}:${txnId}`, actor: VERIFIER, evidenceRef: `payment-order:${order.id}`,
-    entries: [{ account: "topup_clearing", direction: "debit", amountFen }, { account: "customer_wallet_available", direction: "credit", amountFen }] })
+    entries: [{ account: "topup_clearing", direction: "debit", amountFen }, { account: "customer_wallet_available", direction: "credit", amountFen }] } });
+  const funds = await postVerifiedTopupInTransaction(tx, receipt)
     .catch((error: unknown) => { throw error instanceof FundsRefusal && error.code === "payer_billing_off"
       ? new TopupRefusal("payer_billing_off", exception("payer_billing_off")) : error; });
   if (funds.replayed) refuse("topup_invariant_breach"); // journal and VerifiedPayment always commit together

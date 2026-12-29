@@ -9,7 +9,7 @@ import * as consumer from "../payer/consumer-policy";
 import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "../platform/platform-operations";
 import { changeSpendGrant, createSpendGrant } from "../grants/price-grants";
 import { proposeCreditFacility } from "../credit/credit-facilities";
-import { heldEnforceFenInTransaction } from "../funds/funds-journal";
+import * as journal from "../funds/funds-journal";
 import { reserve as genericReserve } from "../reservations/reservations";
 import { prepaidWindow, type WindowAuthority, type WindowOrder } from "../prepaid";
 import * as targetPolicy from "./topup-target-policy";
@@ -19,7 +19,7 @@ import { alipayDouble } from "./alipay-gateway-fixture";
 import { createAlipayTopupAdapter, getAlipayTopupConfig } from "./alipay-topup";
 import { grantPlatformFinanceRole } from "../bank-receipts/bank-receipts";
 import { runTopupExceptionsOperator } from "./topup-exceptions-operator";
-import { createOrReplayTopupOrder, createTopupOrder, verifyTopupByQuery } from "./topup-orders";
+import { createOrReplayTopupOrder, createTopupOrder, readTopupOrderSnapshot, verifyTopupByQuery } from "./topup-orders";
 import { POST as createRoute } from "@/app/api/billing/v1/topup-orders/route";
 import { GET as orderRoute } from "@/app/api/billing/v1/topup-orders/[id]/route";
 import { POST as closeRoute } from "@/app/api/billing/v1/topup-orders/[id]/close/route";
@@ -419,31 +419,33 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
     }
     afterEach(() => { vi.restoreAllMocks(); sessionHolder.session = null; });
 
-    it("consumer windows: verifies one payment, admits once, and retains terminal attempts", async () => {
-      const ws = `personal-${run}`, org = await payerWorkspace(), payerInput = {
-        ...actor(ws), kind: "consumer" as const, contractSubjectRef: admin,
+    async function consumerFixture(numerator = "70", denominator = "2") {
+      const org = await payerWorkspace(), personalUser = org.member, suffix = `${run}-${seq}`;
+      await a.membership.updateMany({ where: { workspaceId: org.ws, userId: personalUser }, data: { role: "OWNER" } });
+      const ws = `personal-${suffix}`, payerInput = {
+        ...actor(ws, personalUser), kind: "consumer" as const, contractSubjectRef: personalUser,
       };
       await a.$executeRaw`INSERT INTO Workspace (id,name,slug,updatedAt) VALUES (${ws},'Synthetic',${ws},NOW(3))`;
       await a.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt)
-        VALUES (${`m-${ws}`},${ws},${admin},'OWNER','ACTIVE',NOW(3))`;
+        VALUES (${`m-${ws}`},${ws},${personalUser},'OWNER','ACTIVE',NOW(3))`;
       await expect(createPayerAccount(a, payerInput)).rejects.toThrow("payer_kind_not_enabled");
       const policy = vi.spyOn(consumer, "consumerPolicy").mockReturnValue({
-        owner: async (_, id) => id === ws ? admin : null, authorize: async () => true,
+        owner: async (_, id) => id === ws ? personalUser : null, authorize: async () => true,
       });
       await expect(createPayerAccount(a, { ...payerInput, workspaceId: org.ws })).rejects.toThrow("payer_binding_forbidden");
       await expect(createPayerAccount(a, { ...payerInput, kind: "enterprise_contract" })).rejects.toThrow("payer_binding_forbidden");
       const payer = await createPayerAccount(a, payerInput);
       expect(payer).toMatchObject({ kind: "consumer", governingWorkspaceId: ws, billingMode: "off", overdraftLimitFen: BigInt(0) });
       expect((await createPayerAccount(b, payerInput)).id).toBe(payer.id);
-      const bind = { actorUserId: admin, payerAccountId: payer.id, expectedPayerVersion: 1,
+      const bind = { actorUserId: personalUser, payerAccountId: payer.id, expectedPayerVersion: 1,
         scopeKind: "workspace" as const, scopeRef: ws, evidenceRef: "consent:synthetic" };
       await expect(bindScope(a, { ...bind, scopeRef: org.ws })).rejects.toThrow("payer_binding_forbidden");
       await expect(bindScope(a, { ...bind, payerAccountId: org.payerId, expectedPayerVersion: 2 })).rejects.toThrow("payer_binding_forbidden");
       await bindScope(a, bind);
 
-      const [owner, maker, checker] = ["owner", "maker", "checker"].map(key => `window-${key}-${run}`);
+      const [owner, maker, checker] = ["owner", "maker", "checker"].map(key => `window-${key}-${suffix}`);
       const existing = await a.workspace.findUnique({ where: { systemKey: "helm_reserved_primary" } });
-      const reserved = existing?.id ?? `reserved-${run}`;
+      const reserved = existing?.id ?? `reserved-${suffix}`;
       if (!existing) await a.$executeRaw`INSERT INTO Workspace (id,name,slug,workspaceClass,systemKey,updatedAt)
         VALUES (${reserved},'Synthetic',${reserved},'HELM_RESERVED','helm_reserved_primary',NOW(3))`;
       for (const user of [owner, maker, checker]) {
@@ -464,29 +466,88 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       await expect(approve({ kind: "overdraft_limit", workspaceId: ws, fromLimitFen: "0", toLimitFen: "5" }))
         .rejects.toThrow("workspace_unavailable");
       await approve({ kind: "billing_mode", workspaceId: ws, fromMode: "off", toMode: "shadow" });
-      const productCode = `window-${run}`, meter = { billingEventRef: "synthetic:unit", meterUnit: "unit" };
+      const productCode = `window-${suffix}`, meter = { billingEventRef: "synthetic:unit", meterUnit: "unit" };
       const from = new Date(Date.now() - 86400000), until = new Date(Date.now() + 86400000);
       const priceVersionId = await approve({ kind: "price_publish", productCode, version: 1, ...meter,
         priceLabel: "approved_billing_price", approvalRef: "price:synthetic", acceptanceRef: "price:accepted",
-        unitPriceFenNumerator: "35", unitPriceDenominator: "1", effectiveFrom: from.toISOString(), effectiveUntil: until.toISOString() });
+        unitPriceFenNumerator: numerator, unitPriceDenominator: denominator, effectiveFrom: from.toISOString(), effectiveUntil: until.toISOString() });
       const limit = BigInt(20000);
-      const { grant } = await createSpendGrant(a, { actorUserId: admin, payerAccountId: payer.id,
+      const { grant } = await createSpendGrant(a, { actorUserId: personalUser, payerAccountId: payer.id,
         priceVersionId, operationKey: "grant:synthetic", evidenceRef: "consent:grant", triggerKind: "scheduled",
         validFrom: from, validUntil: until, limits: { perChargeLimitFen: limit, dailyLimitFen: limit, monthlyLimitFen: limit } });
-      const active = await changeSpendGrant(a, { actorUserId: admin, grantId: grant.id, expectedVersion: 1,
+      const active = await changeSpendGrant(a, { actorUserId: personalUser, grantId: grant.id, expectedVersion: 1,
         action: "activate", evidenceRef: "consent:active" });
-      const client = await browser(ws);
+      const client = await browser(ws, personalUser);
       expect((await client.submit()).status).not.toBe(201);
       expect(await orders(ws)).toBe(0);
       vi.spyOn(targetPolicy, "topupTargetPolicy").mockReturnValue({ key: randomBytes(32),
         readOwnership: async (_, input) => ({ workspacePersonal: input.workspaceId === ws, payerPersonal: input.payerAccountId === payer.id }) });
-      const token = await issue(ws);
+      const token = await issue(ws, personalUser);
       expect(await client.page(token)).toContain("充值到：<bdi>个人版</bdi>");
       await b.authSession.update({ where: { id: client.id }, data: { activeWorkspaceId: org.ws } });
       expect(await client.page(token)).toContain("切换");
       expect(await client.submit(token)).toEqual(denied);
       expect(await orders(ws)).toBe(0);
       await b.authSession.update({ where: { id: client.id }, data: { activeWorkspaceId: ws } });
+      return { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter, limit };
+    }
+
+    it("consumer windows: only the original transaction may redeem a verified credit, once", async () => {
+      const { ws, payer, client, token } = await consumerFixture();
+      const submitted = await client.submit(token);
+      const row = await a.paymentOrder.findUniqueOrThrow({ where: { id: submitted.body.order.id } });
+      const o = { ...row, payerId: payer.id };
+      const forged: journal.PostFundsInput & { kind: "topup" } = {
+        kind: "topup", payerAccountId: payer.id, operationKey: `topup:alipay:${trade(o).trade_no}`,
+        actor: { type: "SYSTEM", ref: "billing-topup-verifier" }, evidenceRef: `payment-order:${row.id}`,
+        entries: [{ account: "topup_clearing", direction: "debit", amountFen: UNIT },
+          { account: "customer_wallet_available", direction: "credit", amountFen: UNIT }],
+      };
+      expect(row.workspaceId).toBe(ws);
+      await expect(a.$transaction(tx => journal.postFundsTransactionInTransaction(tx, forged)))
+        .rejects.toThrow("funds_accounts_not_allowed");
+      await expect(a.$transaction(tx => journal.postVerifiedTopupInTransaction(tx, forged)))
+        .rejects.toThrow("funds_accounts_not_allowed");
+      expect(await effects(o)).toEqual(untouched);
+
+      const post = journal.postVerifiedTopupInTransaction;
+      const redeem = vi.spyOn(journal, "postVerifiedTopupInTransaction").mockImplementation(async (tx, receipt) => {
+        await expect(post(tx, { ...receipt })).rejects.toThrow("funds_accounts_not_allowed");
+        await expect(b.$transaction(other => post(other, receipt))).rejects.toThrow("funds_accounts_not_allowed");
+        const posted = await post(tx, receipt);
+        await expect(post(tx, receipt)).rejects.toThrow("funds_accounts_not_allowed");
+        return posted;
+      });
+      const callback = double.notify(trade(o));
+      expect(await notify(callback)).toEqual([200, "success"]);
+      expect(await notify(callback)).toEqual([200, "success"]);
+      expect(redeem).toHaveBeenCalledTimes(1);
+      expect(await effects(o)).toEqual({ state: "paid_verified", payments: 1, funds: 1, wallet: UNIT });
+    }, 30000);
+
+    it("consumer windows: rechecks OWNER for existing orders and links after demotion", async () => {
+      const { ws, personalUser, client, token, payer } = await consumerFixture();
+      const key = "original-order";
+      const submitted = await client.submit(token, key);
+      const row = await a.paymentOrder.findUniqueOrThrow({ where: { id: submitted.body.order.id } });
+      await b.membership.updateMany({ where: { workspaceId: ws, userId: personalUser }, data: { role: "BILLING_ADMIN" } });
+      expect(await client.page(token)).toContain("切换");
+      expect.soft((await client.submit(token, key)).status).toBe(403);
+      expect.soft((await client.submit(token)).status).toBe(403);
+      for (const route of [orderRoute as typeof verifyRoute, verifyRoute, closeRoute]) {
+        expect.soft(await onOrder(route, row.id, personalUser, ws)).toEqual({ status: 403, body: { error: "topup_forbidden" } });
+      }
+      await expect(readTopupOrderSnapshot(a, { ...actor(ws, personalUser), paymentOrderId: row.id }))
+        .rejects.toThrow("topup_forbidden");
+      expect(await orders(ws)).toBe(1);
+      expect((await a.paymentOrder.findUniqueOrThrow({ where: { id: row.id } })).queryCount).toBe(0);
+      expect(await effects({ ...row, payerId: payer.id })).toEqual(untouched);
+    }, 30000);
+
+    it.each(["whole", "fractional"])("consumer windows: %s fen rate under hard limits", async rate => {
+      const fractional = rate === "fractional";
+      const { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter, limit } =
+        fractional ? await consumerFixture("177", "5") : await consumerFixture();
       async function pay() {
         const submitted = await client.submit(token);
         expect(submitted.status).toBe(201);
@@ -508,7 +569,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       await expect(genericReserve(a, { type: "SYSTEM", ref: "generic" }, { subjectScope: { kind: "workspace", workspaceId: ws },
         operationRef: "other", idempotencyKey: "bypass:1", ...meter, grantId: grant.id, priceVersionId, payerRef: payer.id,
         quantity: "1", admission: "post_delivery" })).resolves.toEqual({ ok: false, code: "grant_not_active" });
-      const who = { policy: "personal_prepaid" as const, userId: admin, workspaceId: ws, payerAccountId: payer.id };
+      const who = { policy: "personal_prepaid" as const, userId: personalUser, workspaceId: ws, payerAccountId: payer.id };
       const first: WindowOrder = { ...meter, operationRef: "work:1", streamRef: "stream:1", requestId: "work:1", segment: 0,
         holdRef: null, startedBy: "start:1", caseRef: "case:1", planVersion: "plan:1", capVersion: "cap:1",
         triggerKind: "scheduled", quantityLimit: "3" };
@@ -520,7 +581,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
         if (!request || paused) return null;
         return { request, subject: who, dispatch: "new", active: true, phase: request.segment ? "in_progress" : "starting",
           grantId: grant.id, grantVersion, productCode, priceVersionId, priceThrough: new Date(Date.now() + 10000),
-          dailyCapFen: cap.get(request.capVersion)!, actionLimitFen: limit, unreservedUsage: "none" };
+          dailyCapFen: fractional ? limit : cap.get(request.capVersion)!, actionLimitFen: fractional ? BigInt(141) : limit, unreservedUsage: "none" };
       } };
       const lookup = (q: WindowOrder) => prepaidWindow(b, authority, "lookup", q);
       const reserve = (q: WindowOrder) => prepaidWindow(a, authority, "reserve", q);
@@ -528,6 +589,13 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await lookup(first)).toEqual({ status: "unknown", closed: false });
       expect(await reserve({ ...first, quantityLimit: "1" })).toMatchObject({ status: "rejected" });
       const start = await reserve(first);
+      if (fractional) {
+        // 3 + 1 units at 35.4 fen would hold 106 + 35 but cost 142 together, over the 141 fen limit.
+        expect(start).toMatchObject({ status: "rejected", code: "window_rate_unsupported", closed: false });
+        expect(await lookup(first)).toEqual({ status: "unknown", closed: false });
+        expect(await a.billingReservation.count({ where: { payerAccountId: payer.id } })).toBe(0);
+        return;
+      }
       expect(start).toMatchObject({ status: "held", capFen: "105", availableFen: "9895", authorizesExecution: false });
       if (start.status !== "held") throw new Error("missing hold");
       const next = { ...first, requestId: "work:1:unit:1", segment: 1, holdRef: start.holdRef, quantityLimit: "1" };
@@ -543,7 +611,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       const totals = async () => {
         const balance = await a.fundsAccountProjection.findUniqueOrThrow({ where: { payerAccountId_account: {
           payerAccountId: payer.id, account: "customer_wallet_available" } } });
-        const held = await a.$transaction(tx => heldEnforceFenInTransaction(tx, payer.id));
+        const held = await a.$transaction(tx => journal.heldEnforceFenInTransaction(tx, payer.id));
         return [balance.balanceFen, held, balance.balanceFen - held].map(Number);
       };
       expect(await totals()).toEqual([10000, 140, 9860]);
@@ -578,7 +646,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await renew(short)).toEqual(refusal);
       expect(await lookup(first)).toMatchObject({ state: "held", capFen: "105" });
       expect(await totals()).toEqual([20000, 9975, 10025]);
-      const tightened = await changeSpendGrant(a, { actorUserId: admin, grantId: grant.id, expectedVersion: active.version,
+      const tightened = await changeSpendGrant(a, { actorUserId: personalUser, grantId: grant.id, expectedVersion: active.version,
         action: "set_limits", evidenceRef: "consent:limit", limits: { perChargeLimitFen: BigInt(9850),
           dailyLimitFen: limit, monthlyLimitFen: limit } });
       const found = await lookup(occupy);

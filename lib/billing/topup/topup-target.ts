@@ -25,7 +25,10 @@ async function destination(tx: Prisma.TransactionClient, policy: Controlled, { a
   if (account.kind === "consumer") {
     if (account.contractSubjectRef !== actorUserId || account.governingWorkspaceId !== workspaceId ||
         !await matchesOwner(tx, workspaceId, actorUserId)) invalidTarget();
-    await readBillingAuthority(tx, actorUserId, [workspaceId], ownerOnly);
+    try { await readBillingAuthority(tx, actorUserId, [workspaceId], ownerOnly); } catch (error) {
+      if (error instanceof Error && error.message === "payer_binding_forbidden") invalidTarget();
+      throw error;
+    }
   } else if (!await matchesOwner(tx, workspaceId, null)) invalidTarget();
   const payer = await resolvePayerForWorkspaceInTransaction(tx, workspaceId, account.kind).catch((error: unknown) => {
     if (error instanceof Error && ["payer_unresolved", "payer_account_unavailable"].includes(error.message)) invalidTarget();
