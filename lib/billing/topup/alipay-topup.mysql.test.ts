@@ -7,12 +7,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import * as consumer from "../payer/consumer-policy";
 import { draftPlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "../platform/platform-operations";
-import { changeSpendGrant, createSpendGrant } from "../grants/price-grants";
+import { billingPeriodKeys, changeSpendGrant, createSpendGrant } from "../grants/price-grants";
 import { proposeCreditFacility } from "../credit/credit-facilities";
+import { readSettlementMovement } from "../reconciliation/movement";
 import * as journal from "../funds/funds-journal";
 import { reserve as genericReserve } from "../reservations/reservations";
-import { prepaidWindow, type WindowAuthority, type WindowOrder } from "../prepaid";
+import { prepaidWindow, readPrepaidWindow, resolvePrepaidWindow, type ResolutionAuthority, type WindowResolution, type WindowAuthority, type WindowOrder } from "../prepaid";
 import * as targetPolicy from "./topup-target-policy";
+import { readMemberBalanceSummaryInTransaction } from "../balance/member-balance";
 import { issueTopupTargetUrl } from "./topup-target-link";
 import TopupPage from "@/app/(workspace)/billing/topup/page";
 import { alipayDouble } from "./alipay-gateway-fixture";
@@ -424,18 +426,22 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
     }
     afterEach(() => { vi.restoreAllMocks(); sessionHolder.session = null; });
 
+    const syntheticRisk = () => ({ version: "limits:1", validFrom: new Date(Date.now() - 86400000),
+      validUntil: new Date(Date.now() + 86400000), accountDayFen: BigInt(5000), accountMonthFen: BigInt(5000),
+      platformDayFen: BigInt(50000) });
+
     async function consumerFixture(numerator = "70", denominator = "2") {
       const org = await payerWorkspace(), personalUser = org.member, suffix = `${run}-${seq}`;
       await a.membership.updateMany({ where: { workspaceId: org.ws, userId: personalUser }, data: { role: "OWNER" } });
       const ws = `personal-${suffix}`, payerInput = {
         ...actor(ws, personalUser), kind: "consumer" as const, contractSubjectRef: personalUser,
       };
-      await a.$executeRaw`INSERT INTO Workspace (id,name,slug,updatedAt) VALUES (${ws},'Synthetic',${ws},NOW(3))`;
+      await a.$executeRaw`INSERT INTO Workspace (id,name,slug,personalOwnerUserId,updatedAt) VALUES (${ws},'Synthetic',${ws},${personalUser},NOW(3))`;
       await a.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt)
         VALUES (${`m-${ws}`},${ws},${personalUser},'OWNER','ACTIVE',NOW(3))`;
       await expect(createPayerAccount(a, payerInput)).rejects.toThrow("payer_kind_not_enabled");
       const policy = vi.spyOn(consumer, "consumerPolicy").mockReturnValue({
-        owner: async (_, id) => id === ws ? personalUser : null, authorize: async () => true,
+        owner: consumer.registeredOwner, authorize: async () => true,
       });
       await expect(createPayerAccount(a, { ...payerInput, workspaceId: org.ws })).rejects.toThrow("payer_binding_forbidden");
       await expect(createPayerAccount(a, { ...payerInput, kind: "enterprise_contract" })).rejects.toThrow("payer_binding_forbidden");
@@ -472,7 +478,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
         .rejects.toThrow("workspace_unavailable");
       await approve({ kind: "billing_mode", workspaceId: ws, fromMode: "off", toMode: "shadow" });
       const productCode = `window-${suffix}`, meter = { billingEventRef: "synthetic:unit", meterUnit: "unit" };
-      const from = new Date(Date.now() - 86400000), until = new Date(Date.now() + 86400000);
+      const from = new Date(Date.now() - 86400000), until = new Date(Date.UTC(new Date().getUTCFullYear() + 2, 0, 1));
       const priceVersionId = await approve({ kind: "price_publish", productCode, version: 1, ...meter,
         priceLabel: "approved_billing_price", approvalRef: "price:synthetic", acceptanceRef: "price:accepted",
         unitPriceFenNumerator: numerator, unitPriceDenominator: denominator, effectiveFrom: from.toISOString(), effectiveUntil: until.toISOString() });
@@ -601,6 +607,252 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await effects({ ...row, payerId: payer.id })).toEqual(untouched);
     }, 30000);
 
+    it.each(["aggregate", "timing", "empty", "supplement", "message", "release", "round", "hard", "revoked"])(
+      "consumer windows: resolves %s from independent original evidence", async scenario => {
+        const message = scenario === "message", shortage = ["empty", "supplement", "hard", "revoked"].includes(scenario);
+        const { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter,
+          limit, maker } = await consumerFixture(message ? "20" : "70");
+        const submitted = await client.submit(token);
+        const payment = await a.paymentOrder.findUniqueOrThrow({ where: { id: submitted.body.order.id } });
+        expect(await notify(double.notify(trade({ ...payment, payerId: payer.id })))).toEqual([200, "success"]);
+        await approve({ kind: "billing_mode", workspaceId: ws, fromMode: "shadow", toMode: "enforce" });
+        const who = { policy: "personal_prepaid" as const, userId: personalUser, workspaceId: ws, payerAccountId: payer.id };
+        const first: WindowOrder = { ...meter, operationRef: "task:1", requestId: "task:1", streamRef: "stream:1",
+          segment: 0, holdRef: null, startedBy: "activation:1", caseRef: "case:1", planVersion: "plan:1",
+          capVersion: "cap:1", triggerKind: "scheduled", quantityLimit: message ? "2" : "3" };
+        const clocks = [0, 1].map(() => new PrismaClient({ datasources: { db: { url: url + (url!.includes("?") ? "&" : "?") + "connection_limit=1" } } }));
+        const [left, right] = clocks;
+        let boundary = Date.UTC(new Date().getUTCFullYear() + 1, scenario === "hard" ? 3 : scenario === "revoked" ? 4 : 2, 1) - 8 * 3600000;
+        // These cases deliberately leave an unresolved platform-day exposure. Keep previous evidence
+        // on a reused fixture and select a fresh day for the next independent synthetic operation.
+        if (scenario === "hard" || scenario === "revoked") {
+          const open = await a.$queryRaw<{ dayKey: string }[]>`SELECT DISTINCT e.dayKey FROM BillingPrepaidEvent e
+            WHERE e.kind='pending' AND NOT EXISTS
+              (SELECT 1 FROM BillingPrepaidEvent n WHERE n.holdRef=e.holdRef AND n.seq>e.seq)`;
+          const busy = new Set(open.map(row => row.dayKey));
+          while (busy.has(billingPeriodKeys(new Date(boundary - 120000)).day)) boundary += 86400000;
+        }
+        async function clock(offset: number) {
+          for (const db of clocks) await db.$executeRawUnsafe("SET timestamp = " + (boundary / 1000 + offset));
+        }
+        const risk = { ...syntheticRisk(), validUntil: new Date(boundary + 86400000) };
+        const actionLimitFen = scenario === "hard" ? BigInt(105) : limit;
+        const startedAt = new Date(boundary + (scenario === "timing" ? 1 : -60) * 1000);
+        const pricedAt = new Date(+startedAt + 1000);
+        const accepted = new Map([[first.requestId, first]]);
+        let rules: typeof risk | undefined = risk;
+        const auth: WindowAuthority = { authorize: async () => who, verify: async (_, __, input) => {
+          const request = accepted.get(input.requestId);
+          if (!request) return null;
+          return { request, subject: who, active: true, dispatch: "new", phase: request.segment ? "in_progress" : "starting",
+            productCode, grantId: grant.id, grantVersion: active.version, priceVersionId, risk: rules, priceThrough: new Date(boundary + 3600000),
+            dailyCapFen: limit, actionLimitFen, unreservedUsage: "none", ...(request.segment ? { startedAt, pricedAt } : {}) };
+        } };
+        const source = new Map<string, WindowResolution>();
+        const authority: ResolutionAuthority = {
+          identify: async () => ({ subject: who, actorUserId: personalUser, access: "owner" }),
+          verify: async (_, input, previousKey) => {
+            const command = source.get(input.actionKey);
+            if (!command) return null;
+            return { subject: who, command, previousKey, final: ["settle", "release"].includes(command.outcome.kind),
+              confirmedShortfall: shortage, actionLimitFen, dailyCapFen: limit, risk, grantVersion: active.version,
+              meter: message ? "count" : "minute" };
+          },
+        };
+        const finance: ResolutionAuthority = { ...authority, identify: async () => ({ subject: who, actorUserId: maker, access: "finance" }) };
+        try {
+          await clock(-120);
+          rules = undefined;
+          expect(await prepaidWindow(left, auth, "reserve", first)).toMatchObject({ code: "limits_unavailable" });
+          rules = { ...risk, validUntil: new Date(boundary - 120000) };
+          expect(await prepaidWindow(left, auth, "reserve", first)).toMatchObject({ code: "limits_unavailable" });
+          rules = risk;
+          const held = await prepaidWindow(left, auth, "reserve", first);
+          expect(held).toMatchObject({ status: "held" });
+          if (held.status !== "held") throw new Error("missing_hold");
+          const original = { original: first, holdRef: held.holdRef };
+          const make = (outcome: WindowResolution["outcome"]): WindowResolution => {
+            const command = { ...original, outcome, actionKey: "task:1:" + outcome.kind, evidenceRef: "proof:" + outcome.kind };
+            source.set(command.actionKey, command);
+            return command;
+          };
+          const release = make({ kind: "release", reason: "not_executed" });
+          if (scenario === "release") {
+            const results = await Promise.all(clocks.map(db => resolvePrepaidWindow(db, authority, "release", release)));
+            for (const result of results) expect(result).toMatchObject({ state: "released", releasedFen: "105", personalFen: "0" });
+            expect(await a.billingCharge.count({ where: { payerAccountId: payer.id } })).toBe(0);
+            return;
+          }
+          await clock(scenario === "timing" ? 0 : -61);
+          const start = make({ kind: "start" });
+          expect(await resolvePrepaidWindow(left, authority, "start", start)).toMatchObject({ state: "started" });
+          if (shortage) {
+            // A distinct one-fen product holds the rest of the wallet. The original cannot consume its coverage.
+            const product = productCode + "-fixed", fixed = { billingEventRef: "synthetic:fixed", meterUnit: "piece" };
+            const from = new Date(Date.now() - 86400000), until = new Date(boundary + 86400000);
+            const price = await approve({ kind: "price_publish", productCode: product, version: 1, ...fixed,
+              priceLabel: "approved_billing_price", approvalRef: "price:fixed", acceptanceRef: "price:accepted",
+              unitPriceFenNumerator: "1", unitPriceDenominator: "1", effectiveFrom: from.toISOString(), effectiveUntil: until.toISOString() });
+            const { grant: other } = await createSpendGrant(a, { actorUserId: personalUser, payerAccountId: payer.id,
+              priceVersionId: price, operationKey: "grant:fixed", evidenceRef: "consent:fixed", triggerKind: "scheduled",
+              validFrom: from, validUntil: until, limits: { perChargeLimitFen: limit, dailyLimitFen: limit, monthlyLimitFen: limit } });
+            const enabled = await changeSpendGrant(a, { actorUserId: personalUser, grantId: other.id, expectedVersion: 1,
+              action: "activate", evidenceRef: "consent:active" });
+            const request = { ...first, ...fixed, requestId: "other", operationRef: "other", streamRef: "other",
+              quantityLimit: ["supplement", "revoked"].includes(scenario) ? "9883" : "9895" };
+            const fixedAuth: WindowAuthority = { ...auth, verify: async () => ({ request, subject: who, active: true, dispatch: "new",
+              phase: "starting", productCode: product, grantId: other.id, grantVersion: enabled.version, priceVersionId: price,
+              risk, priceThrough: new Date(boundary + 3600000), dailyCapFen: limit, actionLimitFen: limit, unreservedUsage: "none" }) };
+            expect(await prepaidWindow(left, fixedAuth, "reserve", request)).toMatchObject({ status: "held" });
+          }
+          await clock(240);
+          if (!message && scenario !== "round") {
+            for (let segment = 1; segment <= (shortage ? 1 : 2); segment++) {
+              const next = { ...first, requestId: "task:1:minute:" + segment, segment, holdRef: held.holdRef, quantityLimit: "1" };
+              accepted.set(next.requestId, next);
+              if (scenario === "aggregate" && segment === 1) {
+                await clock(3600);
+                const late: WindowAuthority = { ...auth, verify: async (...args) => {
+                  const valid = await auth.verify(...args);
+                  return valid && { ...valid, pricedAt: valid.priceThrough, priceThrough: new Date(boundary + 7200000) };
+                } };
+                expect(await prepaidWindow(left, late, "renew", next)).toMatchObject({ code: "start_unverified" });
+                await clock(240);
+              }
+              const pair = await Promise.all(clocks.map(db => prepaidWindow(db, auth, "renew", next)));
+              expect(pair.map(r => r.status).sort()).toEqual(shortage ? ["insufficient", "insufficient"] : ["held", "recorded"]);
+              if (shortage) expect(pair[0]).toMatchObject({ closed: true, reasons: scenario === "hard" ? ["funds", "hard_limit"] : ["funds"] });
+            }
+          }
+          const usage = { startedAt, pricedAt, quantityUsed: message ? "1" : scenario === "round" ? "2" : "4",
+            ...(message ? {} : { totalMillis: scenario === "round" ? String(61000 + 59000) : "210000" }) };
+          if (scenario === "empty") {
+            // Cash arriving after the refusal, even before the first estimate, is not supplemental authority.
+            const deposit = await client.submit(token);
+            const order = await a.paymentOrder.findUniqueOrThrow({ where: { id: deposit.body.order.id } });
+            expect(await notify(double.notify(trade({ ...order, payerId: payer.id })))).toEqual([200, "success"]);
+            policy.mockReturnValue({ owner: consumer.registeredOwner, authorize: async () => true,
+              supplement: async () => { throw new Error("later_deposit_is_not_prior_coverage"); } });
+            const estimate = make({ kind: "estimate", ...usage });
+            expect(await resolvePrepaidWindow(left, authority, "observe", estimate)).toMatchObject({ state: "estimate" });
+            expect(await readPrepaidWindow(right, finance, original)).toMatchObject({ companyFen: "35",
+              exposure: { accountDay: { estimatedFen: "35", bookedFen: "0" } } });
+          }
+          if (scenario === "empty") {
+            await clock(-10);
+            for (const scope of ["accountDayFen", "accountMonthFen", "platformDayFen"] as const) {
+              rules = { ...risk, [scope]: BigInt(35) };
+              const simultaneous = clocks.map((db, n) => {
+                const id = "blocked:" + scope + n;
+                const next = { ...first, operationRef: id, requestId: id, streamRef: id };
+                accepted.set(id, next);
+                return prepaidWindow(db, auth, "reserve", next);
+              });
+              for (const result of await Promise.all(simultaneous)) expect(result).toMatchObject({ code: "exposure_limit" });
+            }
+            rules = risk;
+            await clock(240);
+          }
+          if (message || scenario === "empty") {
+            const pending = make({ kind: "pending" });
+            expect(await resolvePrepaidWindow(left, authority, "observe", pending)).toMatchObject({ state: "pending" });
+            const next = { ...first, operationRef: "task:2", requestId: "task:2", streamRef: "stream:2" };
+            accepted.set(next.requestId, next);
+            await clock(-5);
+            expect(await prepaidWindow(right, auth, "reserve", next)).toMatchObject({ code: "exposure_incomplete" });
+            await clock(240);
+          }
+          const settle = make({ kind: "settle", ...usage });
+          expect(await resolvePrepaidWindow(right, authority, "lookup", settle)).toEqual({ status: "unknown", closed: false });
+          expect(await resolvePrepaidWindow(left, authority, "settle", { ...settle, evidenceRef: "different" }))
+            .toMatchObject({ status: "rejected" });
+          const invalid = { ...settle, outcome: { ...usage, kind: "settle" as const, quantityUsed: "1.5" } };
+          expect(await resolvePrepaidWindow(left, authority, "settle", invalid)).toMatchObject({ code: "request_invalid" });
+          if (scenario === "round") {
+            await changeSpendGrant(a, { actorUserId: personalUser, grantId: grant.id, expectedVersion: active.version,
+              action: "revoke", evidenceRef: "consent:withdraw" });
+          }
+          if (scenario === "supplement" || scenario === "revoked") {
+            expect(await resolvePrepaidWindow(left, authority, "settle", settle)).toMatchObject({
+              state: "pending", reason: "supplement_not_authorized" });
+            policy.mockReturnValue({ owner: consumer.registeredOwner, authorize: async () => true,
+              supplement: async (_, input) => input.availableFen === BigInt(12) && input.extraFen === BigInt(12) &&
+                +input.at === boundary + 240000 ? "permission:12" : null });
+            expect(await resolvePrepaidWindow(right, authority, "lookup", settle)).toMatchObject({ state: "pending" });
+          }
+          if (scenario === "revoked") {
+            const binding = await a.payerScopeBinding.findFirstOrThrow({ where: { payerAccountId: payer.id, state: "active" } });
+            await revokeBinding(a, { actorUserId: personalUser, bindingId: binding.id, expectedVersion: binding.version,
+              evidenceRef: "withdraw:binding" });
+            expect(await resolvePrepaidWindow(right, authority, "confirm", settle)).toMatchObject({ code: "still_pending" });
+            expect(await readPrepaidWindow(right, authority, original)).toMatchObject({ state: "pending", heldFen: "105" });
+            expect(await a.billingCharge.count({ where: { payerAccountId: payer.id } })).toBe(0);
+            return;
+          }
+          const results = [];
+          if (scenario === "aggregate") {
+            // Simulate lost acknowledgement after commit. The only subsequent call is a read.
+            const lost = new Proxy(left, { get(db, key, receiver) {
+              if (key !== "$transaction") return Reflect.get(db, key, receiver);
+              return async (...args: Parameters<typeof left.$transaction>) => {
+                await db.$transaction(...args);
+                throw new Error("lost_commit_acknowledgement");
+              };
+            } });
+            expect(await resolvePrepaidWindow(lost, authority, "settle", settle)).toEqual({ status: "unknown", closed: false });
+            results.push(await resolvePrepaidWindow(right, authority, "lookup", settle));
+          } else {
+            results.push(...await Promise.all(clocks.map(db =>
+              resolvePrepaidWindow(db, authority, scenario === "supplement" ? "confirm" : "settle", settle))));
+          }
+          if (scenario === "hard") {
+            expect(results[0]).toMatchObject({ state: "pending", reason: "hard_limit" });
+            expect(await readPrepaidWindow(right, finance, original)).toMatchObject({ companyFen: "0", unresolvedFen: "140" });
+            expect(await a.billingCharge.count({ where: { payerAccountId: payer.id } })).toBe(0);
+            return;
+          }
+          const personalFen = message ? "10" : scenario === "round" ? "70" : scenario === "empty" ? "105" :
+            scenario === "supplement" ? "117" : "140";
+          const companyFen = scenario === "empty" ? "35" : scenario === "supplement" ? "23" : "0";
+          const expected = { state: "settled", personalFen, releasedFen: message ? "10" : shortage ? "0" : "35", heldFen: "0" };
+          for (const result of results) {
+            expect(result).toMatchObject(expected);
+            expect(result).not.toHaveProperty("companyFen");
+          }
+          expect(await resolvePrepaidWindow(right, authority, "lookup", settle)).toMatchObject(expected);
+          expect(await resolvePrepaidWindow(left, authority, "release", release)).toMatchObject({ code: "idempotency_conflict" });
+          expect(await readPrepaidWindow(left, { ...finance, identify: async () => ({ subject: who,
+            actorUserId: personalUser, access: "finance" }) }, original)).toMatchObject({ status: "rejected" });
+          expect(await prepaidWindow(left, auth, "lookup", first)).toMatchObject({ state: "settled", aggregateState: "settled" });
+          const report = await readPrepaidWindow(right, finance, original);
+          expect(report).toMatchObject({ ...expected, companyFen,
+            exposure: { accountDay: { estimatedFen: "0", bookedFen: companyFen }, accountMonth: { bookedFen: companyFen } } });
+          expect(report).not.toHaveProperty("movement");
+          expect(report).not.toHaveProperty("details");
+          if (!("settlementOperationRef" in report) || !report.settlementOperationRef) throw new Error("missing_operation");
+          const operationRef = report.settlementOperationRef;
+          const reader = { userId: personalUser, workspaceId: ws, grantId: randomUUID() };
+          expect(await readSettlementMovement(right, reader, { workspaceId: ws, operationRef })).toMatchObject({ code: "movement_forbidden" });
+          await a.$executeRaw`INSERT INTO BillingMovementReadGrant
+            (id,userId,workspaceId,operationRef,payerAccountId,approvalRef,validFrom,validUntil)
+            VALUES (${reader.grantId},${personalUser},${ws},${operationRef},${payer.id},'approved:synthetic',${startedAt},${risk.validUntil})`;
+          expect(await readSettlementMovement(right, reader, { workspaceId: ws, operationRef })).toMatchObject({
+            ok: true, walletBeforeFen: scenario === "empty" ? "20000" : "10000",
+            walletAfterFen: String((scenario === "empty" ? 20000 : 10000) - Number(personalFen)) });
+          const charges = await a.billingCharge.findMany({ where: { payerAccountId: payer.id } });
+          expect(charges).toHaveLength(1);
+          expect(charges[0]).toMatchObject({ quantity: BigInt(usage.quantityUsed), chargeFen: BigInt(personalFen),
+            dayKey: billingPeriodKeys(startedAt).day });
+          const buckets = await a.budgetBucket.findMany({ where: { grantId: grant.id } });
+          expect(buckets.filter(b => b.settledFen === BigInt(personalFen))).toHaveLength(2);
+          expect(buckets.every(b => !b.reservedFen)).toBe(true);
+          expect(await a.$transaction(tx => journal.heldEnforceFenInTransaction(tx, payer.id)))
+            .toBe(BigInt(shortage ? scenario === "empty" ? 9895 : 9883 : 0));
+        } finally {
+          await Promise.all(clocks.map(db => db.$disconnect()));
+        }
+      }, 30000);
+
     it.each(["whole", "fractional"])("consumer windows: %s fen rate under hard limits", async rate => {
       const fractional = rate === "fractional";
       const { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter, limit } =
@@ -632,13 +884,25 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
         triggerKind: "scheduled", quantityLimit: "3" };
       const cap = new Map([["cap:1", BigInt(105)], ["cap:2", limit]]);
       const allowed = new Map([[first.requestId, first]]);
+      let startedAt = new Date();
+      const begin = async (original: WindowOrder, holdRef: string) => {
+        const command = { original, holdRef, actionKey: original.operationRef + ":start",
+          evidenceRef: "activation:1", outcome: { kind: "start" as const } };
+        const result = await resolvePrepaidWindow(a, {
+          identify: async () => ({ subject: who, actorUserId: personalUser, access: "owner" }),
+          verify: async (_, __, previousKey) => ({ subject: who, command, previousKey, final: false, confirmedShortfall: false,
+            grantVersion: active.version, meter: "minute", risk: syntheticRisk(), actionLimitFen: limit, dailyCapFen: limit }),
+        }, "start", command);
+        expect(result).toMatchObject({ state: "started" });
+        if (result.status === "recorded") startedAt = new Date(result.recordedAt);
+      };
       let paused = false, grantVersion = active.version;
       const authority: WindowAuthority = { authorize: async () => who, verify: async (_, __, input) => {
         const request = allowed.get(input.requestId);
         if (!request || paused) return null;
         return { request, subject: who, dispatch: "new", active: true, phase: request.segment ? "in_progress" : "starting",
           grantId: grant.id, grantVersion, productCode, priceVersionId, priceThrough: new Date(Date.now() + 10000),
-          dailyCapFen: fractional ? limit : cap.get(request.capVersion)!, actionLimitFen: fractional ? BigInt(141) : limit, unreservedUsage: "none" };
+          startedAt, pricedAt: startedAt, risk: syntheticRisk(), dailyCapFen: fractional ? limit : cap.get(request.capVersion)!, actionLimitFen: fractional ? BigInt(141) : limit, unreservedUsage: "none" };
       } };
       const lookup = (q: WindowOrder) => prepaidWindow(b, authority, "lookup", q);
       const reserve = (q: WindowOrder) => prepaidWindow(a, authority, "reserve", q);
@@ -655,6 +919,7 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       }
       expect(start).toMatchObject({ status: "held", capFen: "105", availableFen: "9895", authorizesExecution: false });
       if (start.status !== "held") throw new Error("missing hold");
+      await begin(first, start.holdRef);
       const next = { ...first, requestId: "work:1:unit:1", segment: 1, holdRef: start.holdRef, quantityLimit: "1" };
       allowed.set(next.requestId, next);
       paused = true;
@@ -703,6 +968,9 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await renew(short)).toEqual(refusal);
       expect(await lookup(first)).toMatchObject({ state: "held", capFen: "105" });
       expect(await totals()).toEqual([20000, 9975, 10025]);
+      const original = await lookup(occupy);
+      if (original.status !== "recorded") throw new Error("missing original");
+      await begin(occupy, original.holdRef);
       const tightened = await changeSpendGrant(a, { actorUserId: personalUser, grantId: grant.id, expectedVersion: active.version,
         action: "set_limits", evidenceRef: "consent:limit", limits: { perChargeLimitFen: BigInt(9850),
           dailyLimitFen: limit, monthlyLimitFen: limit } });
@@ -753,6 +1021,26 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       await expect(issueTopupTargetUrl(a, actor(org.ws))).rejects.toThrow("topup_target_invalid");
       expect(await client.submit(token, key)).toEqual(denied);
       expect(await orders(org.ws)).toBe(1);
+    });
+
+    it("issues an enterprise balance link in controlled mode and requires it at checkout", async () => {
+      const { ws } = await payerWorkspace("shadow");
+      const client = await browser(ws);
+      const enabled = process.env.HELM_PERSONAL_WALLET_ENABLED, key = process.env.HELM_PERSONAL_WALLET_TARGET_KEY;
+      try {
+        vi.stubEnv("HELM_PERSONAL_WALLET_ENABLED", "true");
+        vi.stubEnv("HELM_PERSONAL_WALLET_TARGET_KEY", randomBytes(32).toString("hex"));
+        const summary = await a.$transaction(tx => readMemberBalanceSummaryInTransaction(tx, { workspaceId: ws, userId: admin }));
+        expect(summary.canTopUp).toBe(true);
+        const token = new URL(summary.topUpUrl!).searchParams.get("target")!;
+        expect(token).toMatch(/^v1[.]/);
+        expect(await client.page(token)).toContain("充值到");
+        expect(await client.submit()).toEqual(denied);
+        expect((await client.submit(token)).status).toBe(201);
+      } finally {
+        vi.stubEnv("HELM_PERSONAL_WALLET_ENABLED", enabled);
+        vi.stubEnv("HELM_PERSONAL_WALLET_TARGET_KEY", key);
+      }
     });
 
     it("keeps an authorized shared enterprise payer available", async () => {

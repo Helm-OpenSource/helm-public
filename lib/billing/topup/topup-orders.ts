@@ -150,8 +150,31 @@ export type TopupOrderView = { id: string; provider: TopupProvider; state: Payme
 type SessionOrderInput = { actorUserId: string; workspaceId: string; paymentOrderId: string };
 type SessionOrder = Pick<PaymentOrder, "id" | "payerAccountId" | "provider" | "providerOrderNo" | "state" | "amountFen" | "expiresAt" | "createdAt" |
   "lastQueriedAt" | "queryWindowStartedAt" | "queryCount">;
-const view = (order: SessionOrder): TopupOrderView => ({ id: order.id, provider: order.provider, state: order.state,
+const view = (order: Pick<SessionOrder, "id" | "provider" | "state" | "amountFen" | "expiresAt" | "createdAt">): TopupOrderView => ({ id: order.id, provider: order.provider, state: order.state,
   amountFen: order.amountFen.toString(), expiresAt: order.expiresAt.toISOString(), createdAt: order.createdAt.toISOString() });
+
+/** The key identifies an attempt, never a principal. No provider call, order creation or payment verification. */
+export async function readOwnerTopupAttempt(client: PrismaClient, sessionKey: string, ref: { idempotencyKey: string } | { id: string }) {
+  if ("id" in ref ? !/^[A-Za-z0-9_-]{1,64}$/.test(ref.id) : !IDEMPOTENCY_KEY.test(ref.idempotencyKey)) refuse("topup_input_invalid");
+  const { ownerAccount, passwordOwner } = await import("../prepaid/owner-access");
+  return client.$transaction(async tx => {
+    const { subject, bindingId } = await ownerAccount(tx, passwordOwner(sessionKey));
+    const { workspaceId, userId, payerAccountId } = subject;
+    const createdBy = `USER:${userId}`;
+    const row = await tx.paymentOrder.findFirst({
+      where: { workspaceId, createdBy, ...("id" in ref ? { id: ref.id } : { idempotencyKey: ref.idempotencyKey }),
+        payerAccountId, payerBindingId: bindingId,
+        orderType: "wallet_topup", provider: "alipay" },
+      select: { workspaceId: true, createdBy: true, idempotencyKey: true, payerAccountId: true, payerBindingId: true,
+        id: true, provider: true, state: true, amountFen: true, expiresAt: true, createdAt: true },
+    });
+    // Do not broaden the match under a case-insensitive database collation.
+    if (!row || ("id" in ref ? row.id !== ref.id : row.idempotencyKey !== ref.idempotencyKey) ||
+        row.workspaceId !== workspaceId || row.createdBy !== createdBy ||
+        row.payerAccountId !== payerAccountId || row.payerBindingId !== bindingId) return null;
+    return view(row);
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+}
 
 /** After checking workspace billing authority, also check the original payer and current personal owner. */
 export async function checkOrderOwner(tx: Prisma.TransactionClient, input: Pick<SessionOrderInput, "actorUserId" | "workspaceId">,

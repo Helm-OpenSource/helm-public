@@ -1,0 +1,36 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261229120000_billing_prepaid_resolution",
+  "summary": {
+    "zh": "新增预付责任与核销凭证、限额串行锁。无存量回填。",
+    "en": "Add prepaid allocation events and scope locks without backfill."
+  },
+  "ddl": [
+    {
+      "table": "BillingPrepaidScope",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    },
+    {
+      "table": "BillingPrepaidEvent",
+      "existingTable": false,
+      "algorithm": "CREATE",
+      "lock": "NONE",
+      "rebuild": false
+    }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "验证两个保留触发器、跨期归属和重放。有预占或核销证据时只向前修复。",
+      "en": "Check immutable events, attribution and replay. Fix forward with existing holds or events."
+    }
+  ]
+}

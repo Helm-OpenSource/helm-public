@@ -186,8 +186,8 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
 
 ### Server-issued destination / 服务端签发的充值目标
 
-**本地候选，未启用。** 服务端统一选择旧入口或强制核验。现有版本只选旧入口，未带目标的旧链接和请求格式保留，
-收到目标就拒绝。合成测试使用两个独立的企业账户和测试专用的个人标记，未开放个人账户、实际签发入口或收款。
+**本地候选，未启用。** 服务端统一选择旧入口或强制核验。默认旧入口保留未带目标的请求格式，收到目标就拒绝。
+启用个人钱包候选后，企业余额入口和本人钱包分别根据受信绑定签发充值目标，所有订单都要求核验。
 
 [个人账户隔离测试 / Consumer tests](../../lib/billing/prepaid/README.md)另用真实个人付款方类型验证签发、页面、下单、验签和查单。The synthetic provider and owner do not enable a live issuer.
 
@@ -201,9 +201,19 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
    没有有效绑定时，受控入口用旧链接重试返回 `403 topup_target_invalid`，旧入口返回 `404 payer_unresolved`。
    重新绑定后，即使付款账户相同，用新链接或旧入口重放原操作号也返回 `409 topup_idempotency_conflict`。
    原操作号对应不同请求也返回 409。上述错误均不返回付款链接，不新增订单。
+4. 个人页用同一已验链接生成稳定请求号。创建回执丢失时，保留原请求号，只允许查原单。
+   使用本人密码会话和原 `Idempotency-Key` 调用 `GET /api/billing/v1/topup-orders`，不带查询参数。
+   服务端复核原用户、工作区、当前个人付款方和绑定，仅返回订单视图。未找到也不能推断未执行。
+   已知订单号才可按原渠道刷新状态。链接到期后从本人钱包流水查原单。
+5. 可选的 `HELM_PERSONAL_WALLET_RETURN_PATH` 只接受服务端配置的站内绝对路径，每段限字母、数字、下划线和连字符。
+   只有已验个人目标或本人订单可见返回入口，浏览器参数无效。撤掉配置即可隐藏，渠道回跳和企业流程不变。
 
-The deployment policy in `lib/billing/topup/topup-target-policy.ts` explicitly selects legacy mode. Only isolated tests supply
-the identity lookup and a per-run 32-byte key. A controlled deployment requires the target on every creation request, even
+For a lost personal checkout response, send the original Idempotency-Key with GET on the orders collection using the owner's
+password session. This reads only the original order and never contacts the provider. A missing result remains unknown.
+The optional server-configured wallet path is local to the deployment and is displayed only for a verified personal target or order.
+
+The deployment policy in `lib/billing/topup/topup-target-policy.ts` defaults to legacy mode. The isolated wallet option uses
+the registered owner and a dedicated 32-byte key. The enterprise balance reader signs an authorized snapshot without locking. A controlled deployment requires the target on every creation request, even
 when the query or body field is removed. Resolve the workspace and payer markers independently. An unknown marker,
 conflicting markers or a missing key fails closed. Personal payers must belong to the active workspace. Enterprise sharing
 still requires a valid binding. The page identifies an organization explicitly, even if its name matches the personal label.

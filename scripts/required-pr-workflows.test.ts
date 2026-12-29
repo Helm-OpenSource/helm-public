@@ -242,17 +242,21 @@ describe("blocking spend grant upgrade", () => {
     const billing = steps.findIndex(step => step.run === "npm run test:billing:mysql");
     const rollback = steps.findIndex(step => step.run?.includes("rollback_billing_inflow_repay.sql"));
     expect(billing).toBeGreaterThan(-1);
-    expect(rollback).toBeGreaterThan(billing);
+    const owner = steps.findIndex(step => step.run?.includes("lib/billing/prepaid/owner-wallet.mysql.test.ts"));
+    expect(owner).toBeGreaterThan(billing);
+    expect(steps[owner]).not.toHaveProperty("if");
+    expect(steps[owner].env).toMatchObject({ OWNER_WALLET_MYSQL: "1", BILLING_MYSQL_DATABASE_URL: "${{ env.DATABASE_URL }}" });
+    expect(rollback).toBeGreaterThan(owner);
     const step = steps[rollback];
     expect(step).not.toHaveProperty("if");
     expect(step["continue-on-error"]).not.toBe(true);
     let last = -1;
     for (const command of ["set -euo pipefail", "rollback_billing_settlement_movement.sql", 'test "$count" -gt 0',
-      "rollback refused: consumer accounts exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
-      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$windows"', 'q <"$movement"', 'q <"$rollout"',
+      "rollback refused: prepaid evidence exists", "rollback refused: consumer accounts exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
+      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$resolution"', 'q <"$windows"', 'q <"$movement"', 'q <"$rollout"',
       "rollback_billing_reconciliation_indexes.sql", "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist",
       "npm run db:migrate", "lib/billing/renewals/renewal.mysql.test.ts", 'q <"$movement"', 'test "$count" -gt 0',
-      "rollback refused: renewal pending or applied", "npm run db:migrate", 'q <"$windows"',
+      "rollback refused: renewal pending or applied", "npm run db:migrate", 'q <"$resolution"', 'q <"$windows"',
       "settles exactly once into the journal", "rollback refused: movement evidence or read grants exist"]) {
       const index = step.run!.indexOf(command, last + 1);
       expect(index, command).toBeGreaterThan(last);

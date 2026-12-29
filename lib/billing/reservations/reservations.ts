@@ -156,7 +156,7 @@ async function lockPayerRow(tx: Prisma.TransactionClient, payerAccountId: string
 type Mode = "shadow" | "enforce";
 type BucketRow = { periodKind: "day" | "month"; periodKey: string; settledFen: bigint; reservedFen: bigint; version: number };
 /** Locks the mode's day, month buckets (creating zero rows); plain existence read under PayerAccount avoids cross-payer gap locks. */
-async function lockBuckets(tx: Prisma.TransactionClient, grant: Pick<SpendGrantRow, "id" | "payerAccountId">,
+export async function lockBuckets(tx: Prisma.TransactionClient, grant: Pick<SpendGrantRow, "id" | "payerAccountId">,
   keys: BillingPeriodKeys, billingMode: Mode) {
   const rows: BucketRow[] = [];
   for (const [periodKind, periodKey] of [["day", keys.day], ["month", keys.month]] as const) {
@@ -172,7 +172,7 @@ async function lockBuckets(tx: Prisma.TransactionClient, grant: Pick<SpendGrantR
   return rows;
 }
 /** Version-CAS counter move; `ceiling` (reserve only) keeps settled + reserved within the grant limit in the same statement. */
-async function moveBucket(tx: Prisma.TransactionClient, grantId: string, billingMode: Mode, bucket: BucketRow,
+export async function moveBucket(tx: Prisma.TransactionClient, grantId: string, billingMode: Mode, bucket: BucketRow,
   move: { reservedDelta: bigint; settledDelta: bigint; ceiling: bigint | null }) {
   const changed = await tx.$executeRaw`UPDATE BudgetBucket SET reservedFen = reservedFen + ${move.reservedDelta},
     settledFen = settledFen + ${move.settledDelta}, version = version + 1, updatedAt = CURRENT_TIMESTAMP(3)
@@ -204,7 +204,7 @@ export async function findReservationForReplay(tx: Prisma.TransactionClient, pay
 
 /** Reserve: idempotent by (payer, key) + content hash, one per (payer, operationRef); any refusal rolls back, key unused. */
 // Plain reads require READ COMMITTED and the payer lock before reading holds or balances.
-async function reserveInTransaction(tx: Prisma.TransactionClient, actor: ServiceActor, req: ReserveRequest, personal = false) {
+async function reserveInTransaction(tx: Prisma.TransactionClient, actor: ServiceActor, req: ReserveRequest, personal = false, attribution?: BillingPeriodKeys) {
   const { createdBy, workspaceId, quantity, postDelivery, contentHash } = normalizeReserve(actor, req);
   const payerAccountId = req.payerRef;
   await lockPayerRow(tx, payerAccountId, personal);
@@ -228,12 +228,13 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
     priceVersionId: req.priceVersionId, billingEventRef: req.billingEventRef, meterUnit: req.meterUnit, quantity },
   async (grant, keys, mode) => {
     if (req.expectedMode !== undefined && mode !== req.expectedMode) reject("mode_mismatch"); // before any bucket row
-    buckets = await lockBuckets(tx, grant, keys, mode);
+    buckets = await lockBuckets(tx, grant, attribution ?? keys, mode);
     const used = (bucket: BucketRow) => bucket.settledFen + bucket.reservedFen;
     return { day: used(buckets[0]), month: used(buckets[1]) };
   });
   const { grant, chargeFen, billingMode } = admitted;
-  const limits = await reservationCeilings(tx, req, admitted);
+  const periodKeys = attribution ?? admitted.periodKeys;
+  const limits = await reservationCeilings(tx, req, { ...admitted, periodKeys });
   if (chargeFen > limits.perChargeLimitFen) throw new SpendGrantRefusal("grant_per_charge_exceeded");
   for (const bucket of buckets) {
     const ceiling = bucket.periodKind === "day" ? limits.dailyLimitFen : limits.monthlyLimitFen;
@@ -255,17 +256,17 @@ async function reserveInTransaction(tx: Prisma.TransactionClient, actor: Service
   const row = await tx.billingReservation.create({ data: { payerAccountId, idempotencyKey: req.idempotencyKey,
     operationRef: req.operationRef, contentHash, grantId: grant.id, grantVersion: grant.version, productId: grant.productId,
     priceVersionId: admitted.priceVersionId, priceContentHash: admitted.priceContentHash, billingEventRef: req.billingEventRef,
-    meterUnit: req.meterUnit, quantity, chargeFen, billingMode, reservedAt: admitted.at, dayKey: admitted.periodKeys.day,
-    monthKey: admitted.periodKeys.month, createdBy, subjectWorkspaceId: workspaceId, payerBindingId: binding.bindingId,
+    meterUnit: req.meterUnit, quantity, chargeFen, billingMode, reservedAt: admitted.at, dayKey: periodKeys.day,
+    monthKey: periodKeys.month, createdBy, subjectWorkspaceId: workspaceId, payerBindingId: binding.bindingId,
     payerBindingVersion: binding.bindingVersion, admission: postDelivery ? "post_delivery" : "standard" } });
   return reserved(billingMode, row.id, row.state, chargeFen, row.priceContentHash, row.dayKey, row.monthKey);
 }
 // Only the verified window transaction can select the consumer writer. Generic service requests,
 // post-delivery and single-reservation resolution remain enterprise-only.
 export function prepaidWindow(client: PrismaClient, authority: WindowAuthority, action: "reserve" | "renew" | "lookup",
-  input: WindowOrder) {
-  return runPrepaidWindow(client, authority, action, input, (tx, req) =>
-    reserveInTransaction(tx, { type: "SYSTEM", ref: "prepaid-window" }, { ...req, expectedMode: "enforce" }, true));
+  input: WindowOrder, lease?: object) {
+  return runPrepaidWindow(client, authority, action, input, (tx, req, keys) =>
+    reserveInTransaction(tx, { type: "SYSTEM", ref: "prepaid-window" }, { ...req, expectedMode: "enforce" }, true, keys), lease);
 }
 
 /** Compose a standard hold in the caller's READ COMMITTED transaction. The caller must lock

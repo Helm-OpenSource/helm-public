@@ -820,6 +820,15 @@ jobs:
           LLM_ENABLED: 'false'
         run: npm run test:billing:mysql
 
+      # Reuse the synthetic maker/checker grants established by the preceding billing suite.
+      - name: Verify password owner wallet with signed top-up and metered usage
+        env:
+          BILLING_MYSQL_DATABASE_URL: ${{ env.DATABASE_URL }}
+          BILLING_MYSQL_CI_CONTAINER: ${{ job.services.mysql.id }}
+          OWNER_WALLET_MYSQL: '1'
+          LLM_ENABLED: 'false'
+        run: npx --no-install vitest run lib/billing/prepaid/owner-wallet.mysql.test.ts --config vitest.public.config.ts
+
       - name: Verify renewal rollback refusal and the earlier billing rollback chain on separate databases
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
@@ -832,11 +841,16 @@ jobs:
           rollout=prisma/rollback/20261224_rollback_billing_renewal_rollout.sql
           movement=prisma/rollback/20261226_rollback_billing_settlement_movement.sql
           windows=prisma/rollback/20261228_rollback_billing_prepaid_windows.sql
+          resolution=prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql
           attempts="SELECT COUNT(*) FROM BillingPrepaidWindow"
           count="$(q -N -e "$attempts")"
           test "$count" -gt 0
-          if output="$(q <"$windows" 2>&1)"; then
+          if output="$(q <"$resolution" 2>&1)"; then
             echo "rollback removed consumer evidence" >&2; exit 1
+          fi
+          grep -q 'rollback refused: prepaid evidence exists' <<<"$output"
+          if output="$(q <"$windows" 2>&1)"; then
+            echo "rollback removed consumer accounts" >&2; exit 1
           fi
           grep -q 'rollback refused: consumer accounts exist' <<<"$output"
           test "$(q -N -e "$attempts")" = "$count"
@@ -850,7 +864,9 @@ jobs:
           export BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER"
           # This fixture repays real credit without settling a reservation, so both new tables stay empty.
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts -t 'repays from the spendable wallet'
+          q <"$resolution"
           q <"$windows"
+          q <"$resolution"
           q <"$windows"
           test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='BillingPrepaidWindow'")" = 0
           q <"$movement"
@@ -875,6 +891,7 @@ jobs:
           # Reapply on this isolated database, then exercise the renewal refusal with no newer movement history.
           npm run db:migrate
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/renewals/renewal.mysql.test.ts -t 'switches exactly once at the intersection boundary'
+          q <"$resolution"
           q <"$windows"
           q <"$movement"
           applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
@@ -889,6 +906,7 @@ jobs:
 
           # Reapply only the missing movement and window migrations, then retire the empty window table.
           npm run db:migrate
+          q <"$resolution"
           q <"$windows"
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/reservations/reservations.mysql.test.ts -t 'settles exactly once into the journal'
           evidence="SELECT COUNT(*) FROM BillingSettlementMovement"

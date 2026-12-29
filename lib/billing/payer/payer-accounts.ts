@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { consumerPolicy } from "./consumer-policy";
+import { consumerPolicy, registeredOwner } from "./consumer-policy";
 import { ActorType, Prisma, type PrismaClient, type WorkspaceRole } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
@@ -93,7 +93,8 @@ function transaction<T>(client: PrismaClient, run: (tx: Prisma.TransactionClient
 
 export async function matchesOwner(tx: Prisma.TransactionClient, workspaceId: string, owner: string | null) {
   const policy = consumerPolicy();
-  return policy ? (await policy.owner(tx, workspaceId)) === owner : owner === null;
+  if (!policy) return owner === null;
+  return (await registeredOwner(tx, workspaceId)) === owner && (await policy.owner(tx, workspaceId)) === owner;
 }
 
 export async function createPayerAccount(client: PrismaClient, input: CreatePayerAccountInput) {

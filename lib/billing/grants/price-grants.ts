@@ -173,12 +173,17 @@ function limits(value: SpendGrantLimits): SpendGrantLimits {
 const limitStrings = (value: SpendGrantLimits) => [value.perChargeLimitFen, value.dailyLimitFen, value.monthlyLimitFen].map(String);
 
 type PayerRow = { id: string; contractSubjectRef: string; kind: string; status: string; billingMode: string; governingWorkspaceId: string | null };
-async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string) {
+async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string, useGrantId?: string) {
   const [payer] = await tx.$queryRaw<PayerRow[]>`
     SELECT id, kind, status, billingMode, contractSubjectRef, governingWorkspaceId FROM PayerAccount
     WHERE id = ${payerAccountId} AND CAST(id AS BINARY) = CAST(${payerAccountId} AS BINARY) FOR UPDATE`;
-  if (!payer || payer.id !== payerAccountId || (payer.kind !== "enterprise_contract" && !(payer.kind === "consumer" && consumerPolicy())) || !payer.governingWorkspaceId) {
-    refuse("payer_account_unavailable");
+  if (!payer || payer.id !== payerAccountId || !payer.governingWorkspaceId) refuse("payer_account_unavailable");
+  if (payer.kind === "enterprise_contract") return payer;
+  if (payer.kind !== "consumer") refuse("payer_account_unavailable");
+  if (!consumerPolicy()) {
+    if (!useGrantId) refuse("payer_account_unavailable");
+    const { consumeWindowUse } = await import("../prepaid/window-transaction");
+    if (!consumeWindowUse(tx, payerAccountId, useGrantId)) refuse("payer_account_unavailable");
   }
   return payer;
 }
@@ -369,7 +374,7 @@ export type BillingPeriodKeys = ReturnType<typeof billingPeriodKeys>;
 export async function lockSpendGrantForUseInTransaction(tx: Prisma.TransactionClient, input: SpendGrantUseRequest,
   lockUsedFen: (grant: SpendGrantRow, periodKeys: BillingPeriodKeys, billingMode: "shadow" | "enforce") => Promise<SpendGrantUse["usedFen"]>) {
   reference(input?.payerAccountId, "payer_account_unavailable"); reference(input.grantId, "grant_unavailable");
-  const payer = await lockPayer(tx, input.payerAccountId);
+  const payer = await lockPayer(tx, input.payerAccountId, input.grantId);
   assertPayerActive(payer);
   if (payer.billingMode !== "shadow" && payer.billingMode !== "enforce") refuse("payer_billing_off");
   const grant = await readGrant(tx, Prisma.sql`id = ${input.grantId}`, Prisma.sql`FOR SHARE`);

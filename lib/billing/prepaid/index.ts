@@ -253,3 +253,6 @@ export function markPrepaidUnknown(client: PrismaClient, authority: PrepaidAutho
 
 export { prepaidWindow } from "../reservations/reservations";
 export type { WindowAuthority, WindowOrder } from "./window-transaction";
+
+export { readPrepaidWindow, resolvePrepaidWindow } from "./window-resolution";
+export type { WindowResolution, WindowRoot, ResolutionAuthority, ResolutionAction } from "./window-contract";

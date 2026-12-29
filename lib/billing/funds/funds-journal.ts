@@ -152,8 +152,8 @@ async function readTransaction(tx: Prisma.TransactionClient, where: Prisma.Sql) 
   return row ?? null;
 }
 
-async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized, verifiedTopup = false): Promise<PostedFunds> {
-  if (payer.kind === "consumer" && (!verifiedTopup || posting.kind !== "topup")) refuse("funds_accounts_not_allowed");
+async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized, verified?: "topup" | "charge"): Promise<PostedFunds> {
+  if (payer.kind === "consumer" && posting.kind !== verified) refuse("funds_accounts_not_allowed");
   const existing = await readTransaction(tx, Prisma.sql`payerAccountId = ${posting.payerAccountId}
     AND operationKey = ${posting.operationKey}`);
   if (existing) {
@@ -295,7 +295,22 @@ export async function postVerifiedTopupInTransaction(tx: Prisma.TransactionClien
   const input = consumeTopupReceipt(tx, receipt);
   if (!input) refuse("funds_accounts_not_allowed");
   const posting = normalizeFundsPosting(input);
-  return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting, true);
+  return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting, "topup");
+}
+
+/** Only a transaction-local, single-use capability from verified aggregate resolution can debit a consumer. */
+export async function postVerifiedWindowCharge(tx: Prisma.TransactionClient, receipt: object) {
+  const { consumeWindowCharge } = await import("../prepaid/window-resolution");
+  const input = consumeWindowCharge(tx, receipt);
+  if (!input) refuse("funds_accounts_not_allowed");
+  const payer = await lockPayer(tx, input.payerAccountId);
+  if (payer.kind !== "consumer") refuse("funds_accounts_not_allowed");
+  const charge = await postLocked(tx, payer, normalizeFundsPosting({ payerAccountId: input.payerAccountId, kind: "charge",
+    operationKey: chargeOperationKey(input.holdRef), actor: { type: "SYSTEM", ref: "prepaid-window" }, evidenceRef: input.evidenceRef,
+    entries: [{ account: WALLET, direction: "debit", amountFen: input.personalFen },
+      { account: "charge_revenue", direction: "credit", amountFen: input.personalFen }] }), "charge");
+  if (charge.replayed) throw new Error("funds_settle_invariant_breach");
+  return charge.transaction.id;
 }
 
 /** S3-e only: posts a `credit_draw`; `drawCreditShortfallInTransaction` moves the facility's usedFen in the same transaction. */
