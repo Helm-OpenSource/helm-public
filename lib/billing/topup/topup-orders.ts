@@ -153,10 +153,12 @@ type SessionOrder = Pick<PaymentOrder, "id" | "payerAccountId" | "provider" | "p
 const view = (order: SessionOrder): TopupOrderView => ({ id: order.id, provider: order.provider, state: order.state,
   amountFen: order.amountFen.toString(), expiresAt: order.expiresAt.toISOString(), createdAt: order.createdAt.toISOString() });
 
-async function checkOrderOwner(tx: Prisma.TransactionClient, input: SessionOrderInput, row: SessionOrder) {
+/** After checking workspace billing authority, also check the original payer and current personal owner. */
+export async function checkOrderOwner(tx: Prisma.TransactionClient, input: Pick<SessionOrderInput, "actorUserId" | "workspaceId">,
+  row: Pick<SessionOrder, "payerAccountId">) {
   const payer = await tx.payerAccount.findUnique({ where: { id: row.payerAccountId },
-    select: { kind: true, contractSubjectRef: true, governingWorkspaceId: true } });
-  if (!payer || (payer.kind === "consumer" && (payer.contractSubjectRef !== input.actorUserId ||
+    select: { id: true, kind: true, contractSubjectRef: true, governingWorkspaceId: true } });
+  if (!payer || payer.id !== row.payerAccountId || (payer.kind === "consumer" && (payer.contractSubjectRef !== input.actorUserId ||
       payer.governingWorkspaceId !== input.workspaceId || !await matchesOwner(tx, input.workspaceId, input.actorUserId)))) {
     refuse("topup_forbidden");
   }

@@ -51,13 +51,21 @@ queries. No route, UI, real provider call or merchant credential (S2-d1 adds the
   cannot be parsed, e.g. no txn id or a malformed amount) on its own transaction, then refused as `topup_observation_recorded` (not
   handled, so the provider retries; contract P2-A option 甲). A billing-off payment is credited by a later retry/query once the payer is re-enabled.
 - **Who handles them / 谁处理**: platform finance (owner 2026-11-12 10:08: finance prepares, the responsible person reviews) runs
-  `npm run billing:topup-exceptions -- list` daily while top-up is open. "Unhandled" = `deliveredAt IS NULL` on the PaymentException
+  `npm run billing:topup-exceptions -- list --actor-user-id=<finance-id>` daily while top-up is open. "Unhandled" = `deliveredAt IS NULL` on the PaymentException
   outbox row (no dispatcher reads these rows; if one is added, this marker must move). After reconciling against the merchant
   console: `ack --key --actor-user-id --note --apply` (sets `deliveredAt`, audit `BILLING_TOPUP_PAYMENT_EXCEPTION_HANDLED`). For an
   order a notify could not settle (e.g. `observation_invalid` after a parser fix, or older than the 72 h session window):
   `reverify --order-id --actor-user-id --apply` re-queries the order's provider through the verification entry (credits at most once;
-  audit `BILLING_TOPUP_REVERIFY`). Without `--apply` both only show. The actor must be the order workspace's OWNER/BILLING_ADMIN or
-  hold an active platform finance role (maker or checker); anyone else is `actor_forbidden`. `list` also reports `unhandledTotal`.
+  audit `BILLING_TOPUP_REVERIFY`). Both preview and apply require an active platform finance role (maker or checker) or
+  the order workspace's billing authority. Enterprise orders allow OWNER/BILLING_ADMIN. Personal orders require the
+  original payer's own current, active and unscoped OWNER in the same governing workspace. Refusal is `actor_forbidden`.
+  The legacy `list` without an actor includes enterprise orders only, including its count and `--all`. For the full
+  list supply an active platform finance actor. Run only from trusted operations tooling that authenticates the
+  operator before supplying the ID. An ID alone does not authenticate a caller.
+
+  运营工具由可信环境核实操作人身份后传入 ID。个人订单的查单和异常确认，包括预览，均要求本人仍为原治理空间的
+  有效、无范围限制的 OWNER，或具备独立的平台财务授权。企业订单沿用原有权限。未传操作人时，列表和未处理总数
+  仅含企业记录。日常全量对账须传入在岗的平台财务操作人，`--all` 只放宽处理状态筛选。
 - **Operating rule (owner 2026-11-12) / 运营规则**: an uncredited top-up order is **never refunded in the merchant console first** —
   run `reverify` first. A paid notify that is retried after a refund made behind the system's back would otherwise credit in full.
 - **Before real collection (sandbox, owner authorization)**: confirm the actual shape of `receipt_amount` in `alipay.trade.query`

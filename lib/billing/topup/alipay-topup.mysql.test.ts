@@ -274,6 +274,11 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
     const ack = (user: string) => operator("ack", `--key=${key}`, `--actor-user-id=${user}`, "--note=checked", "--apply");
     for (const user of [outsider, "no-such-user"]) expect(await ack(user)).toEqual({ exitCode: 1, output: { ok: false, code: "actor_forbidden" } });
     expect(await operator("reverify", `--order-id=${o.id}`, `--actor-user-id=${outsider}`)).toEqual({ exitCode: 1, output: { ok: false, code: "actor_forbidden" } });
+    await b.membership.updateMany({ where: { workspaceId: o.workspaceId, userId: admin }, data: { role: "BILLING_ADMIN" } });
+    expect(await operator("reverify", `--order-id=${o.id}`, `--actor-user-id=${admin}`))
+      .toMatchObject({ exitCode: 0, output: { applied: false, order: { id: o.id } } });
+    expect(await operator("ack", `--key=${key}`, `--actor-user-id=${admin}`, "--note=checked"))
+      .toMatchObject({ exitCode: 0, output: { applied: false } });
     // A platform finance checker (granted by the reserved workspace's owner) may handle it without any role in the customer workspace.
     const existing = await a.workspace.findUnique({ where: { systemKey: "helm_reserved_primary" }, select: { id: true } });
     const reserved = existing?.id ?? `alitop-reserved-${run}`;
@@ -489,8 +494,60 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await client.submit(token)).toEqual(denied);
       expect(await orders(ws)).toBe(0);
       await b.authSession.update({ where: { id: client.id }, data: { activeWorkspaceId: ws } });
-      return { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter, limit };
+      return { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter, limit, maker, checker };
     }
+
+    it("consumer windows: checks exception access before preview, provider query and acknowledgement", async () => {
+      const { ws, personalUser, payer, client, token, maker, checker } = await consumerFixture();
+      const adapter = vi.fn(() => createAlipayTopupAdapter(config, double.fetch));
+      const operator = (...argv: string[]) => runTopupExceptionsOperator(a, argv, adapter);
+      const before = (await operator("list")).output;
+      const submitted = await client.submit(token);
+      const row = await a.paymentOrder.findUniqueOrThrow({ where: { id: submitted.body.order.id } });
+      const o = { ...row, payerId: payer.id };
+      expect(await notify(double.notify(trade(o, { refund_fee: "1.00" })))).toEqual([200, "success"]);
+      const key = `unknown_before_credit:alipay:${o.providerOrderNo}`;
+      expect(await exceptions(key)).toBe(1);
+      double.trades.set(o.providerOrderNo, { code: "10000", msg: "Success", ...trade(o) });
+      const reverify = (user: string, ...flags: string[]) =>
+        operator("reverify", `--order-id=${row.id}`, `--actor-user-id=${user}`, ...flags);
+      const ack = (user: string, ...flags: string[]) =>
+        operator("ack", `--key=${key}`, `--actor-user-id=${user}`, "--note=checked", ...flags);
+      const forbidden = { exitCode: 1, output: { ok: false, code: "actor_forbidden" } };
+      expect(await reverify(personalUser)).toMatchObject({ exitCode: 0, output: { applied: false } });
+      expect(await ack(personalUser)).toMatchObject({ exitCode: 0, output: { applied: false } });
+      await b.membership.updateMany({ where: { workspaceId: ws, userId: personalUser }, data: { role: "BILLING_ADMIN" } });
+      await b.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt)
+        VALUES (${`second-${ws}`},${ws},${admin},'OWNER','ACTIVE',NOW(3))`;
+      for (const user of [personalUser, admin]) {
+        expect.soft(await reverify(user)).toEqual(forbidden);
+        expect.soft(await reverify(user, "--apply")).toEqual(forbidden);
+        expect.soft(await ack(user)).toEqual(forbidden);
+        expect.soft(await ack(user, "--apply")).toEqual(forbidden);
+      }
+      expect.soft(adapter).not.toHaveBeenCalled();
+      expect.soft(await effects(o)).toEqual({ ...untouched, state: "unknown" });
+      expect.soft(await a.billingOutbox.count({ where: { aggregateId: key, deliveredAt: null } })).toBe(1);
+      expect.soft(await a.auditLog.count({ where: { targetId: row.id, actionType: { in:
+        ["BILLING_TOPUP_REVERIFY", "BILLING_TOPUP_PAYMENT_EXCEPTION_HANDLED"] } } })).toBe(0);
+      expect.soft((await operator("list")).output).toEqual(before);
+      expect.soft((await operator("list", "--all", "--limit=500")).output)
+        .not.toMatchObject({ exceptions: expect.arrayContaining([expect.objectContaining({ key })]) });
+      expect.soft(await operator("list", `--actor-user-id=${personalUser}`)).toEqual(forbidden);
+      expect(await operator("list", `--actor-user-id=${checker}`, "--limit=500")).toMatchObject({
+        exitCode: 0, output: { exceptions: expect.arrayContaining([expect.objectContaining({ key })]) } });
+      expect(await reverify(maker, "--apply")).toMatchObject({ exitCode: 0, output: { result: { outcome: "credited" } } });
+      expect(await ack(checker, "--apply")).toMatchObject({ exitCode: 0, output: { applied: true } });
+      expect(await effects(o)).toEqual({ state: "paid_verified", payments: 1, funds: 1, wallet: UNIT });
+      expect(await a.auditLog.count({ where: { targetId: row.id, actionType: "BILLING_TOPUP_REVERIFY", userId: maker } })).toBe(1);
+      expect(await a.auditLog.count({ where: { targetId: row.id, actionType: "BILLING_TOPUP_PAYMENT_EXCEPTION_HANDLED",
+        userId: checker } })).toBe(1);
+      await b.membership.updateMany({ where: { userId: checker }, data: { status: "INACTIVE" } });
+      expect(await operator("list", "--all", `--actor-user-id=${checker}`)).toEqual(forbidden);
+      expect(await reverify(checker, "--apply")).toEqual(forbidden);
+      expect(await ack(checker)).toEqual(forbidden);
+      expect(adapter).toHaveBeenCalledTimes(1);
+    }, 30000);
 
     it("consumer windows: only the original transaction may redeem a verified credit, once", async () => {
       const { ws, payer, client, token } = await consumerFixture();
