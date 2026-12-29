@@ -317,13 +317,20 @@ export function seatDeviceSourceBucket(ip: string): string | null {
 
 export type SeatDeviceIdentity = {
   subjectId: string;
+  kind: "consumer";
+  displayName: string;
+  workspace: null;
+  roles: ["collector_seat"];
+  seat: { seatRef: string; active: true };
+} | {
+  subjectId: string;
   kind: "member";
   displayName: string;
   workspace: { id: string; name: string };
   roles: WorkspaceRole[];
 };
 
-// Members only in D1 (owner default Q4). Same subject namespace as member MCP.
+// Enterprise identity. Same subject namespace as member MCP.
 export function seatDeviceIdentity(input: {
   userId: string;
   displayName: string;
