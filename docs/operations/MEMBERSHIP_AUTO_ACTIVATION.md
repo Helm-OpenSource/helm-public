@@ -44,6 +44,12 @@ Open **Settings → Workspace → Login password** to change your own password. 
 - New passwords follow the existing 8–256 character policy with letters and digits. Unchanged passwords are refused. There is no automatic delivery, forced-change flag, recovery link or external message. Direct administrator-set passwords are intentional: members decide whether to change them again. Private delivery does not attest that the member has taken control.
 - 管理员在「设置 → 团队管理」的对应成员行重置密码，或为符合条件的受邀成员发放首次激活凭证。重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。点击「重置密码」后才显示不可操作的原因。「编辑成员」直接在列表操作。Admin 不能重置 Owner 或其他 Admin。仅配置了统一管理策略的指定工作区管理员或所有者可通过完整登录邮箱查找授权范围内的跨工作区坐席。
 
+## Ownership transfer / 所有权转让
+
+Only the sole active Owner can transfer ownership. In Settings → Team management, edit your own membership, select **Transfer ownership**, choose another active, unrestricted account in the same workspace and confirm. The former Owner becomes an Admin. Admins can receive ownership but cannot initiate a transfer.
+
+只有唯一的活跃 Owner 可以发起转让。在「设置 → 团队管理」编辑自己的成员资料，点击「转让所有者」，选择本工作区内其他活跃且访问范围未受限的账号，确认后原所有者变为管理员。管理员可以接任，不能发起转让。
+
 ## Atomicity and failure behavior / 原子性与失败行为
 
 A bounded Serializable transaction rechecks session, membership, role, target scope, current hash and the account's existing failed-login counter. Eight wrong step-ups within fifteen minutes lock further attempts for fifteen minutes; counter storage failure refuses the operation. Wrong attempts commit only their counter. Password hash and strictly increasing passwordSetAt, all browser-session revocations, unused activation-token revocations, approved/active device revocations and secret-free audit commit together. Device observers are notified only after commit. Audit/device failure rolls back the change; conflicts are refused without blind retry. In-flight password sign-in and session rotation recheck their credential/session in Serializable transactions.
