@@ -269,3 +269,20 @@ describe("seat device verification page", () => {
     }
   });
 });
+
+it("requires a deliberate binding choice for a member with a personal workspace", async () => {
+  const onApprove = vi.fn();
+  const lookup = { ...LOOKUP, workspaceOptions: [LOOKUP.workspace, { id: "own", name: "个人版", personal: true as const }] };
+  render(<SeatDeviceDecisionPanel lookup={lookup} pending={false} onReject={() => {}} onApprove={onApprove} />);
+  const user = userEvent.setup();
+  const approve = screen.getByRole("button", { name: "授权这台设备" });
+  await user.type(screen.getByLabelText("授权前请再次输入登录密码"), "fixture");
+  expect(approve).toHaveProperty("disabled", true);
+  for (const option of screen.getAllByRole("radio")) expect(option).toHaveProperty("checked", false);
+  await user.click(screen.getByLabelText("个人版"));
+  await user.click(approve);
+  expect(onApprove).toHaveBeenCalledWith("fixture", undefined, "own");
+  await user.click(screen.getByLabelText("机构：示例机构"));
+  await user.click(approve);
+  expect(onApprove).toHaveBeenLastCalledWith("fixture", undefined, "ws1");
+});

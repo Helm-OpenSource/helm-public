@@ -10,7 +10,8 @@ export type SeatDeviceLookupView = {
   requestedAt: string;
   source: string | null;
   expiresInSeconds: number;
-  workspace: { id: string; name: string };
+  workspace: { id: string; name: string; personal?: true };
+  workspaceOptions?: { id: string; name: string; personal?: true }[];
   // Present only when an extension offers audience options: one must be chosen.
   audienceOptions?: { value: string; label: string }[];
 };
@@ -29,7 +30,7 @@ const ERROR_LABELS: Record<string, string> = {
   // Also the answer when the browser did not mark the request as same-site
   // (an outdated browser, or the page opened from another address).
   forbidden: "无法完成：请确认你是本机构的在职成员，并用最新版浏览器直接打开本站的授权页再试。",
-  workspace_mismatch: "你当前所在的机构已切换，与页面上显示的不一致。请重新输入配对码查找。",
+  workspace_mismatch: "所选身份与当前工作区不一致。切换工作区后，请重新输入配对码查找。",
   invalid_input: "输入不符合要求。",
   audience_invalid: "可选的授权对象已变化，请重新输入配对码查找。",
 };
@@ -71,15 +72,31 @@ export function SeatDeviceDecisionPanel(props: {
   lookup: SeatDeviceLookupView;
   pending: boolean;
   onReject: () => void;
-  onApprove: (password: string, audience?: string) => void;
+  onApprove: (password: string, audience?: string, workspaceId?: string) => void;
 }) {
   const { lookup } = props;
   const [password, setPassword] = useState("");
-  const options = lookup.audienceOptions ?? [];
+  const choices = lookup.workspaceOptions ?? [];
+  const [workspaceId, chooseWorkspace] = useState("");
+  const options = !choices.length || workspaceId === lookup.workspace.id ? lookup.audienceOptions ?? [] : [];
   const [audience, setAudience] = useState("");
   return (
     <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); props.onReject(); }}>
-      <p>将绑定到机构：<strong>{lookup.workspace.name}</strong></p>
+      {choices.length ? (
+        <fieldset>
+          <legend>选择绑定身份</legend>
+          {choices.map(choice => (
+            <Radio key={choice.id} name="seat-device-workspace" value={choice.id} checked={workspaceId === choice.id}
+              onChange={() => { chooseWorkspace(choice.id); setAudience(""); }}
+              onKeyDown={event => { if (event.key === "Enter") event.preventDefault(); }}>
+              {choice.personal ? "个人版" : "机构：" + choice.name}
+            </Radio>
+          ))}
+          <p>请先切换到要绑定的工作区。切换后需重新输入配对码。</p>
+        </fieldset>
+      ) : lookup.workspace.personal ? (
+        <p>将绑定到<strong>本人个人账号</strong>。企业案件和余额不会随设备切换。</p>
+      ) : <p>将绑定到机构：<strong>{lookup.workspace.name}</strong></p>}
       {options.length > 0 ? (
         <fieldset className="space-y-1 text-sm">
           <legend>选择这台设备的授权对象</legend>
@@ -115,8 +132,10 @@ export function SeatDeviceDecisionPanel(props: {
         <Button
           type="button"
           variant="secondary"
-          disabled={props.pending || password === "" || (options.length > 0 && audience === "")}
-          onClick={() => (options.length > 0 ? props.onApprove(password, audience) : props.onApprove(password))}
+          disabled={props.pending || password === "" || (choices.length > 0 && !workspaceId) || (options.length > 0 && audience === "")}
+          onClick={() => choices.length > 0
+            ? props.onApprove(password, audience || undefined, workspaceId)
+            : (options.length > 0 ? props.onApprove(password, audience) : props.onApprove(password))}
         >
           授权这台设备
         </Button>
@@ -143,13 +162,13 @@ export function DeviceConfirmClient({ onAuthorized, embedded = false }: { onAuth
 
   // `audience` is sent only when the lookup offered options: a server without
   // them refuses the unknown field.
-  function decide(action: "approve" | "reject", password?: string, audience?: string) {
+  function decide(action: "approve" | "reject", password?: string, audience?: string, workspaceId?: string) {
     if (!lookup) return;
     const body = {
       action,
       requestId: lookup.requestId,
       pairingCode: code,
-      ...(action === "approve" ? { workspaceId: lookup.workspace.id, password } : {}),
+      ...(action === "approve" ? { workspaceId: workspaceId ?? lookup.workspace.id, password } : {}),
       ...(action === "approve" && audience !== undefined ? { audience } : {}),
     };
     run(async () => {
@@ -171,7 +190,7 @@ export function DeviceConfirmClient({ onAuthorized, embedded = false }: { onAuth
       {!embedded && <h1 className="text-xl font-semibold">授权坐席客户端登录</h1>}
       <p role="alert" className="rounded-xl border border-[color:var(--accent-danger)] p-3 font-semibold">{SEAT_DEVICE_PHISHING_WARNING}</p>
       {lookup ? (
-        <SeatDeviceDecisionPanel lookup={lookup} pending={pending} onReject={() => decide("reject")} onApprove={(password, audience) => decide("approve", password, audience)} />
+        <SeatDeviceDecisionPanel lookup={lookup} pending={pending} onReject={() => decide("reject")} onApprove={(password, audience, workspaceId) => decide("approve", password, audience, workspaceId)} />
       ) : (
         <form
           className="flex gap-3"

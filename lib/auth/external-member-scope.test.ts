@@ -126,6 +126,13 @@ describe("external member scope", () => {
     for (const [scope] of cases) expect(externalScopeOf({ accessScope: scope })).toBe("unknown");
   });
 
+  it("rejects extension landings under the personal signup page", () => {
+    registerPackContributions("fixture", { externalMemberSurfaces: [{
+      scope: "signup-shadow", landingPath: "/personal-signup/start", pathPrefixes: ["/personal-signup/start"],
+    }] });
+    expect(getRegisteredExternalMemberSurface("signup-shadow")).toBeNull();
+  });
+
   it("reserves every top-level Core page directory, so no landing can loop with a Core page", () => {
     for (const group of ["(workspace)", "(auth)"]) {
       const dirs = readdirSync(join(process.cwd(), "app", group), { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith("(") && !d.name.startsWith("["));
