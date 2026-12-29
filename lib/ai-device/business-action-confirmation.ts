@@ -164,6 +164,7 @@ export type TicketHost = Readonly<{
    * It must not write or cause external effects.
    * Core checks the session, connection, grant, ticket and requester membership. The host must itself recheck
    * roles, scope and the current business terms, and must compare `view` with the page it rendered.
+   * A dual approval requester must come from the authoritative business record, never from the request.
    */
   qualify?: (
     tx: Prisma.TransactionClient,
@@ -577,7 +578,7 @@ export async function prepareBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, summary: string, surface?: ConfirmationSurface,
   options?: PrepareOptions,
 ) {
-  // Inside a ticket binding, the bound operation can only issue dedicated tickets.
+  // An extra guard for code that runs inside a ticket binding. The host must still not use the generic issue for a bound operation.
   const host = ticketHost.getStore();
   if (host && matchesTicketActor(host, actor)) throw new BusinessActionConfirmationError("not_found");
   return prepareConfirmation(tx, actor, intent, summary, surface, options);
