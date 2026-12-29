@@ -174,7 +174,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       workspaceId: terminal.workspaceId, userId: terminal.userId, actor: "Operator terminal",
       actorType: "USER", targetType: "BusinessActionConfirmation",
     });
-    expect(JSON.parse(events[0].payload!)).toEqual({ capability, connectionId: terminal.connectionId });
+    expect(JSON.parse(events[0].payload!)).toEqual({ capability, connectionId: terminal.connectionId, surface: "dedicated_ticket" });
   }
 
   async function expectTerminalAuditRollback(
@@ -343,10 +343,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     await expectIsolatedAudits([ref], 2);
     if (kind === "confirm") {
       expect(await stored(ref)).toMatchObject({ confirmedSessionId: ticketSession.id, passwordVerifiedAt: expect.any(Date), method: "website" });
-      await expectTerminalAuditRollback(ref, "CONSUMED", (tx, actor) => executor.consumeBusinessActionConfirmation(tx, actor, ref, intent));
+      await expectTerminalAuditRollback(ref, "CONSUMED", (tx, actor) => executor.consumeTicket(tx, actor, ref, intent));
       const consume = () => run(async tx => {
         expect(await review(tx, website)).toEqual(preview);
-        const proof = await executor.consumeBusinessActionConfirmation(tx, terminal, ref, intent);
+        const proof = await executor.consumeTicket(tx, terminal, ref, intent);
         const consumed = await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref } });
         expect(executor.matchesTicketTarget(consumed)).toBe(true);
         expect(consumed).toMatchObject({
@@ -362,6 +362,63 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       await expectTerminalAudit(ref, "CONSUMED");
       await expectIsolatedAudits([ref], 3);
     }
+  });
+
+  it("binds a dual approval ticket to stored members and refuses it while either is inactive", async () => {
+    const now = await databaseNow();
+    const suffix = randomUUID();
+    const scope = await createBusinessWorkspace(`ticket-members-${suffix}`, [capability]);
+    const member = await addBusinessMember(scope, `ticket-holder-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const admin = await addBusinessMember(scope, `ticket-owner-${suffix}@example.test`, WorkspaceRole.ADMIN, now);
+    const requester = await addBusinessMember(scope, `ticket-requester-${suffix}@example.test`, WorkspaceRole.OPERATOR, now);
+    const { userId: holderId } = member.actor;
+    await db.user.update({ where: { id: holderId }, data: { passwordHash: hashPassword(password), passwordSetAt: now } });
+    const device = await claimBusinessAccessToken(member, admin, [capability], now);
+    const classified = await classifyBusinessActionAccessToken(device.accessToken);
+    if (!classified.ok) throw new Error("Fixture device authorization failed.");
+    const actor = { ...classified, route, capability };
+    const session = await db.authSession.create({ data: {
+      userId: holderId, activeWorkspaceId: scope, providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD,
+      sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: new Date(now.getTime() + 3_600_000),
+    } });
+    const request = (requesterUserId: string): ConfirmationIntent => ({
+      operationKey: randomUUID(), reauth: true, approval: { kind: "dual_approval", requesterUserId },
+      body: { command: "a".repeat(64), terms: "b".repeat(64) },
+    });
+    const intent = request(requester.actor.userId);
+    const view = "c".repeat(64);
+    const host = bindTicketHost({
+      route, capability, surface: "fixture_ticket", qualify: async (_tx, ticket) => ticket.view === view ? intent : null,
+    });
+    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+      db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const issue = (input: ConfirmationIntent) => run(tx => host.prepareTicket(tx, actor, input, { lock: "pending_tickets" }));
+
+    await expect(issue(request(holderId))).rejects.toMatchObject({ code: "self_approval" });
+    await expect(issue(request(holderId.toUpperCase()))).rejects.toMatchObject({ code: "self_approval" });
+    await expect(issue(request(requester.actor.userId.toUpperCase()))).rejects.toMatchObject({ code: "approval_requester_required" });
+    await expect(issue(request(terminal.userId))).rejects.toMatchObject({ code: "approval_requester_required" });
+    expect(await db.businessActionConfirmation.count({ where: { workspaceId: scope } })).toBe(0);
+
+    const { confirmationRef: ref } = await issue(intent);
+    await host.decideTicket({ authSessionId: session.id, userId: holderId, workspaceId: scope }, ref, { kind: "confirm", password }, view);
+    const confirmed = await stored(ref);
+    expect(confirmed.status).toBe("confirmed");
+    const consume = () => run(tx => host.consumeTicket(tx, actor, ref, intent));
+    const setStatus = (id: string, status: "ACTIVE" | "INACTIVE") => db.membership.update({ where: { id }, data: { status } });
+    for (const [id, code] of [[requester.membershipId, "approval_requester_required"], [member.membershipId, "not_found"]]) {
+      await setStatus(id, "INACTIVE");
+      try {
+        await expect(consume()).rejects.toMatchObject({ code });
+      } finally {
+        await setStatus(id, "ACTIVE");
+      }
+      expect(await stored(ref)).toEqual(confirmed);
+    }
+    await expect(consume()).resolves.toMatchObject({ confirmationRef: ref, method: "website" });
+    const events = await db.auditLog.findMany({ where: { targetId: ref }, select: { payload: true } });
+    expect(events).toHaveLength(3);
+    for (const { payload } of events) expect(JSON.parse(payload!)).toMatchObject({ surface: "dedicated_ticket" });
   });
 
   it("counts dedicated and ordinary pending tickets together and releases a cancelled slot", async () => {
@@ -382,7 +439,7 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     await expect(issueOrdinary()).rejects.toMatchObject({ code: "pending_limit" });
     const cancel = (ref: string) => run(tx => cancelBusinessActionConfirmation(tx, terminal, ref));
     const executor = bindTicketHost(host);
-    await expectTerminalAuditRollback(refs[0], "CANCELLED", (tx, actor) => executor.cancelBusinessActionConfirmation(tx, actor, refs[0]));
+    await expectTerminalAuditRollback(refs[0], "CANCELLED", (tx, actor) => executor.cancelTicket(tx, actor, refs[0]));
     await cancel(refs[0]);
     await expect(cancel(refs[0])).rejects.toMatchObject({ code: "confirmation_cancelled" });
     refs.push((await issue()).confirmationRef);
