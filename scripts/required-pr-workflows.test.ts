@@ -266,6 +266,13 @@ describe("blocking spend grant upgrade", () => {
     }
   });
 
+  it("accepts both isolated CI targets for each suite used after switching to the rollback database", () => {
+    for (const file of ["credit/inflow-repay", "renewals/renewal", "reservations/reservations"]) {
+      const suite = readFileSync(new URL(`../lib/billing/${file}.mysql.test.ts`, import.meta.url), "utf8");
+      expect(suite, file).toContain('!["/helm_caio_p1d_ci", "/helm_billing_rollback_ci"].includes(parsed.pathname)');
+    }
+  });
+
   it("refuses resolution rollback for an unused consumer before removing tables or migration history", () => {
     const sql = readFileSync(new URL("../prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql", import.meta.url), "utf8");
     const checks = sql.split(/DROP TABLE|DELETE FROM _prisma_migrations/i, 1)[0];

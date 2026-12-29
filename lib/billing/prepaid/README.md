@@ -123,7 +123,7 @@ resolution before windows. Keep the movement writer insert-only and the separate
 | prepaidWindow(client, guard, "reserve", first) | 首段带受信风险上限、期限和版本。Require valid account-day, account-month and platform-day caps. |
 | resolvePrepaidWindow(client, verifier, "start", command) | 拨出前重核，跨期更换预算桶。Only a fresh started receipt in the same local day and pricing window can be used by the separate dispatch guard. A replay never starts work. |
 | prepaidWindow(client, guard, "renew", next) | 原段号递增，需独立证明实际开始和首次计价时点。Retain the approved price and start day across midnight. A changed authorization or price never silently replaces a pin. |
-| resolvePrepaidWindow(client, verifier, "observe", command) | estimate 为整项累计暂估，pending 标记不完整。Use a distinct observation key and attest the previous event. Never add a snapshot twice. |
+| resolvePrepaidWindow(client, verifier, "observe", command) | 分钟用量按整项累计暂估。原冻结足额且起始与计价时点一致时可继续续占。计数未定仅用 pending，全部失败后凭终态释放。Use a distinct key and attest the previous event. A covered minute estimate pins timing without blocking renewal. For counts use pending until final, then settle the actual count or release on confirmed failure. |
 | resolvePrepaidWindow(client, verifier, "settle", command) | 只按最终总量核一次。For minute meters round totalMillis up once and match quantityUsed. For counts require the definitive billable count. |
 | resolvePrepaidWindow(client, verifier, "release", command) | 未执行、未接通或明确失败才全退。Terminal proof is required. A timeout cannot release money. |
 | resolvePrepaidWindow(client, verifier, "lookup", command) | 原命令全文只读。After a lost acknowledgement use lookup only. A missing record stays unknown. |

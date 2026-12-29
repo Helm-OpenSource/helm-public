@@ -92,9 +92,11 @@ function transaction<T>(client: PrismaClient, run: (tx: Prisma.TransactionClient
 }
 
 export async function matchesOwner(tx: Prisma.TransactionClient, workspaceId: string, owner: string | null) {
+  // A missing wallet key disables consumer actions. It never changes the registered workspace kind.
+  if (await registeredOwner(tx, workspaceId) !== owner) return false;
   const policy = consumerPolicy();
   if (!policy) return owner === null;
-  return (await registeredOwner(tx, workspaceId)) === owner && (await policy.owner(tx, workspaceId)) === owner;
+  return policy.owner === registeredOwner || (await policy.owner(tx, workspaceId)) === owner;
 }
 
 export async function createPayerAccount(client: PrismaClient, input: CreatePayerAccountInput) {

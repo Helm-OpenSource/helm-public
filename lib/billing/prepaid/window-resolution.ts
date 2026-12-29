@@ -97,7 +97,7 @@ async function now(tx: Tx) {
   return clock.at;
 }
 
-async function load(tx: Tx, who: PrepaidSubject, input: WindowRoot | { holdRef: string }) {
+async function load(tx: Tx, who: PrepaidSubject, input: WindowRoot | { holdRef: string }, mode: "read" | "write") {
   const { holdRef } = input, { workspaceId, payerAccountId } = who;
   const original = "original" in input ? input.original : undefined;
   const log = await events(tx, holdRef);
@@ -106,15 +106,17 @@ async function load(tx: Tx, who: PrepaidSubject, input: WindowRoot | { holdRef: 
       (original && original.operationRef !== opened.operationRef) ||
       log.some(e => e.workspaceId !== workspaceId || e.operationRef !== opened.operationRef ||
         e.payerAccountId !== payerAccountId || e.holdRef !== holdRef)) return null;
+  // The payer mutex is held. Attempts are immutable and require no UPDATE privilege.
   const attempts = await tx.$queryRaw<Array<{ segment: number; requestId: string; requestHash: string;
     streamRef: string; authorizationHash: string; reservationId: string | null; refusalMask: number;
     grantId: string; grantVersion: number; priceVersionId: string; dayKey: string; createdAt: Date }>>`
     SELECT * FROM BillingPrepaidWindow WHERE workspaceId=${workspaceId} AND payerAccountId=${payerAccountId}
-      AND operationRef=${opened.operationRef} ORDER BY segment FOR UPDATE`;
+      AND operationRef=${opened.operationRef} ORDER BY segment FOR SHARE`;
   if (attempts[0]?.reservationId !== holdRef || attempts[0].requestHash !== opened.requestHash) return null;
   const ids = attempts.flatMap(w => w.reservationId ? [w.reservationId] : []);
   const held = await tx.$queryRaw<BillingReservation[]>`SELECT * FROM BillingReservation
-    WHERE id IN (${Prisma.join(ids)}) AND payerAccountId=${payerAccountId} ORDER BY id FOR UPDATE`;
+    WHERE id IN (${Prisma.join(ids)}) AND payerAccountId=${payerAccountId} ORDER BY id
+    ${mode === "write" ? Prisma.sql`FOR UPDATE` : Prisma.sql`FOR SHARE`}`;
   const first = held.find(r => r.id === holdRef);
   if (!first || held.length !== ids.length) return null;
   const started = log.find(e => e.kind === "started");
@@ -205,6 +207,8 @@ async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
   if (proof.grantVersion !== first.grantVersion || proof.final !== (outcome.kind === "settle" || outcome.kind === "release")) {
     return forbidden;
   }
+  // Counts may still fall to zero. Only a terminal count may pin a price and preclude full release.
+  if (outcome.kind === "estimate" && proof.meter === "count") return reject("meter_invalid");
   const { payerAccountId, dayKey } = event;
   await exposure(tx, payerAccountId, dayKey, true);
   const at = await now(tx);
@@ -343,7 +347,7 @@ async function receipt(tx: Tx, c: Context, entry: StoredEvent, finance: boolean)
 // The owner list has the immutable hold id, not the private dispatch command.
 // Reuse the full charge and journal checks. This path cannot authorize a write.
 export async function ownerUsageLine(tx: Tx, who: PrepaidSubject, holdRef: string) {
-  const c = await load(tx, who, { holdRef });
+  const c = await load(tx, who, { holdRef }, "read");
   if (!c) throw new Error("receipt_inconsistent");
   const row = await receipt(tx, c, c.latest, false);
   const { meterUnit, priceVersionId, priceContentHash, billingEventRef } = c.first;
@@ -369,7 +373,7 @@ async function transact(tx: Tx, authority: ResolutionAuthority, action: Resoluti
   if (finance ? execution || action !== "lookup" || !await findPlatformFinanceActorInTransaction(tx, actorUserId, ["maker", "checker"])
     : actorUserId !== who.userId) return forbidden;
   if (!await lockedAccount(tx, who)) return forbidden;
-  const c = await load(tx, who, input);
+  const c = await load(tx, who, input, action === "lookup" ? "read" : "write");
   if (!c) return unknown;
   if (!("actionKey" in input)) return receipt(tx, c, c.latest, finance);
   const requestHash = digest("resolution/v1", who, input);
@@ -389,7 +393,7 @@ async function transact(tx: Tx, authority: ResolutionAuthority, action: Resoluti
     details: {} };
   const failure = await resolve(tx, c, proof.data, event);
   if (failure) return failure;
-  const updated = await load(tx, who, input);
+  const updated = await load(tx, who, input, "write");
   if (!updated || updated.latest.requestHash !== requestHash) throw new Error("event_inconsistent");
   return { ...await receipt(tx, updated, updated.latest, false), replayed: false };
 }

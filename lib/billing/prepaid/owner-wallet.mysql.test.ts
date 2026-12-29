@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { PrismaClient } from "@prisma/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { db } from "@/lib/db";
@@ -201,8 +202,25 @@ it.runIf(process.env.OWNER_WALLET_MYSQL === "1")("authenticates the owner, credi
     expect(held).toMatchObject({ status: "held", capFen: "105" });
     if (held.status !== "held") throw new Error("no_hold");
     const base = { original, holdRef: held.holdRef };
-    const start = await resolvePrepaidWindow(db, resolution, "start", { ...base, actionKey: "start:one",
-      evidenceRef: "dispatch:one", outcome: { kind: "start" } });
+    // Inspect only the lock modes. Never log statements, parameters or session data.
+    const inspected = new PrismaClient({ datasources: { db: { url: process.env.BILLING_MYSQL_DATABASE_URL } },
+      log: [{ emit: "event", level: "query" }] });
+    const locks = new Set<string>();
+    inspected.$on("query", ({ query }) => {
+      const lock = query.match(/FROM (BillingPrepaidWindow|BillingReservation)\b[\s\S]*FOR (SHARE|UPDATE)\s*$/);
+      if (lock) locks.add(lock[1] + ":" + lock[2]);
+    });
+    const start = await (async () => {
+      try {
+        const result = await resolvePrepaidWindow(inspected, resolution, "start", { ...base, actionKey: "start:one",
+          evidenceRef: "dispatch:one", outcome: { kind: "start" } });
+        expect(locks).toEqual(new Set(["BillingPrepaidWindow:SHARE", "BillingReservation:UPDATE"]));
+        locks.clear();
+        expect(await readOwnerWallet(inspected, session)).toMatchObject({ heldFen: "105" });
+        expect(locks).toEqual(new Set(["BillingPrepaidWindow:SHARE", "BillingReservation:SHARE"]));
+        return result;
+      } finally { await inspected.$disconnect(); }
+    })();
     if (start.status !== "recorded" || start.state !== "started") throw new Error("no_start");
     const startedAt = new Date(start.recordedAt), pricedAt = startedAt;
     const timing = { startedAt, pricedAt };

@@ -130,13 +130,14 @@ async function decide(tx: Tx, authority: WindowAuthority, action: "reserve" | "r
   const log = holdRef ? await events(tx, holdRef) : [];
   const started = log.find(e => e.kind === "started");
   if (holdRef && (!log.length || log[0].workspaceId !== workspaceId || log[0].operationRef !== operationRef ||
-      log.some(e => !["opened", "started", "priced"].includes(e.kind)))) return conflict;
+      log.some(e => !["opened", "started", "priced", "estimate"].includes(e.kind)))) return conflict;
   if (segment) {
     const { startedAt, pricedAt } = verified.data;
     if (!started || !startedAt || !pricedAt || startedAt < started.recordedAt || pricedAt < startedAt || pricedAt > at ||
         pricedAt >= new Date(started.details.priceThrough) || started.details.meter !== "minute" || billingPeriodKeys(startedAt).day !== started.dayKey) return denied("start_unverified");
-    const pin = log.find(e => e.kind === "priced")?.details;
-    if (pin && (pin.startedAt !== startedAt.toISOString() || pin.pricedAt !== pricedAt.toISOString())) return conflict;
+    // A covered usage estimate can be the first record of the actual start and price.
+    if (log.some(e => (e.kind === "priced" || e.kind === "estimate") &&
+        (e.details.startedAt !== startedAt.toISOString() || e.details.pricedAt !== pricedAt.toISOString()))) return conflict;
   }
   const day = started?.dayKey ?? today.day, periodKeys = { day, month: day.slice(0, 7) };
   if (!segment) {
@@ -171,7 +172,9 @@ async function decide(tx: Tx, authority: WindowAuthority, action: "reserve" | "r
   const cash = await amounts(tx, payerAccountId, day);
   if (!cash) return denied("credit_not_allowed");
   const cost = price.chargeFen;
-  const cumulative = history.reduce((sum, row) => sum + row.chargeFen, cost);
+  const covered = history.reduce((sum, row) => sum + row.chargeFen, zero);
+  if (log.some(e => e.kind === "estimate" && (e.grossFen > covered || e.companyFen !== zero || e.unresolvedFen !== zero))) return conflict;
+  const cumulative = covered + cost;
   const originalLimit = started ? BigInt(started.details.actionLimitFen) : actionLimitFen;
   const hard = cumulative > originalLimit || cumulative > actionLimitFen || cumulative > limits.perChargeLimitFen ||
     cost > limits.dailyLimitFen || cost > limits.monthlyLimitFen || buckets.some(b =>
@@ -202,7 +205,7 @@ async function decide(tx: Tx, authority: WindowAuthority, action: "reserve" | "r
      grantVersion,priceVersionId,dayKey,reservationId,refusalMask)
     VALUES (${workspaceId},${payerAccountId},${requestId},${operationRef},${streamRef},${segment},${requestHash},
       ${authorizationHash},${grantId},${grantVersion},${priceVersionId},${day},${reservationId},${mask})`;
-  if (holdRef && (mask || !log.some(e => e.kind === "priced"))) {
+  if (holdRef && (mask || !log.some(e => e.kind === "priced" || e.kind === "estimate"))) {
     await appendEvent(tx, { workspaceId, payerAccountId, operationRef, holdRef, kind: mask ? "refused" : "priced",
       actionKey: hash("price", requestHash), requestHash, evidenceRef: requestId, dayKey: day, ...emptyAllocation,
       details: { startedAt: verified.data.startedAt!.toISOString(), pricedAt: verified.data.pricedAt!.toISOString(),

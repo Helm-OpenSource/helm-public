@@ -607,9 +607,10 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
       expect(await effects({ ...row, payerId: payer.id })).toEqual(untouched);
     }, 30000);
 
-    it.each(["aggregate", "timing", "empty", "supplement", "message", "release", "round", "hard", "revoked"])(
+    it.each(["aggregate", "timing", "empty", "supplement", "message", "failed-count", "release", "round", "hard", "revoked"])(
       "consumer windows: resolves %s from independent original evidence", async scenario => {
-        const message = scenario === "message", shortage = ["empty", "supplement", "hard", "revoked"].includes(scenario);
+        const message = scenario === "message" || scenario === "failed-count";
+        const shortage = ["empty", "supplement", "hard", "revoked"].includes(scenario);
         const { ws, personalUser, payer, policy, client, token, approve, grant, active, priceVersionId, productCode, meter,
           limit, maker } = await consumerFixture(message ? "20" : "70");
         const submitted = await client.submit(token);
@@ -706,11 +707,31 @@ describe.skipIf(!url)("Alipay wallet top-up notify against MySQL", () => {
             expect(await prepaidWindow(left, fixedAuth, "reserve", request)).toMatchObject({ status: "held" });
           }
           await clock(240);
+          if (scenario === "failed-count") {
+            const provisional = make({ kind: "estimate", startedAt, pricedAt, quantityUsed: "1" });
+            expect(await resolvePrepaidWindow(left, authority, "observe", provisional)).toMatchObject({ code: "meter_invalid" });
+            expect(await readPrepaidWindow(right, authority, original)).toMatchObject({ state: "started", heldFen: "20" });
+            expect(await resolvePrepaidWindow(left, authority, "observe", make({ kind: "pending" }))).toMatchObject({ state: "pending" });
+            const failed = make({ kind: "release", reason: "failed" });
+            expect(await resolvePrepaidWindow(left, authority, "release", failed))
+              .toMatchObject({ state: "released", releasedFen: "20", heldFen: "0" });
+            expect(await a.billingCharge.count({ where: { payerAccountId: payer.id } })).toBe(0);
+            return;
+          }
+          if (scenario === "aggregate") {
+            const covered = make({ kind: "estimate", startedAt, pricedAt, quantityUsed: "1", totalMillis: "35000" });
+            expect(await resolvePrepaidWindow(left, authority, "observe", covered)).toMatchObject({ state: "estimate", heldFen: "105" });
+          }
           if (!message && scenario !== "round") {
             for (let segment = 1; segment <= (shortage ? 1 : 2); segment++) {
               const next = { ...first, requestId: "task:1:minute:" + segment, segment, holdRef: held.holdRef, quantityLimit: "1" };
               accepted.set(next.requestId, next);
               if (scenario === "aggregate" && segment === 1) {
+                const changed: WindowAuthority = { ...auth, verify: async (...args) => {
+                  const valid = await auth.verify(...args);
+                  return valid && { ...valid, pricedAt: new Date(+pricedAt + 1000) };
+                } };
+                expect(await prepaidWindow(left, changed, "renew", next)).toMatchObject({ code: "idempotency_conflict" });
                 await clock(3600);
                 const late: WindowAuthority = { ...auth, verify: async (...args) => {
                   const valid = await auth.verify(...args);

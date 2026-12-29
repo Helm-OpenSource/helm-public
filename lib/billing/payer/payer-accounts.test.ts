@@ -5,13 +5,14 @@ import { bindScope, createPayerAccount, resolvePayerForWorkspaceInTransaction, r
 function member(workspaceId: string, role = "OWNER", extra: Record<string, unknown> = {}) {
   return { workspaceId, userId: "actor", role, status: "ACTIVE", accessScope: null, workspaceStatus: "ACTIVE", ...extra };
 }
-function fake(options: { members?: Array<Record<string, unknown>>; payerRows?: Array<Record<string, unknown>>;
+function fake(options: { members?: Array<Record<string, unknown>>; payerRows?: Array<Record<string, unknown>>; personal?: string;
   resolveRows?: Array<Record<string, unknown>>; createError?: unknown } = {}) {
   const members = options.members ?? [member("ws-a"), member("ws-gov")];
   const client = {
-    $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+    $queryRaw: vi.fn(async (strings: TemplateStringsArray, id: string) => {
       const sql = strings.join("?");
       if (sql.includes("FROM Workspace w JOIN Membership")) return members;
+      if (sql.includes("FROM Workspace WHERE")) return [{ id, status: "ACTIVE", personalOwnerUserId: id === options.personal ? "actor" : null }];
       if (sql.includes("FROM PayerAccount")) return options.payerRows ?? [{ id: "payer-1", kind: "enterprise_contract",
         status: "active", version: 1, governingWorkspaceId: "ws-gov" }];
       return options.resolveRows ?? [];
@@ -40,6 +41,14 @@ const bind = { actorUserId: "actor", payerAccountId: "payer-1", expectedPayerVer
 const create = { actorUserId: "actor", workspaceId: "ws-gov", kind: "enterprise_contract" as const, contractSubjectRef: "subject-1" };
 
 describe("payer accounts", () => {
+  it.each(["ws-a", "ws-gov"])("keeps registered personal workspace %s out of enterprise billing with the wallet off", async personal => {
+    const { client, mock } = fake({ personal });
+    await expect(createPayerAccount(client, { ...create, workspaceId: personal })).rejects.toThrow("payer_binding_forbidden");
+    await expect(bindScope(client, bind)).rejects.toThrow("payer_binding_forbidden");
+    expect(mock.payerAccount.create).not.toHaveBeenCalled();
+    expect(mock.payerScopeBinding.create).not.toHaveBeenCalled();
+    expect(mock.$executeRaw).not.toHaveBeenCalled();
+  });
   it("creates an enterprise payer without choosing a billing mode, auditing in the same transaction", async () => {
     const { client, mock } = fake();
     const account = await createPayerAccount(client, create);

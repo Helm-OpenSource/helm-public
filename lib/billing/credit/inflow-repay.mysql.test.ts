@@ -461,8 +461,14 @@ describe.skipIf(!url)("inflow repayment against MySQL (C-REPAY)", () => {
     const [movement] = guards("20261226_rollback_billing_settlement_movement.sql");
     expect(movement.message).toContain("later billing migration is applied");
     expect(await fires(movement.condition)).toBe(1);
-    const [windows] = guards("20261228_rollback_billing_prepaid_windows.sql");
-    expect(await fires(windows.condition)).toBe(0);
+    // A different suite may already have opened a wallet. Check migration order independently of that data.
+    const [consumer, windows] = guards("20261228_rollback_billing_prepaid_windows.sql");
+    expect(consumer.message).toBe("rollback refused: consumer accounts exist");
+    expect(windows.message).toContain("later billing migration is applied");
+    expect(await fires(windows.condition)).toBe(1);
+    const [resolution] = guards("20261229_rollback_billing_prepaid_resolution.sql");
+    expect(resolution.message).toBe("rollback refused: later billing migration");
+    expect(await fires(resolution.condition)).toBe(0);
     expect(await fires(rows.condition)).toBe(1); // the cases above recorded repayments
   });
 
