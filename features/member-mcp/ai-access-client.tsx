@@ -1,6 +1,6 @@
 "use client";
 import { Modal } from "antd";
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
 import {
@@ -10,6 +10,7 @@ import { SHARED_CAPABILITY_LABELS, type CapabilityCatalogEntry } from "@/lib/mem
 import {
   OPERATOR_CLI_CLIENT_TYPE, memberMcpClientLabel as clientLabel, type MemberMcpClientType,
 } from "@/lib/member-mcp/client-types";
+import { CapabilityName, CapabilityNames, type CapabilityDisplays } from "./capability-name";
 
 type Connection = {
   id: string;
@@ -45,6 +46,8 @@ type Overview = {
   // Present only while the operator terminal channel and the workspace policy are on.
   businessAction: { capabilities: string[] } | null;
   capabilityCatalog?: { business: CapabilityCatalogEntry[]; shared: CapabilityCatalogEntry[] };
+  // Names and descriptions of every capability on this page, resolved for the viewer.
+  capabilityDisplays?: CapabilityDisplays;
   // Live operator terminal sessions: connection id to session end.
   businessSessions: Record<string, string>;
   ownBusinessSessionRefs?: Record<string, string>;
@@ -120,9 +123,9 @@ const INBOX_STATUS_LABELS: Record<string, string> = {
   rejected: "未能登记",
 };
 
-function scopeSummary(scopes: string[]) {
-  return scopes.map(scope => SCOPE_LABELS[scope] ?? scope).join("、");
-}
+const FIXED_DISPLAYS: CapabilityDisplays = Object.fromEntries(
+  Object.entries(SCOPE_LABELS).map(([id, label]) => [id, { label }]),
+);
 
 function time(value: string | null) {
   return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
@@ -226,7 +229,11 @@ export function AiAccessClient() {
   const requestOpen = business ? overview.businessAction !== null : overview.runtimeEnabled;
   const sessions = overview.businessSessions ?? {};
   const catalog = overview.capabilityCatalog;
-  const businessLabels = new Map(catalog?.business.map(({ id, label }) => [id, label]));
+  const displays: CapabilityDisplays = {
+    ...FIXED_DISPLAYS,
+    ...Object.fromEntries([...(catalog?.business ?? []), ...(catalog?.shared ?? [])].map(({ id, label }) => [id, { label }])),
+    ...overview.capabilityDisplays,
+  };
   const resetRequestScopes = () => {
     setSharedScopes(["identity.read"]);
     setBusinessScopes([]);
@@ -290,9 +297,9 @@ export function AiAccessClient() {
         <section aria-labelledby="own-capability-heading" className="space-y-3 border-b border-[color:var(--border)] pb-4">
           <h3 id="own-capability-heading" className="font-medium">本工作区可申请能力</h3>
           <p className="text-sm text-muted-foreground">状态仅反映本人的申请与批准记录。使用时仍需对应接入、凭据和业务权限。</p>
-          <CapabilityList title="共享业务（只读）" entries={catalog.shared} disabled={pending}
+          <CapabilityList title="共享业务（只读）" entries={catalog.shared} displays={displays} disabled={pending}
             onRequest={(id) => startRequest(SHARED_BUSINESS_READ_RESOURCE, id)} />
-          <CapabilityList title="业务操作终端" entries={catalog.business} disabled={pending}
+          <CapabilityList title="业务操作终端" entries={catalog.business} displays={displays} disabled={pending}
             onRequest={(id) => startRequest(BUSINESS_ACTION_RESOURCE, id)} />
         </section>
       )}
@@ -328,20 +335,20 @@ export function AiAccessClient() {
         <label className="text-sm">设备名称<Input ref={deviceNameInput} value={deviceLabel} onChange={event => setDeviceLabel(event.target.value)} placeholder="例如：办公室 MacBook" minLength={2} maxLength={80} required disabled={!requestOpen || pending} /></label>
         {business ? <fieldset className="space-y-1 text-sm" disabled={!requestOpen || pending}>
           <legend>申请能力（由他人审批，本人不能批准自己的申请）</legend>
-          {(overview.businessAction?.capabilities ?? []).map(capability => <label className="flex items-center gap-2" key={capability}>
-            <input type="checkbox" checked={businessScopes.includes(capability)} onChange={event => {
+          {(overview.businessAction?.capabilities ?? []).map(capability => <label className="flex items-start gap-2" key={capability}>
+            <input type="checkbox" className="mt-1" checked={businessScopes.includes(capability)} onChange={event => {
               const checked = event.target.checked;
               setBusinessScopes(previous => checked ? [...previous, capability] : previous.filter(value => value !== capability));
-            }} /><span>{businessLabels.get(capability) ?? capability}</span>
+            }} /><CapabilityName id={capability} labels={displays} />
           </label>)}
         </fieldset> : shared ? <fieldset className="space-y-1 text-sm" disabled={!overview.runtimeEnabled || pending || !sharedClients.length}>
           <legend>申请只读能力（不改变已有业务权限）</legend>
           {/* Only what this workspace offers now; a workspace-gated scope disappears when its policy entry is removed. */}
-          {(overview.capabilityCatalog?.shared ?? []).map(({ id: scope }) => <label className="flex items-center gap-2" key={scope}>
-            <input type="checkbox" checked={sharedScopes.includes(scope)} onChange={event => {
+          {(overview.capabilityCatalog?.shared ?? []).map(({ id: scope }) => <label className="flex items-start gap-2" key={scope}>
+            <input type="checkbox" className="mt-1" checked={sharedScopes.includes(scope)} onChange={event => {
               const checked = event.target.checked;
               setSharedScopes(previous => checked ? [...previous, scope] : previous.filter(value => value !== scope));
-            }} />{SCOPE_LABELS[scope]}
+            }} /><CapabilityName id={scope} labels={displays} />
           </label>)}
         </fieldset> : <>
         {overview.writeEnabled && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={includeWrite} onChange={event => setIncludeWrite(event.target.checked)} disabled={!overview.runtimeEnabled || pending} />同时申请写入（提交工作信号、现场报告与回应 CAIO 提问；信号与报告只作为待审阅的候选）</label>}
@@ -349,7 +356,7 @@ export function AiAccessClient() {
         </>}
         <Button type="submit" disabled={!requestOpen || pending || !requestClients.some(value => value === clientType) || (shared && !sharedScopes.length) || (business && !businessScopes.length)}>申请接入</Button>
       </form>
-      <ConnectionTable own rows={overview.mine} sessions={sessions} actions={row => <>
+      <ConnectionTable own rows={overview.mine} displays={displays} sessions={sessions} actions={row => <>
         {row.status === "approved" && row.resourceType === BUSINESS_ACTION_RESOURCE && (overview.businessAction
           ? <a className="text-sm underline" href="/operator-device">确认设备配对</a>
           : <span className="text-sm text-muted-foreground">已批准；暂不能配对</span>)}
@@ -379,7 +386,7 @@ export function AiAccessClient() {
 
     {overview.approvable.scope !== "none" && <section className="space-y-3">
       <h2 className="text-lg font-medium">审批{overview.approvable.scope === "group" ? "（本组同事）" : "（全体成员）"}</h2>
-      <ConnectionTable showMember rows={approvers} sessions={sessions} actions={row => <>
+      <ConnectionTable showMember rows={approvers} displays={displays} sessions={sessions} actions={row => <>
         {row.status === "requested" && row.resourceType === BUSINESS_ACTION_RESOURCE && row.userId === overview.viewerUserId
           ? <span className="text-sm text-muted-foreground">本人申请，须由他人审批</span>
           : row.status === "requested" && <>
@@ -444,9 +451,10 @@ const CAPABILITY_STATE_STYLES = {
   approved: "bg-[color:var(--status-success-bg)] text-[color:var(--status-success-text)] ring-[color:var(--status-success-border)]",
 } as const;
 
-function CapabilityList({ title, entries, disabled, onRequest }: {
+function CapabilityList({ title, entries, displays, disabled, onRequest }: {
   title: string;
   entries: CapabilityCatalogEntry[];
+  displays: CapabilityDisplays;
   disabled: boolean;
   onRequest: (id: string) => void;
 }) {
@@ -457,7 +465,7 @@ function CapabilityList({ title, entries, disabled, onRequest }: {
     <ul className="divide-y divide-[color:var(--border)]">
       {entries.map(({ id, label, state }) => (
         <li key={id} className="grid min-h-12 grid-cols-[minmax(0,1fr)_4.5rem_4rem] items-center gap-x-2 py-2 text-sm sm:grid-cols-[minmax(0,1fr)_7rem_6rem] sm:gap-x-3">
-          <span className={`min-w-0 [overflow-wrap:anywhere] ${state === "approved" ? "" : "text-muted-foreground"}`}>{label}</span>
+          <span className={`min-w-0 [overflow-wrap:anywhere] ${state === "approved" ? "" : "text-muted-foreground"}`}><CapabilityName id={id} labels={displays} /></span>
           <span className={`justify-self-start whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ring-1 ${CAPABILITY_STATE_STYLES[state]}`}>{CAPABILITY_STATE_LABELS[state]}</span>
           {state === "unapproved" && <Button type="button" size="sm" className="justify-self-start min-h-8" disabled={disabled}
             aria-label={`申请${label}`} onClick={() => onRequest(id)}>去申请</Button>}
@@ -469,8 +477,9 @@ function CapabilityList({ title, entries, disabled, onRequest }: {
 
 const CONNECTION_CELL = "px-3 py-2.5 [overflow-wrap:anywhere]";
 
-export function ConnectionTable({ rows, actions, showMember = false, sessions = {}, own = false }: {
+export function ConnectionTable({ rows, actions, displays, showMember = false, sessions = {}, own = false }: {
   rows: Connection[];
+  displays: CapabilityDisplays;
   actions: (row: Connection) => React.ReactNode;
   showMember?: boolean;
   sessions?: Record<string, string>;
@@ -494,7 +503,7 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
           <th scope="col" className="w-36 px-3 py-2 font-medium">操作</th>
         </tr>
       </thead>
-      <tbody className={own ? "block space-y-3 md:table-row-group md:space-y-0" : undefined}>{rows.map(row => <tr key={row.id} className={`border-t border-[color:var(--border)] align-top ${own ? "block py-2 md:table-row md:py-0" : ""}`}>
+      <tbody className={own ? "block space-y-3 md:table-row-group md:space-y-0" : undefined}>{rows.map(row => <Fragment key={row.id}><tr className={`border-t border-[color:var(--border)] align-top ${own ? "block py-2 md:table-row md:py-0" : ""}`}>
         {showMember && <td className={CONNECTION_CELL}>{row.memberName ?? row.memberEmail ?? "—"}
           {row.externalMemberScope && <div className="text-xs text-muted-foreground">外部成员 · {row.externalMemberScope}</div>}
         </td>}
@@ -505,7 +514,6 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
             连接引用 <code className="break-all">{row.id}</code>
           </div>}
           {sessions[row.id] && <div className="text-xs text-muted-foreground">终端会话至 {time(sessions[row.id] ?? null)}</div>}
-          <div className="text-xs text-muted-foreground">{scopeSummary(row.scopes)}</div>
         </td>
         <td className={ownCell}>{narrowLabel("状态")}{row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved" ? "已批准" : STATUS_LABELS[row.status ?? ""] ?? row.status ?? "未知"}
           {row.status === "approved" && <div className="text-xs text-muted-foreground">{row.resourceType === BUSINESS_ACTION_RESOURCE ? "批准有效至" : "领取截止"} {time(row.claimDeadlineAt)}</div>}</td>
@@ -513,7 +521,17 @@ export function ConnectionTable({ rows, actions, showMember = false, sessions = 
         <td className={ownCell}>{narrowLabel("到期")}{time(row.expiresAt)}</td>
         <td className={ownCell}>{narrowLabel("最近使用")}{time(row.lastUsedAt)}{row.lastClientName && <div className="text-xs text-muted-foreground">{row.lastClientName}</div>}</td>
         <td className={ownCell}><div className="flex flex-wrap items-center gap-2">{actions(row)}</div></td>
-      </tr>)}</tbody>
+      </tr>
+        {/* Its own full-width row: the names and descriptions do not fit the device column. */}
+        {row.scopes.length > 0 && <tr className={own ? "block md:table-row" : undefined}>
+          <td colSpan={showMember ? 8 : 7} className={`px-3 pb-3 ${own ? "block md:table-cell" : ""}`}>
+            <details open={row.status === "requested" || row.scopes.length <= 3}>
+              <summary className="cursor-pointer text-xs text-muted-foreground">能力（{row.scopes.length} 项）</summary>
+              <CapabilityNames ids={row.scopes} labels={displays} />
+            </details>
+          </td>
+        </tr>}
+      </Fragment>)}</tbody>
     </table>
   </div>;
 }

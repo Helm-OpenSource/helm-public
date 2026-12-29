@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { memberMcpClientLabel } from "@/lib/member-mcp/client-types";
+import { CapabilityNames, type CapabilityDisplays } from "./capability-name";
 
 type Pairing = {
   pairingId: string;
@@ -38,10 +39,11 @@ const messages: Record<string, string> = {
   rate_limited: "尝试次数过多。请按客户端提示稍后重试。",
 };
 
-export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, family = "shared" }: {
+export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, displays, family = "shared" }: {
   workspaceId: string;
   workspaceName: string;
   approved: { id: string; clientType: string; label: string }[];
+  displays: CapabilityDisplays;
   family?: keyof typeof FAMILIES;
 }) {
   const copy = FAMILIES[family];
@@ -106,7 +108,7 @@ export function AiDeviceConfirmClient({ workspaceId, workspaceName, approved, fa
           <dl className="space-y-1 rounded-md border p-3 text-sm">
             <dt className="font-medium">发起设备（客户端自报）</dt><dd>{pair.deviceLabel} · {memberMcpClientLabel(pair.clientType)}</dd>
             <dt className="font-medium">发起时间</dt><dd><time dateTime={pair.requestedAt}>{new Date(pair.requestedAt).toLocaleString("zh-CN")}</time></dd>
-            <dt className="font-medium">获批范围</dt><dd>{pair.scopes.join("、")}{pair.destinationPolicyRef ? ` · ${pair.destinationPolicyRef}` : ""}</dd>
+            <dt className="font-medium">获批范围</dt><dd><CapabilityNames ids={pair.scopes} labels={displays} />{pair.destinationPolicyRef && <span className="block text-xs text-muted-foreground">用途策略：{pair.destinationPolicyRef}</span>}</dd>
           </dl>
           {family === "business" && <p role="alert" className="rounded-md border-2 border-destructive p-3 font-semibold text-destructive">
             配对码是手动输入的，确认后该终端可以执行业务操作。只有你自己刚在自己的终端上发起时才继续；别人发给你的，请点“不授权”。

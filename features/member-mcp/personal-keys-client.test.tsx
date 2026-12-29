@@ -23,7 +23,7 @@ it("lists prefixes only and revokes only after an explicit confirmation", async 
   vi.stubGlobal("fetch", fetch);
   const container = document.createElement("div");
   document.body.append(container);
-  await act(async () => { createRoot(container).render(<PersonalKeysClient />); });
+  await act(async () => { createRoot(container).render(<PersonalKeysClient displays={{ "identity.read": { label: "查看接入身份" }, "principal.read": { label: "查询本金" } }} />); });
   expect(container.textContent).toContain("hpk_AbCdEfGh…");
   const revoke = [...container.querySelectorAll("button")].find((button) => button.textContent === "吊销")!;
   await act(async () => { revoke.click(); });
@@ -39,7 +39,7 @@ it("offers only the scopes a key may carry, so nothing listed is refused on gene
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(wider), { status: 200 })));
   const container = document.createElement("div");
   document.body.append(container);
-  await act(async () => { createRoot(container).render(<PersonalKeysClient />); });
+  await act(async () => { createRoot(container).render(<PersonalKeysClient displays={{ "identity.read": { label: "查看接入身份" }, "principal.read": { label: "查询本金" } }} />); });
   const select = container.querySelector("select")!;
   await act(async () => {
     select.value = "source-fixture";
