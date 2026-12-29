@@ -1,6 +1,8 @@
 import { notFound } from "next/navigation";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { readUnifiedLoginConfig } from "@/lib/ai-device/unified-contract";
+import { describeCapabilities } from "@/lib/member-mcp/capability-names";
+import { listMyMemberAgentConnections } from "@/lib/member-mcp/connection-service";
 import { UnifiedConfirmClient } from "@/features/member-mcp/unified-confirm-client";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +16,10 @@ export default async function UnifiedDeviceVerificationPage({ searchParams }: { 
   const session = await getCurrentWorkspaceSession();
   const { code } = await searchParams;
   const linkCode = typeof code === "string" && /^[A-Za-z0-9-]{1,32}$/.test(code) ? code : "";
+  // The pairing lookup answers with IDs only; it can name no scope beyond the member's own connections.
+  const connections = await listMyMemberAgentConnections(session.workspace.id, session.user.id);
+  const displays = await describeCapabilities(session.membership, session.workspace, connections.flatMap(row => row.scopes));
   return <section className="mx-auto max-w-xl p-6">
-    <UnifiedConfirmClient workspaceId={session.workspace.id} workspaceName={session.workspace.name} linkCode={linkCode} />
+    <UnifiedConfirmClient workspaceId={session.workspace.id} workspaceName={session.workspace.name} displays={displays} linkCode={linkCode} />
   </section>;
 }

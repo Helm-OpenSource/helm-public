@@ -17,6 +17,7 @@ import { readAiDeviceConfig } from "@/lib/ai-device/device-contract";
 import { getCurrentWorkspaceSession } from "@/lib/auth/session";
 import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { db } from "@/lib/db";
+import { describeCapabilities } from "@/lib/member-mcp/capability-names";
 import { listMemberResponsesNeedingHuman } from "@/lib/member-mcp/needs-human";
 import {
   MemberAgentConnectionError,
@@ -102,11 +103,15 @@ export async function GET() {
     ? [...mine, ...approvable.connections]
       .filter((row) => row.resourceType === BUSINESS_ACTION_RESOURCE && row.status === "approved").map((row) => row.id)
     : [];
-  const [businessSessions, ownBusinessSessionRefs, ownBusinessSessionReceipts] = await Promise.all([
+  const [businessSessions, ownBusinessSessionRefs, ownBusinessSessionReceipts, capabilityDisplays] = await Promise.all([
     readLiveBusinessSessions(businessIds, now),
     actor.membershipActive && ownSessionWebsiteOrigin()
       ? listOwnBusinessSessionRefs(workspace, membership, user, now) : Promise.resolve({}),
     actor.membershipActive ? listOwnBusinessSessionReceipts(workspace.id, actor.userId) : Promise.resolve([]),
+    describeCapabilities(membership, workspace, [
+      ...(businessPolicy?.capabilities ?? []), ...capabilityCatalog.shared.map((entry) => entry.id),
+      ...[...mine, ...approvable.connections].flatMap((row) => row.scopes),
+    ]),
   ]);
   return Response.json(
     {
@@ -115,6 +120,7 @@ export async function GET() {
       writeEnabled: flags.writeEnabled,
       sharedApprovedClients,
       capabilityCatalog,
+      capabilityDisplays,
       sharedDevicePairingAvailable: flags.enabled && readAiDeviceConfig() !== null,
       endpointPath: MEMBER_MCP_ENDPOINT_PATH,
       viewerUserId: actor.userId,

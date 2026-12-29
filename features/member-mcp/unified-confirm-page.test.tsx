@@ -7,7 +7,11 @@ import nextConfig from "@/next.config";
 const state = vi.hoisted(() => ({ enabled: true }));
 vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("NEXT_NOT_FOUND"); } }));
 vi.mock("@/lib/auth/session", () => ({
-  getCurrentWorkspaceSession: async () => ({ workspace: { id: "work", name: "Fixture workspace" }, user: { id: "member" } }),
+  getCurrentWorkspaceSession: async () => ({ workspace: { id: "work", name: "Fixture workspace", status: "ACTIVE" }, user: { id: "member" },
+    membership: { id: "membership", workspaceId: "work", userId: "member", role: "MEMBER", status: "ACTIVE", accessScope: null } }),
+}));
+vi.mock("@/lib/member-mcp/connection-service", () => ({
+  listMyMemberAgentConnections: async () => [{ id: "shared-1", scopes: ["identity.read", "fixture.unnamed.read"] }],
 }));
 vi.mock("@/lib/ai-device/unified-contract", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai-device/unified-contract")>()),
@@ -43,12 +47,13 @@ async function render(answers: Array<{ status: number; body: unknown }>, linkCod
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  await act(async () => root.render(<UnifiedConfirmClient workspaceId="work" workspaceName="Fixture workspace" linkCode={linkCode} />));
+  await act(async () => root.render(<UnifiedConfirmClient workspaceId="work" workspaceName="Fixture workspace" linkCode={linkCode}
+    displays={{ "identity.read": { label: "查看接入身份" }, "fixture.record.read": { label: "查看示例记录", description: "不修改数据。" } }} />));
   const button = (label: string) => [...container.querySelectorAll("button")].find((b) => b.textContent?.startsWith(label))!;
   const click = async (label: string) => { await act(async () => button(label).click()); await settle(); };
   // Picks the radio whose label shows this scope.
   const choose = async (scope: string) => {
-    const radio = [...container.querySelectorAll("label")].find((label) => label.textContent?.startsWith(scope))!.querySelector("input")!;
+    const radio = [...container.querySelectorAll("label")].find((label) => label.querySelector("code")?.textContent === scope)!.querySelector("input")!;
     await act(async () => radio.click());
   };
   const bodies = () => fetch.mock.calls.map((call) => JSON.parse(String((call as unknown as [string, RequestInit])[1].body)));
@@ -80,7 +85,8 @@ describe("unified terminal sign-in confirmation page", () => {
       expect(isValidElement(page.props.children)).toBe(true);
       return page.props.children.props;
     };
-    expect(await props("ABCD-EFGH")).toEqual({ workspaceId: "work", workspaceName: "Fixture workspace", linkCode: "ABCD-EFGH" });
+    expect(await props("ABCD-EFGH")).toEqual({ workspaceId: "work", workspaceName: "Fixture workspace", linkCode: "ABCD-EFGH",
+      displays: { "identity.read": { label: "查看接入身份" } } });
     expect((await props("<script>")).linkCode).toBe("");
     expect((await props(["A", "B"])).linkCode).toBe("");
     expect((await props(undefined)).linkCode).toBe("");
@@ -94,8 +100,8 @@ describe("unified terminal sign-in confirmation page", () => {
     expect(view.digits()!.value).toBe("");
     expect(text).toContain("只读访问");
     expect(text).toContain("业务操作");
-    expect(text).toContain("identity.read");
-    expect(text).toContain("fixture.record.read");
+    expect(text).toContain("查看接入身份 identity.read");
+    expect(text).toContain("查看示例记录 fixture.record.read不修改数据。");
     // Business access may write: it starts unbound, and only the shared-read choice is made.
     const skips = [...view.container.querySelectorAll("label")].filter((label) => label.textContent === "这次不绑定");
     expect(skips[1]!.querySelector("input")!.checked).toBe(true);

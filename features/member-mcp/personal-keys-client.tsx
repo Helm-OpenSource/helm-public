@@ -3,7 +3,7 @@ import { Modal } from "antd";
 import { useCallback, useEffect, useState, useTransition } from "react";
 import { Button } from "@/components/ui/antd-action-button";
 import { Input } from "@/components/ui/input";
-import { SHARED_CAPABILITY_LABELS } from "@/lib/member-mcp/capability-catalog";
+import { CapabilityName, CapabilityNames, type CapabilityDisplays } from "./capability-name";
 import { memberMcpClientLabel, type MemberMcpClientType } from "@/lib/member-mcp/client-types";
 import { isPersonalKeyScope } from "@/lib/ai-device/personal-key-scopes";
 
@@ -25,7 +25,6 @@ const ERROR_LABELS: Record<string, string> = {
   rate_limited: "尝试过于频繁，请稍后再试。",
   state_conflict: "状态已变化，请刷新后重试。",
 };
-const scopeLabel = (scope: string) => SHARED_CAPABILITY_LABELS[scope as keyof typeof SHARED_CAPABILITY_LABELS] ?? scope;
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN") : "—";
 
 async function post<T>(body: unknown): Promise<T> {
@@ -37,7 +36,7 @@ async function post<T>(body: unknown): Promise<T> {
   return data as T;
 }
 
-export function PersonalKeysClient() {
+export function PersonalKeysClient({ displays }: { displays: CapabilityDisplays }) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [message, setMessage] = useState("");
   const [shown, setShown] = useState<{ key: string; prefix: string } | null>(null);
@@ -97,7 +96,7 @@ export function PersonalKeysClient() {
       <thead><tr><th className="text-left">名称</th><th className="text-left">前缀</th><th className="text-left">范围</th>
         <th className="text-left">状态</th><th className="text-left">到期</th><th className="text-left">最后使用</th><th /></tr></thead>
       <tbody>{listing.keys.map((key) => <tr key={key.id}>
-        <td>{key.label}</td><td><code>{key.prefix}…</code></td><td>{key.scopes.map(scopeLabel).join("、")}</td>
+        <td>{key.label}</td><td><code>{key.prefix}…</code></td><td><CapabilityNames ids={key.scopes} labels={displays} /></td>
         <td>{STATE_LABELS[key.state]}</td><td>{time(key.expiresAt)}</td><td>{time(key.lastUsedAt)}</td>
         <td>{key.state !== "revoked" && <Button size="sm" variant="outline" disabled={pending} onClick={() => setRevoking(key)}>吊销</Button>}</td>
       </tr>)}</tbody>
@@ -123,9 +122,9 @@ export function PersonalKeysClient() {
             {row.deviceLabel}（{memberMcpClientLabel(row.clientType as MemberMcpClientType)}）</option>)}
         </select>
       </label>
-      {source && <fieldset className="text-sm"><legend>范围（只读）</legend>{source.scopes.filter(isPersonalKeyScope).map((scope) => <label key={scope} className="mr-3">
-        <input type="checkbox" checked={form.scopeIds.includes(scope)} onChange={(event) => setForm({ ...form,
-          scopeIds: event.target.checked ? [...form.scopeIds, scope] : form.scopeIds.filter((id) => id !== scope) })} /> {scopeLabel(scope)}
+      {source && <fieldset className="text-sm"><legend>范围（只读）</legend>{source.scopes.filter(isPersonalKeyScope).map((scope) => <label key={scope} className="flex items-start gap-2">
+        <input type="checkbox" className="mt-1" checked={form.scopeIds.includes(scope)} onChange={(event) => setForm({ ...form,
+          scopeIds: event.target.checked ? [...form.scopeIds, scope] : form.scopeIds.filter((id) => id !== scope) })} /><CapabilityName id={scope} labels={displays} />
       </label>)}</fieldset>}
       <label className="block text-sm">名称<Input value={form.label} maxLength={80} onChange={(event) => setForm({ ...form, label: event.target.value })} /></label>
       <label className="block text-sm">有效天数（1–90）<Input type="number" min={1} max={90} value={form.ttlDays}

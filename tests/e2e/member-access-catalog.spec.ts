@@ -142,19 +142,20 @@ test("members see their own workspace capabilities and explicitly request unappr
   await expect(row("查询承诺状态")).toContainText("未授权");
   await expect(row("更改承诺状态")).toContainText("未授权");
   await expect(row("解决阻碍")).toHaveCount(0);
-  await expect(catalog).not.toContainText(/platform\.(blocker|commitment)\.(status-read|change-status|resolve)/);
+  await expect(row("查询阻碍状态").locator("code")).toHaveText("platform.blocker.status-read");
+  await expect(catalog).not.toContainText("platform.blocker.resolve");
   await expect(row("查看阻碍")).toContainText("已批准");
   await expect(row("查看承诺")).toContainText("未授权");
   await expect(row("查看会话采集")).toContainText("未授权");
   await expect(row("查看模型调用日志")).toContainText("未授权");
   await expect(row("查看接入身份")).toContainText("已批准");
   await expect(row("查询本金")).toContainText("审批中");
-  await expect(row("查询本金").getByText("查询本金")).toHaveClass(/text-muted-foreground/);
+  await expect(row("查询本金").locator("> span").first()).toHaveClass(/text-muted-foreground/);
   await expect(row("查询本金").getByText("审批中")).toHaveCSS("background-color", "rgb(254, 243, 199)");
   await expect(row("查询本金").getByRole("button")).toHaveCount(0);
   await expect(row("查询案件跟进")).toContainText("未授权");
   await expect(row("查看管理报告")).toContainText("未授权");
-  await expect(row("查看模型调用日志").getByText("查看模型调用日志")).toHaveClass(/text-muted-foreground/);
+  await expect(row("查看模型调用日志").locator("> span").first()).toHaveClass(/text-muted-foreground/);
   await expectNoPageOverflow();
   const records = page.getByRole("region", { name: "本人接入记录" });
   await expect(records).toHaveCSS("overflow-x", "auto");
@@ -211,11 +212,11 @@ test("members see their own workspace capabilities and explicitly request unappr
   await expect(page.getByLabel("接入用途")).toHaveValue("business_action");
   await expect(page.getByRole("checkbox", { name: "查看模型调用日志" })).toBeChecked();
   for (const label of ["查询阻碍状态", "更改阻碍状态", "查询承诺状态", "更改承诺状态"]) {
-    const capability = page.getByRole("checkbox", { name: label, exact: true });
+    const capability = page.getByRole("checkbox", { name: label });
     await expect(capability).toBeVisible();
     await expect(capability).not.toBeChecked();
   }
-  await expect(page.getByRole("checkbox", { name: "解决阻碍", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "解决阻碍" })).toHaveCount(0);
   await expect(page.getByPlaceholder("例如：办公室 MacBook")).toBeFocused();
   expect(requests).toEqual([]);
   await expect(row("查看模型调用日志")).toContainText("未授权");
@@ -236,7 +237,8 @@ test("members see their own workspace capabilities and explicitly request unappr
   await expect(row("查询承诺状态")).toContainText("未授权");
   await expect(row("更改承诺状态")).toContainText("未授权");
   await expect(row("解决阻碍")).toHaveCount(0);
-  await expect(catalog).not.toContainText(/platform\.(blocker|commitment)\.(status-read|change-status|resolve)/);
+  await expect(row("查询阻碍状态").locator("code")).toHaveText("platform.blocker.status-read");
+  await expect(catalog).not.toContainText("platform.blocker.resolve");
   await expect(row("查看阻碍")).toContainText("已批准");
   await expectNoPageOverflow();
   const recordsTable = records.getByRole("table");
