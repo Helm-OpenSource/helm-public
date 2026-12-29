@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { sha256 } from "../expert-capability/hashing";
 import type { OperatingSignalFlowEvent } from "../operating-signal-flow/contract";
 import type {
   OperatingSignalSourceClass,
@@ -250,6 +251,22 @@ describe("fuseOperatingSignals", () => {
     expect(reasons.raw).toBe("raw_blocked");
     expect(reasons.pii).toBe("raw_or_private_content");
     expect(reasons["unsafe-ev"]).toBe("unsafe_evidence_ref");
+  });
+
+  it.each(["relation", "context"])("excludes phone-shaped %s IDs in evidence refs", (prefix) => {
+    const ref = sha256("synthetic-id-795").replace("sha256:", `${prefix}:`);
+    const result = fuseOperatingSignals(
+      input([
+        signal({ signalKey: "ok" }),
+        signal({ signalKey: "unsafe", evidenceRefs: [ref] }),
+      ]),
+    );
+
+    expect(result.admittedSignalKeys).toEqual(["ok"]);
+    expect(result.excludedSignalKeys).toEqual([
+      { signalKey: "unsafe", reason: "raw_or_private_content" },
+    ]);
+    expect(result.judgement?.evidenceRefs).toEqual(["crm-row-17"]);
   });
 
   it("hard-fails an improvement-use fusion when any input signal is raw/private/unsafe", () => {
