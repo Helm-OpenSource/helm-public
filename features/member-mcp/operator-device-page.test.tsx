@@ -7,7 +7,8 @@ import nextConfig from "@/next.config";
 const state = vi.hoisted(() => ({ enabled: true }));
 vi.mock("next/navigation", () => ({ notFound: () => { throw new Error("NEXT_NOT_FOUND"); } }));
 vi.mock("@/lib/auth/session", () => ({
-  getCurrentWorkspaceSession: async () => ({ workspace: { id: "work", name: "Fixture workspace" }, user: { id: "member" } }),
+  getCurrentWorkspaceSession: async () => ({ workspace: { id: "work", name: "Fixture workspace", status: "ACTIVE" }, user: { id: "member" },
+    membership: { id: "membership", workspaceId: "work", userId: "member", role: "MEMBER", status: "ACTIVE", accessScope: null } }),
 }));
 vi.mock("@/lib/ai-device/business-action-contract", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai-device/business-action-contract")>()),
@@ -15,9 +16,10 @@ vi.mock("@/lib/ai-device/business-action-contract", async (importOriginal) => ({
 }));
 vi.mock("@/lib/member-mcp/connection-service", () => ({
   listMyMemberAgentConnections: async () => [
-    { id: "business-approved", resourceType: "business_action", status: "approved", clientType: "operator_cli", deviceLabel: "Terminal" },
-    { id: "business-requested", resourceType: "business_action", status: "requested", clientType: "operator_cli", deviceLabel: "Pending" },
-    { id: "shared-approved", resourceType: "shared_business_read", status: "approved", clientType: "codex", deviceLabel: "AI client" },
+    { id: "business-approved", resourceType: "business_action", status: "approved", clientType: "operator_cli", deviceLabel: "Terminal",
+      scopes: ["platform.blocker.list", "fixture.unnamed.read"] },
+    { id: "business-requested", resourceType: "business_action", status: "requested", clientType: "operator_cli", deviceLabel: "Pending", scopes: ["platform.commitment.list"] },
+    { id: "shared-approved", resourceType: "shared_business_read", status: "approved", clientType: "codex", deviceLabel: "AI client", scopes: ["identity.read"] },
   ],
 }));
 import OperatorDevicePage from "@/app/(workspace)/operator-device/page";
@@ -27,6 +29,8 @@ afterEach(() => {
   state.enabled = true;
   vi.unstubAllGlobals();
 });
+
+const displays = { "fixture.read": { label: "查看示例", description: "不修改数据。" } };
 
 describe("operator terminal verification page", () => {
   it("is not found while the business channel is off", async () => {
@@ -41,6 +45,7 @@ describe("operator terminal verification page", () => {
     expect(client.props).toEqual({
       family: "business", workspaceId: "work", workspaceName: "Fixture workspace",
       approved: [{ id: "business-approved", clientType: "operator_cli", label: "Terminal" }],
+      displays: { "platform.blocker.list": { label: "查看阻碍" } },
     });
   });
 
@@ -58,10 +63,10 @@ describe("operator terminal verification page", () => {
     document.body.append(container);
     const root = createRoot(container);
     const options = () => [...container.querySelectorAll("option")].map((option) => option.textContent);
-    await act(async () => root.render(<AiDeviceConfirmClient family="business" workspaceId="work" workspaceName="Fixture workspace"
+    await act(async () => root.render(<AiDeviceConfirmClient family="business" workspaceId="work" workspaceName="Fixture workspace" displays={displays}
       approved={[{ id: "business-approved", clientType: "operator_cli", label: "Terminal" }]} />));
     expect(options()).toEqual(["请选择", "Terminal · 业务操作终端"]);
-    await act(async () => root.render(<AiDeviceConfirmClient workspaceId="work" workspaceName="Fixture workspace"
+    await act(async () => root.render(<AiDeviceConfirmClient workspaceId="work" workspaceName="Fixture workspace" displays={displays}
       approved={[{ id: "shared-approved", clientType: "codex", label: "AI client" }]} />));
     expect(options()).toEqual(["请选择", "AI client · Codex（ChatGPT）（境外）"]);
     await act(async () => root.unmount());
@@ -74,7 +79,7 @@ describe("operator terminal verification page", () => {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
-    await act(async () => root.render(<AiDeviceConfirmClient family="business" workspaceId="work" workspaceName="Fixture workspace"
+    await act(async () => root.render(<AiDeviceConfirmClient family="business" workspaceId="work" workspaceName="Fixture workspace" displays={displays}
       approved={[{ id: "business-approved", clientType: "operator_cli", label: "Terminal" }]} />));
     const setValue = (element: HTMLInputElement | HTMLSelectElement, value: string) => {
       const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -109,7 +114,7 @@ describe("operator terminal verification page", () => {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
-    await act(async () => root.render(<AiDeviceConfirmClient family={family} workspaceId="work" workspaceName="Fixture workspace"
+    await act(async () => root.render(<AiDeviceConfirmClient family={family} workspaceId="work" workspaceName="Fixture workspace" displays={displays}
       approved={[{ id, clientType, label: "Terminal" }]} />));
     const setValue = (element: HTMLInputElement | HTMLSelectElement, value: string) => {
       const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -124,6 +129,7 @@ describe("operator terminal verification page", () => {
     await act(async () => { container.querySelector("form")!.requestSubmit(); });
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(fetch).toHaveBeenCalledWith(endpoint, expect.objectContaining({ method: "POST" }));
+    expect(container.querySelector("dl")!.textContent).toContain("查看示例 fixture.read不修改数据。");
     const password = container.querySelector('input[type="password"]')!;
     expect(password).not.toBeNull();
     const alerts = [...container.querySelectorAll('[role="alert"]')];

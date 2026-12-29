@@ -36,6 +36,7 @@ function overview(businessOn: boolean) {
 async function render(businessOn: boolean, data: ReturnType<typeof overview> & {
   ownBusinessSessionRefs?: Record<string, string>;
   ownBusinessSessionReceipts?: Array<{ receiptRef: string; endedAt: string }>;
+  capabilityDisplays?: Record<string, { label: string; description?: string }>;
 } = overview(businessOn)) {
   const fetch = vi.fn(async (_url: string, init?: RequestInit) => new Response(
     JSON.stringify(init?.method === "POST" ? {} : data), { status: 200 },
@@ -70,9 +71,32 @@ describe("member connection settings", () => {
     const view = await render(true, data);
     const approval = [...view.approvals.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("external-terminal"));
     expect(approval?.cells[0]?.querySelector("div")?.textContent).toBe("外部成员 · fixture-surface");
-    expect(approval?.textContent).toContain("fixture.record.read");
+    expect(approval?.nextElementSibling?.textContent).toContain("未登记说明 fixture.record.read");
     expect(view.names("external-terminal")).toEqual(["批准", "驳回"]);
     await view.done();
+  });
+
+  it("names every capability in the request form and both connection tables, and says so when a name is missing", async () => {
+    const data = { ...overview(true), capabilityDisplays: {
+      "fixture.record.read": { label: "查看示例记录", description: "查看本人的示例记录，不修改数据。" },
+    } };
+    data.mine[0]!.scopes = ["fixture.record.read", "fixture.unnamed.read"];
+    const view = await render(true, data);
+    try {
+      const named = "查看示例记录 fixture.record.read查看本人的示例记录，不修改数据。";
+      const mine = view.container.querySelector('[aria-label="本人接入记录"]')!;
+      expect(mine.querySelector("details")?.open).toBe(true);
+      expect(mine.textContent).toContain(named + "未登记说明 fixture.unnamed.read");
+      expect(view.approvals.textContent).toContain(named);
+      const form = view.container.querySelector("form")!;
+      await act(async () => setValue(form.querySelector("select")!, "business_action"));
+      expect([...form.querySelectorAll("fieldset label")].map((label) => label.textContent))
+        .toEqual([named, "未登记说明 fixture.record-change.submit"]);
+      expect([...form.querySelectorAll("fieldset code")].map((code) => code.textContent))
+        .toEqual(["fixture.record.read", "fixture.record-change.submit"]);
+    } finally {
+      await view.done();
+    }
   });
 
   it("never offers a member a decision on their own business request, and leaves other decisions as they were", async () => {
@@ -148,15 +172,15 @@ describe("member connection settings", () => {
       expect(scope("查看管理报告").checked).toBe(true);
 
       await switchPurpose("business_action");
-      await act(async () => scope("fixture.record.read").click());
-      expect(scope("fixture.record.read").checked).toBe(true);
+      await act(async () => scope("未登记说明 fixture.record.read").click());
+      expect(scope("未登记说明 fixture.record.read").checked).toBe(true);
 
       await switchPurpose("shared_business_read");
       expect(scope("查看管理报告").checked).toBe(false);
       expect(scope("查看接入身份").checked).toBe(true);
 
       await switchPurpose("business_action");
-      expect(scope("fixture.record.read").checked).toBe(false);
+      expect(scope("未登记说明 fixture.record.read").checked).toBe(false);
 
       await switchPurpose("member_collaboration");
       expect(scope("同时申请写入").checked).toBe(false);
@@ -174,7 +198,7 @@ describe("member connection settings", () => {
       const [purpose, client] = [...form.querySelectorAll("select")];
       const device = form.querySelector<HTMLInputElement>('input[placeholder="例如：办公室 MacBook"]')!;
       const scope = (label: string) => [...form.querySelectorAll("fieldset label")]
-        .find((element) => element.textContent === label)!
+        .find((element) => element.textContent?.startsWith(`${label} `))!
         .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
 
       await act(async () => setValue(purpose, "shared_business_read"));
@@ -224,7 +248,7 @@ describe("member connection settings", () => {
     try {
       const form = view.container.querySelector("form")!;
       await act(async () => setValue(form.querySelector("select")!, "shared_business_read"));
-      const offered = [...form.querySelectorAll("fieldset label")].map((label) => label.textContent);
+      const offered = [...form.querySelectorAll("fieldset label")].map((label) => label.querySelector("span > span")?.textContent);
       expect(offered).toEqual(["查看接入身份", "查询本金", "查询案件跟进", "查看管理报告", "查询线路外呼提交量", "查看运营告警", "查看案件材料状态", "查看通话记录列表（不含录音和催记正文）", "查看经营漏斗汇总",
         "查看外呼覆盖率账", "查询案件派单原因", "查看派单计划", "查看派单队列", "查看派单健康状态"]);
       expect(offered).not.toContain("查询租户案件快照");
@@ -239,7 +263,7 @@ describe("member connection settings", () => {
     const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
     await act(async () => setValue(purpose, "business_action"));
     await act(async () => setValue(form.querySelector('input[placeholder="例如：办公室 MacBook"]')!, "Fixture laptop"));
-    const box = () => [...form.querySelectorAll("label")].find((label) => label.textContent === "fixture.record.read")!
+    const box = () => [...form.querySelectorAll("label")].find((label) => label.textContent === "未登记说明 fixture.record.read")!
       .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     await act(async () => { box().click(); });
     expect(box().checked).toBe(true);

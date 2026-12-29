@@ -5,6 +5,8 @@ import { getCurrentBusinessActionConfirmationSessionOrNull } from "@/lib/auth/se
 import { readBusinessActionConfig } from "@/lib/ai-device/business-action-contract";
 import { BusinessActionConfirmationError, readBusinessActionConfirmationForWebsite } from "@/lib/ai-device/business-action-confirmation";
 import { isBusinessActionConfirmationRef } from "@/lib/ai-device/business-action-confirmation-paths";
+import { CapabilityName } from "@/features/member-mcp/capability-name";
+import { describeCapabilityForUser } from "@/lib/member-mcp/capability-names";
 import { BusinessActionConfirmationActions } from "@/features/member-mcp/business-action-confirmation-actions";
 import { resolveRequestUiLocale } from "@/lib/i18n/request-locale.server";
 
@@ -12,15 +14,15 @@ export const dynamic = "force-dynamic";
 export const metadata = { title: "确认终端操作 | Review terminal action", robots: { index: false, follow: false }, referrer: "no-referrer" };
 
 const verbs = {
-  accept: ["Accept", "接受"], approve: ["Approve", "批准"], reject: ["Reject", "驳回"],
-  issue: ["Issue", "签发"], submit: ["Submit", "提交"], update: ["Update", "更新"], revoke: ["Revoke", "撤销"],
+  accept: "Accept", approve: "Approve", reject: "Reject", issue: "Issue", submit: "Submit", update: "Update", revoke: "Revoke",
 } as const;
 
-function capabilityName(id: string, english: boolean) {
+// Registered names are Chinese only, so the English page keeps a wording derived from the ID and shows the ID after it.
+function englishCapabilityName(id: string) {
   const parts = id.split(".");
   const action = parts.at(-1) as keyof typeof verbs;
   if (!Object.hasOwn(verbs, action)) return parts.join(" · ").replaceAll("-", " ");
-  return `${verbs[action][english ? 0 : 1]} ${parts.slice(0, -1).join(" · ").replaceAll("-", " ")}`;
+  return `${verbs[action]} ${parts.slice(0, -1).join(" · ").replaceAll("-", " ")}`;
 }
 
 // Use the application root layout. The workspace shell can realign the
@@ -37,6 +39,7 @@ export default async function BusinessActionConfirmationPage({ params }: { param
   });
   const locale = await resolveRequestUiLocale();
   const english = locale === "en-US";
+  const display = english ? undefined : await describeCapabilityForUser(session.workspaceId, session.userId, ticket.capability);
   const time = new Intl.DateTimeFormat(locale, {
     dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
   });
@@ -51,7 +54,9 @@ export default async function BusinessActionConfirmationPage({ params }: { param
       <dl className="grid grid-cols-1 gap-x-4 gap-y-4 text-sm sm:grid-cols-2">
         <div className="space-y-1 sm:col-span-2">
           <dt className="text-muted-foreground">{english ? "Action" : "操作能力"}</dt>
-          <dd className="break-words font-medium">{capabilityName(ticket.capability, english)}</dd>
+          <dd className="break-words font-medium">{english
+            ? <>{englishCapabilityName(ticket.capability)} <code className="text-xs font-normal text-muted-foreground">{ticket.capability}</code></>
+            : <CapabilityName id={ticket.capability} labels={display ? { [ticket.capability]: display } : {}} />}</dd>
         </div>
         <div className="space-y-1 rounded-md bg-muted p-3 sm:col-span-2">
           <dt className="text-muted-foreground">{english ? "Request summary" : "操作摘要"}</dt>

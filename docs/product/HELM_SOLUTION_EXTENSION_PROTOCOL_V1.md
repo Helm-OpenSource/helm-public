@@ -430,3 +430,5 @@ Seat device approval offers audience options only from the registered `seatDevic
 服务端 Pack 可通过 `loginWorkspaceLabels` 为登录选择页提供主标题和可选说明。Core 只传入当前用户和通过部署筛选的成员工作区 ID，并保留原工作区 ID、角色及邀请状态。 提供方可以为同一组织的选项提供相同的非空 organizationKey。登录页将这些选项归入同一个组织入口，展开后可分别选择原工作区。组内未提供可选说明的工作区显示原工作区名称。未提供组织标识的选项单独展示，同名组织也按各自的标识展示。提供方可通过 organizationDetail 提供区分同名组织的展示文本，Core 只在组织名称重复时展示该文本。提供方应按用户和工作区重新核对关联关系。未注册、缺少映射、读取失败或等待超过 1.5 秒时，选择页显示工作区原名。
 
 同组所有选项显式提供 `organizationEntry` 时，登录页优先进入已激活的 `primary`，否则进入排序第一的已激活 `unit`。仅有邀请时保留逐项确认。登录后账号菜单保留全部身份和说明。已激活成员可附带 `switchTarget: { label, path }`，仅用于切换时的菜单文案和站内回跳，仍经过标准登录回跳校验和目标页面鉴权。
+
+服务端 Pack 可通过 `businessCapabilityLabels` 按工作区登记能力名称，并通过可选的 `businessCapabilityDescriptions`（`{ id, description }`，每条一句，最多 300 字符）补充说明。接入申请、接入记录、审批和配对确认页显示名称、能力 ID 和说明；没有登记名称时显示“未登记说明”和能力 ID。说明只是显示文字，不提供能力、不补名称，也不授予权限。早于该字段的 Core 会忽略它，因此同一个 Pack 可以同时用于新旧版本；不要把 `description` 写进 `businessCapabilityLabels` 的条目，该条目只接受 `id` 和 `label`。

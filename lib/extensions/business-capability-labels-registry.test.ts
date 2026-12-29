@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetPackRegistryForTest,
+  getRegisteredBusinessCapabilityDescription,
   readRegisteredBusinessCapabilityLabel,
   registerPackContributions,
   type BusinessCapabilityLabelContribution,
@@ -94,5 +95,42 @@ describe("business capability label registration", () => {
     });
     expect(await readLabel(scope, secondWorkspace)).toBe("改写示例");
     expect(await readLabel(scope)).toBe(label);
+  });
+});
+
+describe("business capability description registration", () => {
+  const description = "查看示例记录的数量，不修改数据。";
+
+  it("is optional, stores nothing when invalid, and never supplies a missing name", async () => {
+    registerPackContributions("fixture-names-only", { businessCapabilityLabels: [makeContribution()] });
+    expect(getRegisteredBusinessCapabilityDescription(scope)).toBeUndefined();
+    for (const invalid of [{ id: "not an id", description }, { id: scope, description: " " }, { id: scope, description: "a\nb" },
+      { id: scope, description: "长".repeat(301) }, { id: scope, description, label }]) {
+      expect(() => registerPackContributions("fixture-invalid", {
+        businessCapabilityDescriptions: [{ id: "fixture.other.read", description }, invalid],
+      })).toThrow("Invalid business capability description contribution");
+    }
+    expect(getRegisteredBusinessCapabilityDescription("fixture.other.read")).toBeUndefined();
+    registerPackContributions("fixture-descriptions", { businessCapabilityDescriptions: [{ id: "fixture.other.read", description }] });
+    expect(getRegisteredBusinessCapabilityDescription("fixture.other.read")).toBe(description);
+    expect(await readLabel("fixture.other.read")).toBeUndefined();
+  });
+
+  it("refuses a second description of one capability and keeps the first", () => {
+    registerPackContributions("fixture-first", { businessCapabilityDescriptions: [{ id: scope, description }] });
+    expect(() => registerPackContributions("fixture-second", { businessCapabilityDescriptions: [{ id: scope, description: "另一句。" }] }))
+      .toThrow("Conflicting business capability description contribution");
+    expect(getRegisteredBusinessCapabilityDescription(scope)).toBe(description);
+  });
+
+  it("initializes on a registry created before descriptions existed", async () => {
+    registerPackContributions("fixture-existing", { businessCapabilityLabels: [makeContribution()] });
+    const existing = Reflect.get(globalThis, "__helm_pack_registry_store__");
+    expect(Reflect.deleteProperty(existing, "businessCapabilityDescriptions")).toBe(true);
+    vi.resetModules();
+    const reloaded = await import("./registry-contract");
+    expect(reloaded.getRegisteredBusinessCapabilityDescription(scope)).toBeUndefined();
+    reloaded.registerPackContributions("fixture-new", { businessCapabilityDescriptions: [{ id: scope, description }] });
+    expect(reloaded.getRegisteredBusinessCapabilityDescription(scope)).toBe(description);
   });
 });
