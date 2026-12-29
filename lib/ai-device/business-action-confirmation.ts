@@ -1,5 +1,7 @@
 import "server-only";
 
+import { AsyncLocalStorage } from "node:async_hooks";
+import { z } from "zod";
 import { Prisma, type BusinessActionConfirmation } from "@prisma/client";
 import { allowsMemberAction, isMemberWriteScope } from "@/lib/auth/member-action-policy";
 import { insertAuditLog } from "@/lib/audit";
@@ -12,7 +14,7 @@ import {
 } from "@/lib/seat-device/store-authorize";
 import { getRegisteredExternalMemberSurface } from "@/lib/extensions/registry-contract";
 import { OPERATOR_CLI_CLIENT_TYPE } from "@/lib/member-mcp/client-types";
-import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, businessSessionEnd, readBusinessActionConfig } from "./business-action-contract";
+import { ACTION_APPROVED, BUSINESS_ACTION_RESOURCE, businessSessionEnd, isCapabilityId, readBusinessActionConfig } from "./business-action-contract";
 import { businessActionStandingColumns, classifyBusinessActionAccessToken, readBusinessActionStanding } from "./business-action-device";
 import { aiDeviceNow } from "./device-clock";
 import { digestAiDeviceSecret } from "./device-contract";
@@ -140,8 +142,8 @@ export type ContactBlockReviewWebsiteHooks = Readonly<{
   ) => Promise<void>;
 }>;
 type WebsiteQualificationRow = Pick<BusinessActionConfirmation,
-  "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest" | "connectionId"> &
-  Partial<Pick<BusinessActionConfirmation, "expiresAt" | "status">>;
+  "id" | "userId" | "workspaceId" | "route" | "capability" | "reauth" | "inputDigest" | "connectionId" | "grantId"> &
+  Partial<Pick<BusinessActionConfirmation, "expiresAt" | "status" | "operationKeyDigest">>;
 
 type InternalSurface = {
   [internalSurface]: InternalFamily;
@@ -150,7 +152,96 @@ type InternalSurface = {
     tx: Prisma.TransactionClient, proof: VerifiedWebsiteConfirmationProof, inputDigest: string, deadlines: ContactReviewDeadlines,
   ) => Promise<void>;
 };
-type Surface = ConfirmationSurface | InternalSurface;
+
+export type TicketHost = Readonly<{
+  surface: string;
+  route: string;
+  capability: string;
+  qualify?: (
+    tx: Prisma.TransactionClient,
+    ticket: Omit<WebsiteQualificationTicket, "matchesIntent"> & { view: string; connectionId: string; grantId: string },
+  ) => Promise<ConfirmationIntent | null>;
+}>;
+
+const ticketHost = new AsyncLocalStorage<TicketHost>();
+const dedicated = Symbol("dedicated-ticket");
+type TicketSurface = {
+  [dedicated]: TicketHost;
+  websiteQualification?: InternalSurface["websiteQualification"];
+};
+type Surface = ConfirmationSurface | InternalSurface | TicketSurface;
+
+function isDedicated(surface?: Surface): surface is TicketSurface {
+  return !!surface && dedicated in surface;
+}
+
+// Only trusted server composition supplies a target. No route is registered by default.
+function ticketTarget(host: TicketHost) {
+  const target = Object.freeze({ ...host });
+  if (typeof target.surface !== "string" || !/^[a-z][a-z0-9_]{0,63}$/u.test(target.surface) ||
+      typeof target.route !== "string" || !target.route || target.route.length > 191 ||
+      typeof target.capability !== "string" || !isCapabilityId(target.capability)) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  requireSurface(target);
+  return target;
+}
+
+export function withTicketHost<T>(host: TicketHost, work: () => T): T {
+  return ticketHost.run(ticketTarget(host), work);
+}
+
+// The colon is outside the grant grammar. Older readers cannot authorize the stored value.
+function storedTicketCapability(host: TicketHost) {
+  return `ticket:${host.surface}:${host.capability}`;
+}
+
+type StoredTicketTarget = Pick<BusinessActionConfirmation, "route" | "capability">;
+
+function matchesStoredTarget(host: TicketHost, row: StoredTicketTarget | null | undefined) {
+  return row?.route === host.route && row.capability === storedTicketCapability(host);
+}
+
+/** Bind once per admitted operation in each process. The adapter can pass these functions by value. */
+export function bindTicketHost(host: TicketHost) {
+  const target = ticketTarget(host);
+  return Object.freeze({
+    prepareTicket: (...args: Parameters<typeof prepareTicket>) => ticketHost.run(target, prepareTicket, ...args),
+    decideTicket: (...args: Parameters<typeof decideTicket>) => ticketHost.run(target, decideTicket, ...args),
+    consumeBusinessActionConfirmation: (tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent) =>
+      ticketHost.run(target, consumeBusinessActionConfirmation, tx, actor, ref, intent),
+    cancelBusinessActionConfirmation: (tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string) =>
+      ticketHost.run(target, cancelBusinessActionConfirmation, tx, actor, ref),
+    matchesTicketTarget: (row: StoredTicketTarget | null | undefined) => matchesStoredTarget(target, row),
+  });
+}
+
+const ticketIdentity = z.object({
+  userId: z.string().min(1), workspaceId: z.string().min(1),
+});
+const ticketActor = ticketIdentity.extend({ connectionId: z.string().min(1) });
+const ticketWebsite = ticketIdentity.extend({ authSessionId: z.string().min(1) }).strict();
+const ticketRef = z.string().regex(/^c[a-z0-9]{24}$/u);
+const ticketDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+const ticketIntent = z.strictObject({
+  operationKey: z.uuidv4(),
+  approval: z.union([
+    z.strictObject({ kind: z.literal("presence") }),
+    z.strictObject({ kind: z.literal("dual_approval"), requesterUserId: z.string().min(1).max(128) }),
+  ]),
+  reauth: z.literal(true),
+  body: z.strictObject({ command: ticketDigest, terms: ticketDigest }),
+});
+
+function ticketTerminalSurface(actor: ConfirmationActor): TicketSurface | undefined {
+  const host = ticketHost.getStore();
+  if (!host) return;
+  if (!ticketActor.safeParse(actor).success || actor.route !== host.route || actor.capability !== host.capability) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return { [dedicated]: host };
+}
+
 type PrepareOptions = {
   lock: "pending_tickets";
   onCreated?: (tx: Prisma.TransactionClient, confirmationRef: string) => Promise<void>;
@@ -174,6 +265,7 @@ function isInternal(surface?: Surface): surface is InternalSurface {
 }
 
 function requireSurface(subject: Pick<ConfirmationActor, "route" | "capability">, surface?: Surface) {
+  if (subject.capability.startsWith("ticket:")) throw new BusinessActionConfirmationError("not_found");
   const qcKey = subject.route === QC_DRAW_ROUTE || subject.capability === QC_DRAW_SCOPE;
   const rosterKey = subject.route === SEAT_ROSTER_CONFIRMATION_TARGET.route || subject.capability === SEAT_ROSTER_CONFIRMATION_TARGET.capability;
   const renewal = CASE_TERM_RENEWAL_CONFIRMATION_TARGET;
@@ -370,7 +462,8 @@ function bindIntent(actor: Pick<ConfirmationActor, "userId">, intent: Confirmati
 
 function terminalGrant(actor: ConfirmationActor, surface: Surface | undefined, row?: Pick<BusinessActionConfirmation, "grantId" | "route" | "capability">) {
   if (!surface) return { grantId: row?.grantId };
-  if (actor.externalScope !== (isInternal(surface) ? null : surface.externalMemberSurface) || !actor.grantId || !actor.accessDigest
+  const expectedScope = isInternal(surface) || isDedicated(surface) ? null : surface.externalMemberSurface;
+  if (actor.externalScope !== expectedScope || !actor.grantId || !actor.accessDigest
     || (row && (row.grantId !== actor.grantId || row.route !== actor.route || row.capability !== actor.capability))) {
     throw new BusinessActionConfirmationError("not_found");
   }
@@ -382,7 +475,8 @@ async function connectionStanding(
   surface?: Surface, { grantId, accessDigest }: { grantId?: string; accessDigest?: string } = {},
 ) {
   const config = readBusinessActionConfig();
-  if (!config || (surface && !isInternal(surface) && !surface.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
+  const external = surface && !isInternal(surface) && !isDedicated(surface) ? surface : undefined;
+  if (!config || (external && !external.externalMemberSurface)) throw new BusinessActionConfirmationError("not_found");
   if (isInternal(surface)) await requireInternalStanding(tx, actor, surface[internalSurface]);
   if (isMemberWriteScope(actor.capability)) {
     const member = await tx.membership.findUnique({
@@ -395,7 +489,7 @@ async function connectionStanding(
     where: { id: actor.connectionId, userId: actor.userId, workspaceId: actor.workspaceId },
     select: { ...businessActionStandingColumns, version: true, deviceLabel: true },
   });
-  const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, surface && !isInternal(surface) ? surface.externalMemberSurface : undefined);
+  const standing = connection && await readBusinessActionStanding(tx, connection, config.audience, now, external?.externalMemberSurface);
   const grant = standing && await tx.aiDeviceGrant.findUnique({
     where: { connectionId: actor.connectionId },
     select: { id: true, connectionVersion: true, audience: true, revokedAt: true, expiresAt: true, issuedAt: true, lastRefreshAt: true,
@@ -423,9 +517,10 @@ async function authorizedTime(tx: Prisma.TransactionClient, expiresAt: Date) {
   return now;
 }
 
-async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CONSUMED") {
+async function audit(tx: Prisma.TransactionClient, row: Pick<BusinessActionConfirmation, "id" | "workspaceId" | "userId" | "capability" | "connectionId" | "inputDigest">, action: "PREPARED" | "CONFIRMED" | "REJECTED" | "CANCELLED" | "CONSUMED") {
+  const terminal = action === "PREPARED" || action === "CANCELLED" || action === "CONSUMED";
   await insertAuditLog({
-    workspaceId: row.workspaceId, userId: row.userId, actor: action === "PREPARED" || action === "CONSUMED" ? "Operator terminal" : "Website member",
+    workspaceId: row.workspaceId, userId: row.userId, actor: terminal ? "Operator terminal" : "Website member",
     actorType: "USER", actionType: `BUSINESS_ACTION_CONFIRMATION_${action}`, targetType: "BusinessActionConfirmation",
     targetId: row.id, summary: `Business action confirmation ${action.toLowerCase()}`,
     payload: {
@@ -443,6 +538,19 @@ export function prepareBusinessActionConfirmation(
   options?: PrepareOptions,
 ) {
   return prepareConfirmation(tx, actor, intent, summary, surface, options);
+}
+
+/** The host has already locked and authorized the business operation on this transaction. */
+export async function prepareTicket(
+  tx: Prisma.TransactionClient, actor: ConfirmationActor, intent: ConfirmationIntent, options: Pick<PrepareOptions, "lock">,
+) {
+  const surface = ticketTerminalSurface(actor);
+  const parsed = ticketIntent.safeParse(intent);
+  if (!surface || !parsed.success || options?.lock !== "pending_tickets" || !Object.hasOwn(options, "lock") || Reflect.ownKeys(options).length !== 1) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  const result = await prepareConfirmation(tx, actor, parsed.data, "Review on the dedicated page.", surface, { lock: "pending_tickets" });
+  return { ...result, surface: surface[dedicated].surface };
 }
 
 export async function prepareQcDrawConfirmation(
@@ -573,6 +681,7 @@ async function prepareConfirmation(
   bind?: (row: Pick<BusinessActionConfirmation, "id" | "inputDigest" | "expiresAt">, created: boolean) => Promise<void>,
 ) {
   requireSurface(actor, surface);
+  const capability = isDedicated(surface) ? storedTicketCapability(surface[dedicated]) : actor.capability;
   const inputDigest = bindIntent(actor, intent);
   const operationKeyDigest = digestAiDeviceSecret(intent.operationKey);
   if (options?.lock === "pending_tickets") {
@@ -596,7 +705,7 @@ async function prepareConfirmation(
     : await tx.businessActionConfirmation.findUnique({ where });
   if (existing) {
     if (existing.connectionId !== actor.connectionId || existing.grantId !== grantId) throw new BusinessActionConfirmationError("not_found");
-    if (existing.inputDigest !== inputDigest || existing.capability !== actor.capability || existing.route !== actor.route) {
+    if (existing.inputDigest !== inputDigest || existing.capability !== capability || existing.route !== actor.route) {
       throw new BusinessActionConfirmationError("idempotency_conflict");
     }
     await bind?.(existing, false);
@@ -616,7 +725,7 @@ async function prepareConfirmation(
   const writeTime = await authorizedTime(tx, authorizationExpiresAt);
   const data = {
     userId: actor.userId, workspaceId: actor.workspaceId, connectionId: actor.connectionId,
-    capability: actor.capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
+    capability, route: actor.route, operationKeyDigest, inputDigest, grantId, summary,
     reauth: intent.reauth, status: "pending",
     createdAt: writeTime, expiresAt: new Date(writeTime.getTime() + PENDING_MS),
   };
@@ -627,7 +736,7 @@ async function prepareConfirmation(
     : await tx.businessActionConfirmation.create({ data });
   await options?.onCreated?.(tx, row.id);
   await bind?.(row, true);
-  await audit(tx, row, "PREPARED");
+  await audit(tx, isDedicated(surface) ? { ...row, capability: actor.capability } : row, "PREPARED");
   // Roll back both rows if the create or audit write waited past authorization.
   return receipt(row, await authorizedTime(tx, authorizationExpiresAt));
 }
@@ -640,12 +749,14 @@ const hostedWebsiteTicketSelect = {
 type WebsiteTicket = Prisma.BusinessActionConfirmationGetPayload<{ select: typeof hostedWebsiteTicketSelect }>;
 type TicketSubject = Pick<ConfirmationActor, "userId" | "workspaceId"> & { connectionId?: string };
 
-function findTicket(tx: Prisma.TransactionClient, subject: TicketSubject, ref: string, lock: boolean): Promise<BusinessActionConfirmation>;
+function findTicket(tx: Prisma.TransactionClient, subject: TicketSubject, ref: string, lock: boolean, surface?: Surface): Promise<BusinessActionConfirmation>;
 function findTicket(tx: Prisma.TransactionClient, subject: TicketSubject, ref: string, lock: boolean, hosted: true): Promise<WebsiteTicket>;
 async function findTicket(
-  tx: Prisma.TransactionClient, subject: TicketSubject, ref: string, lock: boolean, hosted?: true,
+  tx: Prisma.TransactionClient, subject: TicketSubject, ref: string, lock: boolean, mode?: true | Surface,
 ) {
   const { userId, workspaceId, connectionId } = subject;
+  const target = mode !== true && isDedicated(mode) ? mode[dedicated] : undefined;
+  if (target && !ticketRef.safeParse(ref).success) throw new BusinessActionConfirmationError("not_found");
   if (lock) {
     // Take the row lock before sampling the clock for a decision. A SQL UPDATE
     // that waits for a lock otherwise keeps its pre-wait UTC_TIMESTAMP().
@@ -654,10 +765,17 @@ async function findTicket(
       WHERE id = ${ref} AND userId = ${userId} AND workspaceId = ${workspaceId} ${connection} FOR UPDATE`;
   }
   const where = { id: ref, userId, workspaceId, connectionId };
-  const row = hosted
+  const row = mode === true
     ? await tx.businessActionConfirmation.findFirst({ where, select: hostedWebsiteTicketSelect })
     : await tx.businessActionConfirmation.findFirst({ where });
   if (!row) throw new BusinessActionConfirmationError("not_found");
+  if (target) {
+    if (!row.reauth || !matchesStoredTarget(target, row)) {
+      throw new BusinessActionConfirmationError("not_found");
+    }
+    return { ...row, capability: target.capability };
+  }
+  if (row.capability.startsWith("ticket:")) throw new BusinessActionConfirmationError("not_found");
   return row;
 }
 
@@ -704,18 +822,15 @@ async function requireWebsiteQualification(
     confirmationRef: row.id, authSessionId: website.authSessionId, userId: row.userId, workspaceId: row.workspaceId, route: row.route,
     capability: row.capability, reauth: row.reauth, matchesIntent: intent => bindIntent(row, intent) === row.inputDigest,
   };
-  const qualified = isInternal(surface)
+  const qualified = isInternal(surface) || isDedicated(surface)
     ? await surface.websiteQualification(tx, ticket, row)
     : await surface.websiteQualification!(tx, ticket);
   if (qualified !== true) throw new BusinessActionConfirmationError("not_found");
 }
 
-type WebsiteTicketBinding = Pick<BusinessActionConfirmation,
-  "id" | "userId" | "workspaceId" | "inputDigest" | "route" | "capability" | "reauth" | "connectionId" | "grantId"> &
-  Partial<Pick<BusinessActionConfirmation, "status" | "expiresAt">>;
-
-function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: WebsiteTicketBinding) {
+function requireSameWebsiteTicket(initial: WebsiteQualificationRow, current: WebsiteQualificationRow, surface?: Surface) {
   if (initial.id !== current.id || initial.userId !== current.userId || initial.workspaceId !== current.workspaceId ||
+      (isDedicated(surface) && initial.operationKeyDigest !== current.operationKeyDigest) ||
       initial.inputDigest !== current.inputDigest || initial.route !== current.route ||
       initial.capability !== current.capability || initial.reauth !== current.reauth ||
       initial.connectionId !== current.connectionId || initial.grantId !== current.grantId ||
@@ -727,9 +842,9 @@ function requireSameWebsiteTicket(initial: WebsiteTicketBinding, current: Websit
 
 async function loadWebsiteTicket(website: WebsiteSession, ref: string, surface?: Surface) {
   const read = (tx: Prisma.TransactionClient, initial?: WebsiteTicket) =>
-    rereadWebsiteTicket(tx, website, surface, () => findTicket(tx, website, ref, false), initial);
+    rereadWebsiteTicket(tx, website, surface, () => findTicket(tx, website, ref, false, surface), initial);
   if (!surface?.websiteQualification) return read(db);
-  const initial = await findTicket(db, website, ref, false);
+  const initial = await findTicket(db, website, ref, false, surface);
   requireSurface(initial, surface);
   return runWithWriteConflictRetry(() => db.$transaction(tx => read(tx, initial), TX));
 }
@@ -745,7 +860,7 @@ async function rereadWebsiteTicket<T extends WebsiteTicket>(
   }
   const row = await find();
   requireSurface(row, surface);
-  if (initial) requireSameWebsiteTicket(initial, row);
+  if (initial) requireSameWebsiteTicket(initial, row, surface);
   const now = await aiDeviceNow(tx);
   await loadWebsiteSession(tx, website, now);
   const { deviceLabel } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
@@ -1004,6 +1119,31 @@ export async function decideBusinessActionConfirmation(website: WebsiteSession, 
   return decideWebsiteConfirmation(website, ref, decision, surface);
 }
 
+const ticketDecision = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("confirm"), password: z.string().min(1).max(256) }),
+  z.strictObject({ kind: z.literal("reject") }),
+]);
+
+/** The host verifies the session-bound view and rebuilds the current intent under its business locks. */
+export async function decideTicket(website: WebsiteSession, ref: string, decision: Decision, view: string) {
+  const host = ticketHost.getStore();
+  const qualify = host?.qualify;
+  const parsed = ticketDecision.safeParse(decision);
+  const session = ticketWebsite.safeParse(website);
+  if (!host || typeof qualify !== "function" || !session.success || !parsed.success || !ticketDigest.safeParse(view).success) {
+    throw new BusinessActionConfirmationError("not_found");
+  }
+  return decideWebsiteConfirmation(session.data, ref, parsed.data, {
+    [dedicated]: host,
+    async websiteQualification(tx, { matchesIntent, ...ticket }, row) {
+      const intent = ticketIntent.safeParse(await qualify(tx, {
+        ...ticket, view, connectionId: row.connectionId, grantId: row.grantId,
+      }));
+      return intent.success && digestAiDeviceSecret(intent.data.operationKey) === row.operationKeyDigest && matchesIntent(intent.data);
+    },
+  });
+}
+
 export async function decideQcDrawConfirmationForWebsite(
   website: WebsiteSession, ref: string, decision: Decision, qualify: QcDrawConfirmationQualification,
 ) {
@@ -1092,9 +1232,9 @@ async function decideWebsiteConfirmation(
       await loadWebsiteSession(tx, website, await aiDeviceNow(tx));
       await requireWebsiteQualification(tx, website, preview, surface);
     }
-    const row = await (host ? findTicket(tx, website, ref, true, true) : findTicket(tx, website, ref, true));
+    const row = await (host ? findTicket(tx, website, ref, true, true) : findTicket(tx, website, ref, true, surface));
     requireSurface(row, surface);
-    if (surface?.websiteQualification) requireSameWebsiteTicket(preview, row);
+    if (surface?.websiteQualification) requireSameWebsiteTicket(preview, row, surface);
     const now = await aiDeviceNow(tx);
     const session = await loadWebsiteSession(tx, website, now);
     const { passwordSetAt, authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, { grantId: row.grantId });
@@ -1163,14 +1303,16 @@ async function verifyWebsitePassword(website: WebsiteSession, decision: Decision
 export async function cancelBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, surface?: ConfirmationSurface,
 ) {
-  requireSurface(actor, surface);
-  const row = await findTicket(tx, actor, ref, true);
-  requireSurface(row, surface);
+  const target = surface ?? ticketTerminalSurface(actor);
+  requireSurface(actor, target);
+  const row = await findTicket(tx, actor, ref, true, target);
+  requireSurface(row, target);
   requireTicketAction(row, actor);
   const now = await aiDeviceNow(tx);
-  const { authorizationExpiresAt } = await connectionStanding(tx, row, now, surface, terminalGrant(actor, surface, row));
+  const { authorizationExpiresAt } = await connectionStanding(tx, row, now, target, terminalGrant(actor, target, row));
   requireState(row, "pending", now);
-  const deadline = surface ? Prisma.sql`AND ${authorizationExpiresAt} > UTC_TIMESTAMP(3)` : Prisma.empty;
+  const deadline = target ? Prisma.sql`AND ${authorizationExpiresAt} > UTC_TIMESTAMP(3)` : Prisma.empty;
+  if (isDedicated(target)) await audit(tx, row, "CANCELLED");
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'cancelled'
     WHERE id = ${ref} AND status = 'pending' AND expiresAt > UTC_TIMESTAMP(3) ${deadline}`);
   return { ...receipt(row, now), state: "cancelled" as const };
@@ -1183,7 +1325,7 @@ export function consumeBusinessActionConfirmation(
   tx: Prisma.TransactionClient, actor: ConfirmationActor, ref: string, intent: ConfirmationIntent, surface?: ConfirmationSurface,
   options?: { beforeConsume: BeforeConsume },
 ) {
-  return consumeConfirmation(tx, actor, ref, intent, surface, options?.beforeConsume);
+  return consumeConfirmation(tx, actor, ref, intent, surface ?? ticketTerminalSurface(actor), options?.beforeConsume);
 }
 
 /** Consume one roster ticket after host validation, inside the caller's Serializable business transaction. */
@@ -1506,8 +1648,11 @@ async function lockConsumptionTicket(
       ...await findTicket(tx, actor, ref, true, true),
       ...await tx.businessActionConfirmation.findUniqueOrThrow({ where: { id: ref }, select: consumptionProofSelect }),
     }
-    : await findTicket(tx, actor, ref, true);
+    : await findTicket(tx, actor, ref, true, surface);
   requireSurface(row, surface);
+  if (isDedicated(surface) && !ticketIntent.safeParse(intent).success) {
+    throw new BusinessActionConfirmationError("binding_mismatch");
+  }
   // Protected owner actions check standing before returning a binding mismatch.
   const originalDeadline = isInternal(surface) && surface[internalSurface] !== "call_quality_draw"
     ? await consumptionDeadline(tx, row, actor, surface)
@@ -1546,6 +1691,7 @@ async function consumeConfirmation(
     if (bindIntent(actor, intent) !== inputDigest) throw new BusinessActionConfirmationError("binding_mismatch");
     deadline = await consumptionDeadline(tx, row, actor, surface);
   }
+  if (isDedicated(surface)) await audit(tx, row, "CONSUMED");
   requireOne(await tx.$executeRaw`UPDATE BusinessActionConfirmation SET status = 'consumed'
     WHERE id = ${ref} AND status = 'confirmed' AND expiresAt > UTC_TIMESTAMP(3) AND ${deadline} > UTC_TIMESTAMP(3)`);
   return { confirmationRef: row.id, confirmedAt: row.confirmedAt!.toISOString(), method: "website" as const };
