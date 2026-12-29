@@ -111,12 +111,16 @@ test("admin sees refusal on click and resets selected member", async ({ page, co
   await page.goto("/settings?tab=permissions");
   await ownerRow.getByRole("button", { name: "Edit member", exact: true }).click();
   const ownerEditor = page.getByRole("dialog", { name: "Edit member · Synthetic OWNER" });
+  // The two dialogs focus after their enter transitions. Late focus can close an open Select.
+  await expect(ownerEditor).toBeFocused();
   await ownerEditor.getByRole("button", { name: "Transfer ownership", exact: true }).click();
   const transfer = page.getByRole("dialog", { name: "Transfer ownership", exact: true });
+  await expect(transfer).toBeFocused();
   const confirm = transfer.getByRole("button", { name: "Confirm transfer", exact: true });
   await expect(confirm).toBeDisabled();
   await transfer.getByRole("combobox", { name: "New owner" }).click();
   await page.getByText(`Synthetic updated · ${target.user.email}`, { exact: true }).click();
+  await expect(confirm).toBeEnabled();
   await confirm.click();
   await expect(transfer).toHaveCount(0);
   await expect(ownerEditor).toHaveCount(0);
