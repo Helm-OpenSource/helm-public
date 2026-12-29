@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { memberMcpClientLabel } from "@/lib/member-mcp/client-types";
+import { CapabilityNames, type CapabilityDisplays } from "./capability-name";
 
 type Candidate = { connectionId: string; scopes: string[]; destinationPolicyRef?: string; oneClick: boolean };
 type Pairing = {
@@ -45,9 +46,10 @@ function loopbackReceipt(value: unknown): value is string {
 // two digits the member must read off the terminal. A code carried in the
 // address is never put in the field: the server first checks that its terminal
 // registered a loopback address, and otherwise the member types the code.
-export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: initialLinkCode = "" }: {
+export function UnifiedConfirmClient({ workspaceId, workspaceName, displays, linkCode: initialLinkCode = "" }: {
   workspaceId: string;
   workspaceName: string;
+  displays: CapabilityDisplays;
   linkCode?: string;
 }) {
   const [userCode, setUserCode] = useState("");
@@ -158,7 +160,7 @@ export function UnifiedConfirmClient({ workspaceId, workspaceName, linkCode: ini
       <p className="text-sm text-muted-foreground">{note}</p>
       {rows.map(row => <label key={row.connectionId} className="flex items-start gap-2 text-sm">
         <input type="radio" name={title} checked={value === row.connectionId} onChange={() => set(row.connectionId)} />
-        <span>{row.scopes.join("、")}{row.destinationPolicyRef ? ` · ${row.destinationPolicyRef}` : ""}</span>
+        <span className="min-w-0"><CapabilityNames ids={row.scopes} labels={displays} />{row.destinationPolicyRef && <span className="block text-xs text-muted-foreground">用途策略：{row.destinationPolicyRef}</span>}</span>
       </label>)}
       <label className="flex items-center gap-2 text-sm">
         <input type="radio" name={title} checked={value === ""} onChange={() => set("")} />这次不绑定
