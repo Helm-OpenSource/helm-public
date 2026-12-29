@@ -123,6 +123,7 @@ export type SettingsClientProps = {
       joinedAt: Date;
       title: string | null;
       loginIdentifier?: string;
+      accessScope?: string | null;
       groupTag: string | null;
       goalTitle: string | null;
       goalDescription: string | null;

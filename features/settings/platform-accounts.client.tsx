@@ -36,6 +36,10 @@ export function PlatformAccounts({english}:{english:boolean}){
     show(undefined);
     set({...q,page:1,...patch});
   }
+  function resetFilters(){
+    show(undefined);
+    set({...initial,deleted:q.deleted});
+  }
   function close(){proof("");open(undefined);error(false);}
   async function submit(){
     if(!dialog||busy)return;
@@ -90,7 +94,7 @@ export function PlatformAccounts({english}:{english:boolean}){
         options={Object.entries(roles).map(([value,label])=>({value,label}))} onChange={role=>update({role})}/>
       <Select allowClear style={{width:145}} placeholder={t("成员状态","Member status")} value={q.status}
         options={Object.entries(states).map(([value,label])=>({value,label}))} onChange={status=>update({status})}/>
-      <Button onClick={()=>update({...initial,deleted:q.deleted})}>{t("重置","Clear")}</Button>
+      <Button onClick={resetFilters}>{t("重置","Clear")}</Button>
     </Space>
     {data===null?<Alert type="error" title={t("无法读取，请刷新并检查平台权限","Unavailable. Refresh and check permissions.")} action={<Button onClick={()=>update({})}>{t("重试","Retry")}</Button>}/>:
       <Table<Row> rowKey="id" loading={!data} size="middle" scroll={{x:1050}} dataSource={data?.rows}

@@ -28,3 +28,25 @@ it("groups memberships in one row and reloads a distinct deleted list",async()=>
   expect(await screen.findByText("已离开",{}, {timeout:5000})).toBeTruthy();
   expect(load).toHaveBeenLastCalledWith(expect.objectContaining({deleted:true,page:1}));
 });
+it("clears all account filters without leaving the deleted list",async()=>{
+  vi.stubGlobal("ResizeObserver",class {observe(){} unobserve(){} disconnect(){}});
+  vi.stubGlobal("matchMedia",()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
+  load.mockReset().mockResolvedValue({count:0,workspaces:[{id:"w1",name:"Workspace A"}],logs:[],rows:[]});
+  const view=render(<PlatformAccounts english/>);
+  fireEvent.click(screen.getByText("Deleted"));
+  await waitFor(()=>expect(load).toHaveBeenCalledWith({page:1,deleted:true,search:""}));
+  const search=screen.getByPlaceholderText("Name or email");
+  for(const [index,label] of ["Workspace A","Owner","Active"].entries()){
+    fireEvent.mouseDown(screen.getAllByRole("combobox")[index]);
+    fireEvent.click(await screen.findByText(label));
+  }
+  fireEvent.change(search,{target:{value:"Lin"}});
+  await waitFor(()=>expect(load).toHaveBeenLastCalledWith({
+    page:1,deleted:true,search:"Lin",workspace:"w1",role:"OWNER",status:"ACTIVE",
+  }));
+  fireEvent.click(screen.getByText("Clear"));
+  await waitFor(()=>expect(load).toHaveBeenLastCalledWith({page:1,deleted:true,search:""}));
+  expect((search as HTMLInputElement).value).toBe("");
+  for(const label of ["All workspaces","All roles","Member status"]) expect(screen.getByText(label)).toBeTruthy();
+  view.unmount();
+});

@@ -132,8 +132,14 @@ function MemberEditor({ member, options, close }: {
   const [form] = Form.useForm<TeamPermissionsMemberDraft & { groupTag: string }>();
   const owners = memberships.filter(item => item.role === "OWNER" && item.status === "ACTIVE");
   const owner = owners.length === 1 ? owners[0] : undefined;
-  const canTransfer = activeMembershipRole === "ADMIN" && member.user.id !== currentUserId &&
-    member.status === "ACTIVE" && member.role !== "OWNER" && owner;
+  const canTransfer = activeMembershipRole === "OWNER" && owner?.id === member.id &&
+    member.user.id === currentUserId && member.accessScope == null;
+  const [choosingOwner, setChoosingOwner] = useState(false);
+  const [recipientId, setRecipientId] = useState<string>();
+  const recipients = canTransfer && choosingOwner ? memberships.filter(item =>
+    item.status === "ACTIVE" && item.accessScope == null && item.role !== "OWNER" && item.user.id !== currentUserId
+  ).map(item => ({ value: item.id, label: `${item.user.name} · ${item.loginIdentifier ?? item.user.email}` })) : [];
+  const recipient = recipients.find(item => item.value === recipientId);
   const protectedOwner = member.role === "OWNER" && options.activeOwnerCount <= 1;
   const name = member.user.name;
   // Ant Form keeps its initial values across refreshes. Keep the comparison version with them.
@@ -141,26 +147,32 @@ function MemberEditor({ member, options, close }: {
     name, email: member.loginIdentifier ?? member.user.email, title: member.title ?? "",
     role: member.role, rolePresetKey: member.rolePresetKey ?? undefined, groupTag: member.groupTag ?? "",
   }));
-  const confirm = (transfer: boolean) => {
-    if (transfer && !canTransfer) return;
+  const confirmDeactivation = () => {
     const cancelInvite = member.status === "INVITED";
     modal.confirm({
       centered: true, focusable: { autoFocusButton: "cancel" },
-      title: transfer ? t(`将工作区负责人转移给${name}？`, `Transfer ownership to ${name}?`)
-        : cancelInvite ? t(`取消对${name}的邀请？`, `Cancel the invitation for ${name}?`)
+      title: cancelInvite ? t(`取消对${name}的邀请？`, `Cancel the invitation for ${name}?`)
         : t(`将${name}设为非活跃？`, `Deactivate ${name}?`),
-      content: transfer ? t(`原负责人${owner?.user.name}将变为管理员。`, `${owner?.user.name} will become an administrator.`)
-        : t("该成员将从机构与坐席中隐藏，历史记录保留。", "This member will be hidden from organizations and seats. History will be retained."),
-      cancelText: t("取消", "Cancel"), okButtonProps: { danger: !transfer },
-      okText: transfer ? t("确认转移", "Transfer ownership") : cancelInvite ? t("确认取消邀请", "Cancel invitation") : t("确认设为非活跃", "Deactivate"),
-      onOk: () => {
-        if (transfer && owner) options.transferOwnership(member.id, owner.id, close);
-        else if (!transfer) options.updateMemberLifecycle(member.id, "INACTIVE", close);
-      },
+      content: t("该成员将从机构与坐席中隐藏，历史记录保留。", "This member will be hidden from organizations and seats. History will be retained."),
+      cancelText: t("取消", "Cancel"), okButtonProps: { danger: true },
+      okText: cancelInvite ? t("确认取消邀请", "Cancel invitation") : t("确认设为非活跃", "Deactivate"),
+      onOk: () => options.updateMemberLifecycle(member.id, "INACTIVE", close),
     });
   };
   return <>
     {context}
+    <Modal title={t("转让所有者", "Transfer ownership")} centered destroyOnHidden
+      open={canTransfer && choosingOwner} onCancel={() => { if (!pending) setChoosingOwner(false); }}
+      cancelText={t("取消", "Cancel")} okText={t("确认转让", "Confirm transfer")}
+      okButtonProps={{ disabled: !recipient }} confirmLoading={pending}
+      onOk={() => { if (recipient && !pending) options.transferOwnership(recipient.value, member.id, close); }}>
+      <AntSelect className="w-full" aria-label={t("新所有者", "New owner")}
+        placeholder={t("选择新所有者", "Select a new owner")} disabled={pending}
+        showSearch={{ optionFilterProp: "label" }} options={recipients}
+        notFoundContent={t("无匹配的活跃成员", "No matching active members")}
+        value={recipient?.value} onChange={setRecipientId} />
+      <p className="mt-3">{t("转让后，你将变为管理员。", "After the transfer, you will become an administrator.")}</p>
+    </Modal>
     <Divider className="!my-4" />
     <strong>{t("基础信息", "Basic information")}</strong>
     <Form form={form} layout="vertical" disabled={pending} initialValues={initial}
@@ -205,10 +217,10 @@ function MemberEditor({ member, options, close }: {
         {member.status === "INACTIVE" ? <>
           <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"ACTIVE",close)}>{t("恢复活跃","Restore active")}</AntButton>
           {member.role !== "OWNER" && <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"INVITED",close)}>{t("恢复邀请","Restore invite")}</AntButton>}
-        </> : <AntButton danger disabled={pending || protectedOwner} onClick={()=>confirm(false)}>
+        </> : <AntButton danger disabled={pending || protectedOwner} onClick={confirmDeactivation}>
           {member.status === "INVITED" ? t("取消邀请","Cancel invite") : t("设为非活跃","Set inactive")}
         </AntButton>}
-        {canTransfer && <AntButton disabled={pending} onClick={()=>confirm(true)}>{t("转移负责人","Transfer owner")}</AntButton>}
+        {canTransfer && <AntButton disabled={pending} type="link" onClick={() => { setRecipientId(undefined); setChoosingOwner(true); }}>{t("转让所有者","Transfer ownership")}</AntButton>}
       </div>
       <div className="ml-auto flex gap-2">
         <AntButton disabled={pending} onClick={close}>{t("取消","Cancel")}</AntButton>
