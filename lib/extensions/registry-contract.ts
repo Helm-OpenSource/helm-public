@@ -207,10 +207,12 @@ export type PackContributions = {
   businessCapabilityLabels?: ReadonlyArray<BusinessCapabilityLabelContribution>;
   /**
    * Optional one-sentence descriptions, shown next to a capability name wherever Core displays that name. Display
-   * text only: a description never offers a capability, supplies a missing name or grants access. It is a separate
-   * field so that runtimes released before it ignore it; a `description` inside a label entry would be refused there.
+   * text only: a description never offers a capability, supplies a missing name or grants access. If any entry is
+   * invalid or describes a capability already described in that workspace, all descriptions in this contribution are
+   * dropped with a fixed warning and the pack still registers. It is a separate field so that runtimes released
+   * before it ignore it; a `description` inside a label entry would be refused there.
    */
-  businessCapabilityDescriptions?: ReadonlyArray<BusinessCapabilityDescription>;
+  businessCapabilityDescriptions?: ReadonlyArray<BusinessCapabilityDescriptionContribution>;
   /**
    * External member surfaces (lib/auth/external-member-scope.ts, **first wins** per scope). Core's session resolvers
    * refuse a membership whose `accessScope` is set everywhere; the registered surface gets the session only by naming
@@ -260,15 +262,21 @@ export type BusinessCapabilityLabelContribution = {
   getAccess?: (member: BusinessCapabilityLabelMember, capabilityId: string) => boolean | Promise<boolean>;
 };
 
-export type BusinessCapabilityDescription = { id: string; description: string };
+export type BusinessCapabilityDescriptionContribution = {
+  /** Exact workspace IDs from trusted server composition. */
+  workspaceIds: ReadonlyArray<string>;
+  descriptions: ReadonlyArray<{ id: string; description: string }>;
+};
 
 type RegisteredBusinessCapabilityLabel = {
   label: string;
   getAccess?: BusinessCapabilityLabelContribution["getAccess"];
 };
 
+const labelledWorkspaceIdsSchema = z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/u)).min(1);
+
 const businessCapabilityLabelSchema = z.strictObject({
-  workspaceIds: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,191}$/u)).min(1),
+  workspaceIds: labelledWorkspaceIdsSchema,
   labels: z.array(z.strictObject({
     id: z.string().refine(isCapabilityId),
     label: z.string().min(1).max(80).refine((value) => value === value.trim() && !/\p{C}/u.test(value)),
@@ -279,8 +287,11 @@ const businessCapabilityLabelSchema = z.strictObject({
 });
 
 const businessCapabilityDescriptionSchema = z.strictObject({
-  id: z.string().refine(isCapabilityId),
-  description: z.string().min(1).max(300).refine((value) => value === value.trim() && !/\p{C}/u.test(value)),
+  workspaceIds: labelledWorkspaceIdsSchema,
+  descriptions: z.array(z.strictObject({
+    id: z.string().refine(isCapabilityId),
+    description: z.string().min(1).max(300).refine((value) => value === value.trim() && !/\p{C}/u.test(value)),
+  })).min(1),
 });
 
 // ---------------------------------------------------------------------------
@@ -315,7 +326,7 @@ type MutableStore = {
   };
   externalMemberSurfaces: Map<string, ExternalMemberSurfaceContribution>;
   businessCapabilityLabels: Map<string, Map<string, RegisteredBusinessCapabilityLabel>>;
-  businessCapabilityDescriptions: Map<string, string>;
+  businessCapabilityDescriptions: Map<string, Map<string, string>>;
   seatDeviceAudienceOptions: { packId: string; contribution: SeatDeviceAudienceOptionsContribution } | null;
   registeredPackIds: Set<string>;
 };
@@ -444,20 +455,29 @@ export function registerPackContributions(
   if (businessDescriptions) s.businessCapabilityDescriptions = businessDescriptions;
 }
 
-function resolveBusinessCapabilityDescriptionRegistration(contribution: unknown, current: ReadonlyMap<string, string>) {
+/** Returns null when the whole contribution must be dropped: optional text must not cost a pack its other contributions. */
+function resolveBusinessCapabilityDescriptionRegistration(
+  contribution: unknown,
+  current: MutableStore["businessCapabilityDescriptions"],
+) {
+  const ignored = () => {
+    console.warn("business_capability_descriptions_ignored");
+    return null;
+  };
   const parsed = z.array(businessCapabilityDescriptionSchema).safeParse(contribution);
-  if (!parsed.success) throw new Error("Invalid business capability description contribution");
+  if (!parsed.success) return ignored();
   const registered = new Map(current);
-  for (const { id, description } of parsed.data) {
-    if (registered.has(id)) throw new Error("Conflicting business capability description contribution");
-    registered.set(id, description);
+  for (const { workspaceIds, descriptions } of parsed.data) {
+    for (const workspaceId of workspaceIds) {
+      const workspaceDescriptions = new Map(registered.get(workspaceId));
+      for (const { id, description } of descriptions) {
+        if (workspaceDescriptions.has(id)) return ignored();
+        workspaceDescriptions.set(id, description);
+      }
+      registered.set(workspaceId, workspaceDescriptions);
+    }
   }
   return registered;
-}
-
-/** Display text to accompany a name the caller already resolved for the viewer. */
-export function getRegisteredBusinessCapabilityDescription(capabilityId: string): string | undefined {
-  return store().businessCapabilityDescriptions.get(capabilityId);
 }
 
 function resolveBusinessCapabilityLabelRegistration(
@@ -488,18 +508,27 @@ export async function readRegisteredBusinessCapabilityLabel(
   workspace: Readonly<Pick<Workspace, "id" | "status">>,
   capabilityId: string,
 ) {
+  return (await readRegisteredBusinessCapabilityDisplay(member, workspace, capabilityId)).label;
+}
+
+/** The registered name and description, both subject to the same viewer checks. A description may exist without a name. */
+export async function readRegisteredBusinessCapabilityDisplay(
+  member: BusinessCapabilityLabelMember,
+  workspace: Readonly<Pick<Workspace, "id" | "status">>,
+  capabilityId: string,
+): Promise<{ label?: string; description?: string }> {
   if (member.status !== "ACTIVE" || (member.accessScope !== null && member.accessScope !== "")
-    || workspace.status !== "ACTIVE" || workspace.id !== member.workspaceId) return undefined;
+    || workspace.status !== "ACTIVE" || workspace.id !== member.workspaceId) return {};
   const entry = store().businessCapabilityLabels.get(workspace.id)?.get(capabilityId);
-  if (!entry) return undefined;
+  const description = store().businessCapabilityDescriptions.get(workspace.id)?.get(capabilityId);
   const { id, workspaceId, userId, role, status, accessScope } = member;
   try {
-    if (entry.getAccess && await entry.getAccess({ id, workspaceId, userId, role, status, accessScope }, capabilityId) !== true) {
-      return undefined;
+    if (entry?.getAccess && await entry.getAccess({ id, workspaceId, userId, role, status, accessScope }, capabilityId) !== true) {
+      return {};
     }
-    return entry.label;
+    return { ...(entry && { label: entry.label }), ...(description !== undefined && { description }) };
   } catch {
-    return undefined;
+    return {};
   }
 }
 

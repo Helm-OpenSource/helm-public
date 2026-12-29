@@ -71,7 +71,7 @@ describe("member connection settings", () => {
     const view = await render(true, data);
     const approval = [...view.approvals.querySelectorAll("tr")].find((tr) => tr.textContent?.includes("external-terminal"));
     expect(approval?.cells[0]?.querySelector("div")?.textContent).toBe("外部成员 · fixture-surface");
-    expect(approval?.nextElementSibling?.textContent).toContain("未登记说明 fixture.record.read");
+    expect(approval?.nextElementSibling?.textContent).toContain("名称未提供 fixture.record.read");
     expect(view.names("external-terminal")).toEqual(["批准", "驳回"]);
     await view.done();
   });
@@ -86,12 +86,12 @@ describe("member connection settings", () => {
       const named = "查看示例记录 fixture.record.read查看本人的示例记录，不修改数据。";
       const mine = view.container.querySelector('[aria-label="本人接入记录"]')!;
       expect(mine.querySelector("details")?.open).toBe(true);
-      expect(mine.textContent).toContain(named + "未登记说明 fixture.unnamed.read");
+      expect(mine.textContent).toContain(named + "名称未提供 fixture.unnamed.read");
       expect(view.approvals.textContent).toContain(named);
       const form = view.container.querySelector("form")!;
       await act(async () => setValue(form.querySelector("select")!, "business_action"));
       expect([...form.querySelectorAll("fieldset label")].map((label) => label.textContent))
-        .toEqual([named, "未登记说明 fixture.record-change.submit"]);
+        .toEqual([named, "名称未提供 fixture.record-change.submit"]);
       expect([...form.querySelectorAll("fieldset code")].map((code) => code.textContent))
         .toEqual(["fixture.record.read", "fixture.record-change.submit"]);
     } finally {
@@ -172,15 +172,15 @@ describe("member connection settings", () => {
       expect(scope("查看管理报告").checked).toBe(true);
 
       await switchPurpose("business_action");
-      await act(async () => scope("未登记说明 fixture.record.read").click());
-      expect(scope("未登记说明 fixture.record.read").checked).toBe(true);
+      await act(async () => scope("名称未提供 fixture.record.read").click());
+      expect(scope("名称未提供 fixture.record.read").checked).toBe(true);
 
       await switchPurpose("shared_business_read");
       expect(scope("查看管理报告").checked).toBe(false);
       expect(scope("查看接入身份").checked).toBe(true);
 
       await switchPurpose("business_action");
-      expect(scope("未登记说明 fixture.record.read").checked).toBe(false);
+      expect(scope("名称未提供 fixture.record.read").checked).toBe(false);
 
       await switchPurpose("member_collaboration");
       expect(scope("同时申请写入").checked).toBe(false);
@@ -263,7 +263,7 @@ describe("member connection settings", () => {
     const purpose = [...form.querySelectorAll("label")].find((label) => label.textContent?.startsWith("接入用途"))!.querySelector("select")!;
     await act(async () => setValue(purpose, "business_action"));
     await act(async () => setValue(form.querySelector('input[placeholder="例如：办公室 MacBook"]')!, "Fixture laptop"));
-    const box = () => [...form.querySelectorAll("label")].find((label) => label.textContent === "未登记说明 fixture.record.read")!
+    const box = () => [...form.querySelectorAll("label")].find((label) => label.textContent === "名称未提供 fixture.record.read")!
       .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     await act(async () => { box().click(); });
     expect(box().checked).toBe(true);

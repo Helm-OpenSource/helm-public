@@ -21,11 +21,11 @@ describe("capability names shown to people", () => {
   it("joins Core and pack names with registered descriptions, and leaves an unnamed capability out", async () => {
     registerPackContributions("fixture-pack", {
       businessCapabilityLabels: [{ workspaceIds: [workspace.id], labels }],
-      businessCapabilityDescriptions: [
+      businessCapabilityDescriptions: [{ workspaceIds: [workspace.id], descriptions: [
         { id: "fixture.record.read", description: "不修改数据。" },
         { id: "identity.read", description: "只核对本次接入。" },
         { id: "fixture.unnamed.read", description: "没有名称的说明。" },
-      ],
+      ] }],
     });
     expect(await describeCapabilities(member, workspace, [
       "identity.read", "platform.blocker.list", "fixture.record.read", "fixture.plain.read", "fixture.unnamed.read", "fixture.record.read",
@@ -40,12 +40,41 @@ describe("capability names shown to people", () => {
   it("keeps the registry's own viewer checks, description included", async () => {
     registerPackContributions("fixture-pack", {
       businessCapabilityLabels: [{ workspaceIds: [workspace.id], labels, getAccess: (viewer) => viewer.role === "ADMIN" }],
-      businessCapabilityDescriptions: [{ id: "fixture.record.read", description: "不修改数据。" }],
+      businessCapabilityDescriptions: [{ workspaceIds: [workspace.id], descriptions: [{ id: "fixture.record.read", description: "不修改数据。" }] }],
     });
     const ids = ["fixture.record.read"];
     expect(await describeCapabilities(member, workspace, ids)).toEqual({});
     expect(await describeCapabilities({ ...member, role: "ADMIN", accessScope: "fixture-surface" }, workspace, ids)).toEqual({});
     expect(await describeCapabilities({ ...member, role: "ADMIN" }, workspace, ids)).toHaveProperty(["fixture.record.read", "label"], "查看示例记录");
+  });
+
+  it.each([
+    ["an external member", { ...member, accessScope: "fixture-surface" }, workspace],
+    ["an inactive member", { ...member, status: "INACTIVE" as const }, workspace],
+    ["another workspace", member, { ...workspace, id: "fixture-other" }],
+  ])("shows Core's own name without a pack description to %s", async (_name, viewer, place) => {
+    registerPackContributions("fixture-pack", { businessCapabilityDescriptions: [{ workspaceIds: [workspace.id, "fixture-other"],
+      descriptions: [{ id: "platform.blocker.list", description: "只读。" }, { id: "identity.read", description: "只读。" }] }] });
+    const ids = ["platform.blocker.list", "identity.read"];
+    expect(await describeCapabilities(viewer, place, ids))
+      .toEqual({ "platform.blocker.list": { label: "查看阻碍" }, "identity.read": { label: "查看接入身份" } });
+    expect(await describeCapabilities(member, workspace, ids))
+      .toMatchObject({ "platform.blocker.list": { description: "只读。" }, "identity.read": { description: "只读。" } });
+  });
+
+  it("gives up on a failed or slow lookup, so a page can use its own wording", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    try {
+      findUnique.mockRejectedValueOnce(new Error("private detail"));
+      expect(await describeCapabilityForUser(workspace.id, member.userId, "platform.blocker.list")).toBeUndefined();
+      findUnique.mockReturnValueOnce(new Promise(() => undefined));
+      const slow = describeCapabilityForUser(workspace.id, member.userId, "platform.blocker.list");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await slow).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(warn.mock.calls).toEqual([["capability_name_lookup_failed"], ["capability_name_lookup_failed"]]);
+    } finally { vi.useRealTimers(); warn.mockRestore(); }
   });
 
   it("reads the membership for a page that holds only its session ids", async () => {
