@@ -4,6 +4,7 @@ import { sha256 } from "../expert-capability/hashing";
 import {
   computeOperatingRelationEdgeContentHash,
   computeTemporalOperatingContextSnapshotContentHash,
+  contextSnapshotIdFromReplayRootHash,
   operatingRelationIdFromContentHash,
 } from "./context-contracts";
 import {
@@ -128,6 +129,85 @@ describe("operating harness P3a temporal context model", () => {
       ok: true,
       errors: [],
     });
+  });
+
+  it("projects and replays a snapshot whose own ID ends in phone-shaped digits", () => {
+    const input = syntheticTemporalOperatingContextInput();
+    input.workspaceAlias = "workspace:example-1767";
+    const { errors, snapshot } = projectTemporalOperatingContext(input);
+    expect(errors).toEqual([]);
+    if (!snapshot) throw new Error("expected projected snapshot");
+    expect(/[a-f]1[3-9]\d{9}$/.test(snapshot.snapshotId)).toBe(true);
+    expect(validateTemporalOperatingContextSnapshotBinding({ input, snapshot })).toEqual({
+      ok: true,
+      errors: [],
+    });
+  });
+
+  it.each(["relation", "context"])("rejects a phone-shaped %s ID as a workspace alias", (prefix) => {
+    const input = syntheticTemporalOperatingContextInput();
+    input.workspaceAlias = sha256("synthetic-id-795").replace("sha256:", `${prefix}:`);
+    expect(projectTemporalOperatingContext(input)).toEqual({
+      ok: false,
+      errors: ["private_or_contact_pattern_present"],
+      snapshot: null,
+    });
+  });
+
+  it("checks a bound relation ID copied into another snapshot field", () => {
+    const input = syntheticTemporalOperatingContextInput();
+    input.signalEvents[0].observedAt = "2026-07-02T08:53:37.000Z";
+    restampSignalEvent(input.signalEvents[0]);
+    const { snapshot } = projectTemporalOperatingContext(input);
+    if (!snapshot) throw new Error("expected projected snapshot");
+    const shared = snapshot.relations.find((item) => item.relationKind === "shared_evidence");
+    const edge = snapshot.relations.find((item) => item !== shared);
+    if (!shared || !edge) throw new Error("expected two relations");
+    edge.provenance.ruleRef = shared.relationId;
+    const { relationId: _id, contentHash: _hash, ...content } = edge;
+    edge.contentHash = computeOperatingRelationEdgeContentHash(content);
+    edge.relationId = operatingRelationIdFromContentHash(edge.contentHash);
+    snapshot.relations.sort((left, right) => left.relationId.localeCompare(right.relationId));
+    restampContextSnapshot(snapshot);
+    expect(validateTemporalOperatingContextSnapshot(snapshot).errors).toEqual([
+      "private_or_contact_pattern_present",
+    ]);
+  });
+
+  it("checks a forged relation ID against both its content and contact patterns", () => {
+    const { snapshot } = projectTemporalOperatingContext(syntheticTemporalOperatingContextInput());
+    if (!snapshot) throw new Error("expected projected snapshot");
+    const edge = snapshot.relations[0];
+    edge.relationId = operatingRelationIdFromContentHash(sha256("synthetic-id-795"));
+    snapshot.relations.sort((left, right) => left.relationId.localeCompare(right.relationId));
+    restampContextSnapshot(snapshot);
+    const { errors } = validateTemporalOperatingContextSnapshot(snapshot);
+    expect(errors.some((error) => error.startsWith("context_relation_id_content_hash_mismatch:"))).toBe(true);
+    expect(errors).toContain("private_or_contact_pattern_present");
+  });
+
+  it("checks a forged snapshot ID against both its replay root and contact patterns", () => {
+    const { snapshot } = projectTemporalOperatingContext(syntheticTemporalOperatingContextInput());
+    if (!snapshot) throw new Error("expected projected snapshot");
+    snapshot.snapshotId = contextSnapshotIdFromReplayRootHash(sha256("synthetic-id-795"));
+    restampContextSnapshot(snapshot);
+    expect(validateTemporalOperatingContextSnapshot(snapshot).errors).toEqual(
+      expect.arrayContaining([
+        "context_snapshot_id_replay_root_mismatch",
+        "private_or_contact_pattern_present",
+      ]),
+    );
+  });
+
+  it("does not trust a forged snapshot ID paired with a matching but unrelated replay root", () => {
+    const { snapshot } = projectTemporalOperatingContext(syntheticTemporalOperatingContextInput());
+    if (!snapshot) throw new Error("expected projected snapshot");
+    snapshot.replayRootHash = sha256("synthetic-id-795");
+    snapshot.snapshotId = contextSnapshotIdFromReplayRootHash(snapshot.replayRootHash);
+    restampContextSnapshot(snapshot);
+    expect(validateTemporalOperatingContextSnapshot(snapshot).errors).toContain(
+      "private_or_contact_pattern_present",
+    );
   });
 
   it("is replay-stable when canonical inputs arrive in a different order", () => {

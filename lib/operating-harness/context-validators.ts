@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { canonicalJson, sha256 } from "../expert-capability/hashing";
 import type { ValidationResult } from "../expert-capability/validators";
 import { collectUnsafeInputErrors } from "../operating-signal-governance/source-governance";
 import {
@@ -8,6 +9,7 @@ import {
   OPERATING_CONTEXT_STALENESS_DAYS,
   OPERATING_RELATION_EDGE_SCHEMA_VERSION,
   OPERATING_RELATION_KINDS,
+  TEMPORAL_OPERATING_CONTEXT_INPUT_SCHEMA_VERSION,
   TEMPORAL_OPERATING_CONTEXT_SNAPSHOT_SCHEMA_VERSION,
   computeOperatingRelationEdgeContentHash,
   computeTemporalOperatingContextSnapshotContentHash,
@@ -190,9 +192,11 @@ export function validateTemporalOperatingContextSnapshot(
 ): ValidationResult {
   const graphErrors = validateJsonInputGraph(input);
   if (graphErrors.length > 0) return result(graphErrors);
-  const errors = collectUnsafeInputErrors(input);
-  if (!isRecord(input)) return result([...errors, "invalid_context_snapshot"]);
+  if (!isRecord(input)) {
+    return result([...collectUnsafeInputErrors(input), "invalid_context_snapshot"]);
+  }
 
+  const errors: string[] = [];
   const { contentHash, ...content } = input;
   try {
     if (
@@ -210,13 +214,12 @@ export function validateTemporalOperatingContextSnapshot(
 
   const parsed = temporalOperatingContextSnapshotSchema.safeParse(input);
   errors.push(...parseErrors(parsed, "invalid_context_snapshot"));
-  if (!parsed.success) return result(errors);
+  if (!parsed.success) return result([...collectUnsafeInputErrors(input), ...errors]);
 
   const snapshot = parsed.data;
-  if (
-    snapshot.snapshotId !==
-    contextSnapshotIdFromReplayRootHash(snapshot.replayRootHash)
-  ) {
+  const matchesReplayRoot =
+    snapshot.snapshotId === contextSnapshotIdFromReplayRootHash(snapshot.replayRootHash);
+  if (!matchesReplayRoot) {
     errors.push("context_snapshot_id_replay_root_mismatch");
   }
   if (Date.parse(snapshot.windowStart) > Date.parse(snapshot.windowEnd)) {
@@ -384,6 +387,7 @@ export function validateTemporalOperatingContextSnapshot(
   if (!isSorted(snapshot.relations.map(({ relationId }) => relationId))) {
     errors.push("unsorted_context_relations");
   }
+  const relationsForScan = [];
   for (const edge of snapshot.relations) {
     const { relationId, contentHash: edgeHash, ...edgeContent } = edge;
     const expectedHash = computeOperatingRelationEdgeContentHash(
@@ -392,9 +396,13 @@ export function validateTemporalOperatingContextSnapshot(
     if (edgeHash !== expectedHash) {
       errors.push(`context_relation_content_hash_mismatch:${relationId}`);
     }
-    if (relationId !== operatingRelationIdFromContentHash(expectedHash)) {
+    const matchesContent = relationId === operatingRelationIdFromContentHash(expectedHash);
+    if (!matchesContent) {
       errors.push(`context_relation_id_content_hash_mismatch:${relationId}`);
     }
+    relationsForScan.push(
+      matchesContent && edgeHash === expectedHash ? { ...edge, relationId: undefined } : edge,
+    );
     if (
       !objectRefs.has(edge.fromBusinessObjectAliasRef) ||
       !objectRefs.has(edge.toBusinessObjectAliasRef)
@@ -476,5 +484,28 @@ export function validateTemporalOperatingContextSnapshot(
     }
   }
 
-  return result(errors);
+  // Rebuild the projector's replay root before trusting a caller-supplied ID/hash pair.
+  const expectedRoot = sha256(
+    canonicalJson({
+      schemaVersion: TEMPORAL_OPERATING_CONTEXT_INPUT_SCHEMA_VERSION,
+      workspaceAlias: snapshot.workspaceAlias,
+      tenantScopeRef: snapshot.tenantScopeRef,
+      windowStart: snapshot.windowStart,
+      windowEnd: snapshot.windowEnd,
+      asOf: snapshot.asOf,
+      projector: snapshot.projector,
+      harnessBinding: snapshot.harnessBinding,
+      policyBindings: snapshot.policyBindings,
+      canonicalBindings: snapshot.canonicalBindings,
+      sourceReceipts: snapshot.sourceReceipts,
+    }),
+  );
+  const unsafe = collectUnsafeInputErrors({
+    ...snapshot,
+    snapshotId: matchesReplayRoot && snapshot.replayRootHash === expectedRoot
+      ? undefined
+      : snapshot.snapshotId,
+    relations: relationsForScan,
+  });
+  return result([...unsafe, ...errors]);
 }

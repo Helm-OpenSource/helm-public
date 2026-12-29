@@ -420,9 +420,22 @@ describe("collectUnsafeInputErrors on content digests", () => {
     const hex = trippingDigest.slice("sha256:".length);
     const id = `${prefix}:${hex}`;
 
-    it("accepts a complete identifier while still checking forbidden keys", () => {
-      expect(collectUnsafeInputErrors({ ref: id })).toEqual([]);
-      expect(collectUnsafeInputErrors({ phone: id })).toEqual(["forbidden_key_present:phone"]);
+    it("checks complete identifiers as well as forbidden keys", () => {
+      const key = prefix === "relation" ? "relationId" : "snapshotId";
+      expect(collectUnsafeInputErrors({ ref: id })).toEqual(["private_or_contact_pattern_present"]);
+      expect(collectUnsafeInputErrors({ [key]: id })).toEqual(["private_or_contact_pattern_present"]);
+      expect(collectUnsafeInputErrors({ phone: id })).toEqual([
+        "forbidden_key_present:phone",
+        "private_or_contact_pattern_present",
+      ]);
+    });
+
+    it("rejects a phone-shaped identifier in the source boundary note", () => {
+      const source = baseEnvelope({ boundaryNote: id });
+      expect(validateOperatingSignalImprovementGate({ source })).toEqual({
+        ok: false,
+        errors: ["private_or_contact_pattern_present"],
+      });
     });
 
     it("still checks near matches for phone numbers", () => {
