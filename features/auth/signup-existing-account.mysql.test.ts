@@ -179,6 +179,20 @@ mysql("signup and existing accounts on MySQL", () => {
     await expectUntouched(before);
   });
 
+  it.each([
+    { name: "both codes", emailOnly: false },
+    { name: "only the email confirmed by the provider", emailOnly: true },
+  ])("keeps an account on hold that has no password: $name", async ({ emailOnly }) => {
+    const who = contact();
+    const before = await existingUser({ email: who.email });
+    const hold = await db.accountHold.create({ data: { userId: before.id, held: true, members: "[]", revision: randomUUID() } });
+    if (emailOnly) providerConfirmed({ email: who.email });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
+    await expectUntouched(before);
+    expect(await db.accountHold.findUniqueOrThrow({ where: { userId: before.id } })).toEqual(hold);
+  });
+
   it("answers the start step the same way with and without an existing account", async () => {
     const [known, unknown] = [contact(), contact()];
     await existingUser({ email: known.email, password: original });
