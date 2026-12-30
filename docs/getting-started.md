@@ -182,7 +182,7 @@ DingTalk · WeCom · HubSpot · Salesforce · Stripe · 支付宝 · 微信支�
 | `HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SLUGS` | `tenant` / `first-party` 必填的工作区白名单之一 |
 | `HELM_DEPLOYMENT_ALLOWED_WORKSPACE_SYSTEM_KEYS` | 可替代或补充 slug 的 system key 白名单 |
 | `HELM_DEPLOYMENT_SELF_SERVE_SIGNUP` | 仅 `public` / `cloud` 可开启；私有入口始终关闭 |
-| `HELM_AUTH_EMAIL_ENTRY_ENABLED` | `false` 在服务端关闭兼容邮箱登录，并拒绝已有 EMAIL_ENTRY、空或未知来源会话；未配置保留旧部署兼容。显式无效值按关闭处理。与自主注册开关独立。 |
+| `HELM_AUTH_EMAIL_ENTRY_ENABLED` | 只填邮箱即可登录的兼容入口，供被邀请成员和内置 `/demo` 使用。**默认关闭**：未配置、空值和无效值都按关闭处理，只有显式设为 `true` 才开启。**默认值有变化**：以前未配置等于开启，仍需使用的部署必须显式设为 `true`。关闭后服务端拒绝这种登录，已有的 EMAIL_ENTRY、空或未知来源会话随即失效，成员须改用密码、手机验证码或单点登录重新登录。与自主注册开关独立。 |
 | `HELM_AUTH_MEMBER_ACTIVATION_ENABLED` | 默认关闭。仅在组织创建/审批已受控、管理员可安全私密交付时显式设为 `true`；提供 `/settings/member-activation` 首次密码激活。不得用来重置已有密码或验证邮箱所有权。 |
 | `HELM_ORGANIZATION_CREATION_MODE` | 未配置或 `self-service` 保留自主创建；`governed` 在服务端拒绝普通组织创建，改由部署的审核事务调用受控初始化接口。无效值拒绝创建。 |
 

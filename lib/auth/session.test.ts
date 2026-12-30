@@ -560,7 +560,7 @@ describe("auth session substrate", () => {
         return { id: "bounded-session" };
       });
 
-      await expect(createSession({ userId: "user-1", email: "owner@example.com" }))
+      await expect(createSession({ userId: "user-1", email: "owner@example.com", providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD }))
         .resolves.toEqual({ id: "bounded-session" });
 
       expect(dbMock.authSession.create.mock.calls[0][0].data.userAgent)
@@ -600,7 +600,7 @@ describe("auth session substrate", () => {
     cookiesMock.mockResolvedValue(createCookieStore());
     headersMock.mockResolvedValue(createHeaderStore(current ? { "user-agent": current } : {}));
     dbMock.authSession.create.mockResolvedValueOnce({ id: "no-agent-session" });
-    await expect(createSession({ userId: "user-1", email: "owner@example.com" }))
+    await expect(createSession({ userId: "user-1", email: "owner@example.com", providerType: AUTH_SESSION_PROVIDER_TYPES.PASSWORD }))
       .resolves.toEqual({ id: "no-agent-session" });
     expect(dbMock.authSession.create.mock.calls[0][0].data.userAgent).toBeUndefined();
   });
@@ -1588,7 +1588,7 @@ describe("auth session substrate", () => {
 describe("deployment email-entry session policy", () => {
   it.each([AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY, null, "UNKNOWN"]) ("rejects existing unverified provider %s before membership activation", async (providerType) => {
     vi.clearAllMocks();
-    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", "false");
+    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", undefined);
     cookiesMock.mockResolvedValue(createCookieStore({ [SESSION_ID_COOKIE]: "existing-key" }));
     dbMock.authSession.findUnique.mockResolvedValue(buildAuthSessionRecord({ providerType }));
     try {
@@ -1604,9 +1604,9 @@ describe("deployment email-entry session policy", () => {
     try { expect(await getCurrentUser()).not.toBeNull(); }
     finally { vi.unstubAllEnvs(); }
   });
-  it("refuses minting an email-entry session when disabled", async () => {
+  it.each([undefined, "false"])("refuses minting an email-entry session when set to %s", async (value) => {
     vi.clearAllMocks();
-    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", "false");
+    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", value);
     try {
       await expect(createSession({ userId: "user-1", email: "user@example.com", providerType: AUTH_SESSION_PROVIDER_TYPES.EMAIL_ENTRY })).rejects.toThrow("Session provider unavailable");
       expect(dbMock.authSession.create).not.toHaveBeenCalled();

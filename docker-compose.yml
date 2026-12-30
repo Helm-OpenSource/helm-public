@@ -60,6 +60,9 @@ services:
       APP_URL: "http://localhost:3000"
       CONNECTOR_TOKEN_SECRET: "helm-docker-demo-secret-change-me-please-32+"
       NODE_ENV: "production"
+      # The local demo at /demo signs in seeded accounts by email alone. This is
+      # off by default; do not copy it to a real deployment.
+      HELM_AUTH_EMAIL_ENTRY_ENABLED: "true"
 
       # OPTIONAL_AI tier (Ask Helm renders deterministic placeholder + banner
       # when OPENAI_API_KEY is empty; rest of the app still works).
