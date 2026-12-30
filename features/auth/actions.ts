@@ -1404,8 +1404,12 @@ export async function completeTrialSignupVerificationAction(
       organizationName: enrollment.organizationName,
       locale: enrollmentLocale,
     }).catch(async (error) => {
-      await releaseSignupAccount(saved).catch(() => {
-        console.error("[auth] could not reopen signup after workspace creation failed");
+      await releaseSignupAccount(saved).catch((releaseError) => {
+        // The error itself can quote stored values, so log only its code.
+        console.error("[auth] could not reopen signup after workspace creation failed", {
+          userId: savedUser.id,
+          code: releaseError instanceof Prisma.PrismaClientKnownRequestError ? releaseError.code : "unknown",
+        });
       });
       throw error;
     });

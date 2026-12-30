@@ -1,5 +1,5 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const jar = vi.hoisted(() => new Map<string, string>());
@@ -330,6 +330,84 @@ mysql("signup and existing accounts on MySQL", () => {
     };
     await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
     expect(await stored(invited.id)).toEqual({ ...invited, phone: changed, updatedAt: null });
+  });
+
+  it("lets signup start again when the earlier phone was taken before workspace creation failed", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email, phone: contact().phone });
+    const failed = await start(who);
+    let other!: typeof invited;
+    creation.before = async () => {
+      other = await existingUser({ email: contact().email, phone: invited.phone, password: original });
+      throw new Error("synthetic failure");
+    };
+    await expect(completeTrialSignupVerificationAction(failed.answer)).rejects.toThrow("synthetic failure");
+    creation.before = null;
+    expect(await stored(invited.id)).toEqual({ ...invited, phone: null, phoneVerifiedAt: null, updatedAt: null });
+
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+    expect(await account(invited.id)).toMatchObject({ phone: who.phone, phoneVerifiedAt: expect.any(Date) });
+    expect(await passwordLoginAction({ identifier: who.email, password: chosen })).toMatchObject({ ok: true });
+    expect(await account(other.id)).toEqual(other);
+  });
+
+  it("keeps a phone another flow set while the earlier phone turned out to be taken", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email, phone: contact().phone });
+    const changed = contact().phone;
+    const { answer } = await start(who);
+    const transaction = db.$transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
+    const spy = vi.spyOn(db, "$transaction");
+    creation.before = async (id) => {
+      await existingUser({ email: contact().email, phone: invited.phone });
+      spy.mockImplementationOnce((async (...args: unknown[]) => {
+        try {
+          return await transaction(...args);
+        } finally {
+          await db.user.update({ where: { id }, data: { phone: changed } });
+        }
+      }) as never);
+      throw new Error("synthetic failure");
+    };
+    try {
+      await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await stored(invited.id)).toEqual({ ...invited, phone: changed, phoneVerifiedAt: null, updatedAt: null });
+  });
+
+  it.each([
+    { name: "another unique key", code: "P2002", target: "User_email_key" },
+    { name: "a write conflict", code: "P2034", target: "User_phone_key" },
+  ])("reports the account and the error code when it cannot be put back because of $name", async ({ code, target }) => {
+    const who = contact();
+    const { answer } = await start(who);
+    let saved!: Awaited<ReturnType<typeof account>>;
+    const transaction = vi.spyOn(db, "$transaction");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let attempts = 0;
+    creation.before = async (id) => {
+      saved = await account(id);
+      transaction.mockClear();
+      transaction.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError(
+        `synthetic ${who.email} ${who.phone}`, { code, clientVersion: "synthetic", meta: { target } },
+      ));
+      throw new Error("synthetic failure");
+    };
+    let lines: unknown[][] = [];
+    try {
+      await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+      attempts = transaction.mock.calls.length;
+      lines = log.mock.calls;
+    } finally {
+      transaction.mockRestore();
+      log.mockRestore();
+    }
+    expect(lines).toEqual([[expect.stringContaining("could not reopen signup"), { userId: saved.id, code }]]);
+    expect(attempts).toBe(1);
+    expect(await account(saved.id)).toEqual(saved);
   });
 
   it("changes nothing back once the account has a workspace", async () => {

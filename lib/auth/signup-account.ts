@@ -95,7 +95,19 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
  * ours, and a field another flow has changed since keeps its new value. Revoked
  * activation links and sessions stay revoked.
  */
-export async function releaseSignupAccount({ user, previous }: { user: User; previous: Previous }) {
+export async function releaseSignupAccount(saved: { user: User; previous: Previous }) {
+  try {
+    await restoreAccount(saved, saved.previous);
+  } catch (error) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002" &&
+        String(error.meta?.target ?? "").includes("phone"))) throw error;
+    // Another account took the earlier phone in the meantime. Signup only
+    // replaces a phone that was never verified, so leave the account without one.
+    await restoreAccount(saved, { ...saved.previous, phone: null, phoneVerifiedAt: null });
+  }
+}
+
+async function restoreAccount({ user }: { user: User }, previous: Previous) {
   await db.$transaction(async (tx) => {
     const [held] = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM User WHERE id = ${user.id} AND BINARY passwordHash = ${user.passwordHash} FOR UPDATE`;
