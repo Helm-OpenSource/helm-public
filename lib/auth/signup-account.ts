@@ -84,3 +84,15 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
     return { status: "saved" as const, user };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 8000 });
 }
+
+/**
+ * Take back the password this signup just wrote when the rest of signup failed
+ * and left the account with no workspace to enter, so the person can start
+ * signup again. Any other password stays: the stored value must still be ours.
+ */
+export async function releaseSignupPassword(user: { id: string; passwordHash: string | null }) {
+  await db.$executeRaw`
+    UPDATE User SET passwordHash = NULL, passwordSetAt = NULL, updatedAt = UTC_TIMESTAMP(3)
+    WHERE id = ${user.id} AND BINARY passwordHash = ${user.passwordHash}
+      AND NOT EXISTS (SELECT 1 FROM Membership m WHERE m.userId = User.id AND m.status <> 'INACTIVE')`;
+}

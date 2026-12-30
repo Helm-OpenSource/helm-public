@@ -11,9 +11,23 @@ vi.mock("next/headers", () => ({
   }),
 }));
 
+// The real workspace creation, except that one test can make it stop early.
+const creation = vi.hoisted(() => ({ before: null as null | ((userId: string) => Promise<void>) }));
+vi.mock("@/lib/auth/trial-onboarding", async (load) => {
+  const real = await load<typeof import("@/lib/auth/trial-onboarding")>();
+  return {
+    ...real,
+    createSelfServeTrialOrganization: async (input: Parameters<typeof real.createSelfServeTrialOrganization>[0]) => {
+      await creation.before?.(input.user.id);
+      return real.createSelfServeTrialOrganization(input);
+    },
+  };
+});
+
 import {
   completeFirstLoginIdentityCompletionAction,
   completeTrialSignupVerificationAction,
+  passwordLoginAction,
   startTrialSignupAction,
 } from "@/features/auth/actions";
 import { hashPassword, verifyPassword } from "@/lib/auth/formal-auth";
@@ -43,6 +57,7 @@ const tag = randomUUID().slice(0, 8);
 mysql("signup and existing accounts on MySQL", () => {
   beforeEach(() => {
     jar.clear();
+    creation.before = null;
     vi.stubEnv("HELM_ORGANIZATION_CREATION_MODE", "self-service");
     vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
   });
@@ -197,6 +212,29 @@ mysql("signup and existing accounts on MySQL", () => {
     const results = await Promise.all([1, 2, 3, 4].map(() => completeTrialSignupVerificationAction(answer)));
     expect(results.filter(r => r.ok)).toHaveLength(1);
     expect(await db.membership.count({ where: { user: { email: who.email } } })).toBe(1);
+  });
+
+  it("lets signup start again after workspace creation failed", async () => {
+    const who = contact();
+    const failed = await start(who);
+    creation.before = async () => { throw new Error("synthetic failure"); };
+    await expect(completeTrialSignupVerificationAction(failed.answer)).rejects.toThrow("synthetic failure");
+    creation.before = null;
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+    expect(await passwordLoginAction({ identifier: who.email, password: chosen })).toMatchObject({ ok: true });
+  });
+
+  it("keeps a password another flow set before workspace creation failed", async () => {
+    const who = contact();
+    const passwordHash = hashPassword(original);
+    const { answer } = await start(who);
+    creation.before = async (id) => {
+      await db.user.update({ where: { id }, data: { passwordHash } });
+      throw new Error("synthetic failure");
+    };
+    await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+    expect((await db.user.findUniqueOrThrow({ where: { email: who.email } })).passwordHash).toBe(passwordHash);
   });
 
   // Hold the account row while another flow sets the first password, and let

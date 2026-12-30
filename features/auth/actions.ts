@@ -31,7 +31,7 @@ import { isEmailEntryEnabled } from "@/lib/auth/email-entry-policy";
 import { resolveLoginCallbackDestination } from "@/lib/auth/login-callback";
 import { FIRST_LOGIN_IDENTITY_SETUP_COOKIE } from "@/lib/auth/session-cookies";
 import { AUTH_SESSION_PROVIDER_TYPES, type AuthSessionProviderType } from "@/lib/auth/provider-seam";
-import { saveSignupAccount } from "@/lib/auth/signup-account";
+import { releaseSignupPassword, saveSignupAccount } from "@/lib/auth/signup-account";
 import { createSelfServeTrialOrganization } from "@/lib/auth/trial-onboarding";
 import { logEvent } from "@/lib/analytics";
 import { resolveUiLocale, type UiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/config";
@@ -1401,6 +1401,11 @@ export async function completeTrialSignupVerificationAction(
       },
       organizationName: enrollment.organizationName,
       locale: enrollmentLocale,
+    }).catch(async (error) => {
+      await releaseSignupPassword(savedUser).catch(() => {
+        console.error("[auth] could not reopen signup after workspace creation failed");
+      });
+      throw error;
     });
     workspaceIdForSession = workspace.id;
   }
