@@ -1,15 +1,13 @@
 import "server-only";
-import { Prisma, type AuthEnrollment } from "@prisma/client";
+import { Prisma, type AuthEnrollment, type User } from "@prisma/client";
 import { db } from "@/lib/db";
 
 type VerifiedEnrollment = Pick<AuthEnrollment, "email" | "phone" | "name" | "passwordHash">;
 
-type ExistingAccount = {
-  id: string;
-  phone: string | null;
-  phoneVerified: number | bigint;
-  established: number | bigint;
-};
+// What signup writes besides the password, as it was before that write.
+const restorable = ["name", "title", "phone", "emailVerifiedAt", "phoneVerifiedAt", "lastLoginAt"] as const;
+type Previous = Pick<User, (typeof restorable)[number]>;
+type ExistingAccount = Previous & { id: string; established: number | bigint };
 
 /**
  * Create the signup account, or finish an invited one that never had a
@@ -42,14 +40,15 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
     if (phoneOwner) return { status: "phone_in_use" as const };
 
     const [existing] = await tx.$queryRaw<ExistingAccount[]>`
-      SELECT u.id, u.phone, u.phoneVerifiedAt IS NOT NULL AS phoneVerified,
+      SELECT u.id, u.name, u.title, u.phone, u.emailVerifiedAt, u.phoneVerifiedAt, u.lastLoginAt,
         (u.passwordHash IS NOT NULL OR u.passwordSetAt IS NOT NULL
           OR EXISTS (SELECT 1 FROM AccountHold h WHERE h.userId = u.id AND h.held = 1)) AS established
       FROM User u WHERE u.email = ${enrollment.email} FOR UPDATE`;
     if (existing && (
       Number(existing.established) ||
-      // A verified phone is a sign-in method in use; signup does not swap it.
-      (Number(existing.phoneVerified) && existing.phone !== enrollment.phone)
+      // Signup does not change the phone of an account in use, whether the phone
+      // was verified or the account has signed in without a password.
+      ((existing.phoneVerifiedAt || existing.lastLoginAt) && existing.phone !== enrollment.phone)
     )) {
       return { status: "account_exists" as const };
     }
@@ -68,6 +67,10 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
       return {
         status: "saved" as const,
         user: await tx.user.create({ data: { email: enrollment.email, ...data } }),
+        previous: {
+          name: enrollment.name, title: null, phone: null,
+          emailVerifiedAt: null, phoneVerifiedAt: null, lastLoginAt: null,
+        } satisfies Previous,
       };
     }
 
@@ -81,18 +84,31 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
       where: { userId: user.id, revokedAt: null },
       data: { revokedAt: now },
     });
-    return { status: "saved" as const, user };
+    return { status: "saved" as const, user, previous: existing satisfies Previous };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 8000 });
 }
 
 /**
- * Take back the password this signup just wrote when the rest of signup failed
- * and left the account with no workspace to enter, so the person can start
- * signup again. Any other password stays: the stored value must still be ours.
+ * Take back what this signup just wrote when the rest of signup failed and left
+ * the account with no workspace to enter, so the person can start signup again,
+ * with another phone too. Nothing changes unless the stored password is still
+ * ours, and a field another flow has changed since keeps its new value. Revoked
+ * activation links and sessions stay revoked.
  */
-export async function releaseSignupPassword(user: { id: string; passwordHash: string | null }) {
-  await db.$executeRaw`
-    UPDATE User SET passwordHash = NULL, passwordSetAt = NULL, updatedAt = UTC_TIMESTAMP(3)
-    WHERE id = ${user.id} AND BINARY passwordHash = ${user.passwordHash}
-      AND NOT EXISTS (SELECT 1 FROM Membership m WHERE m.userId = User.id AND m.status <> 'INACTIVE')`;
+export async function releaseSignupAccount({ user, previous }: { user: User; previous: Previous }) {
+  await db.$transaction(async (tx) => {
+    const [held] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT id FROM User WHERE id = ${user.id} AND BINARY passwordHash = ${user.passwordHash} FOR UPDATE`;
+    if (!held || await tx.membership.count({ where: { userId: user.id, status: { not: "INACTIVE" } } })) return;
+    const current = await tx.user.findUniqueOrThrow({ where: { id: user.id } });
+    const unchanged = restorable.filter((field) => current[field]?.valueOf() === user[field]?.valueOf());
+    await tx.user.update({
+      where: { id: user.id },
+      data: {
+        ...Object.fromEntries(unchanged.map((field) => [field, previous[field]])),
+        passwordHash: null,
+        passwordSetAt: null,
+      },
+    });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 8000 });
 }

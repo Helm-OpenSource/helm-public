@@ -31,7 +31,7 @@ import { isEmailEntryEnabled } from "@/lib/auth/email-entry-policy";
 import { resolveLoginCallbackDestination } from "@/lib/auth/login-callback";
 import { FIRST_LOGIN_IDENTITY_SETUP_COOKIE } from "@/lib/auth/session-cookies";
 import { AUTH_SESSION_PROVIDER_TYPES, type AuthSessionProviderType } from "@/lib/auth/provider-seam";
-import { releaseSignupPassword, saveSignupAccount } from "@/lib/auth/signup-account";
+import { releaseSignupAccount, saveSignupAccount } from "@/lib/auth/signup-account";
 import { createSelfServeTrialOrganization } from "@/lib/auth/trial-onboarding";
 import { logEvent } from "@/lib/analytics";
 import { resolveUiLocale, type UiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/config";
@@ -987,8 +987,10 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
+  // Signup codes only; other flows keep their own codes.
   await db.authVerificationCode.deleteMany({
     where: {
+      purpose: { in: [AuthCodePurpose.SIGNUP_EMAIL, AuthCodePurpose.SIGNUP_PHONE] },
       target: {
         in: [normalizedEmail, normalizedPhone],
       },
@@ -1402,7 +1404,7 @@ export async function completeTrialSignupVerificationAction(
       organizationName: enrollment.organizationName,
       locale: enrollmentLocale,
     }).catch(async (error) => {
-      await releaseSignupPassword(savedUser).catch(() => {
+      await releaseSignupAccount(saved).catch(() => {
         console.error("[auth] could not reopen signup after workspace creation failed");
       });
       throw error;
@@ -1923,18 +1925,23 @@ export async function completeFirstLoginIdentityCompletionAction(
 
   try {
     const completed = await db.$transaction(async (tx) => {
-      // The password check above ran before this write. Look again on the
-      // locked row so a password set in the meantime is kept.
-      const [current] = await tx.$queryRaw<Array<{ hasPassword: number | bigint }>>`
-        SELECT passwordHash IS NOT NULL AS hasPassword FROM User WHERE id = ${user.id} FOR UPDATE`;
-      if (!current || (requiresPasswordSetup && Number(current.hasPassword))) {
+      // The checks above ran before this write. Look again on the locked row:
+      // a sign-in detail or first password set in the meantime is kept, and the
+      // person signs in again. Unchanged also means a missing one is still missing.
+      const [current] = await tx.$queryRaw<Array<{ email: string; phone: string | null; established: number | bigint }>>`
+        SELECT email, phone, (passwordHash IS NOT NULL OR passwordSetAt IS NOT NULL) AS established
+        FROM User WHERE id = ${user.id} FOR UPDATE`;
+      if (
+        !current || current.email !== user.email || current.phone !== user.phone ||
+        (requiresPasswordSetup && Number(current.established))
+      ) {
         return false;
       }
       await tx.user.update({
         where: { id: user.id },
         data: {
-          email: requiresEmailCompletion ? normalizedInputEmail : user.email,
-          phone: requiresPhoneCompletion ? normalizedInputPhone : user.phone,
+          ...(requiresEmailCompletion ? { email: normalizedInputEmail } : {}),
+          ...(requiresPhoneCompletion ? { phone: normalizedInputPhone } : {}),
           ...(requiresPasswordSetup && parsed.data.password
             ? {
                 passwordHash: hashPassword(parsed.data.password),

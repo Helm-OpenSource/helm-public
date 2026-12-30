@@ -1,4 +1,5 @@
 import { createHash, randomInt, randomUUID } from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const jar = vi.hoisted(() => new Map<string, string>());
@@ -37,8 +38,9 @@ import { db } from "@/lib/db";
 
 /**
  * Signup against accounts that already exist, through the real start and
- * completion actions on a real MySQL server. Shares the isolated database and
- * the environment names of auth-verification-code-cas.mysql.test.ts.
+ * completion actions on a real MySQL server, and first-login completion of the
+ * same accounts. Shares the isolated database and the environment names of
+ * auth-verification-code-cas.mysql.test.ts; CI runs it as its own named step.
  */
 const databaseUrl = process.env.CAIO_ACCESS_GATEWAY_DATABASE_URL;
 if (databaseUrl) {
@@ -72,6 +74,7 @@ mysql("signup and existing accounts on MySQL", () => {
     await db.memberActivationToken.deleteMany({ where: { userId: { in: users } } });
     await db.authSession.deleteMany({ where: { userId: { in: users } } });
     await db.authEnrollment.deleteMany({ where: { email: { endsWith: `${tag}@example.test` } } });
+    await db.authVerificationCode.deleteMany({ where: { codeHash: tag } });
     await db.auditLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
     await db.eventLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
     await db.membership.deleteMany({ where: { userId: { in: users } } });
@@ -86,10 +89,10 @@ mysql("signup and existing accounts on MySQL", () => {
   });
   const account = (id: string) => db.user.findUniqueOrThrow({ where: { id } });
 
-  async function existingUser(input: { email: string; phone?: string | null; password?: string | null; phoneVerifiedAt?: Date | null }) {
+  async function existingUser(input: { email: string; phone?: string | null; password?: string | null; phoneVerifiedAt?: Date | null; lastLoginAt?: Date }) {
     return db.user.create({ data: {
       email: input.email, phone: input.phone ?? null, name: "Existing member", title: "Existing title",
-      phoneVerifiedAt: input.phoneVerifiedAt ?? null,
+      phoneVerifiedAt: input.phoneVerifiedAt ?? null, lastLoginAt: input.lastLoginAt ?? null,
       ...(input.password ? { passwordHash: hashPassword(input.password), passwordSetAt: new Date("2026-01-01") } : {}),
     } });
   }
@@ -205,6 +208,56 @@ mysql("signup and existing accounts on MySQL", () => {
     await expectUntouched(before);
   });
 
+  it.each([
+    { name: "an unverified phone", phone: true },
+    { name: "no phone", phone: false },
+  ])("keeps the sign-in details of an account in use that has $name and no password", async ({ phone }) => {
+    const who = contact();
+    const before = await existingUser({ email: who.email, phone: phone ? contact().phone : null, lastLoginAt: new Date("2026-01-01") });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer))
+      .toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
+    await expectUntouched(before);
+  });
+
+  it("lets an account in use set its first password with the phone it already has", async () => {
+    const who = contact();
+    const user = await existingUser({ ...who, lastLoginAt: new Date("2026-01-01") });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+    expect(verifyPassword(chosen, (await account(user.id)).passwordHash)).toBe(true);
+  });
+
+  it("lets an invited account that never signed in replace an unverified phone", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email, phone: contact().phone });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+    expect(await account(invited.id)).toMatchObject({ phone: who.phone, phoneVerifiedAt: expect.any(Date) });
+  });
+
+  it("leaves codes of other flows and their attempts alone when signup starts", async () => {
+    const who = contact();
+    const code = (id: string, purpose: "LOGIN_PHONE" | "SIGNUP_PHONE" | "SIGNUP_EMAIL", target: string) => ({
+      id, purpose, target, channel: purpose === "SIGNUP_EMAIL" ? "EMAIL" as const : "PHONE" as const,
+      codeHash: tag, attempts: 4, expiresAt: new Date(Date.now() + 600_000),
+    });
+    const kept = [
+      code(randomUUID(), "LOGIN_PHONE", who.phone),
+      // Personal enrollment shares the purpose but never the bare phone.
+      code(`ps_${randomUUID()}`, "SIGNUP_PHONE", `personal-enrollment-v1:${randomUUID()}`),
+    ];
+    const replaced = [code(randomUUID(), "SIGNUP_PHONE", who.phone), code(randomUUID(), "SIGNUP_EMAIL", who.email)];
+    await db.authVerificationCode.createMany({ data: [...kept, ...replaced] });
+
+    const { answer } = await start(who);
+
+    const rows = await db.authVerificationCode.findMany({ where: { codeHash: tag }, orderBy: { id: "asc" } });
+    expect(rows.map(r => [r.id, r.attempts, r.consumedAt])).toEqual(kept.map(k => [k.id, 4, null]).sort());
+    const issued = await db.authVerificationCode.findMany({ where: { enrollmentId: answer.enrollmentId } });
+    expect(issued.map(r => [r.purpose, r.attempts]).sort()).toEqual([["SIGNUP_EMAIL", 4], ["SIGNUP_PHONE", 4]]);
+  });
+
   it("creates one account when the same signup is completed twice at once", async () => {
     const who = contact();
     providerConfirmed(who);
@@ -225,6 +278,73 @@ mysql("signup and existing accounts on MySQL", () => {
     expect(await passwordLoginAction({ identifier: who.email, password: chosen })).toMatchObject({ ok: true });
   });
 
+  // The account as it was before signup wrote it; only the write time moves.
+  const stored = async (id: string) => ({ ...await account(id), updatedAt: null });
+
+  it.each([
+    { name: "a new account", existing: false },
+    { name: "an invited account", existing: true },
+  ])("lets $name start again with another phone after workspace creation failed", async ({ existing }) => {
+    const who = contact();
+    const invited = existing
+      ? await existingUser({ email: who.email, phone: contact().phone })
+      : null;
+    const failed = await start(who);
+    creation.before = async () => { throw new Error("synthetic failure"); };
+    await expect(completeTrialSignupVerificationAction(failed.answer)).rejects.toThrow("synthetic failure");
+    creation.before = null;
+
+    const left = await db.user.findUniqueOrThrow({ where: { email: who.email } });
+    if (invited) expect(await stored(left.id)).toEqual({ ...invited, updatedAt: null });
+    else expect(left).toMatchObject({
+      title: null, phone: null, emailVerifiedAt: null, phoneVerifiedAt: null,
+      passwordHash: null, passwordSetAt: null, lastLoginAt: null,
+    });
+
+    const again = { email: who.email, phone: contact().phone };
+    const { answer } = await start(again);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+    expect(await account(left.id)).toMatchObject({ phone: again.phone, phoneVerifiedAt: expect.any(Date) });
+    expect(await passwordLoginAction({ identifier: again.phone, password: chosen })).toMatchObject({ ok: true });
+    // The released phone is free for its owner.
+    expect(await db.user.count({ where: { phone: who.phone } })).toBe(0);
+  });
+
+  it("puts back the dates of an account in use after workspace creation failed", async () => {
+    const who = contact();
+    const user = await existingUser({ ...who, phoneVerifiedAt: new Date("2026-01-01T01:02:03.456Z"), lastLoginAt: new Date("2026-02-01T17:08:09.123Z") });
+    const { answer } = await start(who);
+    creation.before = async () => { throw new Error("synthetic failure"); };
+    await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+    expect(await stored(user.id)).toEqual({ ...user, updatedAt: null });
+  });
+
+  it("keeps a phone another flow set before workspace creation failed", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email });
+    const changed = contact().phone;
+    const { answer } = await start(who);
+    creation.before = async (id) => {
+      await db.user.update({ where: { id }, data: { phone: changed, phoneVerifiedAt: null } });
+      throw new Error("synthetic failure");
+    };
+    await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+    expect(await stored(invited.id)).toEqual({ ...invited, phone: changed, updatedAt: null });
+  });
+
+  it("changes nothing back once the account has a workspace", async () => {
+    const who = contact();
+    const { answer } = await start(who);
+    let saved!: Awaited<ReturnType<typeof account>>;
+    creation.before = async (id) => {
+      saved = await account(id);
+      await invitedTo(id);
+      throw new Error("synthetic failure");
+    };
+    await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
+    expect(await account(saved.id)).toEqual(saved);
+  });
+
   it("keeps a password another flow set before workspace creation failed", async () => {
     const who = contact();
     const passwordHash = hashPassword(original);
@@ -234,16 +354,16 @@ mysql("signup and existing accounts on MySQL", () => {
       throw new Error("synthetic failure");
     };
     await expect(completeTrialSignupVerificationAction(answer)).rejects.toThrow("synthetic failure");
-    expect((await db.user.findUniqueOrThrow({ where: { email: who.email } })).passwordHash).toBe(passwordHash);
+    expect(await db.user.findUniqueOrThrow({ where: { email: who.email } }))
+      .toMatchObject({ passwordHash, phone: who.phone, phoneVerifiedAt: expect.any(Date), lastLoginAt: expect.any(Date) });
   });
 
-  // Hold the account row while another flow sets the first password, and let
-  // the action under test run up to that lock before committing.
-  async function whileFirstPasswordIsSet<T>(userId: string, action: () => Promise<T>) {
-    const passwordHash = hashPassword(original);
+  // Hold the account row while another flow changes it, and let the action
+  // under test run up to that lock before committing. Returns the committed row.
+  async function whileAccountChanges<T>(userId: string, data: Prisma.UserUpdateInput, action: () => Promise<T>) {
     let pending!: Promise<T>;
-    await db.$transaction(async tx => {
-      await tx.user.update({ where: { id: userId }, data: { passwordHash, passwordSetAt: new Date() } });
+    const committed = await db.$transaction(async tx => {
+      const changed = await tx.user.update({ where: { id: userId }, data });
       pending = action();
       await vi.waitFor(async () => {
         // An account sees its own sessions without the PROCESS privilege. A
@@ -254,31 +374,64 @@ mysql("signup and existing accounts on MySQL", () => {
             AND (INFO LIKE '%User% FOR UPDATE' OR INFO LIKE 'UPDATE %User%')`;
         expect(Number(waits.n)).toBeGreaterThan(0);
       }, { timeout: 6000, interval: 100 });
+      return changed;
     }, { timeout: 15_000 });
-    const result = await pending;
-    expect((await account(userId)).passwordHash).toBe(passwordHash);
-    return result;
+    return { result: await pending, committed };
   }
+  const firstPassword = () => ({ passwordHash: hashPassword(original), passwordSetAt: new Date() });
 
   it("keeps a first password committed while signup was completing", async () => {
     const who = contact();
     const invited = await existingUser({ email: who.email });
     const { answer } = await start(who);
-    const result = await whileFirstPasswordIsSet(invited.id, () => completeTrialSignupVerificationAction(answer));
+    const { result, committed } = await whileAccountChanges(invited.id, firstPassword(), () => completeTrialSignupVerificationAction(answer));
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
-    expect((await account(invited.id)).phone).toBeNull();
+    expect(await account(invited.id)).toEqual(committed);
   });
 
-  it("keeps a first password committed while identity completion was open", async () => {
+  it("keeps the phone of an account that was first used while signup was completing", async () => {
     const who = contact();
-    const user = await existingUser({ email: who.email });
+    const invited = await existingUser({ email: who.email });
+    const { answer } = await start(who);
+    const { result, committed } = await whileAccountChanges(invited.id, { phone: contact().phone, lastLoginAt: new Date() },
+      () => completeTrialSignupVerificationAction(answer));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
+    expect(await account(invited.id)).toEqual(committed);
+  });
+
+  // Signed in without a password, on the first-login page.
+  async function openCompletion(input: Parameters<typeof existingUser>[0]) {
+    const user = await existingUser(input);
     const { workspace, membership } = await invitedTo(user.id);
     await db.membership.update({ where: { id: membership.id }, data: { status: "ACTIVE" } });
     await createSession({ userId: user.id, email: user.email, workspaceId: workspace.id, providerType: "DINGTALK_OAUTH" });
     jar.set("helm-first-login-identity-setup", "1");
-    const input = { phone: who.phone, password: chosen, confirmPassword: chosen, locale: "en-US" as const };
-    const result = await whileFirstPasswordIsSet(user.id, () => completeFirstLoginIdentityCompletionAction(input));
-    expect(result).toMatchObject({ ok: false });
-    expect((await account(user.id)).phone).toBeNull();
+    return user;
+  }
+  const completion = (phone?: string) => completeFirstLoginIdentityCompletionAction({
+    ...(phone ? { phone } : {}), password: chosen, confirmPassword: chosen, locale: "en-US",
+  });
+
+  it("writes only what first-login completion had to fill in", async () => {
+    const who = contact();
+    const user = await openCompletion({ email: who.email });
+    expect(await completion(who.phone)).toMatchObject({ ok: true });
+    expect(await account(user.id)).toEqual({
+      ...user, phone: who.phone, passwordHash: expect.any(String), passwordSetAt: expect.any(Date), updatedAt: expect.any(Date),
+    });
+  });
+
+  it.each([
+    { name: "a password", missingPhone: true, change: () => firstPassword() },
+    { name: "a password time", missingPhone: true, change: () => ({ passwordSetAt: new Date() }) },
+    { name: "the missing phone", missingPhone: true, change: () => ({ phone: contact().phone }) },
+    { name: "a new phone", missingPhone: false, change: () => ({ phone: contact().phone, phoneVerifiedAt: null }) },
+    { name: "a new email", missingPhone: false, change: () => ({ email: contact().email, emailVerifiedAt: null }) },
+  ])("keeps $name committed while identity completion was open", async ({ missingPhone, change }) => {
+    const who = contact();
+    const user = await openCompletion({ email: who.email, phone: missingPhone ? null : who.phone });
+    const { result, committed } = await whileAccountChanges(user.id, change(), () => completion(missingPhone ? who.phone : undefined));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("sign in again") });
+    expect(await account(user.id)).toEqual(committed);
   });
 });

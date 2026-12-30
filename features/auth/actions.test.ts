@@ -316,7 +316,7 @@ function installAuthCodeStore(records: AuthCodeRecord[]) {
             ? where.target.in.includes(record.target)
             : record.target === where.target;
       if (
-        (!where.purpose || record.purpose === where.purpose) &&
+        (!where.purpose || (where.purpose.in ?? [where.purpose]).includes(record.purpose)) &&
         targetMatches &&
         (where.attempts?.lte === undefined || record.attempts <= where.attempts.lte) &&
         (where.consumedAt === undefined || record.consumedAt === where.consumedAt)
@@ -914,6 +914,24 @@ describe("auth verification code attempt cap", () => {
     expect(mocks.db.authVerificationCode.create).not.toHaveBeenCalled();
   });
 
+  it("replaces only signup codes when signup starts", async () => {
+    const [email, phone] = ["owner@example.com", "+8613800000000"];
+    const login = makeCodeRecord({ id: "login", purpose: AuthCodePurpose.LOGIN_PHONE, target: phone, code: "123456", attempts: 4, userId: "user-1" });
+    const signup = [
+      makeCodeRecord({ id: "signup-phone", purpose: AuthCodePurpose.SIGNUP_PHONE, target: phone, code: "123456", attempts: 2 }),
+      makeCodeRecord({ id: "signup-email", purpose: AuthCodePurpose.SIGNUP_EMAIL, channel: AuthCodeChannel.EMAIL, target: email, code: "123456", attempts: 1 }),
+    ];
+    installAuthCodeStore([login, ...signup]);
+    mocks.db.authEnrollment.create.mockResolvedValue(createEnrollment());
+
+    expect((await startTrialSignupAction(createSignupInput())).ok).toBe(true);
+
+    expect(login).toMatchObject({ attempts: 4, consumedAt: null });
+    expect(signup.every((record) => record.consumedAt !== null)).toBe(true);
+    expect(mocks.db.authVerificationCode.create.mock.calls.map(([call]) => [call.data.purpose, call.data.attempts]))
+      .toEqual([[AuthCodePurpose.SIGNUP_EMAIL, 1], [AuthCodePurpose.SIGNUP_PHONE, 2]]);
+  });
+
   it("does not restart signup when an active email code already reached the cap", async () => {
     const enrollment = createEnrollment();
     const record = makeCodeRecord({
@@ -1245,7 +1263,7 @@ describe("auth verification code attempt cap", () => {
       signInWith({ phone, invitedWorkspaceId: "workspace-invite-1" });
       mocks.db.authEnrollment.findUnique.mockResolvedValue(enrollment);
       mocks.db.user.findFirst.mockResolvedValue(null);
-      mocks.db.$queryRaw.mockResolvedValue([{ id: "user-1", phone: null, phoneVerified: 0, established: 0 }]);
+      mocks.db.$queryRaw.mockResolvedValue([{ id: "user-1", phone: null, phoneVerifiedAt: null, lastLoginAt: null, established: 0 }]);
       mocks.db.user.update.mockResolvedValue({ id: "user-1", email, phone, name: "Owner", title: null });
       mocks.db.membership.findFirst.mockResolvedValue({ workspace: { id: "workspace-invite-1", slug: "invite", systemKey: null } });
       mocks.db.workspace.findUnique.mockResolvedValue({ id: "workspace-invite-1", slug: "invite", systemKey: null });
@@ -1264,7 +1282,7 @@ describe("auth verification code attempt cap", () => {
       signInWith({ email, phone });
       mocks.db.authEnrollment.findUnique.mockResolvedValue(createEnrollment());
       mocks.db.user.findFirst.mockResolvedValue(null);
-      mocks.db.$queryRaw.mockResolvedValue([{ id: "user-1", phone, phoneVerified: 1, established: 1 }]);
+      mocks.db.$queryRaw.mockResolvedValue([{ id: "user-1", phone, phoneVerifiedAt: now, lastLoginAt: now, established: 1 }]);
 
       const result = await completeTrialSignupVerificationAction({ enrollmentId: "enrollment-1" });
 
@@ -1966,7 +1984,7 @@ describe("first-login identity completion action", () => {
       return value ? { value } : undefined;
     });
     mocks.session.userHasPassword.mockResolvedValueOnce(false);
-    mocks.db.$queryRaw.mockResolvedValue([{ hasPassword: 0 }]);
+    mocks.db.$queryRaw.mockResolvedValue([{ email: "owner@example.com", phone: null, established: 0 }]);
     mocks.db.user.findUnique.mockResolvedValue({
       id: "user-1",
       email: "owner@example.com",
@@ -2001,17 +2019,14 @@ describe("first-login identity completion action", () => {
       throw new Error("expected successful completion");
     }
     expect(result.redirectTo).toBe("/setup");
-    expect(mocks.db.user.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "user-1" },
-        data: expect.objectContaining({
-          email: "owner@example.com",
-          phone: "+8613800000000",
-          passwordHash: expect.any(String),
-          passwordSetAt: expect.any(Date),
-        }),
-      }),
-    );
+    expect(mocks.db.user.update).toHaveBeenCalledWith({
+      where: { id: "user-1" },
+      data: {
+        phone: "+8613800000000",
+        passwordHash: expect.any(String),
+        passwordSetAt: expect.any(Date),
+      },
+    });
     expect(mocks.cookieStore.delete).toHaveBeenCalledWith("helm-first-login-identity-setup");
   });
 
@@ -2020,7 +2035,7 @@ describe("first-login identity completion action", () => {
       name === "helm-first-login-identity-setup" ? { value: "1" } : undefined);
     mocks.session.userHasPassword.mockResolvedValueOnce(false);
     mocks.db.user.findUnique.mockResolvedValue(createActiveUser());
-    mocks.db.$queryRaw.mockResolvedValue([{ hasPassword: 1 }]);
+    mocks.db.$queryRaw.mockResolvedValue([{ email: "owner@example.com", phone: "+8613800000000", established: 1 }]);
 
     const result = await completeFirstLoginIdentityCompletionAction({
       password: "Password123",
