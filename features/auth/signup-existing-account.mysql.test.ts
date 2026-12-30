@@ -569,8 +569,22 @@ mysql("signup and existing accounts on MySQL", () => {
       expect(kept).not.toContain(pending!.phone);
       expect(kept).not.toContain(who.phone);
 
+      // Nothing asks for the phone later: the next sign-in goes straight in.
+      expect(jar.has("helm-first-login-identity-setup")).toBe(false);
       jar.clear();
-      expect(await passwordLoginAction({ identifier: who.email, password: chosen })).toMatchObject({ ok: true });
+      const next = await passwordLoginAction({ identifier: who.email, password: chosen });
+      expect(next).toMatchObject({ ok: true, redirectTo: expect.not.stringContaining("identity-completion") });
+      expect(jar.has("helm-first-login-identity-setup")).toBe(false);
+    });
+
+    it("is not held up by the wrong-code count of the person who owns the typed phone", async () => {
+      const [who, owner] = [contact(), contact()];
+      const capped = await db.authVerificationCode.create({ data: {
+        purpose: "SIGNUP_PHONE", channel: "PHONE", target: owner.phone, codeHash: tag, attempts: 5, expiresAt: new Date(Date.now() + 600_000),
+      } });
+      providerConfirmed({ email: who.email });
+      expect(await begin({ email: who.email, phone: owner.phone })).toMatchObject({ ok: true });
+      expect(await db.authVerificationCode.findUnique({ where: { id: capped.id } })).toEqual(capped);
     });
 
     it.each([
