@@ -48,6 +48,7 @@ export type SettingsTab =
   | "policies"
   | "budgets"
   | "permissions"
+  | "platform-accounts"
   | "seat-devices"
   | "pilot";
 
@@ -59,6 +60,7 @@ export function resolveInitialSettingsTab(value: string | null | undefined): Set
     value === "policies" ||
     value === "budgets" ||
     value === "permissions" ||
+    value === "platform-accounts" ||
     value === "seat-devices" ||
     value === "pilot"
   ) {
@@ -79,8 +81,10 @@ export function resolveSettingsTabForView(
   settingsAdminView: boolean,
   policyRulesReadable = false,
   seatDevicesReadable = false,
+  accountsReadable = false,
 ): SettingsTab {
   const tab = resolveInitialSettingsTab(value);
+  if (tab === "platform-accounts") return settingsAdminView && accountsReadable ? tab : "account";
   if (tab === "seat-devices") return seatDevicesReadable ? tab : "account";
   if (settingsAdminView || tab === "account" || tab === "permissions") {
     return tab;

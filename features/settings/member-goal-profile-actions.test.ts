@@ -231,8 +231,8 @@ describe("member editor transactions", () => {
   const expected = {name:"Test", email:"test@example.com", role:"MEMBER" as const, groupTag:"",title:""};
   const edit = {...expected, expected, membershipId:"target", groupTag:"A", title:"Agent", name:"New"};
   const target = {id:"target", userId:"u2",role:"MEMBER",status:"ACTIVE",user:{id:"u2",name:"Test",email:expected.email}};
-  const actor = {id:"admin",role:"ADMIN",status:"ACTIVE"};
-  const owner = {id:"owner",userId:"u0"};
+  const actor = {id:"admin",role:"ADMIN",status:"ACTIVE",accessScope:null};
+  const owner = {id:"owner",userId:"u1",role:"OWNER",status:"ACTIVE",accessScope:null};
   const transfer = {membershipId:"target",ownerId:"owner"};
   const tx = {
     membership:{findUnique:vi.fn(),findFirst:vi.fn(),findMany:vi.fn(),count:vi.fn(),update:vi.fn()},
@@ -291,12 +291,17 @@ describe("member editor transactions", () => {
     expect((await updateMemberBasicsAction({...edit,email:"updated@example.test"})).ok).toBe(true);
     expect(tx.user.update.mock.calls[0][0].data.phone).toBe("+15550100001");
   });
-  it("demotes the actual owner, never the acting administrator",async()=>{
+  it("rejects administrators without making any changes",async()=>{
+    expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(false);
+    expect(tx.membership.update).not.toHaveBeenCalled();
+  });
+  it("demotes only the acting owner",async()=>{
+    tx.membership.findUnique.mockResolvedValue(owner);
     expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(true);
     expect(tx.membership.update.mock.calls).toEqual([[{where:{id:"owner"},data:{role:"ADMIN"}}],[{where:{id:"target"},data:{role:"OWNER"}}]]);
   });
   it("fails closed on stale owner, inactive actor, restricted target or ambiguous ownership",async()=>{
-    tx.membership.findUnique.mockResolvedValueOnce({...actor,status:"INACTIVE"});
+    tx.membership.findUnique.mockResolvedValue(owner).mockResolvedValueOnce({...owner,status:"INACTIVE"});
     tx.membership.findFirst.mockResolvedValueOnce(null);
     tx.membership.findMany.mockResolvedValueOnce([{id:"another"}]).mockResolvedValueOnce([owner,owner]);
     for(let i=0;i<4;i++) expect((await transferOrganizationOwnershipAction(transfer)).ok).toBe(false);

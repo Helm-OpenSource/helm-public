@@ -41,7 +41,7 @@ export async function editMemberInTx(tx: Prisma.TransactionClient, workspace: Pi
     });
     if (!actor || actor.status !== "ACTIVE" || actor.accessScope || !canManageWorkspaceMembers(actor.role)) return denied;
     const member = await tx.membership.findFirst({
-      where: { id: data.membershipId, workspaceId: workspace.id },
+      where: { id: data.membershipId, workspaceId: workspace.id, user: { NOT: { accountHold: { is: { held: true } } } } },
       include: { user: { select: { id:true, name:true, email:true, phone:true } } },
     });
     if (!member || member.accessScope) return denied;

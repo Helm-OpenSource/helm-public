@@ -220,7 +220,7 @@ describe("team permissions member goal profile", () => {
     expect(screen.queryByText("目标与职责")).toBeNull();
     expect(screen.getByText("基础信息")).toBeVisible();
     expect(screen.getByDisplayValue("owner@example.com")).toBeVisible();
-    expect(screen.queryByText("转移负责人")).toBeNull();
+    expect(screen.getByText("转让所有者")).toBeVisible();
   });
 
   it("keeps the original comparison values after a refresh of the same member", async () => {
@@ -236,7 +236,7 @@ describe("team permissions member goal profile", () => {
     expect(save.mock.calls[0][0]).toMatchObject({title: member.title + "A", expected:{title: member.title}});
   });
 
-  it("sorts inactive members last and confirms both actions before dispatch", async () => {
+  it("sorts inactive members last and denies transfers to administrators", async () => {
     const owner = baseProps.memberships[0];
     const member = { ...owner, id: "target", role: "MEMBER" as const, user: { ...owner.user, id: "target-user", name: "张三" } };
     const transfer = vi.fn(), lifecycle = vi.fn(), save = vi.fn();
@@ -250,9 +250,26 @@ describe("team permissions member goal profile", () => {
     expect(lifecycle).not.toHaveBeenCalled();
     await userEvent.click(await screen.findByText("确认设为非活跃"));
     expect(lifecycle).toHaveBeenCalledWith("target","INACTIVE",expect.any(Function));
-    await userEvent.click(screen.getByText("转移负责人"));
+    expect(screen.queryByText("转让所有者")).toBeNull();
     expect(transfer).not.toHaveBeenCalled();
-    await userEvent.click(await screen.findByText("确认转移"));
+  });
+
+  it("lets the owner select an active account and confirm separately from saving", async () => {
+    const owner = baseProps.memberships[0];
+    const member = {...owner,id:"target",role:"ADMIN" as const,user:{id:"other",name:"张三",email:"other@example.com"}};
+    const transfer = vi.fn(), save = vi.fn();
+    render(<TeamPermissionsCard {...baseProps} canManageMembers memberships={[owner,member,
+      {...member,id:"restricted",accessScope:"limited",user:{...member.user,id:"limited",name:"受限"}},
+      {...member,id:"invited",status:"INVITED",user:{...member.user,id:"new",name:"待加入"}}]}
+      transferOwnership={transfer} updateMemberBasics={save} />);
+    await userEvent.click(within(screen.getAllByRole("row")[1]).getByText("编辑成员"));
+    await userEvent.click(screen.getByText("转让所有者"));
+    await userEvent.click(screen.getByRole("combobox",{name:"新所有者"}));
+    expect(screen.queryByText("待加入 · other@example.com")).toBeNull();
+    expect(screen.queryByText("受限 · other@example.com")).toBeNull();
+    await userEvent.click(await screen.findByText("张三 · other@example.com"));
+    expect(transfer).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByText("确认转让"));
     expect(transfer).toHaveBeenCalledWith("target","m-1",expect.any(Function));
     expect(save).not.toHaveBeenCalled();
   });

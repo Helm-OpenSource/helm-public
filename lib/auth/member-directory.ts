@@ -32,7 +32,7 @@ export async function readMemberDirectory(tx: Prisma.TransactionClient, actor: D
   for (const selector of [input.memberRef,input.cursor]) {
     if (selector !== undefined && (typeof selector !== "string" || !/^mem:[a-f0-9]{64}$/.test(selector))) return { missing:true };
   }
-  const scope = Prisma.sql`m.workspaceId=${workspaceId} AND m.accessScope IS NULL`;
+  const scope = Prisma.sql`m.workspaceId=${workspaceId} AND m.accessScope IS NULL AND NOT EXISTS (SELECT 1 FROM AccountHold h WHERE h.userId=m.userId AND h.deleted=1)`;
   let filter = Prisma.empty;
   if (input.memberRef) filter = Prisma.sql`AND ${directoryRefSql}=${input.memberRef}`;
   if (input.cursor) {

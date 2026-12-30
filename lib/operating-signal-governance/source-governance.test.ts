@@ -416,6 +416,43 @@ describe("collectUnsafeInputErrors on content digests", () => {
     expect(collectUnsafeInputErrors({ contentHash: trippingDigest })).toEqual([]);
   });
 
+  describe.each(["relation", "context"])("%s identifiers", (prefix) => {
+    const hex = trippingDigest.slice("sha256:".length);
+    const id = `${prefix}:${hex}`;
+
+    it("checks complete identifiers as well as forbidden keys", () => {
+      const key = prefix === "relation" ? "relationId" : "snapshotId";
+      expect(collectUnsafeInputErrors({ ref: id })).toEqual(["private_or_contact_pattern_present"]);
+      expect(collectUnsafeInputErrors({ [key]: id })).toEqual(["private_or_contact_pattern_present"]);
+      expect(collectUnsafeInputErrors({ phone: id })).toEqual([
+        "forbidden_key_present:phone",
+        "private_or_contact_pattern_present",
+      ]);
+    });
+
+    it("rejects a phone-shaped identifier in the source boundary note", () => {
+      const source = baseEnvelope({ boundaryNote: id });
+      expect(validateOperatingSignalImprovementGate({ source })).toEqual({
+        ok: false,
+        errors: ["private_or_contact_pattern_present"],
+      });
+    });
+
+    it("still checks near matches for phone numbers", () => {
+      for (const ref of [
+        `${prefix.toUpperCase()}:${hex}`,
+        `${prefix}:${hex.toUpperCase()}`,
+        `${prefix}:g${hex.slice(1)}`,
+        `${prefix}:${hex.slice(1)}`,
+        `${prefix}:a${hex}`,
+        `x${id}`,
+        `${id} `,
+      ]) {
+        expect(collectUnsafeInputErrors({ ref })).toEqual(["private_or_contact_pattern_present"]);
+      }
+    });
+  });
+
   it("still flags a phone number inside any other string, including near-digest strings", () => {
     expect(collectUnsafeInputErrors({ note: `call ${mobileShaped}` })).toEqual(["private_or_contact_pattern_present"]);
     expect(collectUnsafeInputErrors({ ref: `${trippingDigest} ` })).toEqual(["private_or_contact_pattern_present"]);

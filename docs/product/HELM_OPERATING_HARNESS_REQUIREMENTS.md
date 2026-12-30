@@ -288,7 +288,8 @@ rollback 和生产权限语义不得因此降级。P3a 当前合同见
 - Harness 层并列提供 `tenant_live_shadow` manifest（`validateTenantLiveHarnessManifest`），
   `harnessManifestSchema` 不变，因此租户 manifest 不能进入 shadow receipt、evolution 或 readiness。
 - 隐私守卫对完整匹配 `sha256:<64 位小写十六进制>` 的内容摘要不再跑号码/地址正则（摘要尾部可偶然形似
-  手机号）；禁用键检查不变。
+  手机号）；禁用键检查不变。快照校验仅在根据关系内容或回放绑定重算的摘要和编号均与对应字段一致时，
+  才跳过该条关系的 `relationId` 或快照的 `snapshotId` 的联系方式检查，其他字段中的相同值仍照常检查。
 
 
 P0 establishes one public-safe canonical operating-signal chain and makes lifecycle state a
@@ -300,7 +301,9 @@ packet. None of these phases adds production runtime authority, model training, 
 customer data, writeback, external send, approval, commitment, or memory promotion. Section 12 adds the
 `tenant_self_observation` source class for a tenant's own triage and advice only; it fails closed at the
 improvement gate, weakness validation, and P3 readiness, and uses a parallel `tenant_live_shadow` manifest
-so the public manifest schema is unchanged.
+so the public manifest schema is unchanged. Snapshot validation skips contact checks for an edge's
+`relationId` or the snapshot's `snapshotId` only when both the digest and ID recomputed from the edge
+content or replay bindings match the stored fields, and still checks identical values elsewhere.
 
 ## 变更记录 / Change Log
 

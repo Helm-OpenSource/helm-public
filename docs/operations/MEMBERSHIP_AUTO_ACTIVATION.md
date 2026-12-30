@@ -44,6 +44,12 @@ Open **Settings → Workspace → Login password** to change your own password. 
 - New passwords follow the existing 8–256 character policy with letters and digits. Unchanged passwords are refused. There is no automatic delivery, forced-change flag, recovery link or external message. Direct administrator-set passwords are intentional: members decide whether to change them again. Private delivery does not attest that the member has taken control.
 - 管理员在「设置 → 团队管理」的对应成员行重置密码，或为符合条件的受邀成员发放首次激活凭证。重置成功后，请通过已有私密渠道交付新密码；成员可再自行修改。点击「重置密码」后才显示不可操作的原因。「编辑成员」直接在列表操作。Admin 不能重置 Owner 或其他 Admin。仅配置了统一管理策略的指定工作区管理员或所有者可通过完整登录邮箱查找授权范围内的跨工作区坐席。
 
+## Ownership transfer / 所有权转让
+
+Only the sole active Owner can transfer ownership. In Settings → Team management, edit your own membership, select **Transfer ownership**, choose another active, unrestricted account in the same workspace and confirm. The former Owner becomes an Admin. Admins can receive ownership but cannot initiate a transfer.
+
+只有唯一的活跃 Owner 可以发起转让。在「设置 → 团队管理」编辑自己的成员资料，点击「转让所有者」，选择本工作区内其他活跃且访问范围未受限的账号，确认后原所有者变为管理员。管理员可以接任，不能发起转让。
+
 ## Atomicity and failure behavior / 原子性与失败行为
 
 A bounded Serializable transaction rechecks session, membership, role, target scope, current hash and the account's existing failed-login counter. Eight wrong step-ups within fifteen minutes lock further attempts for fifteen minutes; counter storage failure refuses the operation. Wrong attempts commit only their counter. Password hash and strictly increasing passwordSetAt, all browser-session revocations, unused activation-token revocations, approved/active device revocations and secret-free audit commit together. Device observers are notified only after commit. Audit/device failure rolls back the change; conflicts are refused without blind retry. In-flight password sign-in and session rotation recheck their credential/session in Serializable transactions.
@@ -63,3 +69,11 @@ npx playwright test tests/e2e/password-management.spec.ts
 ```
 
 Use only disposable databases and synthetic identities. The required integration suite fails if its database input is absent. The global User model is tested with synthetic independent-workspace and shared-identity cases; no tenant-specific contract is introduced.
+
+## Platform account management
+
+A dedicated deployment may register its workspace and live authorization policy at bootstrap. Without this policy the platform accounts tab is absent and requests are denied. Enable it only on a dedicated identity directory whose entire user population is administered by that workspace. The password session, active unrestricted administrator or owner membership, active workspace, policy and operator password are checked on writes. The deployment policy is also checked before commit.
+
+Apply the Core migration `20261228190000_account_hold` before switching any process. The HTTP identity needs SELECT, INSERT and UPDATE on AccountHold. Reusing the normal membership and session guards makes the table a required dependency for login even without the optional tab. Existing accounts have no hold. The current list includes suspended accounts and pending invitations. Deletion marks a hold as deleted and hides the user from every team. Undo makes the suspended user visible. Resume checks the saved memberships before restoring their prior states. New sessions are required. Disconnected mail and revoked credentials are not restored. Do not roll back to a version ignoring holds while holds are outstanding.
+
+The tab supports display name changes only. No login identifier change, password reset, role change or transfer of ownership is granted by this policy.

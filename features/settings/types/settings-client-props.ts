@@ -59,6 +59,7 @@ export type SettingsClientProps = {
   showSeatDevices?: boolean;
   showMailboxEntry?: boolean;
   showAiAccess?: boolean;
+  showPlatformAccounts?: boolean;
   managedReset?: boolean;
   activationMemberIds?: string[];
   data: {
@@ -122,6 +123,7 @@ export type SettingsClientProps = {
       joinedAt: Date;
       title: string | null;
       loginIdentifier?: string;
+      accessScope?: string | null;
       groupTag: string | null;
       goalTitle: string | null;
       goalDescription: string | null;
