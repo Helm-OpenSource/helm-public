@@ -263,6 +263,9 @@ export default async function LoginPage({
       : undefined;
   const signupPrefillTitle =
     oauthPrefill && oauthPrefill.provider === provider ? oauthPrefill.title ?? undefined : undefined;
+  // Signup keeps a phone only when DingTalk confirmed it or a code verified it.
+  const signupPhoneUnconfirmed =
+    provider === "dingtalk" && Boolean(signupPrefillEmail && signupPrefillOrganizationName) && !oauthPrefill?.phone;
   const isDingTalkInvitePrefill =
     provider === "dingtalk" &&
     Boolean(
@@ -416,6 +419,7 @@ export default async function LoginPage({
                 name: signupPrefillName,
                 email: signupPrefillEmail,
                 phone: signupPrefillPhone,
+                phoneUnconfirmed: signupPhoneUnconfirmed,
                 organizationName: signupPrefillOrganizationName,
                 title: signupPrefillTitle,
               }}
