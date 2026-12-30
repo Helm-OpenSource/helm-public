@@ -5,10 +5,11 @@ import { applyCredential, clearCredential } from "./member-private";
 import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
 import { validateMembershipStatusTransition, validateOwnershipTransfer } from "@/lib/auth/membership-lifecycle";
 import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
-import type { Prisma, Workspace } from "@prisma/client";
+import type { Membership, Prisma, Workspace } from "@prisma/client";
 import { z } from "zod";
 import { directoryRefSql } from "@/lib/auth/member-directory";
 import { allowsMemberAction, memberWriteScopes } from "@/lib/auth/member-action-policy";
+import { allowsMemberChange } from "@/lib/auth/member-rank";
 import { validateMembershipRoleTransition } from "@/lib/auth/membership-lifecycle";
 import { digestAiDeviceSecret } from "@/lib/ai-device/device-contract";
 import {
@@ -91,7 +92,7 @@ export async function currentMember(tx: Tx, workspaceId: string, memberRef: stri
 }
 
 type AfterCommit = (work: () => void) => void;
-async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:unknown, afterCommit:AfterCommit, ticketId?:string) {
+async function plan(tx: Tx, actor: ConfirmationActor, me: Membership, workspace: Workspace, raw:unknown, afterCommit:AfterCommit, ticketId?:string) {
   if (actor.route==="members.reset-password" || actor.route==="members.issue-activation") {
     const input=z.object({memberRef:ref}).strict().parse(raw);
     const target=await currentMember(tx,workspace.id,input.memberRef);
@@ -126,6 +127,7 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
       }};
     }
     const nextStatus = "nextStatus" in input ? z.enum(["ACTIVE","INVITED"]).parse(input.nextStatus) : "INACTIVE";
+    ensure(allowsMemberChange(me,target));
     ensure((target.status === "INACTIVE") === (nextStatus !== "INACTIVE"));
     ensure(target.role !== "OWNER" || nextStatus !== "ACTIVE" || owners.length === 0);
     ensure(validateMembershipStatusTransition({currentStatus:target.status,nextStatus,targetRole:target.role,activeOwnerCount:owners.length}).ok);
@@ -136,11 +138,13 @@ async function plan(tx: Tx, actor: ConfirmationActor, workspace: Workspace, raw:
   }
   if (actor.route === "members.add") {
     const input = add.parse(raw);
+    ensure(allowsMemberChange(me,null,input.role));
     return {input, ...await invitation(tx,workspace,actor,input)};
   }
   const input = actor.route === "members.edit" ? edit.parse(raw)
     : actor.route === "members.change-role" ? change.parse(raw) : group.parse(raw);
   const m = await currentMember(tx,workspace.id,input.memberRef);
+  ensure(allowsMemberChange(me,m,"role" in input ? input.role : undefined));
   const snapshot = [m.id,m.updatedAt,m.status,m.role,m.user];
   const expected = {name:m.user.name.trim(),email:m.user.email.endsWith("@placeholder.helm.local") && m.user.phone || m.user.email,
     role:m.role,title:(m.title ?? "").trim(),groupTag:(m.groupTag ?? "").trim(),rolePresetKey:m.rolePresetKey ?? undefined};
@@ -188,7 +192,7 @@ export async function memberCommand(tx: Tx, actor: ConfirmationActor, raw: unkno
       : readBusinessActionConfirmation(actor,ticket.id,undefined,tx);
   }
   const workspace = await tx.workspace.findUniqueOrThrow({where:{id:workspaceId}});
-  const work = await plan(tx,actor,workspace,request.input,afterCommit,ticket?.id);
+  const work = await plan(tx,actor,me,workspace,request.input,afterCommit,ticket?.id);
   const snapshot = digestAiDeviceSecret(JSON.stringify([binding,me.id,me.role,workspace.configuration,work.snapshot]));
   const intent: ConfirmationIntent = { operationKey, approval:{kind:"presence"}, reauth:true,
     body:{ action:actor.capability, input:work.input, snapshot } };

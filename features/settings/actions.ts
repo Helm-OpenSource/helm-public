@@ -114,6 +114,7 @@ import {
 } from "@/lib/auth/membership-lifecycle";
 import { findFirstMembershipWithExistingUser } from "@/lib/auth/membership-with-user";
 import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
+import { changeMember, requireManageableMember, requireMemberChange } from "./member-change";
 import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
 import { buildMemberDefinitionDraft, type MemberDefinitionDraft } from "@/lib/definitions/member-definition";
 import {
@@ -1099,56 +1100,55 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
       });
 
   const explicit = explicitInvitationsEnabled();
+  const actor = { workspaceId: workspace.id, userId: user.id };
   if (explicit && existingUser) {
-    await db.$transaction(tx => inviteExisting(tx, {
-      workspaceId: workspace.id, userId: existingUser.id, inviterId: user.id,
-      contact: normalizedEmail ?? normalizedPhone!, role: parsed.data.role,
-      title: parsed.data.title ?? null, persona: parsed.data.title ?? localizedRolePreset.label,
-      rolePresetKey: resolvedRolePresetKey, definitionJson: JSON.stringify(memberDefinitionDraft),
-    }));
-    return { ok: true, submitted: true };
+    const invited = await changeMember(english, async tx => {
+      await requireMemberChange(tx, actor, null, parsed.data.role);
+      await inviteExisting(tx, {
+        workspaceId: workspace.id, userId: existingUser.id, inviterId: user.id,
+        contact: normalizedEmail ?? normalizedPhone!, role: parsed.data.role,
+        title: parsed.data.title ?? null, persona: parsed.data.title ?? localizedRolePreset.label,
+        rolePresetKey: resolvedRolePresetKey, definitionJson: JSON.stringify(memberDefinitionDraft),
+      });
+    });
+    return invited.ok ? { ok: true, submitted: true } : invited;
   }
 
   const fallbackEmailForPhone = !normalizedEmail && normalizedPhone
     ? await resolveUniquePhonePlaceholderEmail(normalizedPhone)
     : null;
 
-  const memberUser =
-    existingUser ??
-    (await db.user.create({
-      data: {
-        email: normalizedEmail ?? fallbackEmailForPhone ?? `member.${Date.now()}@placeholder.helm.local`,
-        phone: normalizedPhone ?? undefined,
-        name:
-          parsed.data.name ||
-          (normalizedEmail
-            ? normalizedEmail.split("@")[0]
-            : (normalizedPhone ?? "").slice(-4).padStart(4, "0")),
-        title: parsed.data.title ?? null,
+  const added = await changeMember(english, async tx => {
+    const existingMembership = existingUser && await tx.membership.findUnique({
+      where: {
+        workspaceId_userId: {
+          workspaceId: workspace.id,
+          userId: existingUser.id,
+        },
       },
-    }));
-
-  const saved = await db.$transaction(async tx => {
-    if (await tx.accountHold.findFirst({where:{held:true,userId: memberUser.id}})) return null;
+    });
+    await requireMemberChange(tx, actor, existingMembership, parsed.data.role);
+    if (existingUser && await tx.accountHold.findFirst({where:{held:true,userId: existingUser.id}})) return null;
+    const memberUser =
+      existingUser ??
+      (await tx.user.create({
+        data: {
+          email: normalizedEmail ?? fallbackEmailForPhone ?? `member.${Date.now()}@placeholder.helm.local`,
+          phone: normalizedPhone ?? undefined,
+          name:
+            parsed.data.name ||
+            (normalizedEmail
+              ? normalizedEmail.split("@")[0]
+              : (normalizedPhone ?? "").slice(-4).padStart(4, "0")),
+          title: parsed.data.title ?? null,
+        },
+      }));
     if (normalizedPhone && !memberUser.phone) {
       await tx.user.update({
         where: { id: memberUser.id },
         data: { phone: normalizedPhone },
       });
     }
-
-    const existingMembership = await tx.membership.findUnique({
-      where: {
-        workspaceId_userId: {
-          workspaceId: workspace.id,
-          userId: memberUser.id,
-        },
-      },
-      select: {
-        status: true,
-        joinedAt: true,
-      },
-    });
 
     const membershipStatus =
       existingMembership?.status === MembershipStatus.ACTIVE
@@ -1181,10 +1181,11 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
         definitionDraftJson: JSON.stringify(memberDefinitionDraft),
       },
     });
-    return { savedMembership, existingMembership, membershipStatus };
-  }, {isolationLevel:"Serializable"});
-  if (!saved) return {ok:false, error:english ? "Account unavailable" : "该账号当前不可用"};
-  const { savedMembership, existingMembership, membershipStatus } = saved;
+    return { memberUser, savedMembership, existingMembership, membershipStatus };
+  });
+  if (!added.ok) return added;
+  if (!added.value) return {ok:false, error:english ? "Account unavailable" : "该账号当前不可用"};
+  const { memberUser, savedMembership, existingMembership, membershipStatus } = added.value;
 
   await writeAuditLog({
     workspaceId: workspace.id,
@@ -1379,9 +1380,13 @@ export async function updateOrganizationMembershipLifecycleAction(
     return { ok: true, status: targetMembership.status };
   }
 
-  const { updated: updatedMembership, revokedDevices } = await db.$transaction(tx =>
-    changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus), {isolationLevel:"Serializable"});
-  notifySeatDevicesRevoked(revokedDevices);
+  const changed = await changeMember(english, async tx => {
+    await requireManageableMember(tx, { workspaceId: workspace.id, userId: user.id }, targetMembership.id);
+    return changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus);
+  });
+  if (!changed.ok) return changed;
+  notifySeatDevicesRevoked(changed.value.revokedDevices);
+  const updatedMembership = changed.value.updated;
 
   await writeAuditLog({
     workspaceId: workspace.id,
@@ -1464,12 +1469,21 @@ export async function updateOrganizationMembershipRoleAction(input: z.infer<type
     return { ok: true, role: targetMembership.role };
   }
 
-  const updatedMembership = await db.membership.update({
-    where: { id: targetMembership.id },
-    data: {
-      role: parsed.data.nextRole,
-    },
+  const changed = await changeMember(english, async tx => {
+    const target = await requireManageableMember(
+      tx, { workspaceId: workspace.id, userId: user.id }, targetMembership.id, parsed.data.nextRole);
+    return {
+      previousRole: target.role,
+      updated: await tx.membership.update({
+        where: { id: target.id },
+        data: {
+          role: parsed.data.nextRole,
+        },
+      }),
+    };
   });
+  if (!changed.ok) return changed;
+  const { previousRole, updated: updatedMembership } = changed.value;
 
   await writeAuditLog({
     workspaceId: workspace.id,
@@ -1480,10 +1494,10 @@ export async function updateOrganizationMembershipRoleAction(input: z.infer<type
     targetType: "Membership",
     targetId: targetMembership.id,
     summary: english
-      ? `Updated ${targetMembership.user.email} from ${targetMembership.role.toLowerCase()} to ${updatedMembership.role.toLowerCase()}`
-      : `已将 ${targetMembership.user.email} 的角色从 ${targetMembership.role} 更新为 ${updatedMembership.role}`,
+      ? `Updated ${targetMembership.user.email} from ${previousRole.toLowerCase()} to ${updatedMembership.role.toLowerCase()}`
+      : `已将 ${targetMembership.user.email} 的角色从 ${previousRole} 更新为 ${updatedMembership.role}`,
     payload: {
-      previousRole: targetMembership.role,
+      previousRole,
       nextRole: updatedMembership.role,
       membershipStatus: targetMembership.status,
     },
@@ -1537,22 +1551,27 @@ export async function updateOrganizationMemberGoalProfileAction(
     .slice(0, 10);
   const goalItemsJson = goalItems.length > 0 ? JSON.stringify(goalItems) : null;
 
-  const updatedMembership = await db.membership.update({
-    where: { id: targetMembership.id },
-    data: {
-      goalTitle: parsed.data.goalTitle ?? null,
-      goalDescription: parsed.data.goalDescription ?? null,
-      goalItemsJson,
-      jobResponsibilities: parsed.data.jobResponsibilities ?? null,
-    },
-    select: {
-      id: true,
-      goalTitle: true,
-      goalDescription: true,
-      goalItemsJson: true,
-      jobResponsibilities: true,
-    },
+  const changed = await changeMember(english, async tx => {
+    const target = await requireManageableMember(tx, { workspaceId: workspace.id, userId: user.id }, targetMembership.id);
+    return tx.membership.update({
+      where: { id: target.id },
+      data: {
+        goalTitle: parsed.data.goalTitle ?? null,
+        goalDescription: parsed.data.goalDescription ?? null,
+        goalItemsJson,
+        jobResponsibilities: parsed.data.jobResponsibilities ?? null,
+      },
+      select: {
+        id: true,
+        goalTitle: true,
+        goalDescription: true,
+        goalItemsJson: true,
+        jobResponsibilities: true,
+      },
+    });
   });
+  if (!changed.ok) return changed;
+  const updatedMembership = changed.value;
 
   await writeAuditLog({
     workspaceId: workspace.id,
@@ -1617,11 +1636,16 @@ export async function updateMemberGroupTagAction(
 
   const groupTag = parsed.data.groupTag?.trim() || null;
 
-  const updatedMembership = await db.membership.update({
-    where: { id: targetMembership.id },
-    data: { groupTag },
-    select: { id: true, groupTag: true },
+  const changed = await changeMember(english, async tx => {
+    const target = await requireManageableMember(tx, { workspaceId: workspace.id, userId: user.id }, targetMembership.id);
+    return tx.membership.update({
+      where: { id: target.id },
+      data: { groupTag },
+      select: { id: true, groupTag: true },
+    });
   });
+  if (!changed.ok) return changed;
+  const updatedMembership = changed.value;
 
   await writeAuditLog({
     workspaceId: workspace.id,
