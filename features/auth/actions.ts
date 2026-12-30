@@ -6,6 +6,7 @@ import {
   AuthCodeChannel,
   AuthCodePurpose,
   MembershipStatus,
+  Prisma,
   WorkspaceRole,
   type Workspace,
 } from "@prisma/client";
@@ -30,6 +31,7 @@ import { isEmailEntryEnabled } from "@/lib/auth/email-entry-policy";
 import { resolveLoginCallbackDestination } from "@/lib/auth/login-callback";
 import { FIRST_LOGIN_IDENTITY_SETUP_COOKIE } from "@/lib/auth/session-cookies";
 import { AUTH_SESSION_PROVIDER_TYPES, type AuthSessionProviderType } from "@/lib/auth/provider-seam";
+import { saveSignupAccount } from "@/lib/auth/signup-account";
 import { createSelfServeTrialOrganization } from "@/lib/auth/trial-onboarding";
 import { logEvent } from "@/lib/analytics";
 import { resolveUiLocale, type UiLocale, UI_LOCALE_COOKIE } from "@/lib/i18n/config";
@@ -766,7 +768,12 @@ async function hasAllowedInviteMembership(input: {
   );
 }
 
-function canBypassSignupVerificationCodes(input: {
+/**
+ * Which signup contacts the provider sign-in already confirmed. Each contact
+ * counts only for itself: a confirmed phone says nothing about the email, and
+ * the reverse. A sign-in for a different email or phone confirms neither.
+ */
+function readConfirmedSignupContacts(input: {
   cookieStore: Awaited<ReturnType<typeof cookies>>;
   email: string;
   phone: string;
@@ -774,18 +781,15 @@ function canBypassSignupVerificationCodes(input: {
   const prefill = readDingTalkInvitePrefillContext({
     cookieStore: input.cookieStore,
   });
-  if (!prefill) {
-    return false;
+  if (
+    !prefill ||
+    (prefill.email && prefill.email !== input.email) ||
+    (prefill.phone && prefill.phone !== input.phone)
+  ) {
+    return { email: false, phone: false };
   }
 
-  const hasComparableIdentity = Boolean(prefill.email || prefill.phone);
-  const emailMatches = prefill.email ? prefill.email === input.email : true;
-  const phoneMatches = prefill.phone ? prefill.phone === input.phone : true;
-  const hasExactMatch =
-    (prefill.email !== null && prefill.email === input.email) ||
-    (prefill.phone !== null && prefill.phone === input.phone);
-
-  return hasComparableIdentity && emailMatches && phoneMatches && hasExactMatch;
+  return { email: Boolean(prefill.email), phone: Boolean(prefill.phone) };
 }
 
 const DEMO_ENTRY_EMAILS: ReadonlySet<string> = new Set(
@@ -916,7 +920,7 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
 
   const normalizedEmail = normalizeEmailAddress(parsed.data.email);
   const normalizedPhone = normalizePhoneNumber(parsed.data.phone);
-  const canSkipVerificationCodes = canBypassSignupVerificationCodes({
+  const confirmed = readConfirmedSignupContacts({
     cookieStore,
     email: normalizedEmail,
     phone: normalizedPhone ?? "",
@@ -946,20 +950,22 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
-  const [emailInitialAttempts, phoneInitialAttempts] = canSkipVerificationCodes
-    ? [0, 0]
-    : await Promise.all([
-        resolveAuthCodeIssueAttemptCarry({
+  const [emailInitialAttempts, phoneInitialAttempts] = await Promise.all([
+    confirmed.email
+      ? 0
+      : resolveAuthCodeIssueAttemptCarry({
           purpose: AuthCodePurpose.SIGNUP_EMAIL,
           target: normalizedEmail,
         }),
-        resolveAuthCodeIssueAttemptCarry({
+    confirmed.phone
+      ? 0
+      : resolveAuthCodeIssueAttemptCarry({
           purpose: AuthCodePurpose.SIGNUP_PHONE,
           target: normalizedPhone,
         }),
-      ]);
+  ]);
 
-  if (!canSkipVerificationCodes && emailInitialAttempts >= AUTH_CODE_MAX_ATTEMPTS) {
+  if (emailInitialAttempts >= AUTH_CODE_MAX_ATTEMPTS) {
     return {
       ok: false,
       error: getAuthCodeIssueAttemptsExceededMessage({
@@ -970,7 +976,7 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
-  if (!canSkipVerificationCodes && phoneInitialAttempts >= AUTH_CODE_MAX_ATTEMPTS) {
+  if (phoneInitialAttempts >= AUTH_CODE_MAX_ATTEMPTS) {
     return {
       ok: false,
       error: getAuthCodeIssueAttemptsExceededMessage({
@@ -1003,16 +1009,20 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
       organizationName: parsed.data.organizationName.trim(),
       locale,
       passwordHash: hashPassword(parsed.data.password),
+      emailVerifiedAt: confirmed.email ? new Date() : null,
+      phoneVerifiedAt: confirmed.phone ? new Date() : null,
       expiresAt: addMinutes(new Date(), SIGNUP_ENROLLMENT_TTL_MINUTES),
     },
   });
 
-  if (canSkipVerificationCodes) {
+  if (confirmed.email && confirmed.phone) {
     return {
       ok: true,
       step: "verify",
       enrollmentId: enrollment.id,
       requiresVerificationCodes: false,
+      requiresEmailCode: false,
+      requiresPhoneCode: false,
       verificationPreview: buildVerificationPreview({
         email: normalizedEmail,
         phone: normalizedPhone,
@@ -1020,24 +1030,28 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
-  let emailCode: string;
-  let phoneCode: string;
+  let emailCode: string | undefined;
+  let phoneCode: string | undefined;
   try {
     [emailCode, phoneCode] = await Promise.all([
-      issueAuthCode({
-        purpose: AuthCodePurpose.SIGNUP_EMAIL,
-        channel: AuthCodeChannel.EMAIL,
-        target: normalizedEmail,
-        enrollmentId: enrollment.id,
-        initialAttempts: emailInitialAttempts,
-      }),
-      issueAuthCode({
-        purpose: AuthCodePurpose.SIGNUP_PHONE,
-        channel: AuthCodeChannel.PHONE,
-        target: normalizedPhone,
-        enrollmentId: enrollment.id,
-        initialAttempts: phoneInitialAttempts,
-      }),
+      confirmed.email
+        ? undefined
+        : issueAuthCode({
+            purpose: AuthCodePurpose.SIGNUP_EMAIL,
+            channel: AuthCodeChannel.EMAIL,
+            target: normalizedEmail,
+            enrollmentId: enrollment.id,
+            initialAttempts: emailInitialAttempts,
+          }),
+      confirmed.phone
+        ? undefined
+        : issueAuthCode({
+            purpose: AuthCodePurpose.SIGNUP_PHONE,
+            channel: AuthCodeChannel.PHONE,
+            target: normalizedPhone,
+            enrollmentId: enrollment.id,
+            initialAttempts: phoneInitialAttempts,
+          }),
     ]);
   } catch (error) {
     if (isAuthCodeIssueAttemptsExceededError(error)) {
@@ -1052,19 +1066,21 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     throw error;
   }
 
-  const emailDelivery = await sendSignupEmailCode({
-    email: normalizedEmail,
-    code: emailCode,
-    organizationName: enrollment.organizationName,
-    english,
-  }).catch((error) => {
-    console.error("[auth] failed to send signup verification email", error);
-    return {
-      sent: false as const,
-      reason: "send_failed" as const,
-      sender: getSystemMailSenderEmail(),
-    };
-  });
+  const emailDelivery = emailCode
+    ? await sendSignupEmailCode({
+        email: normalizedEmail,
+        code: emailCode,
+        organizationName: enrollment.organizationName,
+        english,
+      }).catch((error) => {
+        console.error("[auth] failed to send signup verification email", error);
+        return {
+          sent: false as const,
+          reason: "send_failed" as const,
+          sender: getSystemMailSenderEmail(),
+        };
+      })
+    : null;
   const forceCodePreview = shouldForceVerificationCodePreview();
   const canExposeCodePreview = canExposeVerificationCodePreview();
 
@@ -1073,6 +1089,8 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     step: "verify",
     enrollmentId: enrollment.id,
     requiresVerificationCodes: true,
+    requiresEmailCode: !confirmed.email,
+    requiresPhoneCode: !confirmed.phone,
     verificationPreview: buildVerificationPreview({
       email: normalizedEmail,
       emailCode:
@@ -1141,30 +1159,48 @@ export async function completeTrialSignupVerificationAction(
     };
   }
 
-  const canSkipVerificationCodes = canBypassSignupVerificationCodes({
+  const confirmed = readConfirmedSignupContacts({
     cookieStore,
     email: enrollment.email,
     phone: enrollment.phone,
   });
+  // A contact confirmed at the start has no code to fall back on, so once the
+  // provider sign-in has lapsed the only way forward is to start over.
+  if (
+    (enrollment.emailVerifiedAt && !confirmed.email) ||
+    (enrollment.phoneVerifiedAt && !confirmed.phone)
+  ) {
+    return {
+      ok: false,
+      error: english ? "The signup session expired. Please start again." : "注册会话已过期，请重新开始。",
+    };
+  }
   const invitePrefill = readDingTalkInvitePrefillContext({ cookieStore });
   const normalizedSignupTitle =
     parsed.data.title?.trim() || invitePrefill?.title?.trim() || null;
 
-  if (!canSkipVerificationCodes) {
-    const emailCodeParsed = codeSchema.safeParse(parsed.data.emailCode ?? "");
-    const phoneCodeParsed = codeSchema.safeParse(parsed.data.phoneCode ?? "");
+  const emailCodeParsed = codeSchema.safeParse(parsed.data.emailCode ?? "");
+  const phoneCodeParsed = codeSchema.safeParse(parsed.data.phoneCode ?? "");
 
-    if (!emailCodeParsed.success || !phoneCodeParsed.success) {
-      return {
-        ok: false,
-        error: english ? "Please enter both verification codes" : "请完整填写邮箱和手机验证码",
-      };
-    }
+  if (
+    (!confirmed.email && !emailCodeParsed.success) ||
+    (!confirmed.phone && !phoneCodeParsed.success)
+  ) {
+    return {
+      ok: false,
+      error: confirmed.phone
+        ? english ? "Please enter the email verification code" : "请填写邮箱验证码"
+        : confirmed.email
+          ? english ? "Please enter the phone verification code" : "请填写手机验证码"
+          : english ? "Please enter both verification codes" : "请完整填写邮箱和手机验证码",
+    };
+  }
 
+  if (!confirmed.email) {
     const emailResult = await verifyAuthCode({
       purpose: AuthCodePurpose.SIGNUP_EMAIL,
       target: enrollment.email,
-      code: emailCodeParsed.data,
+      code: emailCodeParsed.data!,
       enrollmentId: enrollment.id,
     });
     if (!emailResult.ok) {
@@ -1177,11 +1213,13 @@ export async function completeTrialSignupVerificationAction(
         }),
       };
     }
+  }
 
+  if (!confirmed.phone) {
     const phoneResult = await verifyAuthCode({
       purpose: AuthCodePurpose.SIGNUP_PHONE,
       target: enrollment.phone,
-      code: phoneCodeParsed.data,
+      code: phoneCodeParsed.data!,
       enrollmentId: enrollment.id,
     });
     if (!phoneResult.ok) {
@@ -1196,53 +1234,24 @@ export async function completeTrialSignupVerificationAction(
     }
   }
 
-  const verifiedAt = new Date();
-
-  const phoneConflict = await db.user.findFirst({
-    where: {
-      phone: enrollment.phone,
-      email: {
-        not: enrollment.email,
-      },
-    },
-  });
-  if (phoneConflict) {
+  // Both contacts are verified from here on, so these answers only reach the
+  // person who controls them.
+  const saved = await saveSignupAccount(enrollment, normalizedSignupTitle);
+  if (saved.status === "phone_in_use") {
     return {
       ok: false,
       error: english ? "This phone number is already attached to another account." : "这个手机号已经绑定到另一个账号。",
     };
   }
-
-  const user =
-    (await db.user.findUnique({
-      where: { email: enrollment.email },
-    })) ??
-    (await db.user.create({
-      data: {
-        email: enrollment.email,
-        name: enrollment.name,
-        phone: enrollment.phone,
-        ...(normalizedSignupTitle ? { title: normalizedSignupTitle } : {}),
-        emailVerifiedAt: verifiedAt,
-        phoneVerifiedAt: verifiedAt,
-        passwordHash: enrollment.passwordHash,
-        passwordSetAt: verifiedAt,
-      },
-    }));
-
-  const savedUser = await db.user.update({
-    where: { id: user.id },
-    data: {
-      name: enrollment.name,
-      phone: enrollment.phone,
-      ...(normalizedSignupTitle ? { title: normalizedSignupTitle } : {}),
-      emailVerifiedAt: verifiedAt,
-      phoneVerifiedAt: verifiedAt,
-      passwordHash: enrollment.passwordHash,
-      passwordSetAt: verifiedAt,
-      lastLoginAt: verifiedAt,
-    },
-  });
+  if (saved.status === "account_exists") {
+    return {
+      ok: false,
+      error: english
+        ? "This account is already set up. Please sign in, or ask your administrator to reset the password."
+        : "这个账号已经设置完成，请直接登录；忘记密码请联系管理员重置。",
+    };
+  }
+  const savedUser = saved.user;
 
   // A COOKIE IS NOT AN INVITE, even a signed one. The workspace id in the
   // prefill originates in the OAuth start URL's query parameters, so whoever
@@ -1254,7 +1263,7 @@ export async function completeTrialSignupVerificationAction(
   // unauthenticated cookie was upserted straight to ACTIVE MEMBER, and the
   // only obstacle was knowing a valid workspace id.
   const invitedWorkspaceId =
-    canSkipVerificationCodes &&
+    (confirmed.email || confirmed.phone) &&
     invitePrefill?.invitedWorkspaceId &&
     (await hasAllowedInviteMembership({
       cookieStore,
@@ -1908,19 +1917,37 @@ export async function completeFirstLoginIdentityCompletionAction(
   }
 
   try {
-    await db.user.update({
-      where: { id: user.id },
-      data: {
-        email: requiresEmailCompletion ? normalizedInputEmail : user.email,
-        phone: requiresPhoneCompletion ? normalizedInputPhone : user.phone,
-        ...(requiresPasswordSetup && parsed.data.password
-          ? {
-              passwordHash: hashPassword(parsed.data.password),
-              passwordSetAt: new Date(),
-            }
-          : {}),
-      },
-    });
+    const completed = await db.$transaction(async (tx) => {
+      // The password check above ran before this write. Look again on the
+      // locked row so a password set in the meantime is kept.
+      const [current] = await tx.$queryRaw<Array<{ hasPassword: number | bigint }>>`
+        SELECT passwordHash IS NOT NULL AS hasPassword FROM User WHERE id = ${user.id} FOR UPDATE`;
+      if (!current || (requiresPasswordSetup && Number(current.hasPassword))) {
+        return false;
+      }
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          email: requiresEmailCompletion ? normalizedInputEmail : user.email,
+          phone: requiresPhoneCompletion ? normalizedInputPhone : user.phone,
+          ...(requiresPasswordSetup && parsed.data.password
+            ? {
+                passwordHash: hashPassword(parsed.data.password),
+                passwordSetAt: new Date(),
+              }
+            : {}),
+        },
+      });
+      return true;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    if (!completed) {
+      return {
+        ok: false,
+        error: english
+          ? "Account details changed. Please sign in again."
+          : "账号信息已更新，请重新登录。",
+      };
+    }
   } catch (error) {
     const message =
       error instanceof Error ? error.message : String(error);

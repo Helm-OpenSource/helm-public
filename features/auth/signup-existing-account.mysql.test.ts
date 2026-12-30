@@ -1,0 +1,246 @@
+import { createHash, randomInt, randomUUID } from "node:crypto";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const jar = vi.hoisted(() => new Map<string, string>());
+vi.mock("next/headers", () => ({
+  headers: async () => new Headers(),
+  cookies: async () => ({
+    get: (name: string) => jar.has(name) ? { name, value: jar.get(name)! } : undefined,
+    set: (name: string, value: string) => { jar.set(name, value); },
+    delete: (name: string) => { jar.delete(name); },
+  }),
+}));
+
+import {
+  completeFirstLoginIdentityCompletionAction,
+  completeTrialSignupVerificationAction,
+  startTrialSignupAction,
+} from "@/features/auth/actions";
+import { hashPassword, verifyPassword } from "@/lib/auth/formal-auth";
+import { writePublicOauthSignupPrefillCookie } from "@/lib/auth/public-oauth";
+import { createSession } from "@/lib/auth/session";
+import { db } from "@/lib/db";
+
+/**
+ * Signup against accounts that already exist, through the real start and
+ * completion actions on a real MySQL server. Shares the isolated database and
+ * the environment names of auth-verification-code-cas.mysql.test.ts.
+ */
+const databaseUrl = process.env.CAIO_ACCESS_GATEWAY_DATABASE_URL;
+if (databaseUrl) {
+  const name = decodeURIComponent(new URL(databaseUrl).pathname.slice(1));
+  if (process.env.DATABASE_URL !== databaseUrl || !name.startsWith("helm_caio_gw_") ||
+      name !== process.env.CAIO_ACCESS_GATEWAY_TEST_DATABASE_NAME) {
+    throw new Error("Signup account tests require the confirmed isolated MySQL database");
+  }
+}
+const mysql = databaseUrl ? describe.sequential : describe.skip;
+
+const chosen = "ChosenPassword123";
+const original = "OriginalPassword456";
+const tag = randomUUID().slice(0, 8);
+
+mysql("signup and existing accounts on MySQL", () => {
+  beforeEach(() => {
+    jar.clear();
+    vi.stubEnv("HELM_ORGANIZATION_CREATION_MODE", "self-service");
+    vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    const users = (await db.user.findMany({ where: { email: { endsWith: `${tag}@example.test` } }, select: { id: true } })).map(u => u.id);
+    const workspaces = (await db.workspace.findMany({
+      where: { OR: [{ slug: { startsWith: `signup-${tag}` } }, { memberships: { some: { userId: { in: users } } } }] },
+      select: { id: true },
+    })).map(w => w.id);
+    await db.memberActivationToken.deleteMany({ where: { userId: { in: users } } });
+    await db.authSession.deleteMany({ where: { userId: { in: users } } });
+    await db.authEnrollment.deleteMany({ where: { email: { endsWith: `${tag}@example.test` } } });
+    await db.auditLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
+    await db.eventLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
+    await db.membership.deleteMany({ where: { userId: { in: users } } });
+    await db.workspace.deleteMany({ where: { id: { in: workspaces } } });
+    await db.user.deleteMany({ where: { id: { in: users } } });
+    await db.$disconnect();
+  });
+
+  const contact = () => ({
+    email: `${randomUUID()}.${tag}@example.test`,
+    phone: `+86139${String(randomInt(0, 10 ** 8)).padStart(8, "0")}`,
+  });
+  const account = (id: string) => db.user.findUniqueOrThrow({ where: { id } });
+
+  async function existingUser(input: { email: string; phone?: string | null; password?: string | null; phoneVerifiedAt?: Date | null }) {
+    return db.user.create({ data: {
+      email: input.email, phone: input.phone ?? null, name: "Existing member", title: "Existing title",
+      phoneVerifiedAt: input.phoneVerifiedAt ?? null,
+      ...(input.password ? { passwordHash: hashPassword(input.password), passwordSetAt: new Date("2026-01-01") } : {}),
+    } });
+  }
+
+  async function invitedTo(userId: string) {
+    const workspace = await db.workspace.create({ data: {
+      name: "Synthetic signup workspace", slug: `signup-${tag}-${randomUUID()}`,
+      featureFlagsJson: JSON.stringify({ membershipAutoActivation: true }),
+    } });
+    const membership = await db.membership.create({ data: { workspaceId: workspace.id, userId, role: "MEMBER", status: "INVITED" } });
+    return { workspace, membership };
+  }
+
+  function providerConfirmed(input: { email?: string; phone?: string; invitedWorkspaceId?: string }) {
+    writePublicOauthSignupPrefillCookie(
+      { set: (name, value) => { jar.set(name, value); } },
+      { provider: "dingtalk", organizationName: "Synthetic organization", ...input },
+    );
+  }
+
+  async function start(input: { email: string; phone: string }) {
+    const result = await startTrialSignupAction({
+      ...input, name: "New name", title: "New title", organizationName: `Signup ${tag}`,
+      password: chosen, confirmPassword: chosen, locale: "en-US",
+    });
+    if (!result.ok || !result.enrollmentId || !result.verificationPreview) throw new Error(result.error);
+    const { emailCode, phoneCode } = result.verificationPreview;
+    return { result, answer: { enrollmentId: result.enrollmentId, emailCode: emailCode ?? "", phoneCode: phoneCode ?? "" } };
+  }
+
+  async function expectUntouched(before: Awaited<ReturnType<typeof existingUser>>) {
+    expect(await account(before.id)).toEqual(before);
+    expect(await db.authSession.count({ where: { userId: before.id } })).toBe(0);
+    expect(await db.membership.count({ where: { userId: before.id } })).toBe(0);
+  }
+
+  it("creates a new account and workspace with both codes", async () => {
+    const who = contact();
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true, redirectTo: "/setup?onboarding=trial" });
+    const user = await db.user.findUniqueOrThrow({ where: { email: who.email }, include: { memberships: true, authSessions: true } });
+    expect(verifyPassword(chosen, user.passwordHash)).toBe(true);
+    expect(user).toMatchObject({ phone: who.phone, memberships: [{ role: "OWNER", status: "ACTIVE" }], authSessions: [{ providerType: "VERIFIED_SIGNUP" }] });
+  });
+
+  it("needs the email code when the provider confirmed only the phone", async () => {
+    const who = contact();
+    const before = await existingUser({ email: who.email, password: original });
+    providerConfirmed({ phone: who.phone });
+    const { result, answer } = await start(who);
+    expect(result).toMatchObject({ requiresEmailCode: true, requiresPhoneCode: false });
+    expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId })).toMatchObject({ ok: false });
+    const wrong = answer.emailCode === "000000" ? "000001" : "000000";
+    expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId, emailCode: wrong })).toMatchObject({ ok: false });
+    await expectUntouched(before);
+  });
+
+  it.each([
+    { name: "both codes", confirm: false },
+    { name: "both contacts confirmed by the provider", confirm: true },
+  ])("keeps an account that has a password: $name", async ({ confirm }) => {
+    const who = contact();
+    const before = await existingUser({ email: who.email, password: original });
+    if (confirm) providerConfirmed(who);
+    const { result, answer } = await start(who);
+    expect(result.ok).toBe(true);
+    const done = await completeTrialSignupVerificationAction(answer);
+    expect(done).toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
+    await expectUntouched(before);
+  });
+
+  it("answers the start step the same way with and without an existing account", async () => {
+    const [known, unknown] = [contact(), contact()];
+    await existingUser({ email: known.email, password: original });
+    const shape = async (who: typeof known) => {
+      const { result } = await start(who);
+      return { ...result, enrollmentId: null, verificationPreview: null };
+    };
+    expect(await shape(known)).toEqual(await shape(unknown));
+  });
+
+  it("finishes an invited account that never had a password", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email });
+    const { workspace, membership } = await invitedTo(invited.id);
+    const token = await db.memberActivationToken.create({ data: {
+      tokenHash: createHash("sha256").update(randomUUID()).digest("hex"), userId: invited.id, membershipId: membership.id,
+      workspaceId: workspace.id, issuedByUserId: invited.id, issuedBySessionId: "synthetic", issuerWorkspaceId: workspace.id,
+      membershipUpdatedAt: membership.updatedAt, emailHash: "synthetic", expiresAt: new Date(Date.now() + 60_000),
+    } });
+    const earlier = await db.authSession.create({ data: {
+      userId: invited.id, sessionKeyHash: createHash("sha256").update(randomUUID()).digest("hex"), expiresAt: new Date(Date.now() + 60_000),
+    } });
+
+    providerConfirmed({ phone: who.phone, invitedWorkspaceId: workspace.id });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId, emailCode: answer.emailCode }))
+      .toMatchObject({ ok: true, workspaceId: workspace.id });
+
+    const user = await account(invited.id);
+    expect(verifyPassword(chosen, user.passwordHash)).toBe(true);
+    expect(user).toMatchObject({ phone: who.phone, name: "New name", emailVerifiedAt: expect.any(Date), phoneVerifiedAt: expect.any(Date) });
+    expect((await db.membership.findUniqueOrThrow({ where: { id: membership.id } })).status).toBe("ACTIVE");
+    expect((await db.memberActivationToken.findUniqueOrThrow({ where: { id: token.id } })).revokedAt).not.toBeNull();
+    expect((await db.authSession.findUniqueOrThrow({ where: { id: earlier.id } })).revokedAt).not.toBeNull();
+  });
+
+  it("keeps a different phone that the account already verified", async () => {
+    const who = contact();
+    const before = await existingUser({ email: who.email, phone: contact().phone, phoneVerifiedAt: new Date("2026-01-01") });
+    const { answer } = await start(who);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: false });
+    await expectUntouched(before);
+  });
+
+  it("creates one account when the same signup is completed twice at once", async () => {
+    const who = contact();
+    providerConfirmed(who);
+    const { answer } = await start(who);
+    const results = await Promise.all([1, 2, 3, 4].map(() => completeTrialSignupVerificationAction(answer)));
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+    expect(await db.membership.count({ where: { user: { email: who.email } } })).toBe(1);
+  });
+
+  // Hold the account row while another flow sets the first password, and let
+  // the action under test run up to that lock before committing.
+  async function whileFirstPasswordIsSet<T>(userId: string, action: () => Promise<T>) {
+    const passwordHash = hashPassword(original);
+    let pending!: Promise<T>;
+    await db.$transaction(async tx => {
+      await tx.user.update({ where: { id: userId }, data: { passwordHash, passwordSetAt: new Date() } });
+      pending = action();
+      await vi.waitFor(async () => {
+        // An account sees its own sessions without the PROCESS privilege. A
+        // User statement still running for a second is waiting for this row.
+        const [waits] = await tx.$queryRaw<{ n: bigint }[]>`
+          SELECT COUNT(*) n FROM information_schema.PROCESSLIST
+          WHERE ID <> CONNECTION_ID() AND DB = DATABASE() AND COMMAND <> 'Sleep' AND TIME >= 1
+            AND (INFO LIKE '%User% FOR UPDATE' OR INFO LIKE 'UPDATE %User%')`;
+        expect(Number(waits.n)).toBeGreaterThan(0);
+      }, { timeout: 6000, interval: 100 });
+    }, { timeout: 15_000 });
+    const result = await pending;
+    expect((await account(userId)).passwordHash).toBe(passwordHash);
+    return result;
+  }
+
+  it("keeps a first password committed while signup was completing", async () => {
+    const who = contact();
+    const invited = await existingUser({ email: who.email });
+    const { answer } = await start(who);
+    const result = await whileFirstPasswordIsSet(invited.id, () => completeTrialSignupVerificationAction(answer));
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("Please sign in") });
+    expect((await account(invited.id)).phone).toBeNull();
+  });
+
+  it("keeps a first password committed while identity completion was open", async () => {
+    const who = contact();
+    const user = await existingUser({ email: who.email });
+    const { workspace, membership } = await invitedTo(user.id);
+    await db.membership.update({ where: { id: membership.id }, data: { status: "ACTIVE" } });
+    await createSession({ userId: user.id, email: user.email, workspaceId: workspace.id, providerType: "DINGTALK_OAUTH" });
+    jar.set("helm-first-login-identity-setup", "1");
+    const input = { phone: who.phone, password: chosen, confirmPassword: chosen, locale: "en-US" as const };
+    const result = await whileFirstPasswordIsSet(user.id, () => completeFirstLoginIdentityCompletionAction(input));
+    expect(result).toMatchObject({ ok: false });
+    expect((await account(user.id)).phone).toBeNull();
+  });
+});

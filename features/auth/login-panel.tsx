@@ -221,6 +221,8 @@ function LoginPanelSurface({
     enrollmentId: string;
     preview: VerificationPreview;
     requiresVerificationCodes: boolean;
+    requiresEmailCode: boolean;
+    requiresPhoneCode: boolean;
   } | null>(null);
   const [passwordLogin, setPasswordLogin] = useState({
     identifier: "",
@@ -449,6 +451,8 @@ function LoginPanelSurface({
             enrollmentId: result.enrollmentId,
             preview: result.verificationPreview,
             requiresVerificationCodes: false,
+            requiresEmailCode: false,
+            requiresPhoneCode: false,
           });
           setActiveTab("signup");
           toast.error(
@@ -472,6 +476,8 @@ function LoginPanelSurface({
         enrollmentId: result.enrollmentId,
         preview: result.verificationPreview,
         requiresVerificationCodes: true,
+        requiresEmailCode: result.requiresEmailCode ?? true,
+        requiresPhoneCode: result.requiresPhoneCode ?? true,
       });
       setActiveTab("signup");
       toast.success(english ? "Verification codes are ready" : "验证码已准备好");
@@ -487,8 +493,8 @@ function LoginPanelSurface({
     startCompleteTransition(async () => {
       const result = await completeTrialSignupVerificationAction({
         enrollmentId: signupVerification.enrollmentId,
-        emailCode: signupVerification.requiresVerificationCodes ? signupCodes.emailCode : "",
-        phoneCode: signupVerification.requiresVerificationCodes ? signupCodes.phoneCode : "",
+        emailCode: signupVerification.requiresEmailCode ? signupCodes.emailCode : "",
+        phoneCode: signupVerification.requiresPhoneCode ? signupCodes.phoneCode : "",
         title: signup.title,
         locale,
       });
@@ -1275,9 +1281,13 @@ function LoginPanelSurface({
                     <div className="space-y-2">
                       <p className="text-sm font-semibold text-[color:var(--foreground)]">
                         {signupVerification.requiresVerificationCodes
-                          ? english
-                            ? "Complete both verifications before workspace creation"
-                            : "先完成邮箱和手机号双验证，再创建工作区"
+                          ? signupVerification.requiresEmailCode && signupVerification.requiresPhoneCode
+                            ? english
+                              ? "Complete both verifications before workspace creation"
+                              : "先完成邮箱和手机号双验证，再创建工作区"
+                            : english
+                              ? "Enter the remaining verification code to continue"
+                              : "再填写一个验证码就可以继续"
                           : english
                             ? "DingTalk authorization confirmed. Complete profile and continue."
                             : "钉钉授权已确认，补全信息后直接继续。"}
@@ -1304,9 +1314,13 @@ function LoginPanelSurface({
                       >
                         {signupVerification.preview.emailCode
                           ? `${english ? "Email code" : "邮箱验证码"}: ${signupVerification.preview.emailCode}`
-                          : english
-                            ? "Email code sent. Check your inbox."
-                            : "邮箱验证码已发送，请查收邮箱。"}
+                          : signupVerification.requiresEmailCode
+                            ? english
+                              ? "Email code sent. Check your inbox."
+                              : "邮箱验证码已发送，请查收邮箱。"
+                            : english
+                              ? "Confirmed by DingTalk"
+                              : "钉钉已确认"}
                       </p>
                     </div>
                     <div className="workspace-panel rounded-2xl border p-4">
@@ -1318,50 +1332,57 @@ function LoginPanelSurface({
                         className="mt-3 text-base font-semibold text-[color:var(--foreground)]"
                         data-testid="signup-phone-code-preview"
                       >
-                        {english ? "Phone code" : "手机验证码"}:{" "}
-                        {signupVerification.preview.phoneCode ?? "--"}
+                        {signupVerification.requiresPhoneCode
+                          ? `${english ? "Phone code" : "手机验证码"}: ${signupVerification.preview.phoneCode ?? "--"}`
+                          : english
+                            ? "Confirmed by DingTalk"
+                            : "钉钉已确认"}
                       </p>
                     </div>
                   </div>
 
                   {signupVerification.requiresVerificationCodes ? (
                     <div className="grid gap-4 sm:grid-cols-2">
-                      <div className="space-y-2">
-                        <FieldLabel htmlFor="verified-trial-email-code">
-                          {english ? "Email code" : "邮箱验证码"}
-                        </FieldLabel>
-                        <Input
-                          id="verified-trial-email-code"
-                          data-testid="verified-trial-email-code"
-                          inputMode="numeric"
-                          value={signupCodes.emailCode}
-                          onChange={(event) =>
-                            setSignupCodes((current) => ({
-                              ...current,
-                              emailCode: event.target.value,
-                            }))
-                          }
-                          placeholder="123456"
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <FieldLabel htmlFor="verified-trial-phone-code">
-                          {english ? "Phone code" : "手机验证码"}
-                        </FieldLabel>
-                        <Input
-                          id="verified-trial-phone-code"
-                          data-testid="verified-trial-phone-code"
-                          inputMode="numeric"
-                          value={signupCodes.phoneCode}
-                          onChange={(event) =>
-                            setSignupCodes((current) => ({
-                              ...current,
-                              phoneCode: event.target.value,
-                            }))
-                          }
-                          placeholder="123456"
-                        />
-                      </div>
+                      {signupVerification.requiresEmailCode ? (
+                        <div className="space-y-2">
+                          <FieldLabel htmlFor="verified-trial-email-code">
+                            {english ? "Email code" : "邮箱验证码"}
+                          </FieldLabel>
+                          <Input
+                            id="verified-trial-email-code"
+                            data-testid="verified-trial-email-code"
+                            inputMode="numeric"
+                            value={signupCodes.emailCode}
+                            onChange={(event) =>
+                              setSignupCodes((current) => ({
+                                ...current,
+                                emailCode: event.target.value,
+                              }))
+                            }
+                            placeholder="123456"
+                          />
+                        </div>
+                      ) : null}
+                      {signupVerification.requiresPhoneCode ? (
+                        <div className="space-y-2">
+                          <FieldLabel htmlFor="verified-trial-phone-code">
+                            {english ? "Phone code" : "手机验证码"}
+                          </FieldLabel>
+                          <Input
+                            id="verified-trial-phone-code"
+                            data-testid="verified-trial-phone-code"
+                            inputMode="numeric"
+                            value={signupCodes.phoneCode}
+                            onChange={(event) =>
+                              setSignupCodes((current) => ({
+                                ...current,
+                                phoneCode: event.target.value,
+                              }))
+                            }
+                            placeholder="123456"
+                          />
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
 
