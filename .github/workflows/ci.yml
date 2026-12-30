@@ -1113,6 +1113,16 @@ jobs:
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-billing-read-routes.mysql.test.ts
 
+      - name: Verify the member role hierarchy against MySQL
+        env:
+          SEAT_DEVICE_MYSQL_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts
+
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql
 

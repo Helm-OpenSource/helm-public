@@ -1,6 +1,7 @@
 import { ActorType, type Prisma, type Workspace } from "@prisma/client";
 import { z } from "zod";
 import { writeAuditLog } from "@/lib/audit";
+import { allowsMemberChange } from "@/lib/auth/member-rank";
 import { canManageWorkspaceMembers } from "@/lib/auth/settings-governance";
 import { getWorkspaceRolePresetDefinition } from "@/lib/definitions/workspace-role-preset-catalog";
 import { resolveMemberIdentifier } from "./member-identifier";
@@ -44,7 +45,7 @@ export async function editMemberInTx(tx: Prisma.TransactionClient, workspace: Pi
       where: { id: data.membershipId, workspaceId: workspace.id, user: { NOT: { accountHold: { is: { held: true } } } } },
       include: { user: { select: { id:true, name:true, email:true, phone:true } } },
     });
-    if (!member || member.accessScope) return denied;
+    if (!member || member.accessScope || !allowsMemberChange(actor, member)) return denied;
     const account = member.user;
     const phoneLogin = account.email.endsWith("@placeholder.helm.local") && !!account.phone;
     const login = phoneLogin ? account.phone : account.email;
@@ -56,7 +57,7 @@ export async function editMemberInTx(tx: Prisma.TransactionClient, workspace: Pi
     const name = data.name || account.name;
     const presetChanged = data.rolePresetKey !== old.rolePresetKey;
     const roleChanged = member.role !== data.role;
-    if (roleChanged && (member.role === "OWNER" || data.role === "OWNER" || account.id === user.id)) return denied;
+    if (roleChanged && (member.role === "OWNER" || data.role === "OWNER" || !allowsMemberChange(actor, member, data.role))) return denied;
     if (presetChanged && data.rolePresetKey && !getWorkspaceRolePresetDefinition(data.rolePresetKey, workspace.configuration)) {
       return fail("请选择有效的角色预设。", "Choose a valid role preset.");
     }

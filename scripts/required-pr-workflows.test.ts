@@ -177,6 +177,30 @@ describe("maintainer-selected protected PR workflows", () => {
     ]);
   });
 
+  it("runs the member role hierarchy regression after MySQL migration on selected PRs", () => {
+    const jobId = "caio-access-gateway-mysql";
+    const job = ci.jobs[jobId];
+    expect(job.if).toBe(selection);
+    expect(ci.jobs.build.needs).toContain(jobId);
+    expect(ci.jobs.test.needs).toContain(jobId);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const matches = job.steps.filter((step) => step.run?.includes("features/settings/member-rank.mysql.test.ts"));
+    expect(matches).toHaveLength(1);
+    const [step] = matches;
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(job.steps.indexOf(step)).toBeGreaterThan(prepare);
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    expect(step).toHaveProperty("env.SEAT_DEVICE_MYSQL_REQUIRED", "1");
+    expect(step.run?.trim().split("\n")).toEqual([
+      "set -euo pipefail",
+      ': "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"',
+      'test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      'export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      "npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts",
+    ]);
+  });
+
   it("activates exactly the protected CI jobs and their existing prerequisites", () => {
     const pending = [...required];
     const visited = new Set<string>();

@@ -6,6 +6,7 @@ import { db } from "@/lib/db";
 import { discoverDingTalkMcpSubjects } from "@/lib/connectors/dingtalk-mcp-client";
 import { fetchDingTalkAppAccessToken, getDingTalkAppMessageConfig } from "@/lib/connectors/dingtalk";
 import { normalizePhoneNumber } from "@/lib/auth/formal-auth";
+import { allowsMemberChange } from "@/lib/auth/member-rank";
 import { writeAuditLog } from "@/lib/audit";
 import { assertDeploymentCapabilityEnabled } from "@/lib/runtime/deployment-capabilities";
 
@@ -703,12 +704,6 @@ export async function syncAndInviteDingTalkDirectory(input: {
         user = byEmail;
         reusedUsers += 1;
         userResolution = "REUSED_BY_PLACEHOLDER_EMAIL";
-        if (!dryRun && !requireAcceptance && !byEmail.phone) {
-          user = await db.user.update({
-            where: { id: byEmail.id },
-            data: { phone: normalizedPhone },
-          });
-        }
         break;
       }
 
@@ -774,6 +769,7 @@ export async function syncAndInviteDingTalkDirectory(input: {
         workspace.description,
       );
       const member = user;
+      let blockedNote = "账号已停用";
       const saved = await db.$transaction(async tx => {
         if (await tx.accountHold.findFirst({where:{userId:member.id, held:true}})) return false;
         const existingMembership = await tx.membership.findUnique({
@@ -784,6 +780,19 @@ export async function syncAndInviteDingTalkDirectory(input: {
             },
           },
         });
+        if (existingMembership) {
+          const operator = await tx.membership.findUnique({
+            where: { workspaceId_userId: { workspaceId: workspace.id, userId: confirmation!.confirmedByUserId } },
+          });
+          if (operator?.status !== MembershipStatus.ACTIVE || !allowsMemberChange(operator, existingMembership)) {
+            blockedNote = "操作人无权更新该成员";
+            return false;
+          }
+        }
+        // Only an account matched by its placeholder email can still lack the phone.
+        if (!member.phone) {
+          await tx.user.update({ where: { id: member.id }, data: { phone: normalizedPhone } });
+        }
         const membershipRole = existingMembership?.role ?? WorkspaceRole.MEMBER;
         const dbMembershipStatus =
           existingMembership?.status === MembershipStatus.ACTIVE
@@ -828,11 +837,12 @@ export async function syncAndInviteDingTalkDirectory(input: {
         return true;
       }, {isolationLevel:"Serializable"});
       if (!saved) {
+        skipped += 1;
         details.push({
           dingtalkUserId: employee.userId, unionId: employee.unionId, name: employee.name,
           mobile: employee.mobile, normalizedPhone, title: employee.title, jobNumber: employee.jobNumber,
           deptIds: employee.deptIds, isLeader: employee.isLeader, placeholderEmail: resolvedPlaceholderEmail,
-          userResolution, membershipStatus: "SKIPPED", messageStatus: "SKIPPED", note: "账号已停用",
+          userResolution, membershipStatus: "SKIPPED", messageStatus: "SKIPPED", note: blockedNote,
         });
         continue;
       }

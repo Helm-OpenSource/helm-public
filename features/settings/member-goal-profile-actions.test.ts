@@ -91,6 +91,11 @@ describe("updateOrganizationMemberGoalProfileAction", () => {
         email: "member@example.com",
       },
     });
+    mocks.transaction.mockImplementation(work => work({ membership: {
+      findUnique: async () => ({ userId: "user_1", role: "OWNER", status: "ACTIVE", accessScope: null }),
+      findUniqueOrThrow: async () => ({ id: "m-target", userId: "user_2", role: "MEMBER" }),
+      update: mocks.updateMembership,
+    } }));
     mocks.updateMembership.mockResolvedValue({
       id: "m-target",
       goalTitle: "目标A",
@@ -231,7 +236,7 @@ describe("member editor transactions", () => {
   const expected = {name:"Test", email:"test@example.com", role:"MEMBER" as const, groupTag:"",title:""};
   const edit = {...expected, expected, membershipId:"target", groupTag:"A", title:"Agent", name:"New"};
   const target = {id:"target", userId:"u2",role:"MEMBER",status:"ACTIVE",user:{id:"u2",name:"Test",email:expected.email}};
-  const actor = {id:"admin",role:"ADMIN",status:"ACTIVE",accessScope:null};
+  const actor = {id:"admin",userId:"u1",role:"ADMIN",status:"ACTIVE",accessScope:null};
   const owner = {id:"owner",userId:"u1",role:"OWNER",status:"ACTIVE",accessScope:null};
   const transfer = {membershipId:"target",ownerId:"owner"};
   const tx = {

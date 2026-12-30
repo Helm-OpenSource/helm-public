@@ -4,6 +4,7 @@ import type { Prisma, WorkspaceRole } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { getWorkspaceRolePresetDefinition } from "@/lib/definitions/workspace-role-preset-catalog";
 import { isWorkspaceAllowedForDeployment } from "./deployment-entry";
+import { allowsMemberChange } from "./member-rank";
 import { canManageWorkspaceMembers } from "./settings-governance";
 
 type Tx = Prisma.TransactionClient;
@@ -20,19 +21,20 @@ function digest(contact: string) {
   return createHash("sha256").update(contact.trim().toLowerCase()).digest("hex");
 }
 
-async function manager(tx: Tx, workspaceId: string, inviterId: string, preset: string) {
+async function manager(tx: Tx, workspaceId: string, inviterId: string, role: WorkspaceRole, preset: string) {
   const [row] = await tx.$queryRaw<{role: WorkspaceRole; slug: string; systemKey: string | null; configuration: string | null}[]>`
     SELECT m.role,w.slug,w.systemKey,w.configuration FROM Membership m JOIN Workspace w ON m.workspaceId=w.id
     WHERE w.id=${workspaceId} AND w.personalOwnerUserId IS NULL AND w.status='ACTIVE'
     AND m.userId=${inviterId} AND m.status='ACTIVE' AND m.accessScope IS NULL FOR SHARE`;
-  return row && canManageWorkspaceMembers(row.role) && isWorkspaceAllowedForDeployment(row)
+  return row && canManageWorkspaceMembers(row.role) && allowsMemberChange({userId:inviterId,role:row.role},null,role)
+    && isWorkspaceAllowedForDeployment(row)
     && !!getWorkspaceRolePresetDefinition(preset, row.configuration);
 }
 
 export async function inviteExisting(tx: Tx, offer: Offer) {
   const { workspaceId, userId, inviterId, contact, ...details } = offer;
   if (!explicitInvitationsEnabled() || "$transaction" in tx || details.role === "OWNER" ||
-      !await manager(tx, workspaceId, inviterId, details.rolePresetKey)) throw Error("Invitation unavailable");
+      !await manager(tx, workspaceId, inviterId, details.role, details.rolePresetKey)) throw Error("Invitation unavailable");
   const [target] = await tx.$queryRaw<{id:string}[]>`SELECT id FROM User WHERE id=${userId}
     AND (phone=${contact} OR email=${contact}) FOR UPDATE`;
   if (!target || await tx.membership.findUnique({where:{workspaceId_userId:{workspaceId,userId}}})) return;
@@ -81,7 +83,7 @@ export async function answerInvitation(tx: Tx, sessionId: string, id: string, ac
   const offer = await tx.workspaceJoinInvitation.findFirst({where:{id,userId,contactHash:{in:me.contacts}}});
   if (!offer || offer.id !== id || offer.role === "OWNER") return false;
   const {workspaceId,inviterId,role,title,persona,rolePresetKey,definitionJson} = offer;
-  if (accept && !await manager(tx,workspaceId,inviterId,rolePresetKey)) return false;
+  if (accept && !await manager(tx,workspaceId,inviterId,role,rolePresetKey)) return false;
   if (await tx.$executeRaw`DELETE FROM WorkspaceJoinInvitation WHERE id=${id} AND userId=${userId}
     AND expiresAt>UTC_TIMESTAMP(3)` !== 1) return false;
   if (accept) {

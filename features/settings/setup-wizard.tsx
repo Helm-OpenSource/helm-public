@@ -30,6 +30,7 @@ import {
   getLocalizedSetupOptions,
   getLocalizedRoleLabels,
 } from "@/lib/i18n/labels";
+import { allowsMemberChange } from "@/lib/auth/member-rank";
 import { defaultWorkspaceFeatureFlags } from "@/lib/workspace-ops";
 
 type SetupWizardProps = {
@@ -44,12 +45,14 @@ type SetupWizardProps = {
     rolePresetKey: string | null;
     user: { id: string; name: string; email: string };
   }>;
+  operator: { userId: string; role: WorkspaceRole };
 };
 
 export function SetupWizard({
   workspaceName,
   locale,
   teamMembers: initialTeamMembers,
+  operator,
 }: SetupWizardProps) {
   return (
     <WorkspaceUiProvider
@@ -64,6 +67,7 @@ export function SetupWizard({
         workspaceName={workspaceName}
         locale={locale}
         teamMembers={initialTeamMembers}
+        operator={operator}
       />
     </WorkspaceUiProvider>
   );
@@ -73,6 +77,7 @@ function SetupWizardSurface({
   workspaceName,
   locale,
   teamMembers: initialTeamMembers,
+  operator,
 }: SetupWizardProps) {
   const router = useRouter();
   const english = locale === "en-US";
@@ -747,7 +752,9 @@ function SetupWizardSurface({
                     value={memberDraft.role}
                     onChange={(role) => setMemberDraft((current) => ({ ...current, role }))}
                     aria-label={english ? "Role" : "角色"}
-                    options={Object.entries(roleLabelsByLocale).map(([value, label]) => ({ value, label }))}
+                    options={Object.entries(roleLabelsByLocale)
+                      .filter(([value]) => value !== "OWNER" && allowsMemberChange(operator, null, value as WorkspaceRole))
+                      .map(([value, label]) => ({ value, label }))}
                   />
                   <AntInput
                     value={memberDraft.title}
