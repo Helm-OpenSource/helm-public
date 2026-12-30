@@ -10,6 +10,7 @@
 
 **License**: Apache-2.0 · **Repository posture**: open-source Core, public after owner Go/No-Go · **Helm Cloud / Enterprise**: optional commercial editions; do not replace open source
 
+[Consumer prepaid windows](lib/billing/prepaid/README.md) include an owner wallet, signed top-up destinations, aggregate settlement, reconciliation and allocation. They remain disabled outside isolated tests. Funding never authorizes execution.
 [Spend grant renewals](lib/billing/renewals/README.md) require deployment confirmations from all readers before advance approval by a separate checker, scheduled cutover with shared daily and monthly limits, and original reservation lookup.
 [Settlement movements](docs/operations/BILLING_RESERVATIONS.md#settlement-funds-movement--原单资金变动) provide an internal, individually authorized lookup of wallet and credit snapshots for newly posted charges with independent evidence.
 

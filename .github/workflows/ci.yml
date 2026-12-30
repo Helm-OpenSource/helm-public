@@ -820,6 +820,15 @@ jobs:
           LLM_ENABLED: 'false'
         run: npm run test:billing:mysql
 
+      # Reuse the synthetic maker/checker grants established by the preceding billing suite.
+      - name: Verify password owner wallet with signed top-up and metered usage
+        env:
+          BILLING_MYSQL_DATABASE_URL: ${{ env.DATABASE_URL }}
+          BILLING_MYSQL_CI_CONTAINER: ${{ job.services.mysql.id }}
+          OWNER_WALLET_MYSQL: '1'
+          LLM_ENABLED: 'false'
+        run: npx --no-install vitest run lib/billing/prepaid/owner-wallet.mysql.test.ts --config vitest.public.config.ts
+
       - name: Verify renewal rollback refusal and the earlier billing rollback chain on separate databases
         env:
           HELM_CI_MYSQL_CONTAINER: ${{ job.services.mysql.id }}
@@ -831,14 +840,20 @@ jobs:
             --user="${HELM_CI_MYSQL_USER}" --batch "${HELM_CI_MYSQL_DATABASE}" "$@"; }
           rollout=prisma/rollback/20261224_rollback_billing_renewal_rollout.sql
           movement=prisma/rollback/20261226_rollback_billing_settlement_movement.sql
-          evidence="SELECT COUNT(*) FROM BillingSettlementMovement"
-          count="$(q -N -e "$evidence")"
+          windows=prisma/rollback/20261228_rollback_billing_prepaid_windows.sql
+          resolution=prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql
+          attempts="SELECT COUNT(*) FROM BillingPrepaidWindow"
+          count="$(q -N -e "$attempts")"
           test "$count" -gt 0
-          if output="$(q <"$movement" 2>&1)"; then
-            echo "rollback removed settlement evidence" >&2; exit 1
+          if output="$(q <"$resolution" 2>&1)"; then
+            echo "rollback removed consumer evidence" >&2; exit 1
           fi
-          grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
-          test "$(q -N -e "$evidence")" = "$count"
+          grep -q 'rollback refused: prepaid evidence exists' <<<"$output"
+          if output="$(q <"$windows" 2>&1)"; then
+            echo "rollback removed consumer accounts" >&2; exit 1
+          fi
+          grep -q 'rollback refused: consumer accounts exist' <<<"$output"
+          test "$(q -N -e "$attempts")" = "$count"
 
           # Use a fresh schema with real repayments and no renewal approvals for the successful DDL path.
           export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci
@@ -849,6 +864,11 @@ jobs:
           export BILLING_MYSQL_CI_CONTAINER="$HELM_CI_MYSQL_CONTAINER"
           # This fixture repays real credit without settling a reservation, so both new tables stay empty.
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/credit/inflow-repay.mysql.test.ts -t 'repays from the spendable wallet'
+          q <"$resolution"
+          q <"$windows"
+          q <"$resolution"
+          q <"$windows"
+          test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='BillingPrepaidWindow'")" = 0
           q <"$movement"
           q <"$movement"
           test "$(q -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('BillingSettlementMovement','BillingMovementReadGrant')")" = 0
@@ -871,6 +891,8 @@ jobs:
           # Reapply on this isolated database, then exercise the renewal refusal with no newer movement history.
           npm run db:migrate
           npx --no-install vitest run --config vitest.public.config.ts lib/billing/renewals/renewal.mysql.test.ts -t 'switches exactly once at the intersection boundary'
+          q <"$resolution"
+          q <"$windows"
           q <"$movement"
           applied="SELECT COUNT(*) FROM PlatformBillingOperation WHERE kind = 'spend_grant_renewal' AND state = 'applied'"
           count="$(q -N -e "$applied")"
@@ -881,6 +903,37 @@ jobs:
           grep -q 'rollback refused: renewal pending or applied' <<<"$output"
           test "$(q -N -e "$applied")" = "$count"
           q -e 'SELECT COUNT(*) FROM BillingRenewalRollout'
+
+          # Reapply only the missing movement and window migrations, then retire the empty window table.
+          npm run db:migrate
+          q <"$resolution"
+          q <"$windows"
+          npx --no-install vitest run --config vitest.public.config.ts lib/billing/reservations/reservations.mysql.test.ts -t 'settles exactly once into the journal'
+          evidence="SELECT COUNT(*) FROM BillingSettlementMovement"
+          count="$(q -N -e "$evidence")"
+          test "$count" -gt 0
+          if output="$(q <"$movement" 2>&1)"; then
+            echo "rollback removed settlement evidence" >&2; exit 1
+          fi
+          grep -q 'rollback refused: movement evidence or read grants exist' <<<"$output"
+          test "$(q -N -e "$evidence")" = "$count"
+
+          # Last case on the disposable rollback schema: an open wallet with no attempts or events.
+          npm run db:migrate
+          q -e "INSERT INTO PayerAccount (id,kind,governingWorkspaceId,contractSubjectRef,updatedAt)
+            VALUES ('rollback-wallet','consumer','rollback-workspace','rollback-owner',UTC_TIMESTAMP(3))"
+          prepaid_state="SELECT (SELECT COUNT(*) FROM BillingPrepaidWindow),
+            (SELECT COUNT(*) FROM BillingPrepaidEvent), (SELECT COUNT(*) FROM BillingPrepaidScope),
+            COUNT(DISTINCT migration_name), GROUP_CONCAT(id ORDER BY id)
+            FROM _prisma_migrations WHERE migration_name IN
+              ('20261228100000_billing_prepaid_windows','20261229120000_billing_prepaid_resolution')"
+          before="$(q -N -e "$prepaid_state")"
+          [[ "$before" == $'0\t0\t0\t2\t'* ]]
+          if output="$(q <"$resolution" 2>&1)"; then
+            echo "rollback removed wallet tables before first use" >&2; exit 1
+          fi
+          grep -q 'rollback refused: consumer accounts exist' <<<"$output"
+          test "$(q -N -e "$prepaid_state")" = "$before"
 
       - name: The LLM budget currency rollback completes, converges after an interruption and refuses on any CNY row
         env:
@@ -1059,6 +1112,16 @@ jobs:
           test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           export MEMBER_MCP_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           npx --no-install vitest run --config vitest.public.config.ts lib/ai-device/business-action-billing-read-routes.mysql.test.ts
+
+      - name: Verify the member role hierarchy against MySQL
+        env:
+          SEAT_DEVICE_MYSQL_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
+          test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
+          npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts
 
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql

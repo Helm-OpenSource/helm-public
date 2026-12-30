@@ -5,13 +5,14 @@ import { bindScope, createPayerAccount, resolvePayerForWorkspaceInTransaction, r
 function member(workspaceId: string, role = "OWNER", extra: Record<string, unknown> = {}) {
   return { workspaceId, userId: "actor", role, status: "ACTIVE", accessScope: null, workspaceStatus: "ACTIVE", ...extra };
 }
-function fake(options: { members?: Array<Record<string, unknown>>; payerRows?: Array<Record<string, unknown>>;
+function fake(options: { members?: Array<Record<string, unknown>>; payerRows?: Array<Record<string, unknown>>; personal?: string;
   resolveRows?: Array<Record<string, unknown>>; createError?: unknown } = {}) {
   const members = options.members ?? [member("ws-a"), member("ws-gov")];
   const client = {
-    $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+    $queryRaw: vi.fn(async (strings: TemplateStringsArray, id: string) => {
       const sql = strings.join("?");
       if (sql.includes("FROM Workspace w JOIN Membership")) return members;
+      if (sql.includes("FROM Workspace WHERE")) return [{ id, status: "ACTIVE", personalOwnerUserId: id === options.personal ? "actor" : null }];
       if (sql.includes("FROM PayerAccount")) return options.payerRows ?? [{ id: "payer-1", kind: "enterprise_contract",
         status: "active", version: 1, governingWorkspaceId: "ws-gov" }];
       return options.resolveRows ?? [];
@@ -30,7 +31,7 @@ function fake(options: { members?: Array<Record<string, unknown>>; payerRows?: A
       }),
     },
     auditLog: { create: vi.fn(async ({ data }) => ({ id: "audit", ...data })) },
-    $executeRaw: vi.fn(async () => 1),
+    $executeRaw: vi.fn<(sql: TemplateStringsArray, ...values: unknown[]) => Promise<number>>().mockResolvedValue(1),
     $transaction: vi.fn(async (run) => run(client)),
   };
   return { client: client as unknown as PrismaClient, mock: client };
@@ -40,6 +41,14 @@ const bind = { actorUserId: "actor", payerAccountId: "payer-1", expectedPayerVer
 const create = { actorUserId: "actor", workspaceId: "ws-gov", kind: "enterprise_contract" as const, contractSubjectRef: "subject-1" };
 
 describe("payer accounts", () => {
+  it.each(["ws-a", "ws-gov"])("keeps registered personal workspace %s out of enterprise billing with the wallet off", async personal => {
+    const { client, mock } = fake({ personal });
+    await expect(createPayerAccount(client, { ...create, workspaceId: personal })).rejects.toThrow("payer_binding_forbidden");
+    await expect(bindScope(client, bind)).rejects.toThrow("payer_binding_forbidden");
+    expect(mock.payerAccount.create).not.toHaveBeenCalled();
+    expect(mock.payerScopeBinding.create).not.toHaveBeenCalled();
+    expect(mock.$executeRaw).not.toHaveBeenCalled();
+  });
   it("creates an enterprise payer without choosing a billing mode, auditing in the same transaction", async () => {
     const { client, mock } = fake();
     const account = await createPayerAccount(client, create);
@@ -81,7 +90,7 @@ describe("payer accounts", () => {
     const { client, mock } = fake();
     const binding = await bindScope(client, bind);
     expect(binding).toMatchObject({ scopeRef: "ws-a", activeScopeRef: "ws-a", authorizedByUserId: "actor" });
-    const [sql, ...values] = mock.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    const [sql, ...values] = mock.$executeRaw.mock.calls[0];
     expect(sql.join("?")).toContain("WHERE id = ? AND version = ?"); expect(values).toEqual(["payer-1", 1]);
     expect(mock.auditLog.create.mock.calls.map(c => c[0].data.workspaceId).sort()).toEqual(["ws-a", "ws-gov"]);
   });
@@ -101,7 +110,7 @@ describe("payer accounts", () => {
   it("revokes by conditional version update and releases the active key", async () => {
     const { client, mock } = fake();
     await revokeBinding(client, { actorUserId: "actor", bindingId: "binding-1", expectedVersion: 1, evidenceRef: "ticket-1" });
-    const [sql, ...values] = mock.$executeRaw.mock.calls[0] as [TemplateStringsArray, ...unknown[]];
+    const [sql, ...values] = mock.$executeRaw.mock.calls[0];
     expect(sql.join("?")).toMatch(/activeScopeRef = NULL[\s\S]*WHERE id = \? AND version = \? AND state = 'active'/);
     expect(values).toEqual(["actor", "binding-1", 1]);
   });
@@ -128,7 +137,7 @@ describe("payer accounts", () => {
       .rejects.toThrow("payer_binding_forbidden");
   });
   it("resolves only an exact active binding and fails closed otherwise", async () => {
-    const row = { bindingId: "binding-1", bindingVersion: 1, scopeRef: "ws-a", payerAccountId: "payer-1", status: "active", billingMode: "off", currency: "CNY" };
+    const row = { bindingId: "binding-1", bindingVersion: 1, scopeRef: "ws-a", payerAccountId: "payer-1", kind: "enterprise_contract", status: "active", billingMode: "off", currency: "CNY" };
     const tx = (rows: unknown[]) => fake({ resolveRows: rows as Array<Record<string, unknown>> }).client as unknown as Prisma.TransactionClient;
     await expect(resolvePayerForWorkspaceInTransaction(tx([row]), "ws-a")).resolves.toEqual({ payerAccountId: "payer-1",
       bindingId: "binding-1", bindingVersion: 1, scopeKind: "workspace", scopeRef: "ws-a", billingMode: "off", currency: "CNY" });

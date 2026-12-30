@@ -5,7 +5,8 @@ import { ActorType, Prisma, type PrismaClient } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
 import { MAX_FEN } from "../funds/money";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
-import { lockBillingAuthority } from "../payer/payer-accounts";
+import { consumerPolicy } from "../payer/consumer-policy";
+import { lockBillingAuthority, matchesOwner, ownerOnly } from "../payer/payer-accounts";
 import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-receipts";
 
 /**
@@ -171,13 +172,18 @@ function limits(value: SpendGrantLimits): SpendGrantLimits {
 }
 const limitStrings = (value: SpendGrantLimits) => [value.perChargeLimitFen, value.dailyLimitFen, value.monthlyLimitFen].map(String);
 
-type PayerRow = { id: string; kind: string; status: string; billingMode: string; governingWorkspaceId: string | null };
-async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string) {
+type PayerRow = { id: string; contractSubjectRef: string; kind: string; status: string; billingMode: string; governingWorkspaceId: string | null };
+async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string, useGrantId?: string) {
   const [payer] = await tx.$queryRaw<PayerRow[]>`
-    SELECT id, kind, status, billingMode, governingWorkspaceId FROM PayerAccount
+    SELECT id, kind, status, billingMode, contractSubjectRef, governingWorkspaceId FROM PayerAccount
     WHERE id = ${payerAccountId} AND CAST(id AS BINARY) = CAST(${payerAccountId} AS BINARY) FOR UPDATE`;
-  if (!payer || payer.id !== payerAccountId || payer.kind !== "enterprise_contract" || !payer.governingWorkspaceId) {
-    refuse("payer_account_unavailable");
+  if (!payer || payer.id !== payerAccountId || !payer.governingWorkspaceId) refuse("payer_account_unavailable");
+  if (payer.kind === "enterprise_contract") return payer;
+  if (payer.kind !== "consumer") refuse("payer_account_unavailable");
+  if (!consumerPolicy()) {
+    if (!useGrantId) refuse("payer_account_unavailable");
+    const { consumeWindowUse } = await import("../prepaid/window-transaction");
+    if (!consumeWindowUse(tx, payerAccountId, useGrantId)) refuse("payer_account_unavailable");
   }
   return payer;
 }
@@ -192,6 +198,7 @@ async function lockPayerForGrantWrite(tx: Prisma.TransactionClient, actorUserId:
   if (authority === "platform_checker") {
     if (!await findPlatformFinanceActorInTransaction(tx, actorUserId, ["checker"])) refuse("grant_forbidden");
     const payer = await lockPayer(tx, payerAccountId);
+    if (payer.kind === "consumer") refuse("grant_forbidden");
     return { ...payer, governingWorkspaceId: payer.governingWorkspaceId! };
   }
   const head = await tx.payerAccount.findUnique({ where: { id: payerAccountId }, select: { governingWorkspaceId: true } });
@@ -202,6 +209,12 @@ async function lockPayerForGrantWrite(tx: Prisma.TransactionClient, actorUserId:
   }
   const payer = await lockPayer(tx, payerAccountId);
   if (payer.governingWorkspaceId !== head.governingWorkspaceId) refuse("payer_account_unavailable");
+  if (payer.kind === "consumer") {
+    await lockBillingAuthority(tx, actorUserId, [head.governingWorkspaceId], ownerOnly);
+    if (payer.contractSubjectRef !== actorUserId || !await matchesOwner(tx, head.governingWorkspaceId, actorUserId)) {
+      refuse("grant_forbidden");
+    }
+  }
   return { ...payer, governingWorkspaceId: head.governingWorkspaceId };
 }
 const readPrice = async (tx: Prisma.TransactionClient, id: string) => (await tx.$queryRaw<BillingPriceRow[]>`
@@ -234,7 +247,7 @@ function prepareSpendGrant(input: CreateSpendGrantInput) {
   date(input.validFrom, "grant_input_invalid"); date(input.validUntil, "grant_input_invalid"); if (input.validUntil <= input.validFrom) refuse("grant_input_invalid");
   const triggerKind = input.triggerKind ?? "user_initiated";
   // Scheduled (recurring) spending needs its own explicit enablement record (R03); fail closed until it exists.
-  if (triggerKind !== "user_initiated") refuse("grant_trigger_not_enabled");
+  if (triggerKind !== "user_initiated" && !(triggerKind === "scheduled" && consumerPolicy())) refuse("grant_trigger_not_enabled");
   const grantLimits = limits(input.limits ?? NO_LIMITS);
   const contentHash = hashOf({ v: 1, payerAccountId: input.payerAccountId, priceVersionId: input.priceVersionId,
     operationKey: input.operationKey, evidenceRef: input.evidenceRef, validFrom: input.validFrom, validUntil: input.validUntil,
@@ -244,6 +257,9 @@ function prepareSpendGrant(input: CreateSpendGrantInput) {
 async function insertSpendGrant(tx: Prisma.TransactionClient, input: CreateSpendGrantInput,
   { triggerKind, grantLimits, contentHash }: ReturnType<typeof prepareSpendGrant>, authority: GrantWriteAuthority) {
   const payer = await lockPayerForGrantWrite(tx, input.actorUserId, input.payerAccountId, authority);
+  if (payer.kind === "consumer") {
+    if (triggerKind !== "scheduled" || await consumerPolicy()?.authorize(tx, "grant", input) !== true) refuse("grant_forbidden");
+  } else if (triggerKind !== "user_initiated") refuse("grant_trigger_not_enabled");
   const existing = await readGrant(tx, Prisma.sql`payerAccountId = ${input.payerAccountId}
     AND operationKey = ${input.operationKey}`, Prisma.sql`FOR UPDATE`);
   if (existing) {
@@ -253,7 +269,7 @@ async function insertSpendGrant(tx: Prisma.TransactionClient, input: CreateSpend
   assertPayerActive(payer);
   const price = await readPrice(tx, input.priceVersionId);
   if (!price || price.id !== input.priceVersionId) refuse("price_version_unavailable");
-  // Enterprise payers only in S3-a (S1-c refuses consumer payers); a consumer-scoped price cannot back this grant.
+  // Both payer kinds use workspace bindings and reviewed workspace prices.
   if (price.scopeKind !== "workspace") refuse("grant_scope_not_enabled");
   const grant = await tx.spendGrant.create({ data: { payerAccountId: payer.id, productId: price.productId,
     priceVersionId: price.id, triggerKind, ...grantLimits, validFrom: input.validFrom, validUntil: input.validUntil,
@@ -289,6 +305,7 @@ export async function changeSpendGrantInTransaction(tx: Prisma.TransactionClient
   const head = await tx.spendGrant.findUnique({ where: { id: input.grantId }, select: { payerAccountId: true } });
   if (!head) refuse("grant_unavailable");
   const payer = await lockPayerForGrantWrite(tx, input.actorUserId, head.payerAccountId, authority);
+  if (payer.kind === "consumer" && await consumerPolicy()?.authorize(tx, "change", input) !== true) refuse("grant_forbidden");
   const grant = await readGrant(tx, Prisma.sql`id = ${input.grantId}`, Prisma.sql`FOR UPDATE`);
   const [{ now }] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
   if (!grant || grant.id !== input.grantId || grant.payerAccountId !== payer.id) refuse("grant_unavailable");
@@ -357,7 +374,7 @@ export type BillingPeriodKeys = ReturnType<typeof billingPeriodKeys>;
 export async function lockSpendGrantForUseInTransaction(tx: Prisma.TransactionClient, input: SpendGrantUseRequest,
   lockUsedFen: (grant: SpendGrantRow, periodKeys: BillingPeriodKeys, billingMode: "shadow" | "enforce") => Promise<SpendGrantUse["usedFen"]>) {
   reference(input?.payerAccountId, "payer_account_unavailable"); reference(input.grantId, "grant_unavailable");
-  const payer = await lockPayer(tx, input.payerAccountId);
+  const payer = await lockPayer(tx, input.payerAccountId, input.grantId);
   assertPayerActive(payer);
   if (payer.billingMode !== "shadow" && payer.billingMode !== "enforce") refuse("payer_billing_off");
   const grant = await readGrant(tx, Prisma.sql`id = ${input.grantId}`, Prisma.sql`FOR SHARE`);

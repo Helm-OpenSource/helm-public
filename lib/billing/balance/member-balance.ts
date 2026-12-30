@@ -2,6 +2,7 @@ import "server-only";
 import type { Prisma } from "@prisma/client";
 import { canManageWorkspaceBilling } from "@/lib/auth/billing-governance";
 import { alipayTopupGateOpen, topupAppOrigin } from "../topup/alipay-topup";
+import { enterpriseBalanceTarget } from "../topup/topup-target";
 import { buildTopUpUrl } from "../topup/topup-page";
 import { readPayerBalanceSummaries, type ArrearsReason, type PayerBalanceSummary, type PayerStatus } from "./balance-status";
 
@@ -31,12 +32,12 @@ function forbidden(): never { throw new Error("balance_forbidden"); }
 export async function readMemberBalanceSummaryInTransaction(tx: Prisma.TransactionClient, query: { workspaceId: string; userId: string },
   env: Readonly<Record<string, string | undefined>> = process.env): Promise<MemberBalanceView> {
   if (typeof query?.workspaceId !== "string" || !REF.test(query.workspaceId) || typeof query.userId !== "string" || !REF.test(query.userId)) forbidden();
-  const [member] = await tx.$queryRaw<Array<{ role: string; status: string; accessScope: string | null; workspaceStatus: string }>>`
-    SELECT m.role, m.status, m.accessScope, w.status AS workspaceStatus FROM Membership m JOIN Workspace w ON w.id = m.workspaceId
+  const [member] = await tx.$queryRaw<Array<{ role: string; status: string; accessScope: string | null; workspaceStatus: string; personalOwnerUserId: string | null }>>`
+    SELECT m.role, m.status, m.accessScope, w.status AS workspaceStatus, w.personalOwnerUserId FROM Membership m JOIN Workspace w ON w.id = m.workspaceId
     WHERE m.workspaceId = ${query.workspaceId} AND m.userId = ${query.userId}
       AND CAST(m.userId AS BINARY) = CAST(${query.userId} AS BINARY)
       AND CAST(m.workspaceId AS BINARY) = CAST(${query.workspaceId} AS BINARY)`;
-  if (!member || member.status !== "ACTIVE" || member.workspaceStatus !== "ACTIVE" ||
+  if (!member || member.personalOwnerUserId !== null || member.status !== "ACTIVE" || member.workspaceStatus !== "ACTIVE" ||
       (member.accessScope !== null && member.accessScope !== "")) forbidden();
   const summary = (await readPayerBalanceSummaries(tx, [query.workspaceId])).get(query.workspaceId);
   const payer = summary ? { billingMode: summary.billingMode, payerStatus: summary.payerStatus, balanceFen: summary.balanceFen,
@@ -44,5 +45,10 @@ export async function readMemberBalanceSummaryInTransaction(tx: Prisma.Transacti
   const origin = topupAppOrigin(env);
   const canTopUp = payer !== null && payer.billingMode !== "off" && payer.payerStatus === "active" &&
     canManageWorkspaceBilling(member.role as Parameters<typeof canManageWorkspaceBilling>[0]) && alipayTopupGateOpen(env) && origin !== null;
-  return { canTopUp, topUpUrl: canTopUp ? buildTopUpUrl(origin) : null, payer };
+  if (!canTopUp || !summary) return { canTopUp: false, topUpUrl: null, payer };
+  const token = await enterpriseBalanceTarget(tx, { workspaceId: query.workspaceId, actorUserId: query.userId }, summary.payerAccountId);
+  if (token === null) return { canTopUp: false, topUpUrl: null, payer };
+  const url = new URL(buildTopUpUrl(origin));
+  if (token) url.searchParams.set("target", token);
+  return { canTopUp: true, topUpUrl: url.toString(), payer };
 }

@@ -10,6 +10,7 @@ import {
 } from "antd";
 import { ResetMemberPanel } from "@/features/auth/reset-member-panel";
 import { MemberActivationAdmin } from "@/features/auth/member-activation-admin";
+import { allowsMemberChange } from "@/lib/auth/member-rank";
 
 import {
   Fragment,
@@ -141,6 +142,9 @@ function MemberEditor({ member, options, close }: {
   ).map(item => ({ value: item.id, label: `${item.user.name} · ${item.loginIdentifier ?? item.user.email}` })) : [];
   const recipient = recipients.find(item => item.value === recipientId);
   const protectedOwner = member.role === "OWNER" && options.activeOwnerCount <= 1;
+  const allows = (nextRole?: TeamPermissionsRole) => !!activeMembershipRole && allowsMemberChange(
+    { userId: currentUserId, role: activeMembershipRole }, { userId: member.user.id, role: member.role }, nextRole);
+  const locked = !allows();
   const name = member.user.name;
   // Ant Form keeps its initial values across refreshes. Keep the comparison version with them.
   const [initial] = useState(() => ({
@@ -175,7 +179,7 @@ function MemberEditor({ member, options, close }: {
     </Modal>
     <Divider className="!my-4" />
     <strong>{t("基础信息", "Basic information")}</strong>
-    <Form form={form} layout="vertical" disabled={pending} initialValues={initial}
+    <Form form={form} layout="vertical" disabled={pending || locked} initialValues={initial}
       className="mt-3 grid grid-cols-1 gap-x-4 sm:grid-cols-2" autoComplete="off"
       onFinish={values => {
         const save = () => options.updateMemberBasics({
@@ -194,8 +198,8 @@ function MemberEditor({ member, options, close }: {
         <Input maxLength={191}/>
       </Form.Item>
       <Form.Item name="role" label={t("角色","Role")} required>
-        <Select disabled={pending || member.role === "OWNER" || member.user.id === currentUserId} options={Object.entries(roleLabelsByLocale)
-          .filter(([value]) => value !== "OWNER" || member.role === "OWNER").map(([value,label]) => ({value,label}))}/>
+        <Select disabled={pending || locked || member.role === "OWNER" || member.user.id === currentUserId} options={Object.entries(roleLabelsByLocale)
+          .filter(([value]) => value === member.role || (value !== "OWNER" && allows(value as TeamPermissionsRole))).map(([value,label]) => ({value,label}))}/>
       </Form.Item>
       <Form.Item name="title" label={t("职位","Title")}><Input maxLength={60}/></Form.Item>
       <Form.Item name="rolePresetKey" label={t("角色预设","Role preset")}>
@@ -215,16 +219,16 @@ function MemberEditor({ member, options, close }: {
     <div className="flex flex-wrap justify-between gap-3">
       <div className="flex flex-wrap gap-2">
         {member.status === "INACTIVE" ? <>
-          <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"ACTIVE",close)}>{t("恢复活跃","Restore active")}</AntButton>
-          {member.role !== "OWNER" && <AntButton disabled={pending} onClick={()=>options.updateMemberLifecycle(member.id,"INVITED",close)}>{t("恢复邀请","Restore invite")}</AntButton>}
-        </> : <AntButton danger disabled={pending || protectedOwner} onClick={confirmDeactivation}>
+          <AntButton disabled={pending || locked} onClick={()=>options.updateMemberLifecycle(member.id,"ACTIVE",close)}>{t("恢复活跃","Restore active")}</AntButton>
+          {member.role !== "OWNER" && <AntButton disabled={pending || locked} onClick={()=>options.updateMemberLifecycle(member.id,"INVITED",close)}>{t("恢复邀请","Restore invite")}</AntButton>}
+        </> : <AntButton danger disabled={pending || locked || protectedOwner} onClick={confirmDeactivation}>
           {member.status === "INVITED" ? t("取消邀请","Cancel invite") : t("设为非活跃","Set inactive")}
         </AntButton>}
         {canTransfer && <AntButton disabled={pending} type="link" onClick={() => { setRecipientId(undefined); setChoosingOwner(true); }}>{t("转让所有者","Transfer ownership")}</AntButton>}
       </div>
       <div className="ml-auto flex gap-2">
         <AntButton disabled={pending} onClick={close}>{t("取消","Cancel")}</AntButton>
-        <AntButton type="primary" loading={pending} onClick={()=>form.submit()}>{t("保存修改","Save changes")}</AntButton>
+        <AntButton type="primary" disabled={locked} loading={pending} onClick={()=>form.submit()}>{t("保存修改","Save changes")}</AntButton>
       </div>
     </div>
   </>;
@@ -320,6 +324,7 @@ export function TeamPermissionsCard(options: TeamPermissionsCardProps) {
   const {
   managedReset = false,
   activationMemberIds = [],
+  activeMembershipRole,
 
   addMember,
   canManageConnectors,
@@ -816,9 +821,10 @@ export function TeamPermissionsCard(options: TeamPermissionsCardProps) {
                   ...current,
                   role: value as TeamPermissionsRole,
                 }))
-              } aria-label={english ? "Role" : "角色"} options={[...((Object.entries(roleLabelsByLocale).map(([value, label]) => (
-                  ({ value: value, label: label })
-                ))) ?? [])]} />
+              } aria-label={english ? "Role" : "角色"} options={Object.entries(roleLabelsByLocale)
+                .filter(([value]) => value !== "OWNER" && !!activeMembershipRole && allowsMemberChange(
+                  { userId: currentUserId, role: activeMembershipRole }, null, value as TeamPermissionsRole))
+                .map(([value, label]) => ({ value, label }))} />
             <Input
               value={memberDraft.title}
               onChange={(event) =>
