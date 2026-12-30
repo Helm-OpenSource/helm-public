@@ -235,8 +235,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
       const intent: ConfirmationIntent = { operationKey, reauth: true, approval: { kind: "presence" }, body: { command, terms } };
       return { intent, view: digest(authSessionId, terms) };
     }
-    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
-      db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) => runWithWriteConflictRetry(
+      () => db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }),
+      { maxAttempts: 8 },
+    );
     const preview = await run(tx => review(tx, website));
     if (!preview) throw new Error("Fixture review unavailable.");
     const { intent, view } = preview;
@@ -390,8 +392,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
     const host = bindTicketHost({
       route, capability, surface: "fixture_ticket", qualify: async (_tx, ticket) => ticket.view === view ? intent : null,
     });
-    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
-      db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) => runWithWriteConflictRetry(
+      () => db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }),
+      { maxAttempts: 8 },
+    );
     const issue = (input: ConfirmationIntent) => run(tx => host.prepareTicket(tx, actor, input, { lock: "pending_tickets" }));
 
     await expect(issue(request(holderId))).rejects.toMatchObject({ code: "self_approval" });
@@ -423,8 +427,10 @@ mysql("operator terminal action confirmation website against MySQL", () => {
 
   it("counts dedicated and ordinary pending tickets together and releases a cancelled slot", async () => {
     const host = { surface: "fixture_ticket", route, capability };
-    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) =>
-      withTicketHost(host, () => db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
+    const run = <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) => runWithWriteConflictRetry(
+      () => withTicketHost(host, () => db.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })),
+      { maxAttempts: 8 },
+    );
     const issue = () => run(tx => prepareDedicated(tx, terminal, {
       operationKey: randomUUID(), reauth: true, approval: { kind: "presence" },
       body: { command: "a".repeat(64), terms: "b".repeat(64) },
