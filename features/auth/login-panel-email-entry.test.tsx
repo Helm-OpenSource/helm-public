@@ -16,8 +16,10 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 it.each(["zh-CN", "en-US"] as const)("offers email entry only where the page turns it on (%s)", locale => {
   render(<LoginPanel locale={locale} surface="landing" prefillCompatibilityEmail="invited@example.com" autoContinueCompatibility />);
   expect(screen.queryByTestId("public-login-email")).toBeNull();
+  expect(screen.queryByText(/窄兼容入口|Narrow compatibility path/)).toBeNull();
   expect(login).not.toHaveBeenCalled();
   cleanup();
   render(<LoginPanel locale={locale} surface="landing" allowEmailEntry />);
   expect(screen.getByTestId("public-login-email")).toBeTruthy();
+  expect(screen.getByText(/窄兼容入口|Narrow compatibility path/)).toBeTruthy();
 });

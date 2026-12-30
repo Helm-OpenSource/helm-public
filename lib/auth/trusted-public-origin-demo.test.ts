@@ -19,7 +19,7 @@ function request(method: string, mode = "sales") {
 }
 describe("demo routes use the trusted origin on every redirect", () => {
   beforeEach(() => {
-    vi.clearAllMocks(); vi.stubEnv("NODE_ENV", "production"); vi.stubEnv("APP_URL", "https://app.example.test");
+    vi.clearAllMocks(); vi.stubEnv("NODE_ENV", "production"); vi.stubEnv("APP_URL", "https://app.example.test"); vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", "true");
     mocks.cookies.mockResolvedValue({get: () => undefined}); mocks.user.mockResolvedValue(null);
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -34,6 +34,13 @@ describe("demo routes use the trusted origin on every redirect", () => {
     mocks.user.mockResolvedValue({ id: "demo-user", email: "demo@example.test", phone: null, memberships: [{ workspaceId: "demo-workspace" }] });
     expect((await POST(request("POST"))).headers.get("location")).toBe("https://app.example.test/dashboard");
     expect(mocks.session).toHaveBeenCalledOnce();
+  });
+  it.each([undefined, "", "false"])("returns to the demo page before any read or write while email entry is %s", async (value) => {
+    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", value);
+    const response = await POST(request("POST"));
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("https://app.example.test/demo?mode=sales#demo-workspace-sales");
+    expect(mocks.user).not.toHaveBeenCalled(); expect(mocks.record).not.toHaveBeenCalled(); expect(mocks.session).not.toHaveBeenCalled();
   });
   it("missing production origin refuses GET and POST before cookies or database", async () => {
     vi.stubEnv("APP_URL", "");
