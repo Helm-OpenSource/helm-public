@@ -74,6 +74,7 @@ vi.mock("@/features/auth/login-panel", () => ({
       name?: string;
       email?: string;
       phone?: string;
+      phoneUnconfirmed?: boolean;
       organizationName?: string;
       title?: string;
     };
@@ -93,6 +94,7 @@ vi.mock("@/features/auth/login-panel", () => ({
         "data-initial-tab": initialTab ?? "undefined",
         "data-allow-email-entry": String(allowEmailEntry),
         "data-prefill-org-name": prefillSignup?.organizationName ?? "",
+        "data-prefill-phone-unconfirmed": String(prefillSignup?.phoneUnconfirmed),
         "data-prefill-compatibility-email": prefillCompatibilityEmail ?? "",
         "data-entry-intent": entryIntent ?? "",
         "data-auto-compatibility": String(Boolean(autoContinueCompatibility)),
@@ -279,6 +281,21 @@ describe("login page salvage contract", () => {
     const html = renderToStaticMarkup(element);
 
     expect(html).toContain('data-prefill-org-name="Helm 中国团队"');
+  });
+
+  it.each([
+    { phone: undefined, linkPhone: undefined, unconfirmed: true },
+    // A phone in the link is not a phone DingTalk confirmed.
+    { phone: undefined, linkPhone: "13800138000", unconfirmed: true },
+    { phone: "+8613800138000", linkPhone: undefined, unconfirmed: false },
+  ])("marks a phone DingTalk did not confirm: $unconfirmed", async ({ phone, linkPhone, unconfirmed }) => {
+    mocks.readPublicOauthSignupPrefillCookieMock.mockReturnValue({
+      provider: "dingtalk", email: "alice@example.com", phone, organizationName: "Helm 中国团队",
+    });
+    const html = renderToStaticMarkup(await LoginPage({
+      searchParams: Promise.resolve({ tab: "signup", provider: "dingtalk", prefill: "1", ...(linkPhone ? { phone: linkPhone } : {}) }),
+    }));
+    expect(html).toContain(`data-prefill-phone-unconfirmed="${unconfirmed}"`);
   });
 
   it("turns DingTalk invite prefill into a single-purpose invitation entry", async () => {
