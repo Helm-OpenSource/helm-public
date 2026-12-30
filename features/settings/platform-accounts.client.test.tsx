@@ -28,6 +28,21 @@ it("groups memberships in one row and reloads a distinct deleted list",async()=>
   expect(await screen.findByText("已离开",{}, {timeout:5000})).toBeTruthy();
   expect(load).toHaveBeenLastCalledWith(expect.objectContaining({deleted:true,page:1}));
 });
+it("offers no action on an account above the operator, and says who can manage it",async()=>{
+  vi.stubGlobal("ResizeObserver",class {observe(){} unobserve(){} disconnect(){}});
+  vi.stubGlobal("matchMedia",()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
+  const row=(id:string,locked:boolean)=>({id,name:id,links:[],locked});
+  load.mockReset().mockResolvedValue({count:2,workspaces:[],logs:[],rows:[row("above",true),row("open",false)]});
+  for(const [english,only,manage] of [[false,"仅平台负责人可管理","管理"],[true,"Platform owner only","Manage"]] as const){
+    const view=render(<PlatformAccounts english={english}/>);
+    await screen.findByText("above",{}, {timeout:5000});
+    const cells=(id:string)=>view.container.querySelector(`tr[data-row-key="${id}"]`)!;
+    expect(cells("above").textContent).toContain(only);
+    expect(cells("above").querySelector("button")).toBeNull();
+    expect(cells("open").querySelector("button")!.textContent!.replace(/\s/g,"")).toBe(manage);
+    view.unmount();
+  }
+});
 it("clears all account filters without leaving the deleted list",async()=>{
   vi.stubGlobal("ResizeObserver",class {observe(){} unobserve(){} disconnect(){}});
   vi.stubGlobal("matchMedia",()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));

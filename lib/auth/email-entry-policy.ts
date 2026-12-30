@@ -1,9 +1,8 @@
 import { AUTH_SESSION_PROVIDER_TYPES } from "./provider-seam";
 
-/** Absent preserves legacy deployments. Explicit malformed configuration fails closed. */
+/** Off unless the deployment sets it to `true`: absent, empty and malformed values are all off. */
 export function isEmailEntryEnabled(environment: { HELM_AUTH_EMAIL_ENTRY_ENABLED?: string } = { HELM_AUTH_EMAIL_ENTRY_ENABLED: process.env.HELM_AUTH_EMAIL_ENTRY_ENABLED }) {
-  const value = environment.HELM_AUTH_EMAIL_ENTRY_ENABLED;
-  return value === undefined || value.trim().toLowerCase() === "true";
+  return environment.HELM_AUTH_EMAIL_ENTRY_ENABLED?.trim().toLowerCase() === "true";
 }
 
 export function isSessionProviderAllowed(provider: string | null | undefined) {

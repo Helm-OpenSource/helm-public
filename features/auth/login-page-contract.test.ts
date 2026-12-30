@@ -181,8 +181,8 @@ describe("login page salvage contract", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("disables compatibility UI even for a legacy auto-entry URL", async () => {
-    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", "false");
+  it.each([undefined, "false"])("disables compatibility UI even for a legacy auto-entry URL when set to %s", async (value) => {
+    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", value);
     try {
       const html = renderToStaticMarkup(await LoginPage({ searchParams: Promise.resolve({ compat_email: "invited@example.com", auto_compat: "1" }) }));
       expect(html).toContain('data-allow-email-entry="false"');

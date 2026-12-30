@@ -72,6 +72,7 @@ export function PlatformAccounts({english}:{english:boolean}){
   }
   function menu(row:Row){
     if(data?.viewer===row.id)return t("当前账号","Current account");
+    if(row.locked)return t("仅平台负责人可管理","Platform owner only");
     const choices:Action[]=row.deleted?["undelete"]:["rename",row.held?"resume":"disable","delete"];
     return <Dropdown trigger={["click"]} menu={{items:choices.map(action=>({
       key:action,label:actions[action],danger:action==="delete",

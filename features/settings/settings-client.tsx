@@ -1949,7 +1949,13 @@ export function SettingsClient({
       }
 
       const scopeLabel = formatAuthSessionRevokeScope(scope, english);
-      if ((result.revokedCount ?? 0) === 0) {
+      if (result.skippedCount) {
+        toast.warning(
+          english
+            ? `Revoked ${result.revokedCount}. Skipped ${result.skippedCount} of members above your role; ask an organization owner.`
+            : `已撤销 ${result.revokedCount} 个；另有 ${result.skippedCount} 个属于级别高于你的成员，未撤销，请联系组织负责人。`,
+        );
+      } else if ((result.revokedCount ?? 0) === 0) {
         toast.success(
           english
             ? `No ${scopeLabel} needed revocation`

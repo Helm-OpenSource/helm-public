@@ -16,6 +16,7 @@ vi.mock("@/lib/auth/workspace-invitations", () => ({ explicitInvitationsEnabled:
 vi.mock("@/lib/auth/session", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/auth/session")>(),
   requireCurrentUser: mocks.user, getCurrentWorkspace: mocks.workspace, getCurrentMembership: mocks.membership,
+  getSessionId: async () => "s-actor",
 }));
 vi.mock("@/lib/ai-device/business-action-confirmation", async importOriginal => ({
   ...await importOriginal<typeof import("@/lib/ai-device/business-action-confirmation")>(),
@@ -24,7 +25,7 @@ vi.mock("@/lib/ai-device/business-action-confirmation", async importOriginal => 
 }));
 
 import {
-  addOrganizationMemberAction, updateMemberBasicsAction, updateMemberGroupTagAction, updateOrganizationMemberGoalProfileAction,
+  addOrganizationMemberAction, revokeOrganizationAuthSessionAction, revokeOrganizationAuthSessionsByScopeAction, updateMemberBasicsAction, updateMemberGroupTagAction, updateOrganizationMemberGoalProfileAction,
   updateOrganizationMembershipLifecycleAction, updateOrganizationMembershipRoleAction,
 } from "./actions";
 import { MemberConflict, memberCommand } from "./member-commands";
@@ -197,6 +198,22 @@ describe("website member changes follow the role hierarchy", () => {
       mocks.workspace.mockResolvedValue({ ...workspace, defaultLocale: locale });
       expect(await updateMemberGroupTagAction({ membershipId: id, groupTag: "A" })).toEqual({ ok: false, error: message[locale] });
       expect(attempt).toHaveBeenCalledTimes(1);
+    }
+    expect(mocks.audit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a write conflict", known("P2034"), 3, conflict],
+    ["a transaction timeout", known("P2028"), 1, unconfirmed],
+  ])("reports %s while ending sessions, in both languages", async (_, error, attempts, message) => {
+    const session = { id: "s-target", userId: "target", activeWorkspaceId: "ws", revokedAt: null, expiresAt: new Date(Date.now() + 60_000) };
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const attempt = failWith(error);
+      Object.assign(mocks.db, { authSession: { findUnique: async () => session, findMany: async () => [session] } });
+      mocks.workspace.mockResolvedValue({ ...workspace, defaultLocale: locale });
+      expect(await revokeOrganizationAuthSessionAction({ sessionId: session.id })).toEqual({ ok: false, error: message[locale] });
+      expect(await revokeOrganizationAuthSessionsByScopeAction({ scope: "OTHER_ACTIVE" })).toEqual({ ok: false, error: message[locale] });
+      expect(attempt).toHaveBeenCalledTimes(2 * attempts);
     }
     expect(mocks.audit).not.toHaveBeenCalled();
   });

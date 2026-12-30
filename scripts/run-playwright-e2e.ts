@@ -248,6 +248,8 @@ async function main() {
     PLAYWRIGHT_BASE_URL: playwrightBaseUrl,
     PLAYWRIGHT_SERVER_PORT: String(playwrightPort),
     HELM_ALLOW_VERIFICATION_CODE_PREVIEW: "1",
+    // The specs sign in through /demo, which needs the email entry; it is off by default.
+    HELM_AUTH_EMAIL_ENTRY_ENABLED: "true",
     DB_RESET_ALLOWLIST: [process.env.DB_RESET_ALLOWLIST, e2eDatabaseName].filter(Boolean).join(","),
     NODE_OPTIONS: withBuildNodeOptions(process.env),
   };

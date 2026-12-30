@@ -130,7 +130,7 @@ export function LoginPanel({
   locale,
   surface,
   allowSelfServeSignup,
-  allowEmailEntry = true,
+  allowEmailEntry = false,
   deploymentDisplayName,
   initialTab,
   prefillSignup,
@@ -169,7 +169,7 @@ function LoginPanelSurface({
   locale,
   surface,
   allowSelfServeSignup,
-  allowEmailEntry = true,
+  allowEmailEntry = false,
   deploymentDisplayName,
   initialTab,
   prefillSignup,
@@ -932,12 +932,12 @@ function LoginPanelSurface({
                     ? "Returning members should use password or DingTalk scan to get back into the same workspace quickly."
                     : "已有成员优先通过密码或钉钉扫码，快速回到同一个真实工作区。",
                 },
-                {
+                ...(allowEmailEntry ? [{
                   title: english ? "Narrow compatibility path" : "窄兼容入口",
                   body: english
                     ? "Invited teammates can still continue with work email when needed."
                     : "被邀请成员仍可用工作邮箱继续进入，但这条路径继续保持窄边界。",
-                },
+                }] : []),
               ].map((item) => (
                 <div
                   key={item.title}

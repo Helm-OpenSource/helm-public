@@ -74,6 +74,19 @@ Use only disposable databases and synthetic identities. The required integration
 
 A dedicated deployment may register its workspace and live authorization policy at bootstrap. Without this policy the platform accounts tab is absent and requests are denied. Enable it only on a dedicated identity directory whose entire user population is administered by that workspace. The password session, active unrestricted administrator or owner membership, active workspace, policy and operator password are checked on writes. The deployment policy is also checked before commit.
 
+Administrators manage accounts up to their own role. Renaming, disabling, deleting or restoring an account that holds an owner membership that is not inactive in any workspace, or an owner role in the platform workspace, requires an owner of the platform workspace. A held account is judged by the roles recorded when it was held and now, active or not; an unclear record is treated as an owner's. Keep at least one active owner in the platform workspace, because nobody else can restore such an account. Administrators still see these accounts in the list.
+
 Apply the Core migration `20261228190000_account_hold` before switching any process. The HTTP identity needs SELECT, INSERT and UPDATE on AccountHold. Reusing the normal membership and session guards makes the table a required dependency for login even without the optional tab. Existing accounts have no hold. The current list includes suspended accounts and pending invitations. Deletion marks a hold as deleted and hides the user from every team. Undo makes the suspended user visible. Resume checks the saved memberships before restoring their prior states. New sessions are required. Disconnected mail and revoked credentials are not restored. Do not roll back to a version ignoring holds while holds are outstanding.
 
 The tab supports display name changes only. No login identifier change, password reset, role change or transfer of ownership is granted by this policy.
+
+## Before turning email entry off
+
+`HELM_AUTH_EMAIL_ENTRY_ENABLED` is off unless set to `true`. A member with no password and no SSO cannot sign in while it is off, and an administrator password reset does not apply to an account that never had a password. Prepare these members first, with `HELM_AUTH_MEMBER_ACTIVATION_ENABLED=true`:
+
+- **Invited members:** send an activation link; it expires after 30 minutes. The issuer must have signed in with a password, only an owner can issue one for an invited administrator or owner, the member must not be invited or active in another workspace, and a deployment in `governed` organization creation mode needs a registered approver. The issuer must stay signed in to the same workspace until the link is used; otherwise issue a new one.
+- **Active members who are not owners:** check the conditions above first; if they are not met, do not set the member inactive. Then set the member inactive, restore the invitation, then send an activation link. Setting a member inactive disconnects their devices, personal mail and granted approvals. In a workspace without automatic activation the member then waits for an administrator, who sets them inactive and active again.
+- **Owners** cannot go back to invited. Connect SSO. Otherwise, a sole active owner can transfer ownership while still signed in, to an active member who already signs in with a password; the new owner then follows the step above. Ownership cannot be transferred while there is more than one active owner; use SSO there. Personal workspaces cannot be transferred.
+- **Members still finishing their first sign-in** can set the password in the same browser.
+
+If someone was missed, setting `HELM_AUTH_EMAIL_ENTRY_ENABLED=true` again lets their unexpired sessions work until they are prepared. An active member who has signed out cannot use email entry to come back.

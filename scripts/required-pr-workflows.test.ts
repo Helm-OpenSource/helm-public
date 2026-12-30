@@ -177,7 +177,7 @@ describe("maintainer-selected protected PR workflows", () => {
     ]);
   });
 
-  it("runs the member role hierarchy regression after MySQL migration on selected PRs", () => {
+  it("runs the member role hierarchy and account guard regressions after MySQL migration on selected PRs", () => {
     const jobId = "caio-access-gateway-mysql";
     const job = ci.jobs[jobId];
     expect(job.if).toBe(selection);
@@ -197,7 +197,7 @@ describe("maintainer-selected protected PR workflows", () => {
       ': "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"',
       'test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
       'export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
-      "npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts",
+      "npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false features/settings/member-rank.mysql.test.ts features/settings/account-guards.mysql.test.ts features/settings/platform-accounts.mysql.test.ts",
     ]);
   });
 

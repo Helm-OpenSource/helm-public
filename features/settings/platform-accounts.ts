@@ -5,6 +5,7 @@ import {z} from "zod";
 import {db} from "@/lib/db";
 import {writeAuditLog} from "@/lib/audit";
 import {canManageAccounts,type AccountActor} from "@/lib/auth/platform-account-authority";
+import {allowsMemberChange} from "@/lib/auth/member-rank";
 import {confirmCurrentPassword} from "@/lib/auth/password-management";
 import {notifySeatDevicesRevoked,type SeatDeviceRevocationNotice} from "@/lib/seat-device/revocation-observer";
 import {changeStatusInTx} from "./member-transitions";
@@ -25,7 +26,7 @@ export type AccountCommand=z.infer<typeof command>;
 type Tx=Prisma.TransactionClient;
 const select={
   id:true,name:true,email:true,updatedAt:true,lastLoginAt:true,
-  accountHold:{select:{held:true,deleted:true,revision:true}},
+  accountHold:{select:{held:true,deleted:true,revision:true,members:true}},
   memberships:{orderBy:{id:"asc"},select:{id:true,workspaceId:true,role:true,status:true,
     updatedAt:true,accessScope:true,joinedAt:true,workspace:{select:{name:true}}}},
 } satisfies Prisma.UserSelect;
@@ -38,6 +39,28 @@ function project(row:Row){
     links:row.memberships.map(m=>({id:m.workspaceId,name:m.workspace.name,role:m.role,status:m.status})),
   };
 }
+const saved=z.array(z.object({id:z.string(),workspaceId:z.string(),role:z.nativeEnum(WorkspaceRole),
+  status:z.nativeEnum(MembershipStatus),stamp:z.string(),scope:z.string().nullable()}));
+
+/**
+ * The roles an operator must not be below to manage an account: those not inactive, and the one in the platform
+ * workspace whatever its status. Holding an account makes every membership inactive, so a held account counts each role
+ * on record, before the hold or now; a record that cannot be read or misses a membership counts as an owner's.
+ */
+function guardedRoles(row:Row,platform:string):WorkspaceRole[]{
+  if(!row.accountHold?.held)
+    return row.memberships.filter(m=>m.status!=="INACTIVE"||m.workspaceId===platform).map(m=>m.role);
+  let before:z.infer<typeof saved>;
+  try{before=saved.parse(JSON.parse(row.accountHold.members));}catch{return ["OWNER"];}
+  if(!row.memberships.every(m=>before.some(old=>old.id===m.id)))return ["OWNER"];
+  return [...before,...row.memberships].map(m=>m.role);
+}
+/** Judged on the operator's platform role as this transaction reads it, by the hierarchy member changes follow. */
+async function accountGuard(tx:Tx,actor:AccountActor){
+  const me=await tx.membership.findUniqueOrThrow({where:{id:actor.membershipId},select:{userId:true,role:true}});
+  return (row:Row)=>guardedRoles(row,actor.workspaceId).every(role=>allowsMemberChange(me,{userId:row.id,role}));
+}
+
 const options={isolationLevel:Prisma.TransactionIsolationLevel.Serializable,timeout:12000,maxWait:3000};
 function check(value:unknown):asserts value { if (!value) throw Error("account_unavailable"); }
 
@@ -56,12 +79,11 @@ export async function listAccounts(actor:AccountActor,input:AccountQuery) {
     const workspaces=await tx.workspace.findMany({select:{id:true,name:true},orderBy:{name:"asc"}});
     const logs=await tx.auditLog.findMany({where:{workspaceId:actor.workspaceId,targetType:"PlatformAccount"},
       orderBy:{createdAt:"desc"},take:50,select:{id:true,actor:true,actionType:true,targetId:true,createdAt:true}});
-    return {count,rows:rows.map(project),workspaces,logs,viewer:actor.userId};
+    const manageable=await accountGuard(tx,actor);
+    return {count,rows:rows.map(row=>({...project(row),locked:!manageable(row)})),workspaces,logs,viewer:actor.userId};
   },options);
 }
 export type AccountPage=Awaited<ReturnType<typeof listAccounts>>;
-const saved=z.array(z.object({id:z.string(),workspaceId:z.string(),role:z.nativeEnum(WorkspaceRole),
-  status:z.nativeEnum(MembershipStatus),stamp:z.string(),scope:z.string().nullable()}));
 async function suspend(tx:Tx,row:Row,actor:{id:string;name:string},deleted:boolean,now:Date) {
   const revoked:SeatDeviceRevocationNotice[]=[];
   const members=[];
@@ -109,6 +131,7 @@ export async function changeAccount(actor:AccountActor,input:AccountCommand){
     if(!await confirmCurrentPassword(tx,operator,c.password,clock.now))return null;
     const row=await tx.user.findUniqueOrThrow({where:{id:c.id},select});
     check(row.id===c.id&&project(row).revision===c.revision);
+    check((await accountGuard(tx,actor))(row));
     let notices:SeatDeviceRevocationNotice[]=[];
     if(c.action==="rename"){
       check(!row.accountHold?.deleted&&c.name&&c.name!==row.name);

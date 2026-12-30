@@ -2,6 +2,7 @@ import { resolveTrustedPublicOrigin } from "@/lib/auth/trusted-public-origin";
 import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 import { MembershipStatus } from "@prisma/client";
+import { isEmailEntryEnabled } from "@/lib/auth/email-entry-policy";
 import { AUTH_SESSION_PROVIDER_TYPES } from "@/lib/auth/provider-seam";
 import {
   ACTIVE_WORKSPACE_COOKIE,
@@ -52,6 +53,11 @@ export async function POST(request: NextRequest) {
 
   if (!mode) {
     return NextResponse.redirect(demoEntryUrl(publicOrigin, null));
+  }
+
+  // The demo signs in through email entry. Check it before any write.
+  if (!isEmailEntryEnabled()) {
+    return NextResponse.redirect(demoEntryUrl(publicOrigin, mode), 303);
   }
 
   const cookieStore = await cookies();
