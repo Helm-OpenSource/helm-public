@@ -1,4 +1,4 @@
-import type { Workspace, WorkspaceRole } from "@prisma/client";
+import { Prisma, type Workspace, type WorkspaceRole } from "@prisma/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 type Row = { id: string; workspaceId: string; userId: string; role: WorkspaceRole; status: string; accessScope: null;
@@ -67,6 +67,7 @@ const tx = {
   },
   workspace: { findUniqueOrThrow: async () => workspace },
   accountHold: { findFirst: async () => null },
+  connector: { findMany: async () => [] }, dingTalkDirectoryInviteSnapshot: { findMany: async () => [] },
   authSession: { updateMany: recorded("authSession.updateMany") },
   businessActionConfirmation: { findUnique: async () => ({ id: "ticket" }) },
   $queryRaw: async () => [{ id: "m-target" }],
@@ -174,10 +175,61 @@ describe("website member changes follow the role hierarchy", () => {
     expect(await basics("target", "ADMIN", { email: "changed@example.test", role: "MEMBER" })).toEqual({ ok: true });
   });
 
-  it("asks for a refresh when a concurrent change wins", async () => {
+  const failWith = (error: unknown) => {
     given("ADMIN", "MEMBER");
-    Object.assign(mocks.db, { $transaction: async () => { throw Object.assign(new Error("conflict"), { code: "P2034" }); } });
-    expect(await updateMemberGroupTagAction({ membershipId: id, groupTag: "A" })).toEqual({ ok: false, error: "成员资料已变化，请刷新后重试。" });
+    const attempt = vi.fn().mockRejectedValue(error);
+    Object.assign(mocks.db, { $transaction: attempt });
+    return attempt;
+  };
+  const known = (code: string, message = "failed", meta?: Record<string, unknown>) =>
+    new Prisma.PrismaClientKnownRequestError(message, { code, clientVersion: "test", meta });
+  const conflict = { "zh-CN": "成员资料已变化，请刷新后重试。", "en-US": "Member details changed. Refresh and retry." };
+  const unconfirmed = { "zh-CN": "结果未确认，请刷新核对后再操作。", "en-US": "Result unconfirmed. Refresh and check before trying again." };
+
+  it.each([
+    ["a write conflict", known("P2034"), conflict],
+    ["a raw query deadlock", known("P2010", "Raw query failed", { code: "1213" }), conflict],
+    ["a changed record", known("P2010", "Record has changed since last read", { code: "1020" }), conflict],
+    ["a transaction timeout", known("P2028"), unconfirmed],
+  ])("reports %s once, in both languages", async (_, error, message) => {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      const attempt = failWith(error);
+      mocks.workspace.mockResolvedValue({ ...workspace, defaultLocale: locale });
+      expect(await updateMemberGroupTagAction({ membershipId: id, groupTag: "A" })).toEqual({ ok: false, error: message[locale] });
+      expect(attempt).toHaveBeenCalledTimes(1);
+    }
+    expect(mocks.audit).not.toHaveBeenCalled();
+  });
+
+  it("does not present other raw query failures as a conflict", async () => {
+    const error = known("P2010", "Raw query failed", { code: "1142" });
+    failWith(error);
+    await expect(updateMemberGroupTagAction({ membershipId: id, groupTag: "A" })).rejects.toBe(error);
+  });
+
+  /** The row read before the transaction differs from the one the transaction reads. */
+  const readBefore = (stale: Partial<Row>) => Object.assign(mocks.db, { membership: { ...tx.membership,
+    findMany: async (input: { where: Where }) => [{ ...find(input)!, ...stale }] } });
+  const audited = () => mocks.audit.mock.calls.map(([entry]) => entry.payload);
+
+  it("audits the role and status read in the transaction", async () => {
+    given("OWNER", "REVIEWER");
+    readBefore({ role: "MEMBER" });
+    expect((await webEdits["set inactive"]()).ok).toBe(true);
+    expect(audited()).toEqual([{ previousStatus: "ACTIVE", nextStatus: "INACTIVE", targetRole: "REVIEWER" }]);
+    mocks.audit.mockClear();
+    readBefore({ role: "ADMIN", status: "INVITED" });
+    expect((await webEdits["change role"]()).ok).toBe(true);
+    expect(audited()).toEqual([{ previousRole: "REVIEWER", nextRole: "MEMBER", membershipStatus: "ACTIVE" }]);
+  });
+
+  it("audits the previous role when an existing member is added again", async () => {
+    given("OWNER", "ADMIN");
+    expect((await webEdits["add again"]()).ok).toBe(true);
+    expect(audited()).toEqual([expect.objectContaining({ previousRole: "ADMIN", role: "MEMBER" })]);
+    mocks.audit.mockClear();
+    expect((await addOrganizationMemberAction({ email: "new@example.test", role: "MEMBER" })).ok).toBe(true);
+    expect(audited()).toEqual([expect.not.objectContaining({ previousRole: expect.anything() })]);
   });
 });
 

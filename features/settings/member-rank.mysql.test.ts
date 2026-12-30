@@ -27,6 +27,7 @@ import {
   addOrganizationMemberAction, updateMemberBasicsAction, updateMemberGroupTagAction,
   updateOrganizationMembershipLifecycleAction, updateOrganizationMembershipRoleAction,
 } from "./actions";
+import { changeMember } from "./member-change";
 import { MemberConflict, memberCommand } from "./member-commands";
 
 const enabled = process.env.SEAT_DEVICE_MYSQL_REQUIRED === "1";
@@ -142,6 +143,47 @@ describe.runIf(enabled).sequential("member role hierarchy on MySQL", () => {
     const target = await add("ADMIN");
     await expect(during(me, "BILLING_ADMIN", () => terminal(target))).rejects.toThrow(MemberConflict);
   });
+
+  it("audits the role the transaction read, and the previous role of a member added again", async () => {
+    await signIn("OWNER");
+    const member = await add("MEMBER");
+    expect((await during(member, "REVIEWER", edits(member, "MEMBER").status)).ok).toBe(true);
+    const admin = await add("ADMIN");
+    expect((await edits(admin, "ADMIN").add()).ok).toBe(true);
+    const payload = async (actionType: string) => JSON.parse(
+      (await db.auditLog.findFirstOrThrow({ where: { workspaceId, actionType } })).payload!);
+    expect(await payload("ORGANIZATION_MEMBER_LIFECYCLE_UPDATED")).toMatchObject({ targetRole: "REVIEWER", nextStatus: "INACTIVE" });
+    expect(await payload("ORGANIZATION_MEMBER_ADDED")).toMatchObject({ previousRole: "ADMIN", role: "REVIEWER" });
+  });
+
+  it("asks for a refresh when raw queries deadlock", async () => {
+    const [first, second] = [await add("MEMBER"), await add("MEMBER")];
+    let holding = 0, proceed = () => {};
+    const bothHold = new Promise<void>(resolve => { proceed = resolve; });
+    const codes: unknown[] = [];
+    const cross = (mine: Member, other: Member) => changeMember(false, async tx => {
+      await tx.$executeRaw`UPDATE Membership SET title = 'Lead' WHERE id = ${mine.id}`;
+      if (++holding === 2) proceed();
+      await bothHold;
+      await tx.$executeRaw`UPDATE Membership SET title = 'Lead' WHERE id = ${other.id}`.catch(error => {
+        codes.push([error.code, error.meta?.code]);
+        throw error;
+      });
+    });
+    const results = await Promise.all([cross(first, second), cross(second, first)]);
+    expect(codes).toEqual([["P2010", "1213"]]);
+    expect(results.filter(result => result.ok)).toHaveLength(1);
+    expect(results).toContainEqual({ ok: false, error: "成员资料已变化，请刷新后重试。" });
+  });
+
+  it("reports a transaction that ran out of time as unconfirmed", async () => {
+    const member = await add("MEMBER");
+    expect(await changeMember(false, async tx => {
+      await tx.membership.update({ where: { id: member.id }, data: { title: "Lead" } });
+      await new Promise(resolve => setTimeout(resolve, 5500));
+      return tx.membership.count({ where: { id: member.id } });
+    })).toEqual({ ok: false, error: "结果未确认，请刷新核对后再操作。" });
+  }, 15000);
 
   it("two owners lowering each other leave one owner", async () => {
     const first = await signIn("OWNER");

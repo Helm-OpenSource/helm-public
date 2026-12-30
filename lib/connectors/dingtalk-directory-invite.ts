@@ -837,6 +837,7 @@ export async function syncAndInviteDingTalkDirectory(input: {
         return true;
       }, {isolationLevel:"Serializable"});
       if (!saved) {
+        skipped += 1;
         details.push({
           dingtalkUserId: employee.userId, unionId: employee.unionId, name: employee.name,
           mobile: employee.mobile, normalizedPhone, title: employee.title, jobNumber: employee.jobNumber,

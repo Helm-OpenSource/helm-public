@@ -1201,6 +1201,7 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
     payload: {
       email: memberUser.email,
       role: parsed.data.role,
+      ...(existingMembership ? { previousRole: existingMembership.role } : {}),
       status: membershipStatus,
       rolePresetKey: resolvedRolePresetKey,
     },
@@ -1402,7 +1403,7 @@ export async function updateOrganizationMembershipLifecycleAction(
     payload: {
       previousStatus: targetMembership.status,
       nextStatus: updatedMembership.status,
-      targetRole: targetMembership.role,
+      targetRole: updatedMembership.role,
     },
     sourcePage: "/settings",
   });
@@ -1499,7 +1500,7 @@ export async function updateOrganizationMembershipRoleAction(input: z.infer<type
     payload: {
       previousRole,
       nextRole: updatedMembership.role,
-      membershipStatus: targetMembership.status,
+      membershipStatus: updatedMembership.status,
     },
     sourcePage: "/settings",
   });
