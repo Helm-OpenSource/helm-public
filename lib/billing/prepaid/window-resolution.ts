@@ -9,12 +9,12 @@ import { digest, type WindowEvent } from "./window-risk";
 import { findPlatformFinanceActorInTransaction } from "../bank-receipts/bank-receipts";
 import { billingPeriodKeys } from "../grants/price-grants";
 import { windowAccess } from "./execution-eligibility";
-import { consumerPolicy } from "../payer/consumer-policy";
+import { consumerPolicy, type ConsumerPolicy } from "../payer/consumer-policy";
 import { resolvePayerForWorkspaceInTransaction } from "../payer/payer-accounts";
 import { readApprovedBillingPrice } from "../platform/approved-price";
 import { reservationCeilings } from "../renewals/windows";
 import { allocateCharge, meteredUnits } from "./allocation";
-import { amounts, lockedAccount } from "./window-transaction";
+import { amounts, lockCurrentOwner, lockWindowPayer } from "./window-transaction";
 import { authenticated, evidence, resolution, root, type ResolutionAction, type ResolutionAuthority,
   type WindowResolution, type WindowRoot } from "./window-contract";
 import { appendEvent, checkExposure, emptyAllocation, events, exposure, type StoredEvent } from "./window-risk";
@@ -92,6 +92,8 @@ const forbidden = reject("prepaid_forbidden");
 const conflict = reject("idempotency_conflict");
 const min = (...values: bigint[]) => values.reduce((a, b) => a < b ? a : b);
 const final = (e: WindowEvent) => e.kind === "settled" || e.kind === "released";
+// Older pending rows used a derived storage key. Confirmations share the original public key.
+const logicalKey = (e: WindowEvent) => e.details.confirmedKey ?? e.details.pendingKey ?? e.actionKey;
 async function now(tx: Tx) {
   const [clock] = await tx.$queryRaw<{ at: Date }[]>`SELECT UTC_TIMESTAMP(3) AS at`;
   return clock.at;
@@ -200,7 +202,7 @@ async function begin(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
 
 // Pending observations replace neither a confirmed estimate nor a hold. A later verified observation
 // uses a fresh action key and the previous snapshot key. No callback retries a financial instruction.
-async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
+async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent, supplement?: ConsumerPolicy["supplement"]) {
   const { first, held, latest, started, log } = c;
   const { outcome } = proof.command;
   if (outcome.kind === "start") return begin(tx, c, proof, event);
@@ -258,7 +260,6 @@ async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
     const observed = failure?.details;
     const available = observed ? min(cash.availableFen, BigInt(observed.availableFen)) : cash.availableFen;
     const extra = min(gross - held, available);
-    const supplement = consumerPolicy()?.supplement;
     let permit: string | null = null;
     if (gross <= ceiling && confirmedShortfall && observed && extra > zero && supplement && proof.final) {
       const binding = await resolvePayerForWorkspaceInTransaction(tx, event.workspaceId, "consumer").catch((error: unknown) => {
@@ -280,7 +281,6 @@ async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
       const known = min(gross, latest.companyFen);
       if (proof.final && latest.details.pendingKey) return reject("still_pending");
       await appendEvent(tx, { ...event, kind: "pending", grossFen: gross, companyFen: known, unresolvedFen: gross - known,
-        actionKey: proof.final ? digest("pending", event.requestHash) : event.actionKey,
         details: { ...event.details, reason: allocation.reason, ...(proof.final ? { pendingKey: event.actionKey } : {}) } });
       return null;
     }
@@ -294,6 +294,11 @@ async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
     }
     event.releasedFen = allocation.released;
     event.kind = "settled";
+    if (latest.details.pendingKey) {
+      // The pending row owns the caller's key permanently. '!' cannot start a caller-supplied key.
+      event.details.confirmedKey = event.actionKey;
+      event.actionKey = "!confirm:" + event.requestHash;
+    }
   }
   await closeHolds(tx, c.rows, event, at);
   await appendEvent(tx, event);
@@ -301,7 +306,7 @@ async function resolve(tx: Tx, c: Context, proof: Proof, event: WindowEvent) {
 }
 
 async function receipt(tx: Tx, c: Context, entry: StoredEvent, finance: boolean) {
-  const { details, payerAccountId, dayKey, holdRef, operationRef, actionKey } = entry;
+  const { details, payerAccountId, dayKey, holdRef, operationRef } = entry;
   const settled = entry.kind === "settled";
   if (settled) {
     const charge = await tx.billingCharge.findUniqueOrThrow({ where: { id: details.chargeId } });
@@ -324,7 +329,7 @@ async function receipt(tx: Tx, c: Context, entry: StoredEvent, finance: boolean)
     capFen: c.rows[Number(w.segment)]?.chargeFen.toString() ?? "0",
     reasons: ["funds", "daily_cap", "hard_limit"].filter((_, i) => Number(w.refusalMask) & (1 << i)) }));
   const common = { status: "recorded", state: entry.kind, authorizesExecution: false, operationRef, holdRef,
-    streamRef: c.attempts[0].streamRef, actionKey: details.pendingKey ?? actionKey, dayKey, recordedAt: entry.recordedAt.toISOString(),
+    streamRef: c.attempts[0].streamRef, actionKey: logicalKey(entry), dayKey, recordedAt: entry.recordedAt.toISOString(),
     priceVersionId: c.first.priceVersionId, priceContentHash: c.first.priceContentHash,
     grantId: c.first.grantId, grantVersion: c.first.grantVersion, attempts, heldFen: final(c.latest) ? "0" : c.held.toString(),
     personalFen: settled ? entry.personalFen.toString() : "0", releasedFen: entry.releasedFen.toString(),
@@ -340,7 +345,7 @@ async function receipt(tx: Tx, c: Context, entry: StoredEvent, finance: boolean)
     settlementOperationRef: settled ? digest("consolidate", holdRef) : undefined,
     transactionId: details.fundsTransactionId, extraFen: details.extraFen,
     exposure: { accountDay: scope(totals.accountDay), accountMonth: scope(totals.accountMonth), platformDay: scope(totals.platformDay) },
-    history: c.log.map(e => ({ actionKey: e.actionKey, kind: e.kind, evidenceRef: e.evidenceRef,
+    history: c.log.map(e => ({ actionKey: logicalKey(e), kind: e.kind, evidenceRef: e.evidenceRef,
       dayKey: e.dayKey, companyFen: e.companyFen.toString(), recordedAt: e.recordedAt.toISOString() })) };
 }
 
@@ -372,26 +377,39 @@ async function transact(tx: Tx, authority: ResolutionAuthority, action: Resoluti
   const finance = access === "finance";
   if (finance ? execution || action !== "lookup" || !await findPlatformFinanceActorInTransaction(tx, actorUserId, ["maker", "checker"])
     : actorUserId !== who.userId) return forbidden;
-  if (!await lockedAccount(tx, who)) return forbidden;
+  // Only historical resolution and authorized finance reads may rely on the original payer.
+  // Lock live membership before the payer for new use, owner reads and any supplemental debit.
+  const settling = action === "settle" || action === "confirm";
+  const needsOwner = !finance && !settling && action !== "release";
+  const supplement = settling ? consumerPolicy()?.supplement : undefined;
+  const currentOwner = (needsOwner || !!supplement) && await lockCurrentOwner(tx, who);
+  if ((needsOwner && !currentOwner) || !await lockWindowPayer(tx, who)) return forbidden;
   const c = await load(tx, who, input, action === "lookup" ? "read" : "write");
   if (!c) return unknown;
   if (!("actionKey" in input)) return receipt(tx, c, c.latest, finance);
   const requestHash = digest("resolution/v1", who, input);
-  const previous = c.log.find(e => e.actionKey === input.actionKey);
-  if (previous) return previous.requestHash === requestHash ? receipt(tx, c, previous, finance) : conflict;
-  const pending = c.log.find(e => e.details.pendingKey);
-  if (pending && pending.requestHash !== requestHash) return conflict;
-  if (pending && action !== "confirm") return receipt(tx, c, pending, finance);
-  if (action === "lookup" || (action === "confirm" && !pending)) return unknown;
+  const previous = c.log.findLast(e => logicalKey(e) === input.actionKey);
+  if (previous && previous.requestHash !== requestHash) return conflict;
+  if (previous && !(action === "confirm" && previous.details.pendingKey)) return receipt(tx, c, previous, finance);
+  if (c.latest.details.pendingKey && !previous) return conflict;
+  if (action === "lookup" || (action === "confirm" && !previous)) return unknown;
   if (final(c.latest)) return conflict;
-  const proof = evidence.safeParse(await authority.verify(tx, structuredClone(input), c.latest.actionKey));
-  if (!proof.success || proof.data.previousKey !== c.latest.actionKey ||
+  const previousKey = logicalKey(c.latest);
+  const proof = evidence.safeParse(await authority.verify(tx, structuredClone(input), previousKey));
+  if (!proof.success || proof.data.previousKey !== previousKey ||
       digest("resolution/v1", proof.data.subject, proof.data.command) !== requestHash) return forbidden;
+  if (!previous) {
+    // All operations in a personal workspace serialize on its payer. Reserve older logical keys too.
+    const [claimed] = await tx.$queryRaw<{ holdRef: string }[]>`SELECT holdRef FROM BillingPrepaidEvent
+      WHERE workspaceId=${who.workspaceId} AND (actionKey=${input.actionKey} OR
+        (kind='pending' AND JSON_UNQUOTE(JSON_EXTRACT(details,'$.pendingKey'))=${input.actionKey})) LIMIT 1`;
+    if (claimed) return conflict;
+  }
   const event: WindowEvent = { ...emptyAllocation, workspaceId: who.workspaceId, payerAccountId: who.payerAccountId,
     holdRef: input.holdRef, operationRef: input.original.operationRef, actionKey: input.actionKey,
     evidenceRef: input.evidenceRef, requestHash, kind: "pending", dayKey: c.started?.dayKey ?? c.opened.dayKey,
     details: {} };
-  const failure = await resolve(tx, c, proof.data, event);
+  const failure = await resolve(tx, c, proof.data, event, currentOwner ? supplement : undefined);
   if (failure) return failure;
   const updated = await load(tx, who, input, "write");
   if (!updated || updated.latest.requestHash !== requestHash) throw new Error("event_inconsistent");

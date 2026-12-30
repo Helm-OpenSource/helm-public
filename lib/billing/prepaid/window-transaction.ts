@@ -46,10 +46,19 @@ const conflict = denied("idempotency_conflict");
 const reasons = ["funds", "daily_cap", "hard_limit"] as const;
 const zero = BigInt(0);
 
-export async function lockedAccount(tx: Tx, who: PrepaidSubject) {
+export async function lockCurrentOwner(tx: Tx, { userId, workspaceId }: PrepaidSubject) {
+  try {
+    await lockBillingAuthority(tx, userId, [workspaceId], ownerOnly);
+    return await matchesWindowOwner(tx, workspaceId, userId);
+  } catch (error) {
+    if (error instanceof Error && error.message === "payer_binding_forbidden") return false;
+    throw error;
+  }
+}
+
+// The payer mutex and original subject checks grant no permission to start or extend an operation.
+export async function lockWindowPayer(tx: Tx, who: PrepaidSubject) {
   const { userId, workspaceId, payerAccountId } = who;
-  await lockBillingAuthority(tx, userId, [workspaceId], ownerOnly);
-  if (!await matchesWindowOwner(tx, workspaceId, userId)) return null;
   const [payer] = await tx.$queryRaw<Array<{ id: string; governingWorkspaceId: string; contractSubjectRef: string;
     overdraftLimitFen: bigint }>>`SELECT id, governingWorkspaceId, contractSubjectRef, overdraftLimitFen
     FROM PayerAccount WHERE id = ${payerAccountId} AND kind = 'consumer' FOR UPDATE`;
@@ -87,7 +96,7 @@ export function consumeWindowUse(tx: Tx, payerAccountId: string, grantId: string
 async function decide(tx: Tx, authority: WindowAuthority, action: "reserve" | "renew" | "lookup",
   request: WindowOrder, write: Writer) {
   const identity = subject.safeParse(await authority.authorize(tx, action, request));
-  if (!identity.success || !await lockedAccount(tx, identity.data)) return forbidden;
+  if (!identity.success || !await lockCurrentOwner(tx, identity.data) || !await lockWindowPayer(tx, identity.data)) return forbidden;
   const who = Object.freeze(identity.data);
   const { workspaceId, payerAccountId } = who;
   const { operationRef, requestId, segment, streamRef, holdRef, billingEventRef, meterUnit, quantityLimit } = request;

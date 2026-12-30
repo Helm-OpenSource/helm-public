@@ -47,19 +47,30 @@ export async function exposure(tx: Tx, payer: string, day: string, lock: boolean
         ON DUPLICATE KEY UPDATE scopeKey=scopeKey`;
     }
   }
-  type Sum = { period: string; booked: bigint; estimated: bigint; incomplete: bigint };
+  // A pending final can cost the platform at most the whole metered amount. An observation
+  // without a final total also needs the original authorization bound, even if gross is still zero.
+  // No estimate changes the booked allocation. Missing bounds exhaust the maximum legal limit.
+  // Preserve MySQL's exact decimal sums across accounts, even above the signed BIGINT range.
+  type Sum = { period: string; booked: string; estimated: string; incomplete: bigint };
   const sums = await tx.$queryRaw<Sum[]>`SELECT e.dayKey AS period,
-    CAST(SUM(IF(e.kind='settled',e.companyFen,0)) AS SIGNED) AS booked,
-    CAST(SUM(IF(e.kind IN ('estimate','pending'),e.companyFen,0)) AS SIGNED) AS estimated,
+    CAST(SUM(IF(e.kind='settled',e.companyFen,0)) AS CHAR) AS booked,
+    CAST(SUM(IF(e.kind IN ('estimate','pending'),e.companyFen,0)) AS CHAR) AS estimated,
     CAST(SUM(e.kind='pending') AS SIGNED) AS incomplete
     FROM BillingPrepaidEvent e
     WHERE e.payerAccountId=${payer} AND e.dayKey LIKE ${month+"%"}
       AND NOT EXISTS (SELECT 1 FROM BillingPrepaidEvent n WHERE n.holdRef=e.holdRef AND n.seq>e.seq)
     GROUP BY e.dayKey
     UNION ALL SELECT 'platform',
-    CAST(COALESCE(SUM(IF(e.kind='settled',e.companyFen,0)),0) AS SIGNED),
-    CAST(COALESCE(SUM(IF(e.kind IN ('estimate','pending'),e.companyFen,0)),0) AS SIGNED),
-    CAST(COALESCE(SUM(e.kind='pending'),0) AS SIGNED)
+    CAST(COALESCE(SUM(IF(e.kind='settled',e.companyFen,0)),0) AS CHAR),
+    CAST(COALESCE(SUM(CASE
+      WHEN e.kind='estimate' THEN e.companyFen
+      WHEN e.kind='pending' AND JSON_EXTRACT(e.details,'$.pendingKey') IS NOT NULL THEN e.grossFen
+      WHEN e.kind='pending' THEN GREATEST(e.grossFen, COALESCE((
+        SELECT CAST(JSON_UNQUOTE(JSON_EXTRACT(cap.details,'$.actionLimitFen')) AS UNSIGNED)
+        FROM BillingPrepaidEvent cap WHERE cap.holdRef=e.holdRef AND cap.kind IN ('opened','started')
+        ORDER BY cap.seq DESC LIMIT 1), ${MAX_FEN}))
+      ELSE 0 END),0) AS CHAR),
+    0
     FROM BillingPrepaidEvent e WHERE e.dayKey=${day}
       AND NOT EXISTS (SELECT 1 FROM BillingPrepaidEvent n WHERE n.holdRef=e.holdRef AND n.seq>e.seq)`;
   const total = (rows: Sum[]) => rows.reduce((a, b) => ({ booked: a.booked + BigInt(b.booked),

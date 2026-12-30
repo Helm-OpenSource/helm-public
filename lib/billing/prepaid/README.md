@@ -136,8 +136,14 @@ outcome.kind 区分上述动作。核销举例，原始两段 61000 和 59000 �
 首冻与执行跨日时在新日调用 start。若获得重核回执后错过有效日或最晚首接时间，禁止执行，
 只有能证明未执行才可按原号释放。个人日限不拦已有动作续占。补扣授权单独关闭，充值不会重新派发、
 恢复、触发补扣或增加已观察的补扣上限。只有真实现金不足的终拒和独立证据一致才允许分摊。
-未经授权、硬限制和责任未知均保留未决。核算按原号最新快照，待核时保留已确认暂估并阻止相关范围新增。
-已履行的原冻结在撤权后只能凭独立原始依据收尾，不能新增冻结。
+未经授权、硬限制和责任未知均保留未决。每笔原单只计最新快照。待核会阻止该付款账户在相应日、月新增。
+平台日额度对已报终量的待核单按全额预留风险，对终量未定的待核单取已报金额与原授权上限的较大值。
+这笔预留不记公司实付。其他账户仍可在平台额度内新增，达到限额后拒绝。核销或释放会替换原估算。
+
+最终核销进入待核时，原操作键已在该工作区占用。原样查证，只有补齐独立依据后才可用原命令确认。
+返回 `still_pending` 时保留冻结，不改量、不换键、不强制释放。默认未开通补扣，缺少合法依据的单据仍须待核。
+新开、启动、续占、补扣和本人查询需要当前有效的本人身份。成员失效后，受信服务只能按原付款方、
+原工作区、原主体和独立终态凭证结清或释放。财务查证仍需有效财务权限，不能据此写账。
 
 Within one transaction the component caps are retired and the paid share is consolidated into one settled reservation,
 one charge and one balanced wallet posting. The original rows retain their timestamps. Component retirement is
@@ -145,6 +151,15 @@ internal, not a refund. Read releasedFen and personalFen from the aggregate rece
 preserves gross, personal, sponsored and unresolved amounts without creating debt. A limit breach cannot turn
 into a sponsored expense. A supplementary debit needs independent approval for the original order, amount,
 locked balance and observation time. A later deposit cannot increase an observed debit ceiling.
+Only the latest snapshot per operation counts. Pending usage blocks new work for that payer in the affected
+day and month. The platform day reserves the entire pending final amount, or the greater of reported usage
+and the original authorized ceiling while the total is unknown. This estimate does not book an expense.
+Other payers may proceed until the platform limit is reached. Settlement or release replaces the estimate.
+
+A pending final claims its workspace action key. Confirm only the unchanged command with independent evidence.
+Keep the hold on `still_pending`. Supplemental debits are disabled by default. Loss of membership blocks new
+work, renewals, supplemental debits and owner reads. The trusted service may still close an existing hold with
+the original subject and terminal proof. Finance lookup requires a current grant and conveys no write access.
 Use settlementOperationRef with the separately authorized [movement reader](../../../docs/operations/BILLING_RESERVATIONS.md).
 Neither a finance role nor an ordinary receipt exposes the restricted balance snapshots.
 The single-reservation enterprise verifier does not validate a consolidated personal operation.
