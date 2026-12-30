@@ -315,11 +315,17 @@ run("transactional password management on MySQL", () => {
   });
   it("a session created without a password login carries no stamp", async () => {
     expect(await stampOf(target.context.sessionId)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
-    for (const providerType of ["PHONE_CODE", "EMAIL_ENTRY", "PASSWORD"] as const) {
-      request.values.clear();
-      // PASSWORD without the verified hash is not a password login either.
-      const created = await createSession({ userId: target.user.id, email: target.user.email, workspaceId, providerType });
-      expect(await stampOf(created.id)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+    // The email entry is off by default; its sessions exist only where a deployment turns it on.
+    vi.stubEnv("HELM_AUTH_EMAIL_ENTRY_ENABLED", "true");
+    try {
+      for (const providerType of ["PHONE_CODE", "EMAIL_ENTRY", "PASSWORD"] as const) {
+        request.values.clear();
+        // PASSWORD without the verified hash is not a password login either.
+        const created = await createSession({ userId: target.user.id, email: target.user.email, workspaceId, providerType });
+        expect(await stampOf(created.id)).toEqual({ passwordVerifiedAt: null, passwordSetAt: null });
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
   it("password login stamps the new session with its time and the current password generation", async () => {
