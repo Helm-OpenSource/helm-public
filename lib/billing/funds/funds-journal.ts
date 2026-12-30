@@ -123,10 +123,10 @@ export function normalizeFundsPosting(input: PostFundsInput, reversalOfId: strin
     evidenceRef: input.evidenceRef, createdBy, actor: input.actor, entries, contentHash: sha256(basis) };
 }
 
-type PayerRow = { id: string; status: string; billingMode: string; currency: string; governingWorkspaceId: string | null };
+type PayerRow = { id: string; kind: string; status: string; billingMode: string; currency: string; governingWorkspaceId: string | null };
 async function lockPayer(tx: Prisma.TransactionClient, payerAccountId: string) {
   const [payer] = await tx.$queryRaw<PayerRow[]>`
-    SELECT id, status, billingMode, currency, governingWorkspaceId FROM PayerAccount
+    SELECT id, kind, status, billingMode, currency, governingWorkspaceId FROM PayerAccount
     WHERE id = ${payerAccountId} AND CAST(id AS BINARY) = CAST(${payerAccountId} AS BINARY) FOR UPDATE`;
   if (!payer || payer.id !== payerAccountId) refuse("payer_account_unavailable");
   return payer;
@@ -152,7 +152,8 @@ async function readTransaction(tx: Prisma.TransactionClient, where: Prisma.Sql) 
   return row ?? null;
 }
 
-async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized): Promise<PostedFunds> {
+async function postLocked(tx: Prisma.TransactionClient, payer: PayerRow, posting: Normalized, verified?: "topup" | "charge"): Promise<PostedFunds> {
+  if (payer.kind === "consumer" && posting.kind !== verified) refuse("funds_accounts_not_allowed");
   const existing = await readTransaction(tx, Prisma.sql`payerAccountId = ${posting.payerAccountId}
     AND operationKey = ${posting.operationKey}`);
   if (existing) {
@@ -286,6 +287,30 @@ export async function runFundsTransactionWithRetry<T>(client: PrismaClient, run:
 export async function postFundsTransactionInTransaction(tx: Prisma.TransactionClient, input: PostFundsInput) {
   const posting = normalizeFundsPosting(input);
   return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting);
+}
+
+/** Redeem once, in the issuing transaction. Load the verifier only on this path, after module initialization. */
+export async function postVerifiedTopupInTransaction(tx: Prisma.TransactionClient, receipt: object) {
+  const { consumeTopupReceipt } = await import("../topup/topup-orders");
+  const input = consumeTopupReceipt(tx, receipt);
+  if (!input) refuse("funds_accounts_not_allowed");
+  const posting = normalizeFundsPosting(input);
+  return postLocked(tx, await lockPayer(tx, posting.payerAccountId), posting, "topup");
+}
+
+/** Only a transaction-local, single-use capability from verified aggregate resolution can debit a consumer. */
+export async function postVerifiedWindowCharge(tx: Prisma.TransactionClient, receipt: object) {
+  const { consumeWindowCharge } = await import("../prepaid/window-resolution");
+  const input = consumeWindowCharge(tx, receipt);
+  if (!input) refuse("funds_accounts_not_allowed");
+  const payer = await lockPayer(tx, input.payerAccountId);
+  if (payer.kind !== "consumer") refuse("funds_accounts_not_allowed");
+  const charge = await postLocked(tx, payer, normalizeFundsPosting({ payerAccountId: input.payerAccountId, kind: "charge",
+    operationKey: chargeOperationKey(input.holdRef), actor: { type: "SYSTEM", ref: "prepaid-window" }, evidenceRef: input.evidenceRef,
+    entries: [{ account: WALLET, direction: "debit", amountFen: input.personalFen },
+      { account: "charge_revenue", direction: "credit", amountFen: input.personalFen }] }), "charge");
+  if (charge.replayed) throw new Error("funds_settle_invariant_breach");
+  return charge.transaction.id;
 }
 
 /** S3-e only: posts a `credit_draw`; `drawCreditShortfallInTransaction` moves the facility's usedFen in the same transaction. */

@@ -97,6 +97,7 @@ connector 授权、写回、外发或审批证明。
 - [原单资金变动 / Settlement movements](operations/BILLING_RESERVATIONS.md#settlement-funds-movement--原单资金变动) - internal, order-specific grants, atomic wallet and credit snapshots, migration and rollback.
 - [授信额度 / Billing credit facilities](operations/BILLING_CREDIT_FACILITIES.md) - maker/checker credit lines per payer, default 0, balanced shortfall credit draws for S3-b; no batch issuance, repayment or route.
 - [平台计费运营操作 / Billing platform operations](operations/BILLING_PLATFORM_OPERATIONS.md) - maker/checker CLI to onboard a workspace payer, change billingMode (CAS, gated switch to enforce), publish prices and open spend grants; dry run, list and plan sha, resumable; plus a default-off page to submit and review approved prices.
+- [个人分段预付 / Consumer prepaid windows](../lib/billing/prepaid/README.md) - disabled owner wallet and server candidate for signed top-up destinations, scheduled holds, replay, terminal refusals, allocation and aggregate settlement.
 - [消费授权换新 / Spend grant renewals](../lib/billing/renewals/README.md) - reader rollout gate, separate maker and checker, contiguous price and grant windows, shared limits and original reservation lookup.
 - [LLM 智能深化 v1 / LLM intelligence deepening v1](product/HELM_LLM_INTELLIGENCE_DEEPENING_V1.md)
 - [LLM 智能深化 v2 / LLM intelligence deepening v2](product/HELM_LLM_INTELLIGENCE_DEEPENING_V2.md)

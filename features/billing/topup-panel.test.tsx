@@ -11,7 +11,7 @@ async function render(props: Partial<Parameters<typeof TopupPanel>[0]> = {}) {
   await act(async () => root!.render(<TopupPanel canTopUp alipayAvailable suggestedFen={null} returnedOrderId={null} {...props} />));
   return container;
 }
-afterEach(async () => { await act(async () => root?.unmount()); container?.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(async () => { await act(async () => root?.unmount()); container?.remove(); vi.unstubAllGlobals(); vi.restoreAllMocks(); localStorage.clear(); });
 const json = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const click = async (element: Element | null) => { await act(async () => { (element as HTMLElement).click(); }); await act(async () => new Promise(r => setTimeout(r, 0))); };
 const button = (root: HTMLElement, text: string) => [...root.querySelectorAll("button")].find(b => b.textContent?.includes(text)) ?? null;
@@ -96,7 +96,7 @@ it("maps refusals to fixed text and never navigates", async () => {
 it("shows the verified destination and forwards only the opaque target, stopping on an identity change", async () => {
   const request = vi.fn(async (_url: string, _init: RequestInit) => json({ error: "topup_target_invalid" }, 403));
   vi.stubGlobal("fetch", request);
-  const view = await render({ suggestedFen: 10_000, target: { organizationName: null, token: "synthetic-target" } });
+  const view = await render({ suggestedFen: 10_000, personalKey: "attempt-1", target: { organizationName: null, token: "synthetic-target" } });
   expect(view.textContent).toContain("充值到：个人版");
   expect(view.textContent).not.toContain("本组织");
   expect(view.textContent).not.toContain("synthetic-target");
@@ -106,4 +106,102 @@ it("shows the verified destination and forwards only the opaque target, stopping
   });
   expect(view.textContent).toContain("切换");
   expect(button(view, "去支付宝付款")).toBeNull();
+});
+
+const personal = { suggestedFen: 10_000, personalKey: "attempt-1", target: { organizationName: null, token: "synthetic-target" } };
+it("rechecks the same-link marker before submitting in a second tab", async () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  const view = await render(personal);
+  localStorage.setItem("helm:topup:v1:" + personal.personalKey, String(Date.now()));
+  await click(button(view, "去支付宝付款"));
+  expect(request).not.toHaveBeenCalled();
+  expect(button(view, "查询原单")).not.toBeNull();
+});
+
+it("recovers a lost response after reload with only the original key, including after a missing read", async () => {
+  const request = vi.fn().mockRejectedValueOnce(new Error("disconnected"))
+    .mockResolvedValueOnce(json({ error: "topup_order_unknown" }, 404))
+    .mockResolvedValueOnce(json({ order: { id: "one", state: "paid_verified", amountFen: "10000" } }));
+  vi.stubGlobal("fetch", request);
+  const first = await render(personal);
+  await click(button(first, "去支付宝付款"));
+  expect(button(first, "去支付宝付款")).toBeNull();
+  await act(async () => root!.unmount()); first.remove();
+  const view = await render(personal);
+  expect(view.querySelector("#topup-amount")).toBeNull();
+  await click(button(view, "查询原单"));
+  expect(view.textContent).toContain("暂未查到原单");
+  await click(button(view, "查询原单"));
+  expect(view.textContent).toContain("已到账");
+  expect(view.textContent).toContain("订单号 one");
+  expect(request.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET", "GET"]);
+  for (const [url, init] of request.mock.calls) {
+    expect(url).toBe("/api/billing/v1/topup-orders");
+    expect(init.headers["idempotency-key"]).toBe(personal.personalKey);
+    if (init.method === "GET") expect(init.body).toBeUndefined();
+  }
+});
+
+it("keeps a personal unknown order on the read-only path even when the cashier link is absent", async () => {
+  const request = vi.fn().mockResolvedValueOnce(json({ payUrl: null, order: { id: "one", state: "unknown", amountFen: "10000" } }))
+    .mockResolvedValueOnce(json({ order: { id: "one", state: "paid_verified", amountFen: "10000" } }));
+  vi.stubGlobal("fetch", request);
+  const view = await render(personal);
+  await click(button(view, "去支付宝付款"));
+  expect(view.textContent).toContain("状态待核实");
+  expect(button(view, "去支付宝付款")).toBeNull();
+  await click(button(view, "刷新状态"));
+  expect(request.mock.calls.map(([url]) => url)).toEqual(["/api/billing/v1/topup-orders", "/api/billing/v1/topup-orders/one/verify"]);
+  expect(view.textContent).toContain("已到账");
+});
+
+const pending = { id: "original-order", state: "pending", amountFen: "10000", expiresAt: "" };
+function expectNoPreviousAccount(view: HTMLElement) {
+  expect(view.querySelector('[role="alert"]')).not.toBeNull();
+  expect(view.querySelector("a, button, input, [data-testid=topup-order]")).toBeNull();
+  expect(view.textContent).not.toMatch(/original-order|100\.00|待付款|个人版|attempt-1|返回个人钱包/);
+}
+
+for (const entry of ["return", "recover"] as const) {
+  async function openPending(request: ReturnType<typeof vi.fn>) {
+    vi.stubGlobal("fetch", request);
+    request.mockResolvedValueOnce(json({ order: pending }));
+    const props = { walletPath: "/my/wallet" };
+    if (entry === "return") return render({ ...props, target: null, canTopUp: false, returnedOrderId: pending.id });
+    localStorage.setItem("helm:topup:v1:" + personal.personalKey, String(Date.now()));
+    const view = await render({ ...props, ...personal });
+    await click(button(view, "查询原单"));
+    return view;
+  }
+
+  it.each([401, 403, 404])(`clears the ${entry} order on a refused refresh (%i), even without a JSON body`, async status => {
+    const request = vi.fn();
+    const view = await openPending(request);
+    expect(view.textContent).toContain(pending.id);
+    request.mockResolvedValueOnce(new Response(null, { status }));
+    await click(button(view, "刷新状态"));
+    expectNoPreviousAccount(view);
+    expect(request).toHaveBeenCalledTimes(2);
+    if (entry === "recover") expect(localStorage.getItem("helm:topup:v1:" + personal.personalKey)).not.toBeNull();
+  });
+
+  it(`keeps the ${entry} original on a temporary failure without offering a new payment`, async () => {
+    const request = vi.fn();
+    const view = await openPending(request);
+    request.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(json({}, 503));
+    for (let i = 0; i < 2; i++) {
+      await click(button(view, "刷新状态"));
+      expect(view.textContent).toContain(pending.id);
+      expect(button(view, "去支付宝付款")).toBeNull();
+      expect(button(view, "刷新状态")).not.toBeNull();
+      expect(request.mock.calls[i + 1][0]).toBe("/api/billing/v1/topup-orders/original-order/verify");
+    }
+  });
+}
+
+it("discards the old context when the very first return read is forbidden", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 403 })));
+  const view = await render({ walletPath: "/my/wallet", target: null, returnedOrderId: pending.id });
+  expectNoPreviousAccount(view);
 });

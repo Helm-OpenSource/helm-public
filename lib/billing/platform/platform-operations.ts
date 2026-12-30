@@ -1,4 +1,6 @@
 import "server-only";
+import { matchesOwner } from "../payer/payer-accounts";
+import { consumerPolicy } from "../payer/consumer-policy";
 import { createHash, randomUUID } from "node:crypto";
 import { ActorType, Prisma, type PlatformBillingOperation, type PrismaClient } from "@prisma/client";
 import { writeAuditLog } from "@/lib/audit";
@@ -155,8 +157,8 @@ async function assertTargetWorkspace(tx: Prisma.TransactionClient, workspaceId: 
   if (!row || row.status !== "ACTIVE" || row.workspaceClass === "HELM_RESERVED") refuse("workspace_unavailable");
 }
 async function activeBinding(tx: Prisma.TransactionClient, workspaceId: string) {
-  const [row] = await tx.$queryRaw<Array<{ id: string; payerAccountId: string; billingMode: PlatformBillingMode; overdraftLimitFen: string }>>`
-    SELECT b.id, b.payerAccountId, a.billingMode, CAST(a.overdraftLimitFen AS CHAR) AS overdraftLimitFen FROM PayerScopeBinding b JOIN PayerAccount a ON a.id = b.payerAccountId
+  const [row] = await tx.$queryRaw<Array<{ id: string; payerAccountId: string; kind: string; contractSubjectRef: string; governingWorkspaceId: string; billingMode: PlatformBillingMode; overdraftLimitFen: string }>>`
+    SELECT b.id, b.payerAccountId, a.kind, a.contractSubjectRef, a.governingWorkspaceId, a.billingMode, CAST(a.overdraftLimitFen AS CHAR) AS overdraftLimitFen FROM PayerScopeBinding b JOIN PayerAccount a ON a.id = b.payerAccountId
     WHERE b.scopeKind = 'workspace' AND b.state = 'active' AND b.activeScopeRef = ${workspaceId} FOR SHARE OF b`;
   return row ?? null;
 }
@@ -276,6 +278,7 @@ async function applyInTransaction(tx: Prisma.TransactionClient, request: Platfor
   const binding = await activeBinding(tx, request.workspaceId);
   if (request.kind === "payer_onboard") {
     if (binding) refuse("payer_scope_already_bound");
+    if (!await matchesOwner(tx, request.workspaceId, null)) refuse("workspace_unavailable");
     const payer = await tx.payerAccount.create({ data: { kind: "enterprise_contract", governingWorkspaceId: request.workspaceId,
       contractSubjectRef: request.contractSubjectRef, currency: "CNY" } });
     const bound = await tx.payerScopeBinding.create({ data: { payerAccountId: payer.id, scopeKind: "workspace",
@@ -286,6 +289,9 @@ async function applyInTransaction(tx: Prisma.TransactionClient, request: Platfor
     return payer.id;
   }
   if (!binding || binding.payerAccountId !== row.payerAccountId) refuse("payer_unresolved");
+  if (binding.kind === "consumer" && (request.kind !== "billing_mode" || !consumerPolicy() ||
+      binding.governingWorkspaceId !== request.workspaceId ||
+      !await matchesOwner(tx, request.workspaceId, binding.contractSubjectRef))) refuse("workspace_unavailable");
   if (request.kind === "spend_grant") return openSpendGrant(tx, request, row, binding.payerAccountId, actorUserId);
   if (request.kind === "overdraft_limit") {
     // CAS on the expected old limit in the UPDATE's own WHERE (the payer row is locked FOR UPDATE above); the CHECK bounds the value.
