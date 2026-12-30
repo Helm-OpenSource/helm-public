@@ -58,6 +58,8 @@ type LoginPanelProps = {
     name?: string;
     email?: string;
     phone?: string;
+    /** The provider confirmed the prefilled email but no phone. */
+    phoneUnconfirmed?: boolean;
     organizationName?: string;
     title?: string;
   };
@@ -223,6 +225,7 @@ function LoginPanelSurface({
     requiresVerificationCodes: boolean;
     requiresEmailCode: boolean;
     requiresPhoneCode: boolean;
+    savesPhone: boolean;
   } | null>(null);
   const [passwordLogin, setPasswordLogin] = useState({
     identifier: "",
@@ -283,6 +286,15 @@ function LoginPanelSurface({
   const verificationBoundaryNote = english
     ? "Formal verification is already part of the product flow. Signup email codes are sent from the system mailbox when configured, and in-page previews only appear in non-production fallback or explicitly allowed preview windows."
     : "正式验证已经进入产品主流程。注册邮箱验证码在配置后由系统邮箱发送，页面内预览只会出现在非生产回退或明确允许的受控预览窗口。";
+  const phoneNotSavedNote = english
+    ? "The phone number has not been verified, so it will not be saved this time."
+    : "手机号还没验证，这次不会保存。";
+  // Before signup starts, go by what the provider confirmed for this email;
+  // after that, by what the server decided.
+  const phoneNotSaved = signupVerification
+    ? !signupVerification.savesPhone
+    : Boolean(prefillSignup?.phoneUnconfirmed) &&
+      signup.email.trim().toLowerCase() === prefillSignup?.email?.trim().toLowerCase();
   const inferredOrganizationName = inferOrganizationNameFromEmail(signup.email);
   const loginGuidanceRecommendations = [
     {
@@ -437,6 +449,7 @@ function LoginPanelSurface({
       }
 
       const requiresVerificationCodes = result.requiresVerificationCodes ?? true;
+      const savesPhone = result.savesPhone ?? true;
       if (!requiresVerificationCodes) {
         const completeResult = await completeTrialSignupVerificationAction({
           enrollmentId: result.enrollmentId,
@@ -453,6 +466,7 @@ function LoginPanelSurface({
             requiresVerificationCodes: false,
             requiresEmailCode: false,
             requiresPhoneCode: false,
+            savesPhone,
           });
           setActiveTab("signup");
           toast.error(
@@ -466,7 +480,8 @@ function LoginPanelSurface({
           ? english
             ? "Your account is verified; the workspace invitation remains pending."
             : "账号已验证；工作区邀请仍待处理。"
-          : english ? "Signup completed" : "注册已完成");
+          : english ? "Signup completed" : "注册已完成",
+          savesPhone ? undefined : { description: phoneNotSavedNote });
         router.push(completeResult.redirectTo);
         router.refresh();
         return;
@@ -478,6 +493,7 @@ function LoginPanelSurface({
         requiresVerificationCodes: true,
         requiresEmailCode: result.requiresEmailCode ?? true,
         requiresPhoneCode: result.requiresPhoneCode ?? true,
+        savesPhone,
       });
       setActiveTab("signup");
       toast.success(english ? "Verification codes are ready" : "验证码已准备好");
@@ -1254,6 +1270,12 @@ function LoginPanelSurface({
                 </p>
               </div>
 
+              {phoneNotSaved ? (
+                <p className="text-sm leading-6 text-[color:var(--muted)]" role="note" data-testid="signup-phone-not-saved">
+                  {phoneNotSavedNote}
+                </p>
+              ) : null}
+
               <Button
                 className="w-full"
                 data-testid="verified-trial-start"
@@ -1295,6 +1317,10 @@ function LoginPanelSurface({
                       <p className="text-sm leading-6 text-[color:var(--muted)]">
                         {signupVerification.requiresVerificationCodes
                           ? verificationBoundaryNote
+                          : !signupVerification.savesPhone
+                            ? english
+                              ? "The email matches the authorized DingTalk identity, so no verification code is needed."
+                              : "邮箱已与钉钉授权身份一致，无需验证码验证。"
                           : english
                             ? "Email and phone already match the authorized DingTalk identity in this invite flow."
                             : "当前邀请流程里，邮箱和手机号已与钉钉授权身份一致，无需再次验证码验证。"}
@@ -1334,9 +1360,11 @@ function LoginPanelSurface({
                       >
                         {signupVerification.requiresPhoneCode
                           ? `${english ? "Phone code" : "手机验证码"}: ${signupVerification.preview.phoneCode ?? "--"}`
-                          : english
-                            ? "Confirmed by DingTalk"
-                            : "钉钉已确认"}
+                          : !signupVerification.savesPhone
+                            ? english ? "Not verified, not saved" : "未验证，不保存"
+                            : english
+                              ? "Confirmed by DingTalk"
+                              : "钉钉已确认"}
                       </p>
                     </div>
                   </div>

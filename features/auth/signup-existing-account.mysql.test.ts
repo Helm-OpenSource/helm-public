@@ -25,6 +25,17 @@ vi.mock("@/lib/auth/trial-onboarding", async (load) => {
   };
 });
 
+// The real system mail (not configured here), unless a test decides delivery.
+const mail = vi.hoisted(() => ({ send: null as null | ((input: { to: string; text: string }) => Promise<unknown>) }));
+vi.mock("@/lib/notifications/system-mail", async (load) => {
+  const real = await load<typeof import("@/lib/notifications/system-mail")>();
+  return {
+    ...real,
+    sendSystemMailIfConfigured: (input: Parameters<typeof real.sendSystemMailIfConfigured>[0]) =>
+      mail.send ? mail.send(input) : real.sendSystemMailIfConfigured(input),
+  };
+});
+
 import {
   completeFirstLoginIdentityCompletionAction,
   completeTrialSignupVerificationAction,
@@ -60,6 +71,8 @@ mysql("signup and existing accounts on MySQL", () => {
   beforeEach(() => {
     jar.clear();
     creation.before = null;
+    mail.send = null;
+    vi.unstubAllEnvs();
     vi.stubEnv("HELM_ORGANIZATION_CREATION_MODE", "self-service");
     vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
   });
@@ -74,7 +87,7 @@ mysql("signup and existing accounts on MySQL", () => {
     await db.memberActivationToken.deleteMany({ where: { userId: { in: users } } });
     await db.authSession.deleteMany({ where: { userId: { in: users } } });
     await db.authEnrollment.deleteMany({ where: { email: { endsWith: `${tag}@example.test` } } });
-    await db.authVerificationCode.deleteMany({ where: { codeHash: tag } });
+    await db.authVerificationCode.deleteMany({ where: { OR: [{ codeHash: tag }, { target: { endsWith: `${tag}@example.test` } }] } });
     await db.auditLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
     await db.eventLog.deleteMany({ where: { workspaceId: { in: workspaces } } });
     await db.membership.deleteMany({ where: { userId: { in: users } } });
@@ -113,11 +126,13 @@ mysql("signup and existing accounts on MySQL", () => {
     );
   }
 
+  const begin = (input: { email: string; phone: string }) => startTrialSignupAction({
+    ...input, name: "New name", title: "New title", organizationName: `Signup ${tag}`,
+    password: chosen, confirmPassword: chosen, locale: "en-US",
+  });
+
   async function start(input: { email: string; phone: string }) {
-    const result = await startTrialSignupAction({
-      ...input, name: "New name", title: "New title", organizationName: `Signup ${tag}`,
-      password: chosen, confirmPassword: chosen, locale: "en-US",
-    });
+    const result = await begin(input);
     if (!result.ok || !result.enrollmentId || !result.verificationPreview) throw new Error(result.error);
     const { emailCode, phoneCode } = result.verificationPreview;
     return { result, answer: { enrollmentId: result.enrollmentId, emailCode: emailCode ?? "", phoneCode: phoneCode ?? "" } };
@@ -511,5 +526,233 @@ mysql("signup and existing accounts on MySQL", () => {
     const { result, committed } = await whileAccountChanges(user.id, change(), () => completion(missingPhone ? who.phone : undefined));
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining("sign in again") });
     expect(await account(user.id)).toEqual(committed);
+  });
+
+  // A production deployment: verification codes never reach the page.
+  function closeCodePreview() {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("CONNECTOR_TOKEN_SECRET", createHash("sha256").update(tag).digest("hex"));
+    for (const name of ["HELM_ALLOW_VERIFICATION_CODE_PREVIEW", "HELM_FORCE_VERIFICATION_CODE_PREVIEW", "PLAYWRIGHT_BASE_URL"]) {
+      vi.stubEnv(name, "");
+    }
+  }
+  const enrollmentOf = (email: string) => db.authEnrollment.findUnique({ where: { email }, include: { codes: true } });
+  const nextWorkspaceFails = () => { creation.before = async () => { throw new Error("synthetic failure"); }; };
+
+  describe("when the provider confirmed only the email and codes have no preview", () => {
+    beforeEach(closeCodePreview);
+
+    it("finishes a new account without a code and without the phone", async () => {
+      const who = contact();
+      const logged = [vi.spyOn(console, "error"), vi.spyOn(console, "warn"), vi.spyOn(console, "log")];
+      providerConfirmed({ email: who.email });
+      const { result, answer } = await start(who);
+      expect(result).toMatchObject({ requiresVerificationCodes: false, requiresEmailCode: false, requiresPhoneCode: false, savesPhone: false });
+      const pending = await enrollmentOf(who.email);
+      expect(pending).toMatchObject({ emailVerifiedAt: expect.any(Date), phoneVerifiedAt: null, codes: [] });
+      expect(pending!.phone).not.toContain(who.phone.slice(1));
+
+      const done = await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId });
+      expect(done).toMatchObject({ ok: true, redirectTo: "/setup?onboarding=trial" });
+      const user = await db.user.findUniqueOrThrow({ where: { email: who.email }, include: { memberships: true, authSessions: true } });
+      expect(user).toMatchObject({ phone: null, phoneVerifiedAt: null, emailVerifiedAt: expect.any(Date), memberships: [{ role: "OWNER", status: "ACTIVE" }] });
+
+      // Neither the typed phone nor the stand-in stored for it goes any further.
+      const workspaceId = user.memberships[0].workspaceId;
+      const kept = JSON.stringify([
+        done, result.verificationPreview?.phoneCode, user, [...jar.values()], logged.flatMap(spy => spy.mock.calls),
+        await db.workspace.findUnique({ where: { id: workspaceId } }),
+        await db.auditLog.findMany({ where: { workspaceId } }), await db.eventLog.findMany({ where: { workspaceId } }),
+      ]);
+      logged.forEach(spy => spy.mockRestore());
+      expect(kept).toContain(who.email);
+      expect(kept).not.toContain(pending!.phone);
+      expect(kept).not.toContain(who.phone);
+
+      jar.clear();
+      expect(await passwordLoginAction({ identifier: who.email, password: chosen })).toMatchObject({ ok: true });
+    });
+
+    it.each([
+      { name: "never verified", phoneVerifiedAt: null, lastLoginAt: undefined },
+      { name: "verified and in use", phoneVerifiedAt: new Date("2026-01-01"), lastLoginAt: new Date("2026-02-01") },
+    ])("keeps the phone an invited account already has: $name", async ({ phoneVerifiedAt, lastLoginAt }) => {
+      const who = contact();
+      const invited = await existingUser({ email: who.email, phone: contact().phone, phoneVerifiedAt, lastLoginAt });
+      const { workspace, membership } = await invitedTo(invited.id);
+      providerConfirmed({ email: who.email, invitedWorkspaceId: workspace.id });
+      const { answer } = await start(who);
+      expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId })).toMatchObject({ ok: true, workspaceId: workspace.id });
+      const user = await account(invited.id);
+      expect(user).toMatchObject({ phone: invited.phone, phoneVerifiedAt: invited.phoneVerifiedAt, name: "New name", emailVerifiedAt: expect.any(Date) });
+      expect(verifyPassword(chosen, user.passwordHash)).toBe(true);
+      expect((await db.membership.findUniqueOrThrow({ where: { id: membership.id } })).status).toBe("ACTIVE");
+    });
+
+    it("answers the same and changes nothing for the owner when the typed phone belongs to somebody else", async () => {
+      const [who, free, owner] = [contact(), contact(), contact()];
+      const other = await existingUser({ ...owner, password: original, phoneVerifiedAt: new Date("2026-01-01") });
+      const run = async (input: typeof who) => {
+        jar.clear();
+        providerConfirmed({ email: input.email });
+        const { result, answer } = await start(input);
+        const done = await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId });
+        return [{ ...result, enrollmentId: null, verificationPreview: null }, { ...done, workspaceId: null }];
+      };
+      const taken = await run({ email: who.email, phone: owner.phone });
+      expect(taken).toEqual(await run(free));
+      expect(taken[1]).toMatchObject({ ok: true });
+      await expectUntouched(other);
+      expect(await db.user.findUniqueOrThrow({ where: { email: who.email } })).toMatchObject({ phone: null });
+    });
+
+    it("leaves the signup and the codes of the person who owns the typed phone alone", async () => {
+      const [owner, who] = [contact(), contact()];
+      vi.unstubAllEnvs();
+      vi.stubEnv("HELM_ORGANIZATION_CREATION_MODE", "self-service");
+      vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
+      const theirs = await start(owner);
+      const before = await enrollmentOf(owner.email);
+      expect(before!.codes).toHaveLength(2);
+
+      closeCodePreview();
+      providerConfirmed({ email: who.email });
+      const mine = await start({ email: who.email, phone: owner.phone });
+      expect(await enrollmentOf(owner.email)).toEqual(before);
+      expect(await completeTrialSignupVerificationAction({ enrollmentId: mine.answer.enrollmentId })).toMatchObject({ ok: true });
+
+      jar.clear();
+      expect(await completeTrialSignupVerificationAction(theirs.answer)).toMatchObject({ ok: true });
+      expect(await db.user.findUniqueOrThrow({ where: { email: owner.email } })).toMatchObject({ phone: owner.phone });
+    });
+
+    it("does not use the typed phone to find an invitation", async () => {
+      const [who, owner] = [contact(), contact()];
+      const other = await existingUser(owner);
+      const { workspace, membership } = await invitedTo(other.id);
+      const typed = { email: who.email, phone: owner.phone };
+      providerConfirmed({ email: who.email, invitedWorkspaceId: workspace.id });
+
+      vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "false");
+      expect(await begin(typed)).toMatchObject({ ok: false, error: expect.stringContaining("invited members only") });
+      expect(await enrollmentOf(who.email)).toBeNull();
+
+      vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
+      const { answer } = await start(typed);
+      vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "false");
+      expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId }))
+        .toMatchObject({ ok: false, error: expect.stringContaining("no longer valid") });
+      expect(await db.user.count({ where: { email: who.email } })).toBe(0);
+
+      vi.stubEnv("HELM_DEPLOYMENT_SELF_SERVE_SIGNUP", "true");
+      const done = await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId });
+      expect(done).toMatchObject({ ok: true, redirectTo: "/setup?onboarding=trial" });
+      expect(done.workspaceId).not.toBe(workspace.id);
+      expect(await db.membership.findMany({ where: { workspaceId: workspace.id } })).toEqual([membership]);
+    });
+
+    it.each([
+      { name: "a new account", existing: false },
+      { name: "an invited account with a phone", existing: true },
+    ])("puts back $name after workspace creation failed and lets signup start again", async ({ existing }) => {
+      const who = contact();
+      const invited = existing
+        ? await existingUser({ email: who.email, phone: contact().phone, phoneVerifiedAt: new Date("2026-01-01") })
+        : null;
+      providerConfirmed({ email: who.email });
+      const failed = await start(who);
+      nextWorkspaceFails();
+      await expect(completeTrialSignupVerificationAction({ enrollmentId: failed.answer.enrollmentId })).rejects.toThrow("synthetic failure");
+      creation.before = null;
+      const left = await db.user.findUniqueOrThrow({ where: { email: who.email } });
+      if (invited) expect(await stored(left.id)).toEqual({ ...invited, updatedAt: null });
+      else expect(left).toMatchObject({ phone: null, phoneVerifiedAt: null, emailVerifiedAt: null, passwordHash: null, lastLoginAt: null });
+
+      const { answer } = await start(who);
+      expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId })).toMatchObject({ ok: true });
+      expect(await account(left.id)).toMatchObject({ phone: invited?.phone ?? null, phoneVerifiedAt: invited?.phoneVerifiedAt ?? null });
+    });
+
+    it("keeps a phone another flow set before workspace creation failed", async () => {
+      const who = contact();
+      const changed = { phone: contact().phone, phoneVerifiedAt: new Date("2026-03-01") };
+      providerConfirmed({ email: who.email });
+      const { answer } = await start(who);
+      creation.before = async (id) => {
+        await db.user.update({ where: { id }, data: changed });
+        throw new Error("synthetic failure");
+      };
+      await expect(completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId })).rejects.toThrow("synthetic failure");
+      expect(await db.user.findUniqueOrThrow({ where: { email: who.email } })).toMatchObject({ ...changed, passwordHash: null });
+    });
+  });
+
+  type Confirmed = "email" | "phone" | "both" | "neither";
+  it.each<{ from: Confirmed; to: Confirmed }>([
+    { from: "email", to: "both" }, { from: "email", to: "phone" }, { from: "email", to: "neither" },
+    { from: "both", to: "email" }, { from: "phone", to: "email" }, { from: "phone", to: "both" },
+    { from: "neither", to: "email" }, { from: "neither", to: "phone" }, { from: "neither", to: "both" },
+  ])("asks to start again when the provider confirmed $from at the start and $to at the end", async ({ from, to }) => {
+    const who = contact();
+    const before = await existingUser({ email: who.email, phone: contact().phone });
+    const signIn = (confirmed: Confirmed) => {
+      jar.clear();
+      if (confirmed !== "neither") providerConfirmed({
+        ...(confirmed === "phone" ? {} : { email: who.email }), ...(confirmed === "email" ? {} : { phone: who.phone }),
+      });
+    };
+    signIn(from);
+    const { answer } = await start(who);
+    signIn(to);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: false, error: expect.stringContaining("start again") });
+    await expectUntouched(before);
+    // Nothing was spent: the same person can finish with the sign-in they started with.
+    signIn(from);
+    expect(await completeTrialSignupVerificationAction(answer)).toMatchObject({ ok: true });
+  });
+
+  describe("when the email code cannot be delivered and has no preview", () => {
+    beforeEach(closeCodePreview);
+    const rejected = async () => { throw new Error("synthetic delivery failure"); };
+
+    it.each([
+      { confirmed: "only the phone", phone: true, reason: "mail is not configured", send: null },
+      { confirmed: "only the phone", phone: true, reason: "sending fails", send: rejected },
+      { confirmed: "nothing", phone: false, reason: "mail is not configured", send: null },
+      { confirmed: "nothing", phone: false, reason: "sending fails", send: rejected },
+    ])("says so and leaves no signup behind: the provider confirmed $confirmed, $reason", async ({ phone, send }) => {
+      const who = contact();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      if (phone) providerConfirmed({ phone: who.phone });
+      mail.send = send;
+      const failed = await begin(who);
+      log.mockRestore();
+      expect(failed).toEqual({ ok: false, error: expect.stringContaining("could not be sent") });
+      expect(await enrollmentOf(who.email)).toBeNull();
+      expect(await db.authEnrollment.count({ where: { phone: who.phone } })).toBe(0);
+
+      const sent: string[] = [];
+      mail.send = async ({ to, text }) => { sent.push(to, /\d{6}/.exec(text)![0]); return { sent: true }; };
+      const { result, answer } = await start(who);
+      expect(result).toMatchObject({ requiresEmailCode: true, requiresPhoneCode: !phone, verificationPreview: { emailCode: null, phoneCode: null } });
+      expect(sent[0]).toBe(who.email);
+      if (phone) {
+        expect(await completeTrialSignupVerificationAction({ enrollmentId: answer.enrollmentId, emailCode: sent[1] })).toMatchObject({ ok: true });
+        expect(await db.user.findUniqueOrThrow({ where: { email: who.email } })).toMatchObject({ phone: who.phone, phoneVerifiedAt: expect.any(Date) });
+      }
+    });
+
+    it("keeps counting wrong codes across a failed delivery", async () => {
+      const who = contact();
+      mail.send = async () => ({ sent: true });
+      await start(who);
+      await db.authVerificationCode.updateMany({ where: { target: { in: [who.email, who.phone] } }, data: { attempts: 4 } });
+      mail.send = null;
+      expect(await begin(who)).toMatchObject({ ok: false });
+      mail.send = async () => ({ sent: true });
+      const { answer } = await start(who);
+      const issued = await db.authVerificationCode.findMany({ where: { enrollmentId: answer.enrollmentId } });
+      expect(issued.map(r => [r.purpose, r.attempts]).sort()).toEqual([["SIGNUP_EMAIL", 4], ["SIGNUP_PHONE", 4]]);
+    });
   });
 });

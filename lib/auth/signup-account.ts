@@ -2,7 +2,8 @@ import "server-only";
 import { Prisma, type AuthEnrollment, type User } from "@prisma/client";
 import { db } from "@/lib/db";
 
-type VerifiedEnrollment = Pick<AuthEnrollment, "email" | "phone" | "name" | "passwordHash">;
+/** `verifiedPhone` is null when signup did not verify a phone. */
+type VerifiedSignup = Pick<AuthEnrollment, "email" | "name" | "passwordHash"> & { verifiedPhone: string | null };
 
 // What signup writes besides the password, as it was before that write.
 const restorable = ["name", "title", "phone", "emailVerifiedAt", "phoneVerifiedAt", "lastLoginAt"] as const;
@@ -13,28 +14,30 @@ type ExistingAccount = Previous & { id: string; established: number | bigint };
  * Create the signup account, or finish an invited one that never had a
  * password. Signup never changes an account that already has credentials.
  *
- * Callers must have verified both the email and the phone on the enrollment.
+ * Callers must have verified the email, and the phone if they pass one. Without
+ * a verified phone, the account keeps the phone it has, or none.
  * The row lock and the write share one transaction, so a password set by
  * another flow in the meantime is seen here instead of being replaced.
  */
-export async function saveSignupAccount(enrollment: VerifiedEnrollment, title: string | null) {
+export async function saveSignupAccount(signup: VerifiedSignup, title: string | null) {
   try {
-    return await writeSignupAccount(enrollment, title);
+    return await writeSignupAccount(signup, title);
   } catch (error) {
     // Another request created the account between the lookup and the insert.
     // Run again once: the lookup now finds and locks that row.
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
-      return writeSignupAccount(enrollment, title);
+      return writeSignupAccount(signup, title);
     }
     throw error;
   }
 }
 
-function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null) {
+function writeSignupAccount(signup: VerifiedSignup, title: string | null) {
+  const { verifiedPhone } = signup;
   return db.$transaction(async (tx) => {
     const now = new Date();
-    const phoneOwner = await tx.user.findFirst({
-      where: { phone: enrollment.phone, email: { not: enrollment.email } },
+    const phoneOwner = verifiedPhone && await tx.user.findFirst({
+      where: { phone: verifiedPhone, email: { not: signup.email } },
       select: { id: true },
     });
     if (phoneOwner) return { status: "phone_in_use" as const };
@@ -43,32 +46,31 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
       SELECT u.id, u.name, u.title, u.phone, u.emailVerifiedAt, u.phoneVerifiedAt, u.lastLoginAt,
         (u.passwordHash IS NOT NULL OR u.passwordSetAt IS NOT NULL
           OR EXISTS (SELECT 1 FROM AccountHold h WHERE h.userId = u.id AND h.held = 1)) AS established
-      FROM User u WHERE u.email = ${enrollment.email} FOR UPDATE`;
+      FROM User u WHERE u.email = ${signup.email} FOR UPDATE`;
     if (existing && (
       Number(existing.established) ||
       // Signup does not change the phone of an account in use, whether the phone
       // was verified or the account has signed in without a password.
-      ((existing.phoneVerifiedAt || existing.lastLoginAt) && existing.phone !== enrollment.phone)
+      (verifiedPhone && (existing.phoneVerifiedAt || existing.lastLoginAt) && existing.phone !== verifiedPhone)
     )) {
       return { status: "account_exists" as const };
     }
 
     const profile = {
-      name: enrollment.name,
-      phone: enrollment.phone,
+      name: signup.name,
       ...(title ? { title } : {}),
       emailVerifiedAt: now,
-      phoneVerifiedAt: now,
+      ...(verifiedPhone ? { phone: verifiedPhone, phoneVerifiedAt: now } : {}),
       lastLoginAt: now,
     };
     if (!existing) {
       return {
         status: "saved" as const,
         user: await tx.user.create({
-          data: { email: enrollment.email, ...profile, passwordHash: enrollment.passwordHash, passwordSetAt: now },
+          data: { email: signup.email, ...profile, passwordHash: signup.passwordHash, passwordSetAt: now },
         }),
         previous: {
-          name: enrollment.name, title: null, phone: null,
+          name: signup.name, title: null, phone: null,
           emailVerifiedAt: null, phoneVerifiedAt: null, lastLoginAt: null,
         } satisfies Previous,
       };
@@ -76,7 +78,7 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
 
     const user = await tx.user.update({
       where: { id: existing.id },
-      data: { ...profile, passwordHash: enrollment.passwordHash, passwordSetAt: now },
+      data: { ...profile, passwordHash: signup.passwordHash, passwordSetAt: now },
     });
     // Same follow-up as the other first-password flows.
     await tx.memberActivationToken.updateMany({

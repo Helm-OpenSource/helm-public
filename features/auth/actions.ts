@@ -1,5 +1,6 @@
 "use server";
 
+import { randomUUID } from "node:crypto";
 import { cookies } from "next/headers";
 import { z } from "zod";
 import {
@@ -732,7 +733,7 @@ function readDingTalkInvitePrefillContext(input: {
 async function hasAllowedInviteMembership(input: {
   cookieStore: Awaited<ReturnType<typeof cookies>>;
   email: string;
-  phone: string;
+  phone: string | null;
 }) {
   const prefill = readDingTalkInvitePrefillContext({
     cookieStore: input.cookieStore,
@@ -750,7 +751,7 @@ async function hasAllowedInviteMembership(input: {
       user: {
         OR: [
           { email: input.email },
-          { phone: input.phone },
+          ...(input.phone ? [{ phone: input.phone }] : []),
         ],
       },
     },
@@ -776,7 +777,7 @@ async function hasAllowedInviteMembership(input: {
 function readConfirmedSignupContacts(input: {
   cookieStore: Awaited<ReturnType<typeof cookies>>;
   email: string;
-  phone: string;
+  phone: string | null;
 }) {
   const prefill = readDingTalkInvitePrefillContext({
     cookieStore: input.cookieStore,
@@ -933,13 +934,19 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
+  // Signup phone codes have no delivery. When the provider confirmed only the
+  // email, the typed phone takes no part in signup: it is not matched, stored
+  // or used to look up anybody else's signup.
+  const savesPhone = confirmed.phone || !confirmed.email;
+  const requiresPhoneCode = savesPhone && !confirmed.phone;
+
   const deploymentConfig = resolveDeploymentEntryConfig();
   if (
     (!deploymentConfig.selfServeSignupEnabled || !canSelfCreateOrganization()) &&
     !(await hasAllowedInviteMembership({
       cookieStore,
       email: normalizedEmail,
-      phone: normalizedPhone,
+      phone: savesPhone ? normalizedPhone : null,
     }))
   ) {
     return {
@@ -957,12 +964,12 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
           purpose: AuthCodePurpose.SIGNUP_EMAIL,
           target: normalizedEmail,
         }),
-    confirmed.phone
-      ? 0
-      : resolveAuthCodeIssueAttemptCarry({
+    requiresPhoneCode
+      ? resolveAuthCodeIssueAttemptCarry({
           purpose: AuthCodePurpose.SIGNUP_PHONE,
           target: normalizedPhone,
-        }),
+        })
+      : 0,
   ]);
 
   if (emailInitialAttempts >= AUTH_CODE_MAX_ATTEMPTS) {
@@ -992,14 +999,14 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     where: {
       purpose: { in: [AuthCodePurpose.SIGNUP_EMAIL, AuthCodePurpose.SIGNUP_PHONE] },
       target: {
-        in: [normalizedEmail, normalizedPhone],
+        in: savesPhone ? [normalizedEmail, normalizedPhone] : [normalizedEmail],
       },
     },
   });
 
   await db.authEnrollment.deleteMany({
     where: {
-      OR: [{ email: normalizedEmail }, { phone: normalizedPhone }],
+      OR: [{ email: normalizedEmail }, ...(savesPhone ? [{ phone: normalizedPhone }] : [])],
     },
   });
 
@@ -1007,7 +1014,9 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     data: {
       name: parsed.data.name.trim(),
       email: normalizedEmail,
-      phone: normalizedPhone,
+      // The column is required and unique, so fill it with a value that is
+      // nobody's phone. The verified times say which contacts count.
+      phone: savesPhone ? normalizedPhone : `unconfirmed:${randomUUID()}`,
       organizationName: parsed.data.organizationName.trim(),
       locale,
       passwordHash: hashPassword(parsed.data.password),
@@ -1017,7 +1026,7 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     },
   });
 
-  if (confirmed.email && confirmed.phone) {
+  if (confirmed.email) {
     return {
       ok: true,
       step: "verify",
@@ -1025,6 +1034,7 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
       requiresVerificationCodes: false,
       requiresEmailCode: false,
       requiresPhoneCode: false,
+      savesPhone,
       verificationPreview: buildVerificationPreview({
         email: normalizedEmail,
         phone: normalizedPhone,
@@ -1032,28 +1042,26 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     };
   }
 
-  let emailCode: string | undefined;
+  let emailCode: string;
   let phoneCode: string | undefined;
   try {
     [emailCode, phoneCode] = await Promise.all([
-      confirmed.email
-        ? undefined
-        : issueAuthCode({
-            purpose: AuthCodePurpose.SIGNUP_EMAIL,
-            channel: AuthCodeChannel.EMAIL,
-            target: normalizedEmail,
-            enrollmentId: enrollment.id,
-            initialAttempts: emailInitialAttempts,
-          }),
-      confirmed.phone
-        ? undefined
-        : issueAuthCode({
+      issueAuthCode({
+        purpose: AuthCodePurpose.SIGNUP_EMAIL,
+        channel: AuthCodeChannel.EMAIL,
+        target: normalizedEmail,
+        enrollmentId: enrollment.id,
+        initialAttempts: emailInitialAttempts,
+      }),
+      requiresPhoneCode
+        ? issueAuthCode({
             purpose: AuthCodePurpose.SIGNUP_PHONE,
             channel: AuthCodeChannel.PHONE,
             target: normalizedPhone,
             enrollmentId: enrollment.id,
             initialAttempts: phoneInitialAttempts,
-          }),
+          })
+        : undefined,
     ]);
   } catch (error) {
     if (isAuthCodeIssueAttemptsExceededError(error)) {
@@ -1068,31 +1076,47 @@ export async function startTrialSignupAction(input: z.infer<typeof trialSignupSc
     throw error;
   }
 
-  const emailDelivery = emailCode
-    ? await sendSignupEmailCode({
-        email: normalizedEmail,
-        code: emailCode,
-        organizationName: enrollment.organizationName,
-        english,
-      }).catch((error) => {
-        console.error("[auth] failed to send signup verification email", error);
-        return {
-          sent: false as const,
-          reason: "send_failed" as const,
-          sender: getSystemMailSenderEmail(),
-        };
-      })
-    : null;
+  const emailDelivery = await sendSignupEmailCode({
+    email: normalizedEmail,
+    code: emailCode,
+    organizationName: enrollment.organizationName,
+    english,
+  }).catch((error) => {
+    console.error("[auth] failed to send signup verification email", error);
+    return {
+      sent: false as const,
+      reason: "send_failed" as const,
+      sender: getSystemMailSenderEmail(),
+    };
+  });
   const forceCodePreview = shouldForceVerificationCodePreview();
   const canExposeCodePreview = canExposeVerificationCodePreview();
+  if (!emailDelivery?.sent && !canExposeCodePreview) {
+    // Nobody can read this code, so drop the signup. Its codes stay, detached,
+    // until they expire: they carry the wrong-code count into the next start.
+    await db.$transaction(async (tx) => {
+      await tx.authVerificationCode.updateMany({
+        where: { enrollmentId: enrollment.id },
+        data: { enrollmentId: null },
+      });
+      await tx.authEnrollment.deleteMany({ where: { id: enrollment.id } });
+    });
+    return {
+      ok: false,
+      error: english
+        ? "The verification email could not be sent. Please start signup again later."
+        : "验证码邮件没有发出去，请稍后重新开始注册。",
+    };
+  }
 
   return {
     ok: true,
     step: "verify",
     enrollmentId: enrollment.id,
     requiresVerificationCodes: true,
-    requiresEmailCode: !confirmed.email,
-    requiresPhoneCode: !confirmed.phone,
+    requiresEmailCode: true,
+    requiresPhoneCode,
+    savesPhone,
     verificationPreview: buildVerificationPreview({
       email: normalizedEmail,
       emailCode:
@@ -1144,13 +1168,21 @@ export async function completeTrialSignupVerificationAction(
     };
   }
 
+  const started = {
+    email: Boolean(enrollment.emailVerifiedAt),
+    phone: Boolean(enrollment.phoneVerifiedAt),
+  };
+  // Null when signup started with only the email confirmed. The enrollment then
+  // holds no phone, so use this instead of `enrollment.phone` from here on.
+  const phone = started.email && !started.phone ? null : enrollment.phone;
+
   const deploymentConfig = resolveDeploymentEntryConfig();
   if (
     (!deploymentConfig.selfServeSignupEnabled || !canSelfCreateOrganization()) &&
     !(await hasAllowedInviteMembership({
       cookieStore,
       email: enrollment.email,
-      phone: enrollment.phone,
+      phone,
     }))
   ) {
     return {
@@ -1164,14 +1196,12 @@ export async function completeTrialSignupVerificationAction(
   const confirmed = readConfirmedSignupContacts({
     cookieStore,
     email: enrollment.email,
-    phone: enrollment.phone,
+    phone,
   });
-  // A contact confirmed at the start has no code to fall back on, so once the
-  // provider sign-in has lapsed the only way forward is to start over.
-  if (
-    (enrollment.emailVerifiedAt && !confirmed.email) ||
-    (enrollment.phoneVerifiedAt && !confirmed.phone)
-  ) {
+  // The start step decided what to ask for and what to store from the provider
+  // sign-in of that moment. If it has lapsed or was replaced by one that
+  // confirms something else, those decisions no longer hold: start over.
+  if (started.email !== confirmed.email || started.phone !== confirmed.phone) {
     return {
       ok: false,
       error: english ? "The signup session expired. Please start again." : "注册会话已过期，请重新开始。",
@@ -1185,16 +1215,14 @@ export async function completeTrialSignupVerificationAction(
   const phoneCodeParsed = codeSchema.safeParse(parsed.data.phoneCode ?? "");
 
   if (
-    (!confirmed.email && !emailCodeParsed.success) ||
-    (!confirmed.phone && !phoneCodeParsed.success)
+    !confirmed.email &&
+    (!emailCodeParsed.success || (!confirmed.phone && !phoneCodeParsed.success))
   ) {
     return {
       ok: false,
       error: confirmed.phone
         ? english ? "Please enter the email verification code" : "请填写邮箱验证码"
-        : confirmed.email
-          ? english ? "Please enter the phone verification code" : "请填写手机验证码"
-          : english ? "Please enter both verification codes" : "请完整填写邮箱和手机验证码",
+        : english ? "Please enter both verification codes" : "请完整填写邮箱和手机验证码",
     };
   }
 
@@ -1217,10 +1245,10 @@ export async function completeTrialSignupVerificationAction(
     }
   }
 
-  if (!confirmed.phone) {
+  if (phone && !confirmed.phone) {
     const phoneResult = await verifyAuthCode({
       purpose: AuthCodePurpose.SIGNUP_PHONE,
-      target: enrollment.phone,
+      target: phone,
       code: phoneCodeParsed.data!,
       enrollmentId: enrollment.id,
     });
@@ -1236,9 +1264,14 @@ export async function completeTrialSignupVerificationAction(
     }
   }
 
-  // Both contacts are verified from here on, so these answers only reach the
-  // person who controls them.
-  const saved = await saveSignupAccount(enrollment, normalizedSignupTitle);
+  // The email, and the phone unless it is null, are verified from here on, so
+  // these answers only reach the person who controls them.
+  const saved = await saveSignupAccount({
+    email: enrollment.email,
+    name: enrollment.name,
+    passwordHash: enrollment.passwordHash,
+    verifiedPhone: phone,
+  }, normalizedSignupTitle);
   if (saved.status === "phone_in_use") {
     return {
       ok: false,
@@ -1270,7 +1303,7 @@ export async function completeTrialSignupVerificationAction(
     (await hasAllowedInviteMembership({
       cookieStore,
       email: enrollment.email,
-      phone: enrollment.phone,
+      phone,
     }))
       ? invitePrefill.invitedWorkspaceId
       : null;
