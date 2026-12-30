@@ -51,13 +51,21 @@ queries. No route, UI, real provider call or merchant credential (S2-d1 adds the
   cannot be parsed, e.g. no txn id or a malformed amount) on its own transaction, then refused as `topup_observation_recorded` (not
   handled, so the provider retries; contract P2-A option 甲). A billing-off payment is credited by a later retry/query once the payer is re-enabled.
 - **Who handles them / 谁处理**: platform finance (owner 2026-11-12 10:08: finance prepares, the responsible person reviews) runs
-  `npm run billing:topup-exceptions -- list` daily while top-up is open. "Unhandled" = `deliveredAt IS NULL` on the PaymentException
+  `npm run billing:topup-exceptions -- list --actor-user-id=<finance-id>` daily while top-up is open. "Unhandled" = `deliveredAt IS NULL` on the PaymentException
   outbox row (no dispatcher reads these rows; if one is added, this marker must move). After reconciling against the merchant
   console: `ack --key --actor-user-id --note --apply` (sets `deliveredAt`, audit `BILLING_TOPUP_PAYMENT_EXCEPTION_HANDLED`). For an
   order a notify could not settle (e.g. `observation_invalid` after a parser fix, or older than the 72 h session window):
   `reverify --order-id --actor-user-id --apply` re-queries the order's provider through the verification entry (credits at most once;
-  audit `BILLING_TOPUP_REVERIFY`). Without `--apply` both only show. The actor must be the order workspace's OWNER/BILLING_ADMIN or
-  hold an active platform finance role (maker or checker); anyone else is `actor_forbidden`. `list` also reports `unhandledTotal`.
+  audit `BILLING_TOPUP_REVERIFY`). Both preview and apply require an active platform finance role (maker or checker) or
+  the order workspace's billing authority. Enterprise orders allow OWNER/BILLING_ADMIN. Personal orders require the
+  original payer's own current, active and unscoped OWNER in the same governing workspace. Refusal is `actor_forbidden`.
+  The legacy `list` without an actor includes enterprise orders only, including its count and `--all`. For the full
+  list supply an active platform finance actor. Run only from trusted operations tooling that authenticates the
+  operator before supplying the ID. An ID alone does not authenticate a caller.
+
+  运营工具由可信环境核实操作人身份后传入 ID。个人订单的查单和异常确认，包括预览，均要求本人仍为原治理空间的
+  有效、无范围限制的 OWNER，或具备独立的平台财务授权。企业订单沿用原有权限。未传操作人时，列表和未处理总数
+  仅含企业记录。日常全量对账须传入在岗的平台财务操作人，`--all` 只放宽处理状态筛选。
 - **Operating rule (owner 2026-11-12) / 运营规则**: an uncredited top-up order is **never refunded in the merchant console first** —
   run `reverify` first. A paid notify that is retried after a refund made behind the system's back would otherwise credit in full.
 - **Before real collection (sandbox, owner authorization)**: confirm the actual shape of `receipt_amount` in `alipay.trade.query`
@@ -178,8 +186,10 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
 
 ### Server-issued destination / 服务端签发的充值目标
 
-**本地候选，未启用。** 服务端统一选择旧入口或强制核验。现有版本只选旧入口，未带目标的旧链接和请求格式保留，
-收到目标就拒绝。合成测试使用两个独立的企业账户和测试专用的个人标记，未开放个人账户、实际签发入口或收款。
+**本地候选，未启用。** 服务端统一选择旧入口或强制核验。默认旧入口保留未带目标的请求格式，收到目标就拒绝。
+启用个人钱包候选后，企业余额入口和本人钱包分别根据受信绑定签发充值目标，所有订单都要求核验。
+
+[个人账户隔离测试 / Consumer tests](../../lib/billing/prepaid/README.md)另用真实个人付款方类型验证签发、页面、下单、验签和查单。The synthetic provider and owner do not enable a live issuer.
 
 1. 受控模式由已认证的发起端提供用户与工作区。服务端核对权限和有效绑定，分别读取工作区、付款账户的个人标记。
    任一标记未知、两者不符或个人账户不归本工作区管理时拒绝。通过后签发十分钟有效的 `target`。
@@ -191,9 +201,19 @@ Only an order of the session's workspace, for its OWNER/BILLING_ADMIN (403); any
    没有有效绑定时，受控入口用旧链接重试返回 `403 topup_target_invalid`，旧入口返回 `404 payer_unresolved`。
    重新绑定后，即使付款账户相同，用新链接或旧入口重放原操作号也返回 `409 topup_idempotency_conflict`。
    原操作号对应不同请求也返回 409。上述错误均不返回付款链接，不新增订单。
+4. 个人页用同一已验链接生成稳定请求号。创建回执丢失时，保留原请求号，只允许查原单。
+   使用本人密码会话和原 `Idempotency-Key` 调用 `GET /api/billing/v1/topup-orders`，不带查询参数。
+   服务端复核原用户、工作区、当前个人付款方和绑定，仅返回订单视图。未找到也不能推断未执行。
+   已知订单号才可按原渠道刷新状态。链接到期后从本人钱包流水查原单。
+5. 可选的 `HELM_PERSONAL_WALLET_RETURN_PATH` 只接受服务端配置的站内绝对路径，每段限字母、数字、下划线和连字符。
+   只有已验个人目标或本人订单可见返回入口，浏览器参数无效。撤掉配置即可隐藏，渠道回跳和企业流程不变。
 
-The deployment policy in `lib/billing/topup/topup-target-policy.ts` explicitly selects legacy mode. Only isolated tests supply
-the identity lookup and a per-run 32-byte key. A controlled deployment requires the target on every creation request, even
+For a lost personal checkout response, send the original Idempotency-Key with GET on the orders collection using the owner's
+password session. This reads only the original order and never contacts the provider. A missing result remains unknown.
+The optional server-configured wallet path is local to the deployment and is displayed only for a verified personal target or order.
+
+The deployment policy in `lib/billing/topup/topup-target-policy.ts` defaults to legacy mode. The isolated wallet option uses
+the registered owner and a dedicated 32-byte key. The enterprise balance reader signs an authorized snapshot without locking. A controlled deployment requires the target on every creation request, even
 when the query or body field is removed. Resolve the workspace and payer markers independently. An unknown marker,
 conflicting markers or a missing key fails closed. Personal payers must belong to the active workspace. Enterprise sharing
 still requires a valid binding. The page identifies an organization explicitly, even if its name matches the personal label.

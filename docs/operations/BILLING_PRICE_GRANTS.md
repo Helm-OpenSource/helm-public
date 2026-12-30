@@ -11,6 +11,8 @@ public_safety: Public source contract and synthetic test verification only. No r
 Billing V1 S3-a (Core), migration `20261110180000_billing_price_grants`, `lib/billing/grants/price-grants.ts`. No reservation, charge,
 route, UI or real price. 只提供价格版本与授权原语，所有授权默认关闭、额度 0。
 
+[个人分段预付候选 / Consumer windows](../../lib/billing/prepaid/README.md) tests scheduled grants with separate activation evidence. Production entry remains disabled.
+
 - **Price versions**: `BillingProduct` and `BillingPriceVersion` (event, meter unit, acceptance, scope, `numerator/denominator` fen,
   `half_up`, effective window, `approvalRef`, `contentHash`) reject UPDATE/DELETE. `publishPriceVersion` (`SYSTEM` actor) appends
   version N after N-1 under the product lock; same content replays, other content `price_version_conflict`. No AuditLog (workspace-scoped).
@@ -32,7 +34,7 @@ route, UI or real price. 只提供价格版本与授权原语，所有授权默�
 - **Grants**: one payer, product and **price version** for life; created `disabled` with limits 0 (`perCharge <= daily <= monthly`) by
   OWNER/BILLING_ADMIN (S0 §6), human only; same key + content replays. `changeSpendGrant` (activate/pause/resume/revoke/set_limits) is
   `expectedVersion` CAS on database UTC time with AuditLog. The update trigger freezes binding, validity, evidence and creator, requires
-  `version + 1`, allows only the service transitions and makes revoked/expired terminal. Scheduled triggers and consumer prices refuse.
+  `version + 1`, allows only the service transitions and makes revoked/expired terminal. Standard grants refuse scheduled triggers and consumer prices.
 - **Use gate** `lockSpendGrantForUseInTransaction` (S3-b): `PayerAccount FOR UPDATE`, grant `FOR SHARE`, refuses `payer_billing_off`; the
   use names price version, billing event, meter unit and quantity, and the gate **computes `chargeFen` from the bound price row** (a caller
   amount is never trusted). The use time is `UTC_TIMESTAMP(3)` read in the transaction (never a caller value); `usedFen` comes from the

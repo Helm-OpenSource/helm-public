@@ -254,6 +254,38 @@ describe("team permissions member goal profile", () => {
     expect(transfer).not.toHaveBeenCalled();
   });
 
+  it("disables changes to a member above the viewer and offers only assignable roles", async () => {
+    const owner = baseProps.memberships[0];
+    const admin = { ...owner, id: "admin", role: "ADMIN" as const, user: { id: "admin-user", name: "张三", email: "admin@example.com" } };
+    const member = { ...admin, id: "member", role: "MEMBER" as const, user: { id: "member-user", name: "李四", email: "member@example.com" } };
+    render(<TeamPermissionsCard {...baseProps} canManageMembers activeMembershipRole="BILLING_ADMIN" currentUserId="viewer"
+      memberships={[admin, member]} />);
+    const open = async (row: number) => {
+      await userEvent.click(within(screen.getAllByRole("row")[row]).getByText("编辑成员"));
+      return screen.findByRole("dialog");
+    };
+    const offered = async (scope: HTMLElement) => {
+      await userEvent.click(within(scope).getByRole("combobox", { name: "角色" }));
+      return [...document.querySelectorAll(".ant-select-item-option-content")].map(item => item.textContent);
+    };
+    const above = await open(1);
+    for (const name of ["设为非活跃", "保存修改"]) expect(within(above).getByRole("button", { name })).toBeDisabled();
+    expect(within(above).getByLabelText("职位")).toBeDisabled();
+    await userEvent.click(within(above).getByRole("button", { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const below = await open(2);
+    for (const name of ["设为非活跃", "保存修改"]) expect(within(below).getByRole("button", { name })).toBeEnabled();
+    expect(await offered(below)).toEqual(["计费管理员", "运营", "复核", "成员"]);
+  });
+
+  it("offers only assignable roles for a new member", async () => {
+    render(<TeamPermissionsCard {...baseProps} canManageMembers activeMembershipRole="BILLING_ADMIN" memberships={[]} />);
+    await userEvent.click(screen.getByRole("button", { name: "添加成员" }));
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("combobox", { name: "角色" }));
+    expect([...document.querySelectorAll(".ant-select-item-option-content")].map(item => item.textContent))
+      .toEqual(["计费管理员", "运营", "复核", "成员"]);
+  });
+
   it("lets the owner select an active account and confirm separately from saving", async () => {
     const owner = baseProps.memberships[0];
     const member = {...owner,id:"target",role:"ADMIN" as const,user:{id:"other",name:"张三",email:"other@example.com"}};

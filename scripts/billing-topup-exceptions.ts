@@ -4,7 +4,7 @@
  * Operator CLI for top-up payment exceptions (未处理的充值对账异常). Reads by default; pass --apply to write or to query the provider.
  * Runbook: docs/operations/BILLING_TOPUP_ORDERS.md ("Payment exceptions: who handles them").
  *
- *   npm run billing:topup-exceptions -- list [--all] [--limit=<n>]
+ *   npm run billing:topup-exceptions -- list [--actor-user-id=<finance-id>] [--all] [--limit=<n>]
  *   npm run billing:topup-exceptions -- ack --key=<key> --actor-user-id=<id> --note=<text> [--apply]
  *   npm run billing:topup-exceptions -- reverify --order-id=<id> --actor-user-id=<id> [--apply]
  *

@@ -109,6 +109,7 @@ export default async function SetupPage({
           workspaceName={session.workspace.name ?? (english ? "Helm workspace" : "Helm 工作区")}
           locale={workspaceUiConfig.locale}
           teamMembers={teamMembers}
+          operator={{ userId: session.user.id, role: session.membership.role }}
         />
       </div>
     </WorkspaceUiProvider>

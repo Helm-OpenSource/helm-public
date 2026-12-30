@@ -177,6 +177,30 @@ describe("maintainer-selected protected PR workflows", () => {
     ]);
   });
 
+  it("runs the member role hierarchy regression after MySQL migration on selected PRs", () => {
+    const jobId = "caio-access-gateway-mysql";
+    const job = ci.jobs[jobId];
+    expect(job.if).toBe(selection);
+    expect(ci.jobs.build.needs).toContain(jobId);
+    expect(ci.jobs.test.needs).toContain(jobId);
+    const prepare = job.steps.findIndex((step) => step.run === "npx tsx prisma/setup-db.ts prepare");
+    const matches = job.steps.filter((step) => step.run?.includes("features/settings/member-rank.mysql.test.ts"));
+    expect(matches).toHaveLength(1);
+    const [step] = matches;
+    expect(prepare).toBeGreaterThanOrEqual(0);
+    expect(job.steps.indexOf(step)).toBeGreaterThan(prepare);
+    expect(step).not.toHaveProperty("if");
+    expect(step["continue-on-error"]).not.toBe(true);
+    expect(step).toHaveProperty("env.SEAT_DEVICE_MYSQL_REQUIRED", "1");
+    expect(step.run?.trim().split("\n")).toEqual([
+      "set -euo pipefail",
+      ': "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"',
+      'test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      'export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"',
+      "npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts",
+    ]);
+  });
+
   it("activates exactly the protected CI jobs and their existing prerequisites", () => {
     const pending = [...required];
     const visited = new Set<string>();
@@ -242,21 +266,41 @@ describe("blocking spend grant upgrade", () => {
     const billing = steps.findIndex(step => step.run === "npm run test:billing:mysql");
     const rollback = steps.findIndex(step => step.run?.includes("rollback_billing_inflow_repay.sql"));
     expect(billing).toBeGreaterThan(-1);
-    expect(rollback).toBeGreaterThan(billing);
+    const owner = steps.findIndex(step => step.run?.includes("lib/billing/prepaid/owner-wallet.mysql.test.ts"));
+    expect(owner).toBeGreaterThan(billing);
+    expect(steps[owner]).not.toHaveProperty("if");
+    expect(steps[owner].env).toMatchObject({ OWNER_WALLET_MYSQL: "1", BILLING_MYSQL_DATABASE_URL: "${{ env.DATABASE_URL }}" });
+    expect(rollback).toBeGreaterThan(owner);
     const step = steps[rollback];
     expect(step).not.toHaveProperty("if");
     expect(step["continue-on-error"]).not.toBe(true);
     let last = -1;
     for (const command of ["set -euo pipefail", "rollback_billing_settlement_movement.sql", 'test "$count" -gt 0',
-      "rollback refused: movement evidence or read grants exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
-      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$movement"', 'q <"$rollout"',
+      "rollback refused: prepaid evidence exists", "rollback refused: consumer accounts exist", "export HELM_CI_MYSQL_DATABASE=helm_billing_rollback_ci",
+      "npm run db:migrate", "lib/billing/credit/inflow-repay.mysql.test.ts", 'q <"$resolution"', 'q <"$windows"', 'q <"$movement"', 'q <"$rollout"',
       "rollback_billing_reconciliation_indexes.sql", "rollback_billing_inflow_repay.sql", "rollback refused: repayment rows exist",
       "npm run db:migrate", "lib/billing/renewals/renewal.mysql.test.ts", 'q <"$movement"', 'test "$count" -gt 0',
-      "rollback refused: renewal pending or applied"]) {
+      "rollback refused: renewal pending or applied", "npm run db:migrate", 'q <"$resolution"', 'q <"$windows"',
+      "settles exactly once into the journal", "rollback refused: movement evidence or read grants exist",
+      "npm run db:migrate", "INSERT INTO PayerAccount", 'if output="$(q <"$resolution" 2>&1)"; then',
+      "rollback refused: consumer accounts exist", 'test "$(q -N -e "$prepaid_state")" = "$before"']) {
       const index = step.run!.indexOf(command, last + 1);
       expect(index, command).toBeGreaterThan(last);
       last = index;
     }
+  });
+
+  it("accepts both isolated CI targets for each suite used after switching to the rollback database", () => {
+    for (const file of ["credit/inflow-repay", "renewals/renewal", "reservations/reservations"]) {
+      const suite = readFileSync(new URL(`../lib/billing/${file}.mysql.test.ts`, import.meta.url), "utf8");
+      expect(suite, file).toContain('!["/helm_caio_p1d_ci", "/helm_billing_rollback_ci"].includes(parsed.pathname)');
+    }
+  });
+
+  it("refuses resolution rollback for an unused consumer before removing tables or migration history", () => {
+    const sql = readFileSync(new URL("../prisma/rollback/20261229_rollback_billing_prepaid_resolution.sql", import.meta.url), "utf8");
+    const checks = sql.split(/DROP TABLE|DELETE FROM _prisma_migrations/i, 1)[0];
+    expect(checks).toMatch(/later billing migration[\s\S]*prepaid evidence exists[\s\S]*IF EXISTS \(SELECT 1 FROM PayerAccount WHERE kind = 'consumer'\) THEN\s+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rollback refused: consumer accounts exist'/);
   });
 
   it("executes the workflow checks against missing, skipped, failed and wrong-revision results", () => {

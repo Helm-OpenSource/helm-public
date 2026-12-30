@@ -284,6 +284,10 @@ No identity is installed by the migration. Existing shadow and ordinary member r
 | Separate trusted movement reader | BillingMovementReadGrant | SELECT (id, userId, workspaceId, operationRef, payerAccountId, validFrom, validUntil, revokedAt) |
 | Grant controller | BillingMovementReadGrant | INSERT (id, userId, workspaceId, operationRef, payerAccountId, approvalRef, validFrom, validUntil), SELECT (id, revokedAt), UPDATE (revokedAt) |
 
+Before deploying the payer-kind check, add SELECT on `PayerAccount(kind)` to the settlement writer.
+The generic settlement path refuses consumer windows, including manual resolution.
+升级前给结算写端补充付款方类型列的读取权限。通用结算和人工处置均拒绝个人分段预占。
+
 The settlement writer already needs SELECT on `FundsAccountProjection(payerAccountId, account, balanceFen)` and
 `CreditFacility(payerAccountId, usedFen)`. No readback of the new table. The movement reader also needs these SELECTs,
 without wallet, facility, grant-management or outbox access:

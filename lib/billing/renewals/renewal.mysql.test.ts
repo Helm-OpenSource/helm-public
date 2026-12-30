@@ -263,6 +263,21 @@ describe.skipIf(!url)("platform grant renewal on isolated MySQL", () => {
       idempotencyKey: "resolve:" + input.operationRef };
   }
 
+  it("carries 40 settled and 30 unknown across a price change without refreshing a 100 fen cap", async () => {
+    const { request, hold } = await setup(cut, "100");
+    const old = await at(previous(cut)), current = await at(cut);
+    const paid = await admit(old, hold("first-paid", 40));
+    expect(await settle(old, service, { ...paid, quantityUsed: "40" })).toMatchObject({ ok: true, chargeFen: "40" });
+    const pending = await admit(old, hold("first-unknown", 30));
+    expect(await markUnknown(old, service, pending)).toMatchObject({ ok: true });
+    expect(await reserve(old, service, hold("first-over", 35))).toEqual(over);
+    const successor = await renew(request);
+    expect(await reserve(current, service, hold("second-over", 18, successor.grantId, prices[1]))).toEqual(over);
+    expect(await reserve(current, service, hold("second-exact", 15, successor.grantId, prices[1]))).toMatchObject({ ok: true, capFen: "30" });
+    expect(await runRenewalCommand(current, verifyHold(request, "first-unknown"), () => Buffer.alloc(0)))
+      .toMatchObject({ ok: true, reservation: { ...prices[0], state: "unknown" } });
+  });
+
   it("includes 8000 settled + 1950 unknown against the same monthly 10000, releases once and rechecks 80", async () => {
     const { request, hold } = await setup();
     const old = await at(start), now = await at(cut);
