@@ -3,7 +3,7 @@ import { isSessionProviderAllowed } from "@/lib/auth/email-entry-policy";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { createHash, randomUUID } from "node:crypto";
-import { AccessState, ActorType, MembershipStatus, WorkspaceStatus, Prisma } from "@prisma/client";
+import { AccessState, ActorType, MembershipStatus, WorkspaceRole, WorkspaceStatus, Prisma } from "@prisma/client";
 import { AUTH_SESSION_PROVIDER_TYPES, type AuthSessionProviderType } from "@/lib/auth/provider-seam";
 import {
   hasAuthSessionMissingSourcePage,
@@ -30,7 +30,8 @@ import {
   mayUseExternalSurface,
   type ExternalMemberScope,
 } from "@/lib/auth/external-member-scope";
-import { isWriteConflictError } from "@/lib/db/conflict-aware-write";
+import { mayManageMember } from "@/lib/auth/member-authority";
+import { isWriteConflictError, runWithWriteConflictRetry } from "@/lib/db/conflict-aware-write";
 import { ensureWorkspaceCommercialFoundation, syncWorkspaceAccessState } from "@/lib/billing/foundation";
 import { db } from "@/lib/db";
 import { safeParseJson } from "@/lib/utils";
@@ -423,6 +424,10 @@ async function revokeAuthSession(input: {
     select: { id: true },
   });
 
+  await auditSessionRevoked(input);
+}
+
+async function auditSessionRevoked(input: Parameters<typeof revokeAuthSession>[0]) {
   if (!input.workspaceId) {
     return;
   }
@@ -1368,6 +1373,37 @@ export async function rotateCurrentAuthSession(input?: {
   return { ok: true as const, sessionId: rotatedSession.id };
 }
 
+/**
+ * Ends sessions of the workspace's members who are not above the caller. Both roles, including the role of a member who
+ * is inactive, are read by the transaction that writes, so a concurrent role change is waited for and followed.
+ * A session whose user has no member record here has no role to compare, and is left to owners.
+ */
+async function revokeMemberSessions(input: {
+  sessions: { id: string; userId: string }[];
+  workspaceId: string;
+  actorUserId: string;
+}) {
+  const { workspaceId, actorUserId } = input;
+  return runWithWriteConflictRetry(() => db.$transaction(async tx => {
+    const members = await tx.membership.findMany({
+      where: { workspaceId, userId: { in: [...new Set([actorUserId, ...input.sessions.map(session => session.userId)])] } },
+      select: { userId: true, role: true, status: true, accessScope: true },
+    });
+    const byUser = new Map(members.map(member => [member.userId, member]));
+    const me = byUser.get(actorUserId);
+    const allowed = input.sessions.filter(({ userId }) =>
+      mayManageMember(me, byUser.get(userId) ?? { userId, role: WorkspaceRole.OWNER }));
+    const live = await tx.authSession.findMany({
+      where: { id: { in: allowed.map(session => session.id) }, activeWorkspaceId: workspaceId, revokedAt: null },
+      select: { id: true },
+    });
+    const revoked = live.map(session => session.id);
+    const now = new Date();
+    await tx.authSession.updateMany({ where: { id: { in: revoked } }, data: { revokedAt: now, lastSeenAt: now } });
+    return { managesMembers: mayManageMember(me, null), revoked, aboveRoleCount: input.sessions.length - allowed.length };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, maxWait: 5000, timeout: 15000 }));
+}
+
 export async function revokeWorkspaceAuthSessionById(input: {
   sessionId: string;
   workspaceId: string;
@@ -1390,13 +1426,16 @@ export async function revokeWorkspaceAuthSessionById(input: {
     return { ok: false as const, reason: "UNAVAILABLE" as const };
   }
 
-  await revokeAuthSession({
-    sessionId: authSession.id,
-    workspaceId: authSession.activeWorkspaceId,
-    userId: input.userId,
-    actor: input.actor,
-    sourcePage: input.sourcePage,
+  const { managesMembers, revoked, aboveRoleCount } = await revokeMemberSessions({
+    sessions: [{ id: authSession.id, userId: authSession.userId }],
+    workspaceId: input.workspaceId,
+    actorUserId: input.userId,
   });
+  if (!managesMembers) return { ok: false as const, reason: "NOT_MANAGER" as const };
+  if (aboveRoleCount) return { ok: false as const, reason: "ABOVE_ROLE" as const };
+  if (!revoked.length) return { ok: false as const, reason: "UNAVAILABLE" as const };
+
+  await auditSessionRevoked({ ...input, sessionId: authSession.id });
 
   return { ok: true as const };
 }
@@ -1431,24 +1470,19 @@ export async function revokeWorkspaceAuthSessionsByScope(input: {
   const previewEligibleSessionCount = revocableSessions.length;
 
   if (previewEligibleSessionCount === 0) {
-    return { ok: true as const, revokedCount: 0 };
+    return { ok: true as const, revokedCount: 0, skippedCount: 0 };
   }
 
-  let revokedCount = 0;
+  const { managesMembers, revoked, aboveRoleCount } = await revokeMemberSessions({
+    sessions: revocableSessions.filter(isSessionUsable),
+    workspaceId: input.workspaceId,
+    actorUserId: input.userId,
+  });
+  if (!managesMembers) return { ok: false as const, reason: "NOT_MANAGER" as const };
+  const revokedCount = revoked.length;
 
-  for (const authSession of revocableSessions) {
-    if (!isSessionUsable(authSession)) {
-      continue;
-    }
-
-    await revokeAuthSession({
-      sessionId: authSession.id,
-      workspaceId: authSession.activeWorkspaceId,
-      userId: input.userId,
-      actor: input.actor,
-      sourcePage: input.sourcePage,
-    });
-    revokedCount += 1;
+  for (const sessionId of revoked) {
+    await auditSessionRevoked({ ...input, sessionId });
   }
 
   if (revokedCount > 0) {
@@ -1466,6 +1500,7 @@ export async function revokeWorkspaceAuthSessionsByScope(input: {
         previewEligibleSessionCount,
         revokedCount,
         lastExecutionShortfallCount: previewEligibleSessionCount - revokedCount,
+        skippedAboveRoleCount: aboveRoleCount,
         currentSessionProtected,
         sourcePage: input.sourcePage ?? null,
       },
@@ -1473,7 +1508,7 @@ export async function revokeWorkspaceAuthSessionsByScope(input: {
     });
   }
 
-  return { ok: true as const, revokedCount };
+  return { ok: true as const, revokedCount, skippedCount: aboveRoleCount };
 }
 
 async function databaseClock(client: Prisma.TransactionClient) {

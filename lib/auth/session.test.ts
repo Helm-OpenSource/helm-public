@@ -31,6 +31,7 @@ const {
     },
     membership: {
       findUnique: vi.fn(),
+      findMany: vi.fn(),
       update: vi.fn(),
       updateMany: vi.fn(),
     },
@@ -163,6 +164,19 @@ function buildAuthSessionRecord(overrides: Record<string, unknown> = {}) {
     },
     ...overrides,
   };
+}
+
+/** The workspace's active sessions: listed first without ids, then read again by id where they are ended. */
+function givenActiveSessions(records: ReturnType<typeof buildAuthSessionRecord>[]) {
+  dbMock.authSession.findMany.mockImplementation(async ({ where }) =>
+    records.filter((record) => !where.id || where.id.in.includes(record.id)));
+}
+
+function endedSessionIds() {
+  return dbMock.authSession.updateMany.mock.calls.flatMap(([{ where, data }]) => {
+    expect(data).toEqual({ revokedAt: expect.any(Date), lastSeenAt: expect.any(Date) });
+    return where.id.in;
+  });
 }
 
 describe("getCurrentWorkspaceSessionOrNull", () => {
@@ -383,6 +397,9 @@ describe("auth session substrate", () => {
     dbMock.$transaction.mockImplementation(async (callback: (client: typeof dbMock) => unknown) => callback(dbMock));
     dbMock.workspace.findUnique.mockResolvedValue({ featureFlagsJson: JSON.stringify({ membershipAutoActivation: true }) });
     dbMock.membership.updateMany.mockResolvedValue({ count: 0 });
+    dbMock.membership.findMany.mockImplementation(async ({ where }) => where.userId.in.map((userId: string) => ({
+      userId, role: WorkspaceRole.OWNER, status: MembershipStatus.ACTIVE, accessScope: null,
+    })));
     dbMock.authSession.updateMany.mockResolvedValue({ count: 0 });
   });
 
@@ -991,7 +1008,7 @@ describe("auth session substrate", () => {
 
   it("revokes another workspace auth session through the org-admin helper", async () => {
     dbMock.authSession.findUnique.mockResolvedValue(buildAuthSessionRecord());
-    dbMock.authSession.update.mockResolvedValue({});
+    givenActiveSessions([buildAuthSessionRecord()]);
 
     const result = await revokeWorkspaceAuthSessionById({
       sessionId: "auth-session-1",
@@ -1002,11 +1019,7 @@ describe("auth session substrate", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "auth-session-1" },
-      }),
-    );
+    expect(endedSessionIds()).toEqual(["auth-session-1"]);
     expect(writeAuditLogMock).toHaveBeenCalledWith(
       expect.objectContaining({
         actionType: "AUTH_SESSION_REVOKED",
@@ -1016,13 +1029,12 @@ describe("auth session substrate", () => {
   });
 
   it("revokes only stale active sessions for the workspace scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "stale-session-1",
         lastSeenAt: new Date("2026-03-20T00:00:00Z"),
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.STALE_ACTIVE,
@@ -1033,7 +1045,7 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
     expect(dbMock.authSession.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -1041,11 +1053,7 @@ describe("auth session substrate", () => {
         }),
       }),
     );
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "stale-session-1" },
-      }),
-    );
+    expect(endedSessionIds()).toEqual(["stale-session-1"]);
     expect(writeAuditLogMock).toHaveBeenCalledWith(
       expect.objectContaining({
         actionType: AUTH_SESSION_SCOPE_REVOKED_AUDIT_ACTION,
@@ -1062,7 +1070,7 @@ describe("auth session substrate", () => {
   });
 
   it("protects the current session when it matches the revoke scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "current-session",
         lastSeenAt: new Date("2026-03-18T00:00:00Z"),
@@ -1072,7 +1080,6 @@ describe("auth session substrate", () => {
         lastSeenAt: new Date("2026-03-20T00:00:00Z"),
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.STALE_ACTIVE,
@@ -1083,13 +1090,8 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(1);
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "stale-session-2" },
-      }),
-    );
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual(["stale-session-2"]);
     expect(writeAuditLogMock).toHaveBeenCalledWith(
       expect.objectContaining({
         payload: expect.objectContaining({
@@ -1104,13 +1106,12 @@ describe("auth session substrate", () => {
   });
 
   it("revokes only legacy-provider sessions for the legacy scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "legacy-session-1",
         providerType: null,
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.LEGACY_PROVIDER,
@@ -1120,7 +1121,7 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
     expect(dbMock.authSession.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -1128,15 +1129,11 @@ describe("auth session substrate", () => {
         }),
       }),
     );
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "legacy-session-1" },
-      }),
-    );
+    expect(endedSessionIds()).toEqual(["legacy-session-1"]);
   });
 
   it("revokes other active sessions without adding stale or legacy-only filters", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "other-session-1",
       }),
@@ -1144,7 +1141,6 @@ describe("auth session substrate", () => {
         id: "other-session-2",
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.OTHER_ACTIVE,
@@ -1155,7 +1151,7 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 2 });
+    expect(result).toEqual({ ok: true, revokedCount: 2, skippedCount: 0 });
     expect(dbMock.authSession.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -1163,10 +1159,10 @@ describe("auth session substrate", () => {
         }),
       }),
     );
-    const where = dbMock.authSession.findMany.mock.calls.at(-1)?.[0]?.where;
+    const where = dbMock.authSession.findMany.mock.calls[0]?.[0]?.where;
     expect(where).not.toHaveProperty("providerType");
     expect(where).not.toHaveProperty("lastSeenAt");
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(2);
+    expect(endedSessionIds()).toEqual(["other-session-1", "other-session-2"]);
   });
 
   it("builds live revoke preview and current-session review scopes from active sessions", () => {
@@ -1456,7 +1452,7 @@ describe("auth session substrate", () => {
   });
 
   it("revokes only sessions missing source-page data for the anomaly scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "missing-source",
         sourcePage: null,
@@ -1466,7 +1462,6 @@ describe("auth session substrate", () => {
         sourcePage: "/login",
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.MISSING_SOURCE_PAGE,
@@ -1476,17 +1471,12 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(1);
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "missing-source" },
-      }),
-    );
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual(["missing-source"]);
   });
 
   it("revokes only sessions missing workspace-switch markers for the anomaly scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "missing-switch-marker",
         activeWorkspaceId: "workspace-1",
@@ -1503,7 +1493,6 @@ describe("auth session substrate", () => {
         lastWorkspaceSwitchAt: null,
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.MISSING_WORKSPACE_SWITCH_MARKER,
@@ -1513,17 +1502,12 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(1);
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "missing-switch-marker" },
-      }),
-    );
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual(["missing-switch-marker"]);
   });
 
   it("revokes only provider/source mismatch sessions for the anomaly scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "portal-valid",
         providerType: AUTH_SESSION_PROVIDER_TYPES.PARTICIPANT_PORTAL,
@@ -1535,7 +1519,6 @@ describe("auth session substrate", () => {
         sourcePage: "/login",
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.PROVIDER_SOURCE_MISMATCH,
@@ -1545,17 +1528,12 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(1);
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "portal-mismatch" },
-      }),
-    );
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual(["portal-mismatch"]);
   });
 
   it("revokes only sessions whose active workspace lacks a live membership", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([
+    givenActiveSessions([
       buildAuthSessionRecord({
         id: "workspace-membership-ok",
         activeWorkspaceId: "workspace-1",
@@ -1577,7 +1555,6 @@ describe("auth session substrate", () => {
         },
       }),
     ]);
-    dbMock.authSession.update.mockResolvedValue({});
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.WORKSPACE_MEMBERSHIP_MISMATCH,
@@ -1587,17 +1564,12 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 1 });
-    expect(dbMock.authSession.update).toHaveBeenCalledTimes(1);
-    expect(dbMock.authSession.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { id: "workspace-membership-mismatch" },
-      }),
-    );
+    expect(result).toEqual({ ok: true, revokedCount: 1, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual(["workspace-membership-mismatch"]);
   });
 
   it("returns zero when no sessions match the revoke scope", async () => {
-    dbMock.authSession.findMany.mockResolvedValue([]);
+    givenActiveSessions([]);
 
     const result = await revokeWorkspaceAuthSessionsByScope({
       scope: AUTH_SESSION_REVOKE_SCOPES.STALE_ACTIVE,
@@ -1607,8 +1579,8 @@ describe("auth session substrate", () => {
       sourcePage: "/settings",
     });
 
-    expect(result).toEqual({ ok: true, revokedCount: 0 });
-    expect(dbMock.authSession.update).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: true, revokedCount: 0, skippedCount: 0 });
+    expect(endedSessionIds()).toEqual([]);
     expect(writeAuditLogMock).not.toHaveBeenCalled();
   });
 });

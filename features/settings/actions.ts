@@ -114,7 +114,7 @@ import {
 } from "@/lib/auth/membership-lifecycle";
 import { findFirstMembershipWithExistingUser } from "@/lib/auth/membership-with-user";
 import { notifySeatDevicesRevoked } from "@/lib/seat-device/revocation-observer";
-import { changeMember, requireManageableMember, requireMemberChange } from "./member-change";
+import { changeMember, memberChangeFailure, requireManageableMember, requireMemberChange } from "./member-change";
 import { changeStatusInTx, transferOwnerInTx } from "./member-transitions";
 import { buildMemberDefinitionDraft, type MemberDefinitionDraft } from "@/lib/definitions/member-definition";
 import {
@@ -1762,6 +1762,12 @@ export async function switchOrganizationAction(input: z.infer<typeof switchWorks
   return { ok: true };
 }
 
+const rethrowUnlessKnown = (english: boolean) => (error: unknown) => {
+  const failure = memberChangeFailure(error, english);
+  if (failure) return failure;
+  throw error;
+};
+
 export async function revokeOrganizationAuthSessionAction(
   input: z.infer<typeof authSessionRevokeSchema>,
 ) {
@@ -1795,9 +1801,19 @@ export async function revokeOrganizationAuthSessionAction(
     userId: user.id,
     actor: user.name,
     sourcePage: "/settings",
-  });
+  }).catch(rethrowUnlessKnown(english));
 
   if (!result.ok) {
+    if ("error" in result) return result;
+    if (result.reason === "NOT_MANAGER") return { ok: false, error: getMembershipManagementDeniedMessage(english) };
+    if (result.reason === "ABOVE_ROLE") {
+      return {
+        ok: false,
+        error: english
+          ? "You cannot end the session of a member above your own role. Ask an organization owner."
+          : "不能撤销级别高于自己的成员的会话，请联系组织负责人处理。",
+      };
+    }
     return {
       ok: false,
       error:
@@ -1843,7 +1859,8 @@ export async function revokeOrganizationAuthSessionsByScopeAction(
     actor: user.name,
     currentSessionId,
     sourcePage: "/settings",
-  });
+  }).catch(rethrowUnlessKnown(english));
+  if (!result.ok) return "error" in result ? result : { ok: false, error: getMembershipManagementDeniedMessage(english) };
 
   revalidatePath("/settings");
   revalidatePath("/dashboard");
@@ -1851,6 +1868,7 @@ export async function revokeOrganizationAuthSessionsByScopeAction(
   return {
     ok: true,
     revokedCount: result.revokedCount,
+    skippedCount: result.skippedCount,
   };
 }
 

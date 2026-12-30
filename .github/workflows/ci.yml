@@ -1121,7 +1121,7 @@ jobs:
           : "${CAIO_ACCESS_GATEWAY_DATABASE_URL:?Isolated MySQL database URL is required}"
           test "$DATABASE_URL" = "$CAIO_ACCESS_GATEWAY_DATABASE_URL"
           export SEAT_DEVICE_DATABASE_URL="$CAIO_ACCESS_GATEWAY_DATABASE_URL"
-          npx --no-install vitest run --config vitest.public.config.ts features/settings/member-rank.mysql.test.ts
+          npx --no-install vitest run --config vitest.public.config.ts --fileParallelism=false features/settings/member-rank.mysql.test.ts features/settings/account-guards.mysql.test.ts features/settings/platform-accounts.mysql.test.ts
 
       - name: Verify read routes return people by ID and name only against MySQL
         run: npm run test:api-user-fields:mysql

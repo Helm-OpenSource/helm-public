@@ -24,6 +24,7 @@ import "server-only";
 
 import { MembershipStatus, Prisma, WorkspaceRole, WorkspaceStatus } from "@prisma/client";
 import { externalScopeOf } from "@/lib/auth/external-member-scope";
+import { mayManageMember } from "@/lib/auth/member-authority";
 import { db } from "@/lib/db";
 import {
   SEAT_DEVICE_ACCESS_TOKEN_PATTERN,
@@ -194,6 +195,16 @@ export async function revokeSeatDeviceByMember(input: {
   const outcome = await retried(() => db.$transaction(async (tx) => {
     const row = await tx.seatDeviceAuthorization.findUnique({ where: { id: input.deviceId } });
     if (!row || row.userId !== peek.userId || row.workspaceId !== peek.workspaceId) throw new SeatDeviceAuthError("forbidden");
+    // Roles are judged as this transaction reads them, and stay locked until it commits. A member who left keeps the
+    // role on record; one without a record has no role to compare, and is left to owners.
+    if (!own) {
+      const [me, target] = await Promise.all([member.userId, peek.userId!].map((userId) => tx.membership.findUnique({
+        where: { workspaceId_userId: { workspaceId: member.workspace.id, userId } },
+        select: { userId: true, role: true, status: true, accessScope: true },
+      })));
+      if (!me || !REVOKERS_OF_OTHERS.includes(me.role) ||
+          !mayManageMember(me, target ?? { userId: peek.userId!, role: WorkspaceRole.OWNER })) throw new SeatDeviceAuthError("forbidden");
+    }
     if (!REVOCABLE_STATUSES.includes(row.status)) return { revoked: false, notice: null };
     const notice = await revokeDeviceRowInTx(tx, row, own ? "self" : "admin", now, { revokedBySelf: own }, {
       userId: member.userId,
