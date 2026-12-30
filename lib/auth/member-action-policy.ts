@@ -25,7 +25,7 @@ export function allowsMemberAction(
 ) {
   if (!isMemberWriteScope(scope) || member?.status !== "ACTIVE" || member.accessScope !== null ||
       !canManageWorkspaceMembers(member.role)) return false;
-  if (scope === memberWriteScopes["members.transfer-ownership"]) return member.role === "ADMIN";
+  if (scope === memberWriteScopes["members.transfer-ownership"]) return member.role === "OWNER";
   if (scope === memberWriteScopes["members.reset-password"] || scope === memberWriteScopes["members.issue-activation"]) {
     return member.role === "ADMIN" || member.role === "OWNER";
   }

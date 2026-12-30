@@ -1222,7 +1222,11 @@ export async function createSession(input: {
   // A password reset and an in-flight password login must serialize on User.
   // If reset won, the password that was verified before this transaction is stale.
   // Only a password login stamps the session, with the generation read beside the hash it was checked against.
-  const authSession = input.expectedPasswordHash === undefined ? await create(db) : await db.$transaction(async tx => {
+  const authSession = await db.$transaction(async tx => {
+    if (await tx.accountHold.findFirst({ where: {userId:input.userId,held:true},select:{userId:true} })) {
+      throw new Error("Account unavailable");
+    }
+    if (input.expectedPasswordHash === undefined) return create(tx);
     const current = await tx.user.findUnique({ where: { id: input.userId }, select: { passwordHash: true, passwordSetAt: true } });
     if (!current || current.passwordHash !== input.expectedPasswordHash) throw new Error("Credential changed; sign in again");
     // The stamp is judged later against the database clock, so it is written on that clock too.

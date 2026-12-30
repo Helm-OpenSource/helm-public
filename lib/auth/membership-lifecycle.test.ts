@@ -1,3 +1,4 @@
+import { allowsMemberAction, memberWriteScopes } from "./member-action-policy";
 import { describe, expect, it } from "vitest";
 import { MembershipStatus, WorkspaceRole } from "@prisma/client";
 import {
@@ -69,22 +70,22 @@ describe("validateMembershipStatusTransition", () => {
 });
 
 describe("validateOwnershipTransfer", () => {
-  it("requires the current actor to be an administrator", () => {
+  it("requires the current actor to be the owner", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.OWNER,
+        actorRole: WorkspaceRole.ADMIN,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
         targetStatus: MembershipStatus.ACTIVE,
       }),
-    ).toEqual({ ok: false, code: "ADMIN_REQUIRED" });
+    ).toEqual({ ok: false, code: "OWNER_REQUIRED" });
   });
 
   it("requires an active non-owner target", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.ADMIN,
+        actorRole: WorkspaceRole.OWNER,
         actorUserId: "actor-1",
         targetUserId: "actor-1",
         targetRole: WorkspaceRole.ADMIN,
@@ -94,7 +95,7 @@ describe("validateOwnershipTransfer", () => {
 
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.ADMIN,
+        actorRole: WorkspaceRole.OWNER,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.OWNER,
@@ -104,7 +105,7 @@ describe("validateOwnershipTransfer", () => {
 
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.ADMIN,
+        actorRole: WorkspaceRole.OWNER,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
@@ -116,7 +117,7 @@ describe("validateOwnershipTransfer", () => {
   it("allows a real ownership transfer target", () => {
     expect(
       validateOwnershipTransfer({
-        actorRole: WorkspaceRole.ADMIN,
+        actorRole: WorkspaceRole.OWNER,
         actorUserId: "actor-1",
         targetUserId: "target-1",
         targetRole: WorkspaceRole.ADMIN,
@@ -168,4 +169,11 @@ describe("validateMembershipRoleTransition", () => {
       }),
     ).toEqual({ ok: true });
   });
+});
+
+it("restricts ownership transfers across member write channels", () => {
+  const scope = memberWriteScopes["members.transfer-ownership"];
+  const member = {status:"ACTIVE", accessScope:null} as const;
+  expect(allowsMemberAction({...member,role:"ADMIN"},scope)).toBe(false);
+  expect(allowsMemberAction({...member,role:"OWNER"},scope)).toBe(true);
 });

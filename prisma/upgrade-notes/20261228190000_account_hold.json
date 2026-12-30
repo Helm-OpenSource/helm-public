@@ -1,0 +1,26 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261228190000_account_hold",
+  "summary": {
+    "zh": "新建 AccountHold 表，记录平台停用状态和恢复所需的成员快照。",
+    "en": "Store account holds and membership snapshots for restoration in AccountHold."
+  },
+  "ddl": [
+    { "table": "AccountHold", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "forward-only",
+    "reason": {
+      "zh": "保留成员快照。存在停用记录时回退旧版会丢失登录限制。",
+      "en": "Preserve the snapshots. Older versions ignore active holds."
+    }
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "切换前核对 AccountHold 主键、删除状态索引和运行账号的读写权限，验证停用账号无法登录。",
+      "en": "Before switching traffic, verify the AccountHold primary key, deletion index and runtime grants. Confirm suspended accounts cannot sign in."
+    }
+  ]
+}

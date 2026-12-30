@@ -50,6 +50,7 @@ async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor
   const email = normalizedEmail ?? buildPhonePlaceholderEmail(normalizedPhone!);
   const existing = await tx.user.findUnique({ where: normalizedEmail ? { email } : { phone:normalizedPhone! },
     select:{ id:true, updatedAt:true } });
+  if (existing) ensure(!await tx.accountHold.findFirst({where:{held:true,userId:existing.id}}));
   if (existing) ensure(!await tx.membership.findUnique({
     where:{ workspaceId_userId:{workspaceId:workspace.id,userId:existing.id} },select:{id:true},
   }));
@@ -84,7 +85,7 @@ async function invitation(tx: Tx, workspace: Workspace, actor: ConfirmationActor
 
 export async function currentMember(tx: Tx, workspaceId: string, memberRef: string) {
   const ids = await tx.$queryRaw<{id:string}[]>`SELECT m.id FROM Membership m WHERE m.workspaceId=${workspaceId}
-    AND m.accessScope IS NULL AND ${directoryRefSql}=${memberRef} FOR UPDATE`;
+    AND m.accessScope IS NULL AND NOT EXISTS (SELECT 1 FROM AccountHold h WHERE h.userId=m.userId AND h.held=1) AND ${directoryRefSql}=${memberRef} FOR UPDATE`;
   ensure(ids.length === 1);
   return tx.membership.findUniqueOrThrow({where:{id:ids[0].id},include:{user:{select:{id:true, name:true,email:true,phone:true,updatedAt:true}}}});
 }

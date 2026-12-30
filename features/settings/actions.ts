@@ -1128,57 +1128,63 @@ export async function addOrganizationMemberAction(input: z.infer<typeof membersh
       },
     }));
 
-  if (normalizedPhone && !memberUser.phone) {
-    await db.user.update({
-      where: { id: memberUser.id },
-      data: { phone: normalizedPhone },
+  const saved = await db.$transaction(async tx => {
+    if (await tx.accountHold.findFirst({where:{held:true,userId: memberUser.id}})) return null;
+    if (normalizedPhone && !memberUser.phone) {
+      await tx.user.update({
+        where: { id: memberUser.id },
+        data: { phone: normalizedPhone },
+      });
+    }
+
+    const existingMembership = await tx.membership.findUnique({
+      where: {
+        workspaceId_userId: {
+          workspaceId: workspace.id,
+          userId: memberUser.id,
+        },
+      },
+      select: {
+        status: true,
+        joinedAt: true,
+      },
     });
-  }
 
-  const existingMembership = await db.membership.findUnique({
-    where: {
-      workspaceId_userId: {
+    const membershipStatus =
+      existingMembership?.status === MembershipStatus.ACTIVE
+        ? MembershipStatus.ACTIVE
+        : MembershipStatus.INVITED;
+
+    const savedMembership = await tx.membership.upsert({
+      where: {
+        workspaceId_userId: {
+          workspaceId: workspace.id,
+          userId: memberUser.id,
+        },
+      },
+      update: {
+        role: parsed.data.role,
+        status: membershipStatus,
+        title: parsed.data.title ?? undefined,
+        persona: parsed.data.title ?? localizedRolePreset.label,
+        rolePresetKey: resolvedRolePresetKey,
+        definitionDraftJson: JSON.stringify(memberDefinitionDraft),
+      },
+      create: {
         workspaceId: workspace.id,
         userId: memberUser.id,
+        role: parsed.data.role,
+        status: membershipStatus,
+        title: parsed.data.title ?? undefined,
+        persona: parsed.data.title ?? localizedRolePreset.label,
+        rolePresetKey: resolvedRolePresetKey,
+        definitionDraftJson: JSON.stringify(memberDefinitionDraft),
       },
-    },
-    select: {
-      status: true,
-      joinedAt: true,
-    },
-  });
-
-  const membershipStatus =
-    existingMembership?.status === MembershipStatus.ACTIVE
-      ? MembershipStatus.ACTIVE
-      : MembershipStatus.INVITED;
-
-  const savedMembership = await db.membership.upsert({
-    where: {
-      workspaceId_userId: {
-        workspaceId: workspace.id,
-        userId: memberUser.id,
-      },
-    },
-    update: {
-      role: parsed.data.role,
-      status: membershipStatus,
-      title: parsed.data.title ?? undefined,
-      persona: parsed.data.title ?? localizedRolePreset.label,
-      rolePresetKey: resolvedRolePresetKey,
-      definitionDraftJson: JSON.stringify(memberDefinitionDraft),
-    },
-    create: {
-      workspaceId: workspace.id,
-      userId: memberUser.id,
-      role: parsed.data.role,
-      status: membershipStatus,
-      title: parsed.data.title ?? undefined,
-      persona: parsed.data.title ?? localizedRolePreset.label,
-      rolePresetKey: resolvedRolePresetKey,
-      definitionDraftJson: JSON.stringify(memberDefinitionDraft),
-    },
-  });
+    });
+    return { savedMembership, existingMembership, membershipStatus };
+  }, {isolationLevel:"Serializable"});
+  if (!saved) return {ok:false, error:english ? "Account unavailable" : "该账号当前不可用"};
+  const { savedMembership, existingMembership, membershipStatus } = saved;
 
   await writeAuditLog({
     workspaceId: workspace.id,
@@ -1338,6 +1344,7 @@ export async function updateOrganizationMembershipLifecycleAction(
 
   const targetMembership = await findFirstMembershipWithExistingUser({
     where: {
+      user: { NOT: { accountHold: { is: { held: true } } } },
       id: parsed.data.membershipId,
       workspaceId: workspace.id,
     },
@@ -1373,7 +1380,7 @@ export async function updateOrganizationMembershipLifecycleAction(
   }
 
   const { updated: updatedMembership, revokedDevices } = await db.$transaction(tx =>
-    changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus));
+    changeStatusInTx(tx, workspace, user, targetMembership, parsed.data.nextStatus), {isolationLevel:"Serializable"});
   notifySeatDevicesRevoked(revokedDevices);
 
   await writeAuditLog({
@@ -1422,6 +1429,7 @@ export async function updateOrganizationMembershipRoleAction(input: z.infer<type
 
   const targetMembership = await findFirstMembershipWithExistingUser({
     where: {
+      user: { NOT: { accountHold: { is: { held: true } } } },
       id: parsed.data.membershipId,
       workspaceId: workspace.id,
     },
@@ -1514,6 +1522,7 @@ export async function updateOrganizationMemberGoalProfileAction(
 
   const targetMembership = await findFirstMembershipWithExistingUser({
     where: {
+      user: { NOT: { accountHold: { is: { held: true } } } },
       id: parsed.data.membershipId,
       workspaceId: workspace.id,
     },
@@ -1596,6 +1605,7 @@ export async function updateMemberGroupTagAction(
 
   const targetMembership = await findFirstMembershipWithExistingUser({
     where: {
+      user: { NOT: { accountHold: { is: { held: true } } } },
       id: parsed.data.membershipId,
       workspaceId: workspace.id,
     },
