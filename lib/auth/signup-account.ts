@@ -53,20 +53,20 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
       return { status: "account_exists" as const };
     }
 
-    const data = {
+    const profile = {
       name: enrollment.name,
       phone: enrollment.phone,
       ...(title ? { title } : {}),
       emailVerifiedAt: now,
       phoneVerifiedAt: now,
-      passwordHash: enrollment.passwordHash,
-      passwordSetAt: now,
       lastLoginAt: now,
     };
     if (!existing) {
       return {
         status: "saved" as const,
-        user: await tx.user.create({ data: { email: enrollment.email, ...data } }),
+        user: await tx.user.create({
+          data: { email: enrollment.email, ...profile, passwordHash: enrollment.passwordHash, passwordSetAt: now },
+        }),
         previous: {
           name: enrollment.name, title: null, phone: null,
           emailVerifiedAt: null, phoneVerifiedAt: null, lastLoginAt: null,
@@ -74,7 +74,10 @@ function writeSignupAccount(enrollment: VerifiedEnrollment, title: string | null
       };
     }
 
-    const user = await tx.user.update({ where: { id: existing.id }, data });
+    const user = await tx.user.update({
+      where: { id: existing.id },
+      data: { ...profile, passwordHash: enrollment.passwordHash, passwordSetAt: now },
+    });
     // Same follow-up as the other first-password flows.
     await tx.memberActivationToken.updateMany({
       where: { userId: user.id, consumedAt: null, revokedAt: null },
