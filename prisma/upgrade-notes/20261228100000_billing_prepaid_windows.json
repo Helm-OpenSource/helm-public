@@ -1,0 +1,23 @@
+{
+  "schema": "helm.upgrade-note/v1",
+  "migration": "20261228100000_billing_prepaid_windows",
+  "summary": {
+    "zh": "新增只追加的分段预占尝试表。无存量回填，个人资金入口保持关闭。",
+    "en": "Add immutable prepaid window decisions. No backfill. Consumer funding remains disabled."
+  },
+  "ddl": [
+    { "table": "BillingPrepaidWindow", "existingTable": false, "algorithm": "CREATE", "lock": "NONE", "rebuild": false }
+  ],
+  "rollback": {
+    "kind": "sql",
+    "path": "prisma/rollback/20261228_rollback_billing_prepaid_windows.sql"
+  },
+  "order": "migrate-before-code",
+  "env": [],
+  "verification": [
+    {
+      "zh": "核对两个保留触发器以及查询和追加权限。验证并发、拒绝重放和缺失回执。存在个人账户或尝试时保留数据并向前修复。",
+      "en": "Verify both retention triggers, SELECT and INSERT access, races, refusal replay and missing receipts. Fix forward once an account or attempt exists."
+    }
+  ]
+}

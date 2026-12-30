@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { grantPlatformFinanceRole, revokePlatformFinanceRole } from "../bank-receipts/bank-receipts";
 import { changeCreditFacility, proposeCreditFacility } from "../credit/credit-facilities";
 import { changeSpendGrant, createSpendGrant, createSpendGrantInTransaction, publishPriceVersion,
   publishPriceVersionInTransaction } from "../grants/price-grants";
-import { revokeBinding } from "../payer/payer-accounts";
+import { bindScope, createPayerAccount, revokeBinding } from "../payer/payer-accounts";
 import { readApprovedBillingPrice } from "./approved-price";
 import { parseOperationList, parsePlatformBatchArgs, runPlatformBatch, type PlatformBatchArgs, type PlatformOperationList } from "./platform-batch";
 import { draftPlatformOperation, normalizePlatformOperation, reviewPlatformOperation, type PlatformOperationRequest } from "./platform-operations";
@@ -40,9 +40,10 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
   const ruling = `owner-ruling:synthetic-${run}`;
   let a: PrismaClient, b: PrismaClient, reserved: string;
   let seq = 0;
-  const workspace = async () => {
+  const workspace = async (personalOwner: string | null = null) => {
     const ws = id(`ws${(seq += 1)}`);
-    await a.$executeRaw`INSERT INTO Workspace (id,name,slug,updatedAt) VALUES (${ws},'Synthetic customer',${ws},NOW(3))`;
+    await a.$executeRaw`INSERT INTO Workspace (id,name,slug,personalOwnerUserId,updatedAt)
+      VALUES (${ws},'Synthetic customer',${ws},${personalOwner},NOW(3))`;
     await a.$executeRaw`INSERT INTO Membership (id,workspaceId,userId,role,status,updatedAt) VALUES (${`m-${ws}`},${ws},${owner},'OWNER','ACTIVE',NOW(3))`;
     return ws;
   };
@@ -85,6 +86,29 @@ describe.skipIf(!url)("platform billing operations against MySQL", () => {
   };
   const modeOfPayer = async (id: string) => (await a.payerAccount.findUniqueOrThrow({ where: { id } })).billingMode;
   const onboarded = async () => { const ws = await workspace(); await draft(onboard(ws)); await review(onboard(ws)); return ws; };
+
+  it("preserves registered ownership when the wallet is disabled or missing its key", async () => {
+    const personal = await workspace(owner);
+    const request = onboard(personal);
+    await draft(request);
+    try {
+      vi.stubEnv("HELM_FINANCIAL_ACTIONS_ENABLED", "true");
+      for (const enabled of ["false", "true"]) {
+        vi.stubEnv("HELM_PERSONAL_WALLET_ENABLED", enabled);
+        vi.stubEnv("HELM_PERSONAL_WALLET_TARGET_KEY", enabled === "true" ? undefined : "a".repeat(64));
+        const company = await payerOf(await onboarded());
+        await expect(createPayerAccount(a, { actorUserId: owner, workspaceId: personal, kind: "enterprise_contract",
+          contractSubjectRef: "synthetic" })).rejects.toThrow("payer_binding_forbidden");
+        await expect(bindScope(a, { actorUserId: owner, payerAccountId: company.id, expectedPayerVersion: company.version,
+          scopeKind: "workspace", scopeRef: personal, evidenceRef: "binding:synthetic" })).rejects.toThrow("payer_binding_forbidden");
+        await expect(review(request)).rejects.toThrow("workspace_unavailable");
+        expect(await a.payerAccount.count({ where: { governingWorkspaceId: personal } })).toBe(0);
+        expect(await a.payerScopeBinding.count({ where: { scopeRef: personal } })).toBe(0);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("onboards a workspace payer without the customer OWNER, maker and checker distinct, replaying both steps", async () => {
     const ws = await workspace();

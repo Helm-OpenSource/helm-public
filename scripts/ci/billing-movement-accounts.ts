@@ -11,7 +11,7 @@ const charge = "id,reservationId,payerAccountId,grantId,operationRef,idempotency
 const transaction = "id,payerAccountId,kind,operationKey,contentHash,reversalOfId,currency,evidenceRef,createdBy,createdAt";
 const writerGrants = [
   // FOR UPDATE requires a write privilege even though settlement never mutates the payer.
-  "SELECT (id,status,billingMode,currency,governingWorkspaceId), UPDATE (updatedAt) ON PayerAccount",
+  "SELECT (id,kind,status,billingMode,currency,governingWorkspaceId), UPDATE (updatedAt) ON PayerAccount",
   "SELECT (id,unitPriceFenNumerator,unitPriceDenominator,contentHash) ON BillingPriceVersion",
   "SELECT (grantId,billingMode,periodKind,periodKey,settledFen,reservedFen,version), UPDATE (settledFen,reservedFen,version,updatedAt) ON BudgetBucket",
   "SELECT (id,payerAccountId,operationRef,grantId,billingMode,dayKey,monthKey,priceVersionId,priceContentHash,quantity,chargeFen,reservedAt,state,version,unknownKey,unknownEvidenceRef,resolutionKey,releaseReason,resolutionEvidenceRef,createdBy,admission), UPDATE (state,version,resolutionKey,resolutionEvidenceRef,resolvedBy,resolvedAt,updatedAt) ON BillingReservation",

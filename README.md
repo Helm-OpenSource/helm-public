@@ -16,6 +16,7 @@
 通用用量的可选去重与追加更正见 [Scoped usage observations / 工作区用量记录](docs/operations/USAGE_OBSERVATION_IDEMPOTENCY.md)；不自动迁移旧调用，不创建账单、退款或供应商调用。
 计费 V1 付款主体与范围绑定见 [Billing payer accounts / 付款主体](docs/operations/BILLING_PAYER_ACCOUNTS.md)，默认 `billingMode=off`，此时不建充值单、不扣费。充值订单、到账通知和充值页见 [Billing wallet top-up orders / 钱包充值](docs/operations/BILLING_TOPUP_ORDERS.md)：建单目前只支持支付宝，微信支付只有到账通知入口。支付宝建单与到账通知、微信支付到账通知缺省打开，商户配置不全时拒绝且不入账。[内部计费路由](docs/operations/BILLING_INTERNAL_ROUTES.md)默认关闭。本仓不含商户凭据，源码验证不代表真实收款或扣费已开通。
 
+[个人分段预付](lib/billing/prepaid/README.md)含本人钱包、签名充值目标、整项核销、原单查证和差额归属，仅供隔离测试，默认关闭。冻结资金不授予执行权限。
 [消费授权换新](lib/billing/renewals/README.md)支持平台提前双人复核、到点接续和原预占回查。新旧授权共享原有日月预算。所有读端升级并确认后才能批准换新。
 [原单资金变动](docs/operations/BILLING_RESERVATIONS.md#settlement-funds-movement--原单资金变动)提供受权服务端查询。只有新入账且有独立凭证的原单能返回同一事务内的钱包和授信快照。
 
