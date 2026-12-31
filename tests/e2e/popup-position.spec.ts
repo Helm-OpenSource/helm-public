@@ -42,3 +42,30 @@ test("reduced motion also cancels explicit transition delays", async ({ page }) 
   await expect(popup).toHaveCSS("transition-duration", "1s");
   await expect(popup).toHaveCSS("transition-delay", "2s");
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`component text keeps its own contrast in the ${theme} theme`, async ({ page }) => {
+    await page.setContent(`
+      <html data-theme="${theme}">
+        <body>
+          <p id="plain">Body text</p>
+          <div role="tooltip"><span>Series <b>42%</b></span></div>
+          <button><span>Save</span></button>
+          <section><div><p>Status</p></div></section>
+        </body>
+      </html>
+    `);
+    await page.addStyleTag({ content: `
+      [role="tooltip"], button { background: #182945; color: white; }
+      section { color: #146c43; background: white; }
+    ` });
+    await page.addStyleTag({ path: "app/globals.css" });
+    const white = "rgb(255, 255, 255)";
+    await expect(page.getByRole("tooltip").locator("span")).toHaveCSS("color", white);
+    await expect(page.getByRole("button").locator("span")).toHaveCSS("color", white);
+    await expect(page.locator("section p")).toHaveCSS("color", "rgb(20, 108, 67)");
+    await expect(page.locator("#plain")).toHaveCSS(
+      "color", theme === "dark" ? "rgb(228, 228, 231)" : "rgb(15, 15, 15)",
+    );
+  });
+}
