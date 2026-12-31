@@ -177,6 +177,7 @@ html[data-theme="dark"] {
   box-sizing: border-box;
 }
 
+/* Keep the default on body so nested text inherits its component foreground. */
 body {
   font-family: var(--font-plex-sans);
   font-size: var(--text-base);
@@ -203,18 +204,6 @@ h4 { font-size: var(--text-lg); }
 /* 浅色模式下的文字对比度修复 */
 html:not([data-theme="dark"]) {
   /* 确保所有常见文字元素都有足够对比度 */
-  color: var(--foreground);
-}
-
-/*
- * 不要用通配规则覆盖 Tailwind 的 text-* 工具类。规则要求"浅色模式下默认文字深色"，
- * 但不能影响显式声明 text-white / text-white/N（如 demo-shell-panel 这类深底浅字面板）
- * 与 text-[color:...] 任意色值的元素。`[class*="text-"]` 匹配任何 text-* 类，让 Tailwind
- * 自己的工具类按特异性正常生效。
- */
-html:not([data-theme="dark"]) p:not([class*="text-"]),
-html:not([data-theme="dark"]) span:not([class*="text-"]),
-html:not([data-theme="dark"]) div:not([class*="text-"]) {
   color: var(--foreground);
 }
 
@@ -453,13 +442,6 @@ html[data-theme="dark"] h5,
 html[data-theme="dark"] h6 {
   /* 标题使用更亮的颜色，增强层次感 */
   color: #fafafa;
-}
-
-html[data-theme="dark"] p,
-html[data-theme="dark"] span,
-html[data-theme="dark"] div {
-  /* 正文使用舒适的对比度 */
-  color: var(--foreground);
 }
 
 /* 深色模式下的普通链接优化，同样保留显式 text-* 工具类。 */
