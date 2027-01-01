@@ -171,6 +171,7 @@ describe("trial onboarding helpers", () => {
       locale: "zh-CN",
       accessState: AccessState.TRIALING,
       organizationName: "Acme Helm",
+      personalWorkspace: false,
     });
 
     expect(summary.roleLabel).toBe("组织所有者");
@@ -178,7 +179,18 @@ describe("trial onboarding helpers", () => {
     expect(summary.seatSummary).toContain("2 个试用协作席位");
     expect(summary.includedWorkers).toHaveLength(2);
     expect(summary.nextSteps).toHaveLength(3);
+    expect(summary.nextSteps).toContainEqual(expect.objectContaining({ href: "/setup#team-invite" }));
     expect(summary.purchasePath).toContain("智能设置");
+
+    const personal = await buildTrialOnboardingSurfaceData({
+      workspaceId: "workspace-1",
+      role: WorkspaceRole.OWNER,
+      locale: "zh-CN",
+      accessState: AccessState.TRIALING,
+      organizationName: "Personal workspace",
+      personalWorkspace: true,
+    });
+    expect(personal.nextSteps).toEqual(summary.nextSteps.filter(step => step.href !== "/setup#team-invite"));
   });
 
   it("keeps read-only messaging narrow and restore-first instead of crippling the product", async () => {
@@ -214,6 +226,7 @@ describe("trial onboarding helpers", () => {
       locale: "en-US",
       accessState: AccessState.READ_ONLY,
       organizationName: "Acme Helm",
+      personalWorkspace: false,
     });
 
     expect(summary.lifecycleSummary).toContain("read-only");
