@@ -176,14 +176,15 @@ describe("team permissions member goal profile", () => {
     expect(submit.closest("form")?.querySelectorAll('input[type="password"]')).toHaveLength(3);
   });
 
-  it("only explains refusal inside the dialog", async () => {
-    check.mockResolvedValue({ ok: false, reason: "shared" });
+  it.each(["permission", "shared", "outside"])("keeps reset refusal generic with current or legacy responses (%s)", async reason => {
+    check.mockResolvedValue({ ok: false, reason });
     render(<TeamPermissionsCard {...baseProps} canManageMembers />);
     expect(screen.queryByText(/账号关联多个工作区/)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "编辑成员" }));
     await userEvent.click(screen.getByRole("button", { name: "重置密码" }));
     const dialog = await screen.findByRole("dialog");
-    await waitFor(() => expect(within(dialog).getByText(/账号关联多个工作区/)).toBeVisible());
+    await waitFor(() => expect(within(dialog).getByText(/没有管理该成员密码的权限/)).toBeVisible());
+    expect(screen.queryByText(/多个工作区/)).toBeNull();
     expect(dialog.querySelector('input[type="password"]')).toBeNull();
   });
 

@@ -309,7 +309,7 @@ function buildTrialPurchasePath(input: { accessState: AccessState; english: bool
     : "购买和恢复入口都在「智能设置 > 计费总览」。在 生命周期变化前，试用访问会保持完整开放。";
 }
 
-function buildTrialNextSteps(input: { accessState: AccessState; english: boolean }) {
+function buildTrialNextSteps(input: { accessState: AccessState; english: boolean; personalWorkspace: boolean }) {
   if (input.accessState === AccessState.GRACE) {
     return [
       {
@@ -366,13 +366,13 @@ function buildTrialNextSteps(input: { accessState: AccessState; english: boolean
         ? "Confirm who runs the workspace, which signals Helm should watch first, and who reviews follow-through."
         : "确认谁操盘、Helm 先看哪些信号、谁参与复核。",
     },
-    {
+    ...(!input.personalWorkspace ? [{
       title: input.english ? "Invite teammates into the workspace" : "邀请团队成员进入工作区",
       description: input.english
         ? "Use work email to invite the first teammates so they can enter the same organization without demo accounts."
         : "通过工作邮箱邀请第一批团队成员，让他们不依赖演示账号也能进入同一个组织。",
       href: "/setup#team-invite",
-    },
+    }] : []),
     {
       title: input.english ? "Open dashboard and billing overview" : "打开工作台并核对计费姿态",
       description: input.english
@@ -387,6 +387,7 @@ export async function buildTrialOnboardingSurfaceData(input: {
   workspaceId: string;
   role: WorkspaceRole;
   locale: UiLocale;
+  personalWorkspace: boolean;
   accessState: AccessState;
   organizationName: string;
 }) : Promise<TrialOnboardingSurfaceData> {
@@ -460,6 +461,7 @@ export async function buildTrialOnboardingSurfaceData(input: {
     nextSteps: buildTrialNextSteps({
       accessState: input.accessState,
       english,
+      personalWorkspace: input.personalWorkspace,
     }),
     boundaryNote,
     includedWorkers,

@@ -33,7 +33,8 @@ describe.skipIf(!url)("price versions and spend grants against MySQL", () => {
   const ws = `grant-ws-${run}`, owner = `grant-owner-${run}`, admin = `grant-admin-${run}`, member = `grant-member-${run}`;
   const fen = (value: number) => BigInt(value);
   const limits = (per: number, day: number, month: number): SpendGrantLimits => ({ perChargeLimitFen: fen(per), dailyLimitFen: fen(day), monthlyLimitFen: fen(month) });
-  const validFrom = new Date("2026-11-01T00:00:00Z"), validUntil = new Date("2027-01-01T00:00:00Z"), at = new Date("2026-11-10T04:00:00Z");
+  const validFrom = new Date("2026-11-01T00:00:00Z"), at = new Date("2026-11-10T04:00:00Z");
+  let validUntil: Date;
   let a: PrismaClient, b: PrismaClient;
   beforeAll(async () => {
     const datadir = assertIsolatedTarget(url);
@@ -43,6 +44,9 @@ describe.skipIf(!url)("price versions and spend grants against MySQL", () => {
       const [server] = await a.$queryRaw<Array<{ offline: bigint; directory: string }>>`SELECT @@skip_networking AS offline, @@datadir AS directory`;
       if (Number(server?.offline) !== 1 || realpathSync(server.directory) !== realpathSync(datadir)) throw new Error("synthetic_server_identity_invalid");
     }
+    // State changes use live database time, while usage tests pin the session to `at`.
+    const [{ now }] = await a.$queryRaw<Array<{ now: Date }>>`SELECT UTC_TIMESTAMP(3) AS now`;
+    validUntil = new Date(Math.max(now.getTime(), at.getTime()) + 24 * 60 * 60 * 1000);
     await a.$executeRaw`INSERT INTO Workspace (id,name,slug,updatedAt) VALUES (${ws},'Synthetic grants',${ws},NOW(3))`;
     for (const [user, role] of [[owner, "OWNER"], [admin, "BILLING_ADMIN"], [member, "MEMBER"]]) {
       await a.$executeRaw`INSERT INTO User (id,name,email,updatedAt) VALUES (${user},'Synthetic',${`${user}@example.invalid`},NOW(3))`;

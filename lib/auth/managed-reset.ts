@@ -22,7 +22,7 @@ export function managesResets(workspaceId: string) {
 type Context = { userId: string; sessionId: string; workspaceId: string };
 type Lookup = { membershipId: string } | { email: string };
 type Reason = "session" | "permission" | "missing" | "self" | "inactive" | "invited" | "restricted" |
-  "role" | "noPassword" | "shared" | "outside" | "unavailable";
+  "role" | "noPassword" | "unavailable";
 const refuse = (reason: Reason) => ({ ok: false as const, reason });
 export function canResetMember(actorRole: string, targetRole: string) {
   return actorRole === "OWNER" || (actorRole === "ADMIN" && !["OWNER", "ADMIN"].includes(targetRole));
@@ -54,11 +54,11 @@ export async function resolveReset(tx: Prisma.TransactionClient, context: Contex
   }) : null;
   const anchor = account?.memberships.find(m => m.workspaceId === workspaceId) ?? account?.memberships[0];
   const membershipId = byEmail ? anchor?.id : lookup.membershipId;
-  if (!membershipId) return refuse("outside");
+  if (!membershipId) return refuse("permission");
   const target = await tx.membership.findUnique({ where: { id: membershipId }, include: { user: true } });
   if (!target || target.id !== membershipId || (byEmail &&
       (account?.id !== target.userId || target.user.email.toLowerCase() !== lookup.email.toLowerCase())))
-    return refuse(byEmail ? "outside" : "missing");
+    return refuse(byEmail ? "permission" : "missing");
   const local = target.workspaceId === workspaceId;
   if (!local && !managed) return refuse("missing");
   if (target.userId === userId) return refuse("self");
@@ -73,13 +73,16 @@ export async function resolveReset(tx: Prisma.TransactionClient, context: Contex
     where: { userId: target.userId, status: { not: "INACTIVE" } },
     select: { id: true, workspaceId: true, role: true, status: true, accessScope: true, workspace: { select: { status: true } } },
   });
-  if (!memberships.some(m => m.id === target.id)) return refuse("outside");
+  if (!memberships.some(m => m.id === target.id)) return refuse("permission");
   const cross = byEmail || !local || memberships.length > 1;
   if (cross) {
-    if (!managed) return refuse("shared");
+    // Local administrators must not learn that a member has other workspaces.
+    // Keep the same generic denial as for an ineligible administrator.
+    const denied = refuse("permission");
+    if (!managed) return denied;
     if (memberships.some(m => m.status !== "ACTIVE" || m.workspace.status !== "ACTIVE" ||
-        m.accessScope !== null || !["MEMBER", "OPERATOR"].includes(m.role))) return refuse("outside");
-    if (await store[key]?.authorize(tx, { workspaceId, userId: target.userId, memberships }) !== true) return refuse("outside");
+        m.accessScope !== null || !["MEMBER", "OPERATOR"].includes(m.role))) return denied;
+    if (await store[key]?.authorize(tx, { workspaceId, userId: target.userId, memberships }) !== true) return denied;
   }
   if (!target.user.passwordHash) return refuse("noPassword");
   return { ok: true as const, target, cross };

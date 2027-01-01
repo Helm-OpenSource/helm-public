@@ -801,7 +801,7 @@ export async function syncAndInviteDingTalkDirectoryAction(input?: {
   const workspace = session.workspace;
   const english = workspace.defaultLocale === "en-US";
 
-  if (!canManageWorkspaceConnectors(session.membership.role)) {
+  if (workspace.personalOwnerUserId != null || !canManageWorkspaceConnectors(session.membership.role)) {
     return {
       ok: false,
       error: getConnectorManagementDeniedMessage(english),
@@ -997,7 +997,7 @@ export async function inviteDingTalkDirectoryUsersAction(input: {
   const workspace = session.workspace;
   const english = workspace.defaultLocale === "en-US";
 
-  if (!canManageWorkspaceConnectors(session.membership.role)) {
+  if (workspace.personalOwnerUserId != null || !canManageWorkspaceConnectors(session.membership.role)) {
     return {
       ok: false,
       error: getConnectorManagementDeniedMessage(english),

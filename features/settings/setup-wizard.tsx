@@ -36,6 +36,7 @@ import { defaultWorkspaceFeatureFlags } from "@/lib/workspace-ops";
 type SetupWizardProps = {
   workspaceName: string;
   locale: "zh-CN" | "en-US";
+  personalWorkspace: boolean;
   teamMembers: Array<{
     id: string;
     role: WorkspaceRole;
@@ -51,6 +52,7 @@ type SetupWizardProps = {
 export function SetupWizard({
   workspaceName,
   locale,
+  personalWorkspace,
   teamMembers: initialTeamMembers,
   operator,
 }: SetupWizardProps) {
@@ -66,6 +68,7 @@ export function SetupWizard({
       <SetupWizardSurface
         workspaceName={workspaceName}
         locale={locale}
+        personalWorkspace={personalWorkspace}
         teamMembers={initialTeamMembers}
         operator={operator}
       />
@@ -76,6 +79,7 @@ export function SetupWizard({
 function SetupWizardSurface({
   workspaceName,
   locale,
+  personalWorkspace,
   teamMembers: initialTeamMembers,
   operator,
 }: SetupWizardProps) {
@@ -87,22 +91,25 @@ function SetupWizardSurface({
   const sourceIntakeOptions = getSourceIntakeOptions(locale);
   const rolePresetOptions = listRolePresetOptions(locale);
   const roleLabelsByLocale = getLocalizedRoleLabels(locale);
-  const steps = english
+  const inviteStepLabel = english ? "Invite the team" : "邀请团队";
+  const workspaceSteps = english
     ? [
         "Who's running this",
         "Source intake",
         "What you care about",
         "Default rules",
-        "Invite the team",
+        inviteStepLabel,
         "AI settings",
       ]
-    : ["谁在操盘", "数据来源诊断", "你最关心什么", "默认规则", "邀请团队", "AI 设置"];
-  const inviteStepIndex = 4;
+    : ["谁在操盘", "数据来源诊断", "你最关心什么", "默认规则", inviteStepLabel, "AI 设置"];
+  const steps = personalWorkspace ? workspaceSteps.filter(title => title !== inviteStepLabel) : workspaceSteps;
+  const inviteStepIndex = steps.indexOf(inviteStepLabel);
   const [pending, startTransition] = useTransition();
   const [pendingMode, setPendingMode] = useState<"save" | "invite" | null>(
     null,
   );
   const [step, setStep] = useState(0);
+  const isInviteStep = step === inviteStepIndex;
   const [profileType, setProfileType] = useState(personaOptions[0]);
   const [sourceSelections, setSourceSelections] = useState<string[]>(
     sourceIntakeOptions.slice(0, 3).map((option) => option.key),
@@ -134,6 +141,7 @@ function SetupWizardSurface({
   });
 
   useEffect(() => {
+    if (inviteStepIndex < 0) return;
     const syncHash = () => {
       if (window.location.hash === "#team-invite") {
         setStep(inviteStepIndex);
@@ -217,14 +225,14 @@ function SetupWizardSurface({
         ? `${sourceSelections.length} sources are selected now. Keep only the 2-3 sources that unlock a real meeting, follow-up, or hot opportunity first; do not mistake broader ingest for first value.`
         : `当前已选 ${sourceSelections.length} 个来源方案。第一轮只保留能尽快打开真实会议、跟进或高优先机会的 2-3 个高信号来源，不要把更广的导入误当成首轮价值。`,
     },
-    {
+    ...(!personalWorkspace ? [{
       title: english
         ? "Bring in teammates before handoff breaks"
         : "别等到交接断掉才邀请团队",
       body: english
         ? `${activeTeamCount} active teammates and ${invitedTeamCount} invited teammates are visible now. Use the invite step to shorten the first operating handoff.`
         : `当前可见 ${activeTeamCount} 位活跃成员、${invitedTeamCount} 位已邀请成员。先把邀请做完，第一轮经营交接会短很多。`,
-    },
+    }] : []),
   ];
   const stepGuidanceReminders = [
     {
@@ -241,7 +249,7 @@ function SetupWizardSurface({
         ? "Recommended presets help the form move faster, but they do not remove operator review."
         : "推荐预设只是在加速表单，不会替代操作人的复核。",
       meta:
-        step === inviteStepIndex
+        isInviteStep
           ? inviteGuidance.acceptanceHint
           : english
             ? "Judgement stays with the operator."
@@ -253,9 +261,9 @@ function SetupWizardSurface({
       label: english ? "Restore pilot preset" : "恢复推荐试点预设",
       onClick: applyRecommendedSetupPreset,
     },
-    {
+    ...(!personalWorkspace ? [{
       label:
-        step === inviteStepIndex
+        isInviteStep
           ? english
             ? "Review intelligence defaults"
             : "查看智能默认项"
@@ -263,8 +271,8 @@ function SetupWizardSurface({
             ? "Jump to teammate invites"
             : "跳到团队邀请",
       onClick: () =>
-        setStep(step === inviteStepIndex ? steps.length - 1 : inviteStepIndex),
-    },
+        setStep(isInviteStep ? steps.length - 1 : inviteStepIndex),
+    }] : []),
   ];
 
   const finish = () => {
@@ -379,15 +387,19 @@ function SetupWizardSurface({
       <div className="mx-auto max-w-6xl space-y-8">
         <div className="space-y-3">
           <p className="text-xs font-medium text-[var(--accent)]">
-            {english ? "First-time setup · 6 steps · 12 minutes" : "首次初始化 · 6 步 · 12 分钟"}
+            {english ? `First-time setup · ${steps.length} steps · 12 minutes` : `首次初始化 · ${steps.length} 步 · 12 分钟`}
           </p>
           <h1 className="text-4xl font-semibold tracking-tight text-[color:var(--foreground)]">
             {workspaceName}
           </h1>
           <p className="text-sm leading-7 text-[color:var(--muted-foreground)]">
-            {english
-              ? "Six steps. By the end, Helm knows who operates this workspace, which business signals to watch, and which teammates should review follow-through. First judgement card appears on the dashboard after setup."
-              : "六步搞定。结束时 Helm 会知道这个工作区由谁操盘、优先看哪些经营信号、哪些同事需要参与复核。初始化完成后，仪表盘会出现第一张判断卡。"}
+            {personalWorkspace
+              ? english
+                ? "Set up the operating role and decide which business signals to watch. The first judgement card appears on the dashboard after setup."
+                : "确定操盘身份和要关注的经营信号。初始化完成后，仪表盘会出现第一张判断卡。"
+              : english
+                ? "Six steps. By the end, Helm knows who operates this workspace, which business signals to watch, and which teammates should review follow-through. First judgement card appears on the dashboard after setup."
+                : "六步搞定。结束时 Helm 会知道这个工作区由谁操盘、优先看哪些经营信号、哪些同事需要参与复核。初始化完成后，仪表盘会出现第一张判断卡。"}
           </p>
         </div>
 
@@ -415,7 +427,9 @@ function SetupWizardSurface({
           />
           <SetupOrientationCard
             eyebrow={english ? "3 · Review" : "3 · 最后安排复核"}
-            title={english ? "Invite reviewers before work moves" : "让该复核的人进来"}
+            title={personalWorkspace
+              ? english ? "Review before work moves" : "安排复核"
+              : english ? "Invite reviewers before work moves" : "让该复核的人进来"}
             body={
               english
                 ? "Helm prepares reviewable follow-through. It does not create external commitments by itself."
@@ -434,9 +448,13 @@ function SetupWizardSurface({
                 : "你点的每一项都会变成真实默认值。没有走过场的表单。"
             }
             summary={
-              english
-                ? "By step 6, the dashboard, the weekly report and your team's permissions all start from what you set here. So pick deliberately."
-                : "走完第 6 步，仪表盘、周报和团队权限的起点都来自这里。所以认真选。"
+              personalWorkspace
+                ? english
+                  ? "The dashboard and weekly report start from what you set here."
+                  : "仪表盘和周报会使用这里设置的默认值。"
+                : english
+                  ? "By step 6, the dashboard, the weekly report and your team's permissions all start from what you set here. So pick deliberately."
+                  : "走完第 6 步，仪表盘、周报和团队权限的起点都来自这里。所以认真选。"
             }
             recommendations={stepGuidanceRecommendations}
             reminders={stepGuidanceReminders}
@@ -476,9 +494,11 @@ function SetupWizardSurface({
                 english
                   ? `Selected sources: ${sourceSelections.length} · focus areas: ${focusAreas.length} · strategies: ${strategies.length}`
                   : `已选来源方案 ${sourceSelections.length} 个 · 关注目标 ${focusAreas.length} 项 · 默认策略 ${strategies.length} 项`,
-                english
-                  ? "Use teammate invites before setup completes so the first handoff is not delayed."
-                  : "在完成初始化前就邀请团队，避免第一轮经营交接被延后。",
+                ...(!personalWorkspace ? [
+                  english
+                    ? "Use teammate invites before setup completes so the first handoff is not delayed."
+                    : "在完成初始化前就邀请团队，避免第一轮经营交接被延后。",
+                ] : []),
               ]}
               actionButtons={setupAssistActions.map((action) => (
                 <AntButton key={action.label} onClick={action.onClick} autoInsertSpace={false}>
@@ -529,7 +549,7 @@ function SetupWizardSurface({
           ))}
         </div>
 
-        <Card id={step === inviteStepIndex ? "team-invite" : undefined}>
+        <Card id={isInviteStep ? "team-invite" : undefined}>
           <CardHeader>
             <CardTitle>{steps[step]}</CardTitle>
           </CardHeader>
@@ -679,7 +699,7 @@ function SetupWizardSurface({
               />
             ) : null}
 
-            {step === inviteStepIndex ? (
+            {isInviteStep ? (
               <div className="space-y-5">
                 <div className="workspace-panel-muted rounded-2xl p-4">
                   <div className="flex items-start gap-3">

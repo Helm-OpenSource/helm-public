@@ -709,6 +709,7 @@ export function SettingsClient({
   const canManageProgramApplications =
     data.organizationSummary.canManageProgramApplications;
   const canManageConnectors = data.organizationSummary.canManageConnectors;
+  const canInviteDirectoryMembers = !data.organizationSummary.personalWorkspace && canManageConnectors;
   const canManageImports = data.organizationSummary.canManageImports;
   const authSessionSummary =
     data.organizationGovernance?.authSessionSummary ?? null;
@@ -1568,6 +1569,7 @@ export function SettingsClient({
   };
 
   const runDingTalkDirectoryInviteSync = (dryRun: boolean) => {
+    if (!canInviteDirectoryMembers) return;
     startTransition(async () => {
       const result = await syncAndInviteDingTalkDirectoryAction({ dryRun });
 
@@ -1611,6 +1613,7 @@ export function SettingsClient({
   };
 
   const inviteSelectedDingTalkDirectoryUsers = (dingtalkUserIds: string[]) => {
+    if (!canInviteDirectoryMembers) return;
     startDingtalkInviteTransition(async () => {
       try {
         const result = await inviteDingTalkDirectoryUsersAction({
@@ -2656,7 +2659,7 @@ export function SettingsClient({
         <Tabs activeKey={activeTab} onChange={navigateSettingsTab} destroyOnHidden tabBarStyle={{ marginBottom: 18 }} items={[
         { key: "permissions", label: english ? "Team management" : "团队管理", children: (
           <div className="flex min-w-0 flex-col gap-4">
-            <TeamPermissionsCard
+            {!data.organizationSummary.personalWorkspace && <TeamPermissionsCard
               managedReset={managedReset}
               activationMemberIds={activationMemberIds}
               activeMembershipRole={data.organizationSummary.activeMembershipRole}
@@ -2681,7 +2684,7 @@ export function SettingsClient({
               transferOwnership={transferOwnership}
               updateMemberBasics={updateMemberBasics}
               updateMemberLifecycle={updateMemberLifecycle}
-            />
+            />}
             {(() => {
               const currentMembership =
                 data.memberships.find(
@@ -4295,7 +4298,7 @@ export function SettingsClient({
                                 : "需要连接器操作权限"}
                             </Button>
                           )}
-                          {canManageConnectors &&
+                          {canInviteDirectoryMembers &&
                           connectorConfig.dingtalkMcpReady ? (
                             <>
                               <Button
@@ -4326,7 +4329,7 @@ export function SettingsClient({
                               </p>
                             </>
                           ) : null}
-                          {dingtalkDirectoryInviteSummary ? (
+                          {canInviteDirectoryMembers && dingtalkDirectoryInviteSummary ? (
                             <div className="workspace-panel-muted mt-3 w-full rounded-2xl px-4 py-3 text-sm text-[color:var(--muted)]">
                               <div className="font-medium text-[color:var(--foreground)]">
                                 {english

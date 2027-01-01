@@ -15,8 +15,6 @@ const reasons = {
   restricted: ["成员账号有访问范围限制，无法在这里重置密码。", "This member has restricted access."],
   role: ["管理员无法重置所有者或其他管理员的密码。", "Admins cannot reset an owner or another admin."],
   noPassword: ["该成员尚未设置登录密码，请先完成首次设置。", "This member has no sign-in password yet."],
-  shared: ["该账号关联多个工作区，当前工作区无权重置。请联系统一管理该账号的管理员。", "This account belongs to multiple workspaces. Contact its central administrator."],
-  outside: ["未找到可管理的在职坐席。请核对登录邮箱、坐席绑定和各工作区权限。", "No eligible seat found. Check the sign-in email, active seat and workspace access."],
   invalid: ["请输入完整的登录邮箱。", "Enter the full sign-in email."],
   unavailable: ["暂时无法核验重置权限，请稍后重试。", "Cannot verify reset permissions. Try again later."],
 };
@@ -50,6 +48,6 @@ export function ResetMemberPanel({ english, membershipId, inline }: { english: b
       <Button htmlType="submit" loading={!!query && !result}>{english ? "Find" : "查找"}</Button>
     </form>}
     {query && !result && <Spin />}
-    {result && <p role="alert">{reasons[result.reason][english ? 1 : 0]}</p>}
+    {result && <p role="alert">{(reasons[result.reason] ?? reasons.permission)[english ? 1 : 0]}</p>}
   </div>;
 }

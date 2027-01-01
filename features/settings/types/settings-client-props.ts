@@ -147,6 +147,7 @@ export type SettingsClientProps = {
     }>;
     organizationSummary: {
       activeWorkspaceId: string;
+      personalWorkspace?: boolean;
       currentAuthSessionId: string | null;
       currentUserId: string;
       activeMembershipRole: WorkspaceRole;

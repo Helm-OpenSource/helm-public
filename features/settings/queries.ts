@@ -1061,12 +1061,16 @@ export async function getSettingsData(
     userOrganizations.find((membership) => membership.workspaceId === workspaceId) ??
     userOrganizations[0] ??
     null;
-  const canManageMembers = canManageWorkspaceMembers(activeMembership?.role);
+  const personalWorkspace = workspace?.personalOwnerUserId != null;
+  const organizationMember = workspace && !personalWorkspace && activeMembership?.workspaceId === workspaceId
+    ? activeMembership : null;
+  const canManageMembers = canManageWorkspaceMembers(organizationMember?.role);
   const billingManagementEnabled = canManageWorkspaceBilling(activeMembership?.role);
   const policyManagementEnabled = canManageWorkspacePolicies(activeMembership?.role);
   const workspaceSetupManagementEnabled = canManageWorkspaceSetup(activeMembership?.role);
   const operationalControlsEnabled = canManageWorkspaceOperationalControls(activeMembership?.role);
   const connectorManagementEnabled = canManageWorkspaceConnectors(activeMembership?.role);
+  const directoryInvitesEnabled = organizationMember != null && connectorManagementEnabled;
   const importManagementEnabled = canManageWorkspaceImports(activeMembership?.role);
   const importConflictResolutionEnabled = canResolveWorkspaceImportConflicts(activeMembership?.role);
   const governedActionManagementEnabled = canManageWorkspaceGovernedActions(
@@ -1131,10 +1135,10 @@ export async function getSettingsData(
         take: 8,
       })
     : [];
-  const latestSnapshotTableDryRunSummary = connectorManagementEnabled
+  const latestSnapshotTableDryRunSummary = directoryInvitesEnabled
     ? await getLatestDingTalkDirectoryInviteDryRunSnapshot(workspaceId)
     : null;
-  const recentDingTalkDirectoryInviteDryRunUsages = connectorManagementEnabled
+  const recentDingTalkDirectoryInviteDryRunUsages = directoryInvitesEnabled
     ? await db.usageLedger.findMany({
         where: {
           workspaceId,
@@ -1155,7 +1159,7 @@ export async function getSettingsData(
       .find((item) => item !== null) ?? null;
   // One newest-first seek per type on (workspaceId, actionType, createdAt), merged: an IN over both types
   // cannot be read from that index in createdAt order and sorts every matching row.
-  const recentDingTalkDirectoryInviteAudits = connectorManagementEnabled
+  const recentDingTalkDirectoryInviteAudits = directoryInvitesEnabled
     ? (
         await Promise.all(
           dingtalkDirectoryInviteAuditActionTypes.map((actionType) =>
@@ -1184,7 +1188,7 @@ export async function getSettingsData(
     latestSnapshotTableDryRunSummary,
     usageDryRunSummary,
     auditDryRunSummary,
-    connectorMetadataDryRunSummary,
+    directoryInvitesEnabled ? connectorMetadataDryRunSummary : null,
   ].filter(
     (
       item,
@@ -1559,6 +1563,7 @@ export async function getSettingsData(
     recentStrategyAdoptions,
     organizationSummary: {
       activeWorkspaceId: workspaceId,
+      personalWorkspace,
       currentAuthSessionId,
       currentUserId: userId,
       activeMembershipRole: activeMembership?.role ?? "OWNER",
