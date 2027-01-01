@@ -73,9 +73,9 @@ export async function reserveSpendInTransaction(
   if (existing) return identityMatches(existing, input) ? "duplicate" : "conflict";
 
   // Lock order, shared by every write path of this store: the period's compatibility fence, then its counter row,
-  // then ledger rows. The currency triggers planned for a later migration read the month's counter while a ledger
-  // row is written, and a read in a trigger is a locking (shared) read; holding the counter's exclusive lock before
-  // any ledger write means that read will never wait on, nor block, another transaction. Every locking statement also names the unique key with a plain
+  // then ledger rows. The currency triggers read the month's counter while a ledger row is written, and a read in a
+  // trigger is a locking (shared) read; holding the counter's exclusive lock before any ledger write means that read
+  // never waits on, nor blocks, another transaction. Every locking statement also names the unique key with a plain
   // equality, so it locks that key's rows only, not the whole index.
   //
   // Serialize every v2 admission with the database trigger used by a

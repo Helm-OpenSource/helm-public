@@ -181,6 +181,24 @@ describe.skipIf(!url)("protected signed registry same-transaction MySQL", () => 
     expect(await a.lLMSpendLedgerEntry.count({ where: { workspaceId: f.id } })).toBe(1);
     expect(await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } })).toMatchObject({ budgetCurrency: "USD" });
   });
+  it("refuses the restricted runtime identity a counter currency change or a CNY ledger row in a USD month", async () => {
+    const f = await fixture({ currency: "USD", budgetCurrency: "USD", limit: "1000" });
+    expect((await runtime.$transaction((tx) => reserveTrustedSpendInTransaction(tx, f.input, f.config))).admission).toBe("reserved");
+    const counter = await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } });
+    const row = await a.lLMSpendLedgerEntry.findFirstOrThrow({ where: { workspaceId: f.id } });
+    // The runtime identity holds table-level write on both tables, and cannot drop the triggers.
+    await expect(runtime.$executeRaw`UPDATE LLMSpendPeriodCounter SET budgetCurrency = 'CNY' WHERE id = ${counter.id}`)
+      .rejects.toThrow("llm_spend_counter_currency_immutable");
+    await expect(runtime.lLMSpendLedgerEntry.create({ data: { ...row, id: randomUUID(), attemptRef: `attempt:${randomUUID()}`,
+      budgetCurrency: "CNY", providerCurrency: "CNY", fxSnapshotRef: null, fxSnapshotHash: null } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    await expect(runtime.lLMSpendLedgerEntry.update({ where: { id: row.id }, data: { budgetCurrency: "CNY", providerCurrency: "CNY" } }))
+      .rejects.toThrow("llm_spend_ledger_currency_mismatch");
+    await expect(runtime.$executeRawUnsafe("DROP TRIGGER `LLMSpendPeriodCounter_currency_immutable`")).rejects.toThrow();
+    expect(await a.lLMSpendPeriodCounter.findFirstOrThrow({ where: { workspaceId: f.id } }))
+      .toMatchObject({ budgetCurrency: "USD", reservedMicros: counter.reservedMicros });
+    expect(await a.lLMSpendLedgerEntry.findMany({ where: { workspaceId: f.id } })).toEqual([row]);
+  });
   it("refuses self-signed unknown keys, signed wrong scope and unknown billable dimensions", async () => {
     for (const options of [
       {wrongSigner:true},
