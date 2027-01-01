@@ -121,7 +121,7 @@ test("admin sees refusal on click and resets selected member", async ({ page, co
   await recipient.fill(target.user.email);
   await expect(page.getByText(label, { exact: true })).toBeVisible();
   await recipient.press("Enter");
-  await expect(transfer.getByText(label, { exact: true })).toBeVisible();
+  await expect(transfer.getByTitle(label, { exact: true })).toBeVisible();
   await expect(confirm).toBeEnabled();
   await confirm.click();
   await expect(transfer).toHaveCount(0);
