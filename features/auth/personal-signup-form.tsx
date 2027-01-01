@@ -55,7 +55,7 @@ export function PersonalSignupForm() {
     <p className="text-sm">{done || "已有密码请直接登录后开通。这里仅设置首次登录密码。"}{" "}
       <Link className="underline" href="/login">去登录</Link></p>
     {!done && <form method="post" onSubmit={submit}>
-      <fieldset disabled={busy} className="space-y-4">
+      <fieldset disabled={busy} className="min-w-0 space-y-4">
         <label className="block">手机号<input type="tel" autoComplete="tel" required maxLength={24}
           readOnly={!!sent} value={phone} onChange={e => setPhone(e.target.value)} className={input} /></label>
         {sent && <>
@@ -69,8 +69,8 @@ export function PersonalSignupForm() {
           <label className="block">确认密码<input className={input} name="confirm" type="password"
             autoComplete="new-password" required maxLength={128} /></label>
           <section className="rounded-md border p-3 text-sm">
-            <h2 className="font-medium">开通声明 · {sent.version}</h2>
-            <p className="mt-2 whitespace-pre-wrap break-words">{sent.text}</p>
+            <h2 className="font-medium [overflow-wrap:anywhere]">开通声明 · {sent.version}</h2>
+            <p className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{sent.text}</p>
           </section>
           <label className="block"><input type="checkbox" name="accepted" required /> 我已阅读并同意以上声明</label>
         </>}
