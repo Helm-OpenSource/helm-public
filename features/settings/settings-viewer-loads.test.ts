@@ -39,6 +39,7 @@ vi.mock("@/lib/db", () => {
           if (name === "workspace" && method === "findUnique") {
             return {
               id: "workspace-1",
+              personalOwnerUserId,
               name: "Atlas 团队",
               slug: "atlas",
               status: "ACTIVE",
@@ -103,6 +104,7 @@ vi.mock("@/lib/connectors/dingtalk-directory-invite-snapshot", () => ({
     serviceMocks.getLatestDingTalkDirectoryInviteDryRunSnapshot,
 }));
 
+let personalOwnerUserId: string | null = null;
 let currentRole: WorkspaceRole = WorkspaceRole.MEMBER;
 
 import { getSettingsData } from "@/features/settings/queries";
@@ -125,6 +127,7 @@ async function loadAs(role: WorkspaceRole) {
 
 describe("settings data loads by viewer", () => {
   beforeEach(() => {
+    personalOwnerUserId = null;
     dbCalls.length = 0;
     auditFindManyArgs.length = 0;
     for (const key of Object.keys(auditRowsByType)) delete auditRowsByType[key];
@@ -187,6 +190,18 @@ describe("settings data loads by viewer", () => {
     "listTenantResourceManualProofRecords",
     "listTenantResourceGuardedWritePilotRecords",
   ] as const;
+
+  it("shows member management to organization owners only", async () => {
+    expect((await loadAs(WorkspaceRole.OWNER)).organizationSummary.canManageMembers).toBe(true);
+    personalOwnerUserId = "user-1";
+    vi.clearAllMocks();
+    const personal = await loadAs(WorkspaceRole.OWNER);
+    expect(personal.dingtalkDirectoryInviteDryRun).toBeNull();
+    expect(serviceMocks.getLatestDingTalkDirectoryInviteDryRunSnapshot).not.toHaveBeenCalled();
+    expect(personal.organizationSummary).toMatchObject({
+      personalWorkspace: true, canManageMembers: false, canManageConnectors: true,
+    });
+  });
 
   it("members load only the light view: no rules, no workspace-wide loads", async () => {
     const data = await loadAs(WorkspaceRole.MEMBER);

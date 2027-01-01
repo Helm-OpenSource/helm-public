@@ -29,6 +29,7 @@ export default async function SetupPage({
   }
 
   const session = await getCurrentWorkspaceSession();
+  const personalWorkspace = session.workspace.personalOwnerUserId != null;
   const workspaceUiConfig = normalizeWorkspaceUiConfig({
     ...session.workspace,
     requestLocale,
@@ -42,6 +43,7 @@ export default async function SetupPage({
         workspaceId: session.workspace.id,
         role: session.membership.role,
         locale: workspaceUiConfig.locale,
+        personalWorkspace,
         accessState:
           session.accessState ??
           session.workspace.trialState?.status ??
@@ -108,6 +110,7 @@ export default async function SetupPage({
         <SetupWizard
           workspaceName={session.workspace.name ?? (english ? "Helm workspace" : "Helm 工作区")}
           locale={workspaceUiConfig.locale}
+          personalWorkspace={personalWorkspace}
           teamMembers={teamMembers}
           operator={{ userId: session.user.id, role: session.membership.role }}
         />
