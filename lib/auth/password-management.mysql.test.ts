@@ -140,6 +140,7 @@ run("transactional password management on MySQL", () => {
     const submit = () => changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id });
     expect(await lookup()).toMatchObject({ ok: true, cross: true });
     bound = false;
+    expect(await lookup()).toEqual({ ok: false, reason: "permission" });
     await expect(submit()).rejects.toThrow();
     await unchanged();
     bound = true;
@@ -154,6 +155,19 @@ run("transactional password management on MySQL", () => {
     expect(await submit()).toEqual({ ok: true, signInRequired: false });
     expect((await db.authSession.findUniqueOrThrow({ where: { id: target.context.sessionId } })).revokedAt).not.toBeNull();
     expect(verifyPassword(next, (await db.user.findUniqueOrThrow({ where: { id: target.user.id } })).passwordHash)).toBe(true);
+  });
+  it.each(["OWNER", "MEMBER"] as const)("does not disclose other workspace memberships on reset (%s)", async role => {
+    const check = () => db.$transaction(tx => resolveReset(tx, actor.context, { membershipId: target.m.id }));
+    expect((await check()).ok).toBe(true);
+    const w = await db.workspace.create({ data: {
+      name: "Other synthetic workspace", slug: `password-${randomUUID()}`,
+      personalOwnerUserId: role === "OWNER" ? target.user.id : null,
+    } });
+    workspaces.push(w.id);
+    await db.membership.create({ data: { workspaceId: w.id, userId: target.user.id, role, status: "ACTIVE" } });
+    expect(await check()).toEqual({ ok: false, reason: "permission" });
+    await expect(changeMemberPassword(actor.context, { ...command(), membershipId: target.m.id })).rejects.toThrow();
+    await unchanged();
   });
   it("refuses cross-workspace targets and shared identities", async () => {
     const w = await db.workspace.create({ data: { name: "Other synthetic workspace", slug: `password-${randomUUID()}` } }); workspaces.push(w.id);
